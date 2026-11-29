@@ -259,6 +259,11 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let echoed = reply.job.as_ref().filter(|_| reply.ok).map(|job| job.turn_secs);
+    if let Some(Err(refused)) = echoed.map(|echoed| crate::protocol::turn_echoed(spec.turn_secs, echoed)) {
+        report_to_cli(&Reply::error(refused));
+        return ExitCode::FAILURE;
+    }
     report_to_cli(&reply);
     let Some(job) = reply.job.filter(|_| reply.ok) else {
         return ExitCode::FAILURE;

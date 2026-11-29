@@ -855,6 +855,7 @@ impl Lease {
                 request.watchdog.as_str()
             )));
         }
+        crate::protocol::turn_echoed(request.turn_secs, job.turn_secs).map_err(PlaceError::Refused)?;
         request.resume = Some(job.resume.clone());
         Ok(Placed(Session {
             socket: socket.to_owned(),
@@ -1163,6 +1164,7 @@ mod place_tests {
             group: None,
             requeued: false,
             cooperative: false,
+            turn_secs: None,
             resume: None,
             watchdog: WatchdogPolicy::Standard,
             share: Some("kernel-test".into()),

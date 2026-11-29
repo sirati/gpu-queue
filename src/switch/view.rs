@@ -140,6 +140,7 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
         vram: j.reserved_vram(),
         category: j.spec.category,
         cooperative: j.spec.cooperative,
+        turn_secs: j.spec.turn_secs,
         priority: j.spec.priority,
         position: l.position.get(&(j.side, j.id)).copied(),
         behind_ninfer: behind_ninfer(s, l, j),

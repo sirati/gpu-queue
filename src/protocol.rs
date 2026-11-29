@@ -115,6 +115,10 @@ pub struct JobSpec {
     /// Whose turn a fresh entry takes in the line: a campaign names its own; none joins the side's pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// A cooperative job's turn: how long it holds the card before it is asked to yield, within the daemon's bound
+    /// (`switch::fairness::Turn`). None takes the daemon's defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_secs: Option<f64>,
 }
 
 /// The longest share name a client may give.
@@ -139,6 +143,7 @@ impl JobSpec {
         if self.max_runtime_secs == Some(0) {
             return Err("the run-time limit must be at least one second".into());
         }
+        validate_turn(self.turn_secs, self.cooperative)?;
         crate::estimate::validate(self.expected_runtime_secs)?;
         if !(PRIORITY_MIN..=PRIORITY_MAX).contains(&self.priority) {
             return Err(format!(
@@ -157,6 +162,23 @@ impl JobSpec {
             ));
         }
         Ok(())
+    }
+}
+
+/// A turn is asked for by a cooperative job only, as a positive number of seconds.
+pub fn validate_turn(turn_secs: Option<f64>, cooperative: bool) -> Result<(), String> {
+    match turn_secs {
+        Some(_) if !cooperative => Err("a turn (--turn-secs) belongs to a cooperative job".into()),
+        Some(turn) if !turn.is_finite() || turn <= 0.0 => Err("a turn is a positive number of seconds".into()),
+        _ => Ok(()),
+    }
+}
+
+/// A client that asked for a turn refuses a gpu-switch that echoes none: an older one ignores the request.
+pub fn turn_echoed(asked: Option<f64>, echoed: Option<f64>) -> Result<(), String> {
+    match (asked, echoed) {
+        (Some(_), None) => Err("gpu-switch cannot give a cooperative turn (--turn-secs); upgrade the service".into()),
+        _ => Ok(()),
     }
 }
 
@@ -354,6 +376,9 @@ pub struct LeaseRequest {
     pub requeued: bool,
     #[serde(default)]
     pub cooperative: bool,
+    /// See `JobSpec::turn_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_secs: Option<f64>,
     #[serde(default)]
     pub resume: Option<Resume>,
     #[serde(default, skip_serializing_if = "WatchdogPolicy::is_standard")]
@@ -600,6 +625,9 @@ pub struct OwnJob {
     pub vram: u64,
     pub category: Category,
     pub cooperative: bool,
+    /// The turn the daemon grants this cooperative job, if it asked for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_secs: Option<f64>,
     pub priority: i8,
     /// 1-based place in the joint line while waiting.
     pub position: Option<usize>,
@@ -1161,6 +1189,10 @@ pub struct LeaseJob {
     /// 1: the service tells the holder of a card loss during its grant, and its final report carries it.
     #[serde(default)]
     pub device_loss_protocol: u64,
+    /// The turn granted to the client's request, echoed: a client that asked for one refuses a daemon that cannot
+    /// echo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_secs: Option<f64>,
     pub id: u64,
     pub handle: String,
     pub resume: Resume,
@@ -1214,6 +1246,21 @@ pub fn parse_vram(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q-T3: only a cooperative job names a turn, a positive number of seconds; a client that asked for one refuses
+    /// a reply that echoes none.
+    #[test]
+    fn a_turn_is_a_cooperative_jobs_positive_seconds_and_must_be_echoed() {
+        assert_eq!(validate_turn(None, false), Ok(()));
+        assert_eq!(validate_turn(Some(600.), true), Ok(()));
+        assert!(validate_turn(Some(600.), false).unwrap_err().contains("cooperative"));
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(validate_turn(Some(bad), true).unwrap_err().contains("positive"), "{bad}");
+        }
+        assert_eq!(turn_echoed(None, None), Ok(()));
+        assert_eq!(turn_echoed(Some(600.), Some(300.)), Ok(()));
+        assert!(turn_echoed(Some(600.), None).unwrap_err().contains("upgrade the service"));
+    }
 
     #[test]
     fn vram_like_python() {

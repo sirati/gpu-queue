@@ -444,6 +444,82 @@ fn native_shared_policy_requests_cleanup_for_budget_and_sole_holder_turn() {
     }
 }
 
+/// A cooperative lease that names its turn is asked to yield to a waiting exclusive job only after that turn,
+/// however short the daemon's own; the grant echoes the turn.
+#[test]
+fn a_cooperative_lease_yields_after_the_turn_it_named() {
+    let h = Harness::start(
+        "named-turn",
+        Opts {
+            switch: json!({"coop_min_hold_secs": 0.2, "shared_turn_secs": 0.2, "coop_max_turn_secs": 30}),
+            ..Opts::default()
+        },
+    );
+    let mut shared = Client::start(
+        &h,
+        Who::Host,
+        &["--shared", "--vram", "1048576", "--cooperative", "--shutdown-grace", "0.1", "--turn-secs", "2.5"],
+    );
+    let reply = shared.json(T, "job").expect("the lease reply");
+    assert_eq!(reply["job"]["turn_secs"], 2.5, "(a) the grant echoes the turn: {reply}");
+    assert!(reply.get("warning").is_none_or(|w| !w.as_str().unwrap().contains("capped")), "{reply}");
+    assert!(shared.granted(T));
+    let granted = Instant::now();
+    let mut exclusive = Client::start(&h, Who::Cont, &["--exclusive"]);
+    assert!(
+        shared.json(Duration::from_millis(1500), "shutdown").is_none(),
+        "(b) no yield at the daemon's 0.2 s turn"
+    );
+    let shutdown = shared.json(T, "shutdown").expect("(c) a yield once the turn ends");
+    assert!(granted.elapsed() >= Duration::from_secs_f64(2.4), "(c) not before 2.5 s: {:?}", granted.elapsed());
+    assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
+    shared.release();
+    assert!(exclusive.granted(T));
+    exclusive.release();
+    assert_eq!(h.job(Who::Host, 1)["turn_secs"], 2.5, "(d) status shows the turn");
+}
+
+/// A turn above the daemon's bound is granted capped, with a warning; the capped turn is what the yield waits for.
+#[test]
+fn a_turn_above_the_daemons_bound_is_capped_with_a_warning() {
+    let h = Harness::start(
+        "capped-turn",
+        Opts { switch: json!({"coop_min_hold_secs": 100, "shared_turn_secs": 100, "coop_max_turn_secs": 0.5}), ..Opts::default() },
+    );
+    let mut shared = Client::start(
+        &h,
+        Who::Host,
+        &["--shared", "--vram", "1048576", "--cooperative", "--shutdown-grace", "0.1", "--turn-secs", "3600"],
+    );
+    let reply = shared.json(T, "job").expect("the lease reply");
+    assert_eq!(reply["job"]["turn_secs"], 0.5, "(a) granted at the bound: {reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("capped at gpu-switch's longest turn, 0.5 s")), "(a) {reply}");
+    assert!(shared.granted(T));
+    let mut exclusive = Client::start(&h, Who::Cont, &["--exclusive"]);
+    assert!(shared.json(T, "shutdown").is_some(), "(b) the capped turn ends, not the daemon's 100 s");
+    shared.release();
+    assert!(exclusive.granted(T));
+    exclusive.release();
+}
+
+/// A named turn's admission is never ended by the shared budget before the turn and its grace are over.
+#[test]
+fn the_shared_budget_covers_a_named_turn() {
+    let h = Harness::start("turn-budget", Opts { switch: json!({"shared_budget_secs": 0.5}), ..Opts::default() });
+    let mut shared = Client::start(
+        &h,
+        Who::Host,
+        &["--shared", "--vram", "1048576", "--cooperative", "--shutdown-grace", "0.1", "--turn-secs", "2"],
+    );
+    assert!(shared.granted(T));
+    let granted = Instant::now();
+    assert!(shared.json(Duration::from_millis(1200), "shutdown").is_none(), "(a) not at the 0.5 s budget");
+    let shutdown = shared.json(T, "shutdown").expect("(b) the budget once the turn and grace are over");
+    assert!(granted.elapsed() >= Duration::from_secs_f64(1.9), "{:?}", granted.elapsed());
+    assert!(shutdown["shutdown"]["reason"].as_str().unwrap().contains("budget"), "{shutdown}");
+    shared.release();
+}
+
 fn own_jobs(h: &Harness, who: Who) -> Vec<Value> {
     h.status(who)["jobs"].as_array().unwrap().clone()
 }

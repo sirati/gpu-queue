@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import textwrap
 import time
 import unittest
 
@@ -54,9 +55,10 @@ def worker(scenario, socket_path, checkpoint, directory):
     lease = gpu_queue.Lease(socket=socket_path, shutdown_handler=save, expected_runtime_secs=expected,
                             category='accuracy' if scenario == 'category' else 'other',
                             max_runtime_secs=1 if scenario in RUNTIME_LIMITED else None,
-                            mode='shared' if scenario in ('restart_shared', 'vram_waiter', 'vram_shared', 'boundary_yield') else 'exclusive',
-                            vram=(16 << 30) if scenario == 'vram_waiter' else ((31 << 30) if scenario == 'vram_shared' else ((1 << 30) if scenario in ('restart_shared', 'boundary_yield') else 0)),
-                            cooperative=scenario == 'boundary_yield',
+                            mode='shared' if scenario in ('restart_shared', 'vram_waiter', 'vram_shared', 'boundary_yield', 'turn') else 'exclusive',
+                            vram=(16 << 30) if scenario == 'vram_waiter' else ((31 << 30) if scenario == 'vram_shared' else ((1 << 30) if scenario in ('restart_shared', 'boundary_yield', 'turn') else 0)),
+                            cooperative=scenario in ('boundary_yield', 'turn'),
+                            turn_secs=600 if scenario == 'turn' else None,
                             yields='boundary' if scenario.startswith('boundary_') else 'interrupt',
                             shutdown_grace_secs=0.5 if scenario == 'slow_handler' else (5 if scenario == 'restart_cleanup' else 2),
                             independent=scenario == 'independent', runtime_dir=str(directory),
@@ -234,7 +236,7 @@ def worker(scenario, socket_path, checkpoint, directory):
             if scenario == 'cancel':
                 lease.cancel('compiler continuation required; attempt incomplete')
                 return
-            if scenario in ('normal', 'independent', 'no_estimate', 'explicit_no_estimate', 'category'):
+            if scenario in ('normal', 'independent', 'no_estimate', 'explicit_no_estimate', 'category', 'turn'):
                 claim = Path(os.environ['NINFER_MOCK_GPU_DIR']) / str(os.getpid())
                 claim.write_text('mem=1 sm=50 type=C')
                 time.sleep(0.4)
@@ -326,6 +328,23 @@ class PythonShutdownTests(unittest.TestCase):
         self.assertEqual(telemetry['process_sm_utilization']['p90'], 80.0, telemetry)
         record = next(job for job in self.status() if job['runner_pid'] == process.pid)
         self.assertEqual(record['telemetry'], telemetry, 'the final report is the record')
+
+    def test_a_cooperative_lease_names_its_turn_and_only_a_cooperative_one_may(self):
+        process, _ = self.run_worker('turn')
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.wait_for(lambda: any(job.get('turn_secs') == 600 and job['cooperative'] and job['state'] == 'done'
+                                  for job in self.status()))
+        refused = subprocess.run([sys.executable, '-c', textwrap.dedent('''
+            import gpu_queue
+            for arguments, word in (({'turn_secs': 600}, 'cooperative'), ({'turn_secs': 0, 'cooperative': True}, 'positive')):
+                try:
+                    gpu_queue.Lease(mode='shared', vram=1 << 30, **arguments)
+                except ValueError as error:
+                    assert word in str(error), error
+                else:
+                    raise AssertionError(arguments)
+            ''')], env=self.environment, capture_output=True, text=True, timeout=8)
+        self.assertEqual(refused.returncode, 0, refused.stderr)
 
     def test_native_category_reaches_daemon_history(self):
         process, _ = self.run_worker('category')

@@ -43,6 +43,7 @@ pub const SHARED: &str = "--shared";
 pub const VRAM: &str = "--vram";
 pub const CATEGORY: &str = "--category";
 pub const COOPERATIVE: &str = "--cooperative";
+pub const TURN: &str = "--turn-secs";
 pub const PRIORITY: &str = "--priority";
 pub const TIMEOUT: &str = "--timeout";
 pub const NAME: &str = "--name";

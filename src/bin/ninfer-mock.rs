@@ -41,7 +41,7 @@ usage: ninfer-mock [MODEL] [--host H] [--port N] [--health-delay-ms N] [--reply 
        ninfer-mock gpu-hold [--ms N] [--mem MiB] [--sm PCT] [--sm-ms N] [--type T]
                             [--ignore-int] [--ignore-term] [--busy-on-int] [--exit-on-yield]
        ninfer-mock lease-client (--exclusive | --shared --vram BYTES) [--label L] [--priority N] [--hold-ms N]
-                                [--group G] [--requeued] [--cooperative]
+                                [--group G] [--requeued] [--cooperative [--turn-secs S]]
                                 [--mem MiB] [--sm PCT] [--ignore-int]";
 
 struct Opts {
@@ -228,6 +228,7 @@ fn lease_client(args: &[String]) -> ExitCode {
     let mut group: Option<String> = None;
     let mut requeued = false;
     let mut cooperative = false;
+    let mut turn_secs: Option<f64> = None;
     let mut hold_ms: Option<u64> = None;
     let mut p = GpuProc {
         mem: 0,
@@ -250,6 +251,7 @@ fn lease_client(args: &[String]) -> ExitCode {
             "--group" => group = it.next().cloned(),
             "--requeued" => requeued = true,
             "--cooperative" => cooperative = true,
+            "--turn-secs" => turn_secs = it.next().and_then(|v| v.parse().ok()),
             "--hold-ms" => hold_ms = it.next().and_then(|v| v.parse().ok()),
             "--mem" => p.mem = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--sm" => p.sm = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -313,6 +315,9 @@ fn lease_client(args: &[String]) -> ExitCode {
                          "group": group, "requeued": requeued, "cooperative": cooperative});
     req["shutdown_grace_secs"] = json!(shutdown_grace);
     req["expected_runtime_secs"] = json!(expected_runtime);
+    if let Some(turn) = turn_secs {
+        req["turn_secs"] = json!(turn);
+    }
     if let Some(v) = vram {
         req["vram"] = json!(v);
     }

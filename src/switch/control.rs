@@ -674,9 +674,10 @@ async fn runner_session(
         let _ = write_line(&mut w, &Reply::error(e)).await;
         return;
     }
-    let warning = crate::estimate::warning(spec.expected_runtime_secs)
-        .filter(|_| resume.is_none())
-        .map(str::to_owned);
+    let mut spec = spec;
+    let capped = super::fairness::Turn::grant(&mut spec, &d.config);
+    let undeclared = crate::estimate::warning(spec.expected_runtime_secs).filter(|_| resume.is_none());
+    let warning = joined([capped, undeclared.map(str::to_owned)]);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let new = NewJob {
         spec,
@@ -816,6 +817,12 @@ async fn report(d: &Arc<Daemon>, side: Side, id: u64, line: &str) {
     });
 }
 
+/// An entry's warnings, one line.
+fn joined(warnings: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let all: Vec<String> = warnings.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("; "))
+}
+
 /// A process asking for a grant for itself (tools/_gpu_switch.py): a job in
 /// the same line, held while the connection lasts.
 async fn lease_session(
@@ -847,6 +854,7 @@ async fn lease_session(
         group,
         requeued,
         cooperative,
+        turn_secs,
         resume,
         watchdog,
         share,
@@ -860,7 +868,7 @@ async fn lease_session(
         .await;
         return;
     }
-    let spec = JobSpec {
+    let mut spec = JobSpec {
         mode,
         vram: vram.unwrap_or(0),
         category,
@@ -870,12 +878,15 @@ async fn lease_session(
         expected_runtime_secs,
         watchdog,
         share,
+        turn_secs,
     };
     if let Err(e) = spec.validate() {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
         return;
     }
-    let warning = crate::estimate::warning(spec.expected_runtime_secs).filter(|_| resume.is_none());
+    let capped = super::fairness::Turn::grant(&mut spec, &d.config);
+    let undeclared = crate::estimate::warning(spec.expected_runtime_secs).filter(|_| resume.is_none());
+    let warning = joined([capped, undeclared.map(str::to_owned)]);
     // One line, bounded: it is shown to the owner only.
     let label = label.map(|l| l.lines().next().unwrap_or("").chars().take(200).collect());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -921,6 +932,7 @@ async fn lease_session(
         job.replay_notices();
         let handle = job.handle.clone();
         let watchdog = job.spec.watchdog;
+        let turn_secs = job.spec.turn_secs;
         let preparation = super::preparation::summary(job);
         let resume = resume_of(s, side, id).expect("inserted");
         Ok::<_, Gone>((
@@ -933,6 +945,7 @@ async fn lease_session(
                 vram_retention_protocol: 2,
                 watchdog,
                 device_loss_protocol: 1,
+                turn_secs,
             },
             preparation,
             reregistered,
@@ -1273,6 +1286,7 @@ pub(crate) mod tests {
             expected_runtime_secs: Some(60),
             watchdog: WatchdogPolicy::Standard,
             share: share.map(String::from),
+            turn_secs: None,
         }
     }
 

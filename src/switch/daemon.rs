@@ -222,7 +222,6 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     // Scheduled signals, yield requests.
     let exclusive_waiting = s.exclusive_waiting();
     let all_cooperative = s.running().all(|j| j.spec.cooperative);
-    let min_hold = secs(cfg.coop_min_hold_secs);
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
             let mut due = Vec::new();
@@ -235,6 +234,8 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 super::enforcement::signal(d, job, sig);
             }
             // tools/gpu_cooperative.py: yield only if that frees the card.
+            let grace = job.shutdown_grace_secs.unwrap_or(cfg.job_kill_grace_secs);
+            let min_hold = secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold);
             if job.state == JobState::Running
                 && job.spec.cooperative
                 && !job.yield_sent

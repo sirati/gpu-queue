@@ -50,6 +50,7 @@ Nothing is configured at build time.
 | `sigint_to_sigterm_secs` | 60 | `kill`: SIGINT, then SIGTERM after this |
 | `sigterm_to_sigkill_secs` | 10 | every escalation: SIGTERM, then SIGKILL after this |
 | `coop_min_hold_secs` | 180 | a cooperative job yields only after this |
+| `coop_max_turn_secs` | 3600 | the longest turn a cooperative job may name (`--turn-secs`, `turn_secs=`); a longer one is granted this, with a warning |
 
 ## A lost card
 
@@ -288,7 +289,7 @@ own side only.
 ## Jobs
 
 ```
-gpu-run submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative] [--priority N] [--timeout SECS] [--] CMD...
+gpu-run submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--priority N] [--timeout SECS] [--] CMD...
 gpu-run status [ID] [--json] [--command] [--live]   gpu-run wait ID [--report]   gpu-run logs ID [-f]
 gpu-run cancel ID                gpu-run kill HANDLE    gpu-run switch-gpu
 gpu-run switch-ninfer            gpu-run completions bash
@@ -346,6 +347,16 @@ The job's environment gets these additions:
 The yield is requested when the job has held the GPU for
 `coop_min_hold_secs`, an exclusive entry waits, and every running job is
 cooperative. Exit 76 re-queues the job right behind the head.
+
+**A job's own turn.** A cooperative job may name its turn when it starts:
+`--turn-secs T` (`gpu-run submit` and `place`), `turn_secs=T` (Python
+`Lease`). It is then asked to yield to a waiting exclusive job only after T
+seconds, in place of both `coop_min_hold_secs` and `shared_turn_secs`, and its
+weighted budget is at least T plus its shutdown grace, so the budget never ends
+the turn early. gpu-switch grants at most `coop_max_turn_secs` (a longer turn is
+capped, with a warning) and echoes the granted turn in the grant and in status
+(`turn_secs`). A client that names a turn refuses a gpu-switch that echoes
+none: an older one ignores the request.
 
 A wrapper may set `GPU_SWITCH_SOCKET`, which the job then also sees; use
 `--set-default`, not `--prefix PATH`.
@@ -574,6 +585,9 @@ same contention. Each other admitted party reduces the budget's charging rate
 by a factor of 1.25. Group members count once. These policies are daemon-owned
 and configured with `shared_budget_secs`, `shared_turn_secs`, and
 `shared_idle_yield_secs`. Cleanup grace is reserved before budget exhaustion.
+A lease that names `turn_secs=T` replaces the minimum hold and the sole-holder
+turn with T and gets a budget of at least T plus its grace ("A job's own turn"
+above); the idle yield stays.
 
 Python fork hooks close inherited native sessions in the child without
 releasing the parent's grant. The child must acquire its own lease before GPU

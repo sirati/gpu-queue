@@ -820,6 +820,27 @@ fn cooperative_job_yields_to_an_exclusive_waiter_and_requeues() {
     h.run_ok(Who::Cont, &["cancel", &c.to_string()]);
 }
 
+/// A gpu-run job names its turn: the job's status shows it, an exclusive waiter waits that long, not the daemon's
+/// minimum hold, and a turn without --cooperative is a usage error.
+#[test]
+fn a_gpu_run_job_names_its_cooperative_turn() {
+    let h = Harness::start("coop-turn", Opts { switch: json!({"coop_min_hold_secs": 0.2, "shared_turn_secs": 0.2}), ..Opts::default() });
+    let refused = h.run(Who::Cont, &["submit", "--shared", "--vram", "1G", "--turn-secs", "2", "--", "true"]);
+    assert!(!refused.status.success(), "(a) a turn needs --cooperative");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cooperative"), "(a) {refused:?}");
+    let coop = h.hold("--sm 50 --mem 100 --exit-on-yield");
+    let c = h.submit(Who::Cont, &["--shared", "--vram", "1G", "--cooperative", "--turn-secs", "2"], &["sh", "-c", &coop]);
+    let running = h.wait_job_state(Who::Cont, c, "running");
+    assert_eq!(running["turn_secs"], 2.0, "(b) status shows the turn: {running}");
+    assert!(h.run_ok(Who::Cont, &["status", &c.to_string()]).contains("cooperative: true, turn: 2 s"), "(b)");
+    let started = Instant::now();
+    let e = submit_cmd(&h, Who::Host, EXCL, &mark("E", "true"));
+    assert_eq!(h.wait_job(Who::Host, e), 0, "(c) the yield freed the card");
+    assert!(started.elapsed() >= Duration::from_secs_f64(1.5), "(c) after the turn: {:?}", started.elapsed());
+    h.wait_job_state(Who::Cont, c, "running");
+    h.run_ok(Who::Cont, &["cancel", &c.to_string()]);
+}
+
 #[test]
 fn ninfer_failure_releases_the_gpu_and_retries() {
     let h = Harness::start(

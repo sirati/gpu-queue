@@ -97,7 +97,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, cooperative=false, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, cooperative=false, turn_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
     fn new(
         py: Python<'_>,
         mode: &str,
@@ -110,6 +110,7 @@ impl PythonLease {
         priority: i8,
         group: Option<String>,
         cooperative: bool,
+        turn_secs: Option<f64>,
         shutdown_grace_secs: f64,
         shutdown_handler: Option<Py<PyAny>>,
         independent: bool,
@@ -134,6 +135,7 @@ impl PythonLease {
             ));
         }
         crate::estimate::validate(expected_runtime_secs).map_err(PyValueError::new_err)?;
+        crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
         if (mode == Mode::Shared) != (vram > 0) {
             return Err(PyValueError::new_err(
                 "shared leases require vram > 0; exclusive leases require vram = 0",
@@ -159,6 +161,7 @@ impl PythonLease {
                     group,
                     requeued: false,
                     cooperative,
+                    turn_secs,
                     resume: None,
                     shutdown_grace_secs: Some(shutdown_grace_secs),
                     share: None,

@@ -91,6 +91,7 @@ fn run() -> Result<i32, String> {
             group: None,
             requeued: false,
             cooperative: false,
+            turn_secs: None,
             resume: None,
             share: None,
             prepares: false,

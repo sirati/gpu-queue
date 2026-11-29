@@ -398,6 +398,7 @@ impl Server {
                 .transpose()?,
             watchdog: WatchdogPolicy::Standard,
             share: None,
+            turn_secs: None,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;

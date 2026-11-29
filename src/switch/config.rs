@@ -62,6 +62,9 @@ pub struct SwitchConfig {
     /// ML_GPU_COOP_MIN_HOLD: a cooperative job yields only after this long.
     #[serde(default = "d_coop")]
     pub coop_min_hold_secs: f64,
+    /// The longest turn a cooperative job may ask for (`JobSpec::turn_secs`).
+    #[serde(default = "d_coop_max_turn")]
+    pub coop_max_turn_secs: f64,
     /// Weighted GPU time of a cooperative shared admission, including yield grace.
     #[serde(default = "d_shared_budget")]
     pub shared_budget_secs: f64,
@@ -122,6 +125,9 @@ fn d_term_kill() -> f64 {
 }
 fn d_coop() -> f64 {
     180.0
+}
+fn d_coop_max_turn() -> f64 {
+    3600.0
 }
 fn d_shared_budget() -> f64 {
     600.0
@@ -188,6 +194,7 @@ impl SwitchConfig {
             ("sigint_to_sigterm_secs", self.sigint_to_sigterm_secs),
             ("sigterm_to_sigkill_secs", self.sigterm_to_sigkill_secs),
             ("coop_min_hold_secs", self.coop_min_hold_secs),
+            ("coop_max_turn_secs", self.coop_max_turn_secs),
             ("shared_budget_secs", self.shared_budget_secs),
             ("shared_turn_secs", self.shared_turn_secs),
             ("shared_idle_yield_secs", self.shared_idle_yield_secs),

@@ -19,7 +19,7 @@ use gpu_arbiter::status_view::{
 
 const USAGE: &str = "\
 usage: gpu-run [--socket PATH] COMMAND
-  submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative]
+  submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]]
          [--name NAME] [--priority N] [--timeout SECS] [--expected-secs SECS] [--share S] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
@@ -29,7 +29,10 @@ usage: gpu-run [--socket PATH] COMMAND
                                  10 s later (default: no limit)
                                  S: the share whose turn it takes in the line (default:
                                  your user's pool)
-  place (--exclusive | --shared --vram SIZE) [--category C] [--expected-secs SECS]
+                                 T: a cooperative job's turn: it is asked to yield to a
+                                 waiting exclusive job only after T s (at most gpu-switch's
+                                 coop_max_turn_secs; default: gpu-switch's turn)
+  place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
         [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N] [--label L]
         [--watchdog W] [--share S] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
@@ -228,6 +231,7 @@ struct SpecFlags {
     vram: Option<u64>,
     category: Category,
     cooperative: bool,
+    turn_secs: Option<f64>,
     priority: i8,
     expected_runtime_secs: Option<i64>,
     watchdog: WatchdogPolicy,
@@ -259,6 +263,10 @@ impl SpecFlags {
                     Category::parse(&v).ok_or_else(|| format!("unknown category {v:?}"))?;
             }
             cli::COOPERATIVE => self.cooperative = true,
+            cli::TURN => {
+                let v = value()?;
+                self.turn_secs = Some(v.parse::<f64>().map_err(|_| format!("--turn-secs needs seconds, not {v:?}"))?);
+            }
             cli::PRIORITY => {
                 let v = value()?;
                 self.priority = v
@@ -295,6 +303,7 @@ impl SpecFlags {
             expected_runtime_secs: self.expected_runtime_secs,
             watchdog: self.watchdog,
             share: self.share,
+            turn_secs: self.turn_secs,
         };
         spec.validate()?;
         Ok(spec)
@@ -397,6 +406,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             group: None,
             requeued: false,
             cooperative: spec.cooperative,
+            turn_secs: spec.turn_secs,
             resume: None,
             watchdog: spec.watchdog,
             share: spec.share,
@@ -548,12 +558,13 @@ fn print_job(j: &OwnJob, show_command: bool) {
         println!("behind NInfer: NOT running until 'gpu-run switch-gpu'");
     }
     println!(
-        "mode: {}, VRAM: {}, priority: {}, category: {}, cooperative: {}",
+        "mode: {}, VRAM: {}, priority: {}, category: {}, cooperative: {}{}",
         j.mode.as_str(),
         dash(size(j.vram)),
         j.priority,
         j.category.as_str(),
-        j.cooperative
+        j.cooperative,
+        j.turn_secs.map(|turn| format!(", turn: {turn} s")).unwrap_or_default()
     );
     println!("name: {}", what(j));
     println!("queued: {}", dash(queued_time(j.submitted_at)));

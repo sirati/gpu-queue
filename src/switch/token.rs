@@ -205,6 +205,7 @@ mod tests {
             expected_runtime_secs: None,
             watchdog: WatchdogPolicy::Standard,
             share: None,
+            turn_secs: None,
         };
         let key = Placement { class: 1, ns: 42 };
         let claim = Claim {
@@ -244,6 +245,7 @@ mod tests {
             expected_runtime_secs: None,
             watchdog: WatchdogPolicy::Standard,
             share: None,
+            turn_secs: None,
         };
         let key = Placement { class: 1, ns: 42 };
         // The canonical form of gpu-switch 6d54736, which knew no shares.
