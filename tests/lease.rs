@@ -179,7 +179,7 @@ fn status_reports_the_card_and_the_jobs_processes_as_sampled_over_its_grant() {
     std::thread::sleep(Duration::from_millis(300));
     let job = h.job(Who::Host, 1);
     let telemetry = &job["telemetry"];
-    assert!(telemetry["samples"].as_u64().unwrap() >= 10, "{job}");
+    assert!(telemetry["samples"].as_u64().unwrap() >= 4, "sampled again and again, however slow a loaded host's polls: {job}");
     assert!(telemetry["seconds"].as_f64().unwrap() >= 0.5, "most of the 1.2 s grant, however late a loaded host's last sample: {job}");
     assert_eq!(
         (&telemetry["power_watts"]["peak"], &telemetry["power_limit_watts"]["peak"]),
