@@ -527,7 +527,7 @@ fn live_status(socket: &Path, show_command: bool) -> Result<ExitCode, String> {
         Duration::from_millis(100),
         move || match client::get_status_within(&socket, LIVE_STATUS_TIMEOUT) {
             Ok(s) => status_view::live(&s, show_command),
-            Err(error) => vec![format!("gpu-switch unreachable: {error}")],
+            Err(error) => live::Page { fixed: vec![format!("gpu-switch unreachable: {error}")], scrolled: Vec::new() },
         },
     )?;
     Ok(ExitCode::SUCCESS)

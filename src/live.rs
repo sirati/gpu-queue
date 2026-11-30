@@ -1,10 +1,11 @@
-//! A refreshing, scrollable full-screen view of text lines. The caller supplies the lines; this module owns the
-//! terminal: raw input, the alternate screen, no autowrap, all restored on every way out. Each line stays one
-//! row (cut at the window, never wrapped); arrow keys scroll by a row or a few columns, PgUp/PgDn by a window,
-//! Home/End jump to the start or the end; q, Esc or Ctrl-C quits, and so do SIGTERM, SIGHUP and SIGINT. The
-//! lines are made on a thread of their own every `refresh`, so a slow source never holds up keys or signals;
-//! a key only redraws them. ratatui paints each frame, writing only the cells that changed since the last. A
-//! terminal that hangs up or fails a read or a write ends the view with an error.
+//! A refreshing, scrollable full-screen view of a page of text lines: fixed lines that stay in view over scrolled
+//! lines that fill the rest of the screen. The caller supplies the page; this module owns the terminal: raw input,
+//! the alternate screen, no autowrap, all restored on every way out. Each line stays one row (cut at the window,
+//! never wrapped); up/down scroll the scrolled lines by a row, PgUp/PgDn by a screenful, Home/End jump to their
+//! start or end, left/right scroll every line by a few columns; q, Esc or Ctrl-C quits, and so do SIGTERM, SIGHUP
+//! and SIGINT. The page is made on a thread of its own every `refresh`, so a slow source never holds up keys or
+//! signals; a key only redraws it. ratatui paints each frame, writing only the cells that changed since the last.
+//! A terminal that hangs up or fails a read or a write ends the view with an error.
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
@@ -126,7 +127,34 @@ pub fn keys(bytes: &[u8]) -> (Vec<Key>, &[u8]) {
     (found, rest)
 }
 
-/// The part of the lines in view: the first row and column shown.
+/// What the view shows: `fixed` lines that stay in view, over `scrolled` lines under them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Page {
+    pub fixed: Vec<String>,
+    pub scrolled: Vec<String>,
+}
+
+impl Page {
+    /// The widest line's display columns, fixed or scrolled.
+    fn widest(&self) -> usize {
+        self.fixed
+            .iter()
+            .chain(&self.scrolled)
+            .map(|line| cells::width(&cells::printable(line)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The rows the fixed lines take of a screen of `rows` (the status line takes one), and the rows left for
+    /// the scrolled lines.
+    fn rows(&self, rows: usize) -> (usize, usize) {
+        let body = rows.saturating_sub(1);
+        let fixed = self.fixed.len().min(body);
+        (fixed, body - fixed)
+    }
+}
+
+/// The part of the page in view: the first scrolled row shown, and the first column of every line.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Window {
     pub top: usize,
@@ -134,8 +162,8 @@ pub struct Window {
 }
 
 impl Window {
-    /// After `key`, kept inside `lines` for a window of `rows` by `columns`.
-    pub fn moved(self, key: Key, lines: &[String], rows: usize, columns: usize) -> Window {
+    /// After `key`, kept inside `page` for `rows` scrolled rows by `columns`.
+    pub fn moved(self, key: Key, page: &Page, rows: usize, columns: usize) -> Window {
         let moved = match key {
             Key::Up => Window {
                 top: self.top.saturating_sub(1),
@@ -168,18 +196,14 @@ impl Window {
             },
             Key::Quit => self,
         };
-        moved.within(lines, rows, columns)
+        moved.within(page, rows, columns)
     }
 
-    pub fn within(self, lines: &[String], rows: usize, columns: usize) -> Window {
-        let widest = lines
-            .iter()
-            .map(|line| cells::width(&cells::printable(line)))
-            .max()
-            .unwrap_or(0);
+    /// Kept inside `page` for `rows` scrolled rows by `columns`.
+    pub fn within(self, page: &Page, rows: usize, columns: usize) -> Window {
         Window {
-            top: self.top.min(lines.len().saturating_sub(rows)),
-            left: self.left.min(widest.saturating_sub(columns)),
+            top: self.top.min(page.scrolled.len().saturating_sub(rows)),
+            left: self.left.min(page.widest().saturating_sub(columns)),
         }
     }
 
@@ -203,18 +227,15 @@ enum Input {
     Interrupted,
 }
 
-/// The lines, made on a thread of their own once every `refresh`; each new one is announced by a byte on
+/// The pages, made on a thread of their own once every `refresh`; each new one is announced by a byte on
 /// `woken`. The thread runs with the view's signals blocked, so they reach the input thread's wait.
 struct Frames {
-    frames: mpsc::Receiver<Vec<String>>,
+    frames: mpsc::Receiver<Page>,
     woken: UnixStream,
 }
 
 impl Frames {
-    fn start(
-        refresh: Duration,
-        mut frame: impl FnMut() -> Vec<String> + Send + 'static,
-    ) -> Result<Frames, String> {
+    fn start(refresh: Duration, mut frame: impl FnMut() -> Page + Send + 'static) -> Result<Frames, String> {
         let (wake, woken) = UnixStream::pair().map_err(|e| format!("live view: {e}"))?;
         woken
             .set_nonblocking(true)
@@ -236,8 +257,8 @@ impl Frames {
         Ok(Frames { frames, woken })
     }
 
-    /// The newest lines made since the last call, if any; a thread that stopped making them is an error.
-    fn newest(&self) -> Result<Option<Vec<String>>, String> {
+    /// The newest page made since the last call, if any; a thread that stopped making them is an error.
+    fn newest(&self) -> Result<Option<Page>, String> {
         let mut announced = [0u8; 64];
         while (&self.woken)
             .read(&mut announced)
@@ -422,14 +443,23 @@ impl Screen {
         }
     }
 
-    /// The lines in `window`, each printable, over the status line in reverse video.
-    fn draw(&mut self, lines: &[String], window: Window, status: &str) -> Result<(), String> {
-        let text = Text::from_iter(lines.iter().map(|line| Line::raw(cells::printable(line))));
+    /// The page in `window`, each line printable: the fixed lines, the scrolled ones under them, over the status
+    /// line in reverse video.
+    fn draw(&mut self, page: &Page, window: Window, status: &str) -> Result<(), String> {
+        let text = |lines: &[String]| Text::from_iter(lines.iter().map(|line| Line::raw(cells::printable(line))));
+        let (fixed, scrolled) = (text(&page.fixed), text(&page.scrolled));
         let status = cells::printable(status);
+        let (top, left) = window.offset();
         let drawn = self.terminal.draw(|frame| {
-            let [body, bar] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-            frame.render_widget(Paragraph::new(text).scroll(window.offset()), body);
+            let (fixed_rows, _) = page.rows(usize::from(frame.area().height));
+            let [head, body, bar] = Layout::vertical([
+                Constraint::Length(u16::try_from(fixed_rows).unwrap_or(u16::MAX)),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .areas(frame.area());
+            frame.render_widget(Paragraph::new(fixed).scroll((0, left)), head);
+            frame.render_widget(Paragraph::new(scrolled).scroll((top, left)), body);
             frame.render_widget(Paragraph::new(status).style(Style::new().reversed()), bar);
         });
         written(drawn.map(|_| ()))
@@ -479,27 +509,24 @@ extern "C" fn stopped(_: libc::c_int) {
 }
 
 /// Shows `frame()` until the viewer quits, made anew every `refresh`.
-pub fn run(
-    refresh: Duration,
-    frame: impl FnMut() -> Vec<String> + Send + 'static,
-) -> Result<(), String> {
+pub fn run(refresh: Duration, frame: impl FnMut() -> Page + Send + 'static) -> Result<(), String> {
     let mut screen = Screen::enter()?;
     let frames = Frames::start(refresh, frame)?;
     let mut window = Window::default();
-    let mut lines: Vec<String> = Vec::new();
+    let mut page = Page::default();
     let mut pending: Vec<u8> = Vec::new();
     while !STOP.load(Ordering::Relaxed) {
         let (rows, columns) = screen.size();
-        let height = rows - 1;
-        window = window.within(&lines, height, columns);
+        let (_, height) = page.rows(rows);
+        window = window.within(&page, height, columns);
         let status = format!(
-            " q quit, arrows / PgUp / PgDn / Home / End scroll   rows {}-{} of {}, column {}",
+            " q quit  \u{2191}\u{2193} PgUp PgDn Home End rows  \u{2190}\u{2192} columns   rows {}-{} of {}, column {}",
             window.top + 1,
-            (window.top + height).min(lines.len()),
-            lines.len(),
+            (window.top + height).min(page.scrolled.len()),
+            page.scrolled.len(),
             window.left + 1
         );
-        screen.draw(&lines, window, &status)?;
+        screen.draw(&page, window, &status)?;
         let wait = match pending.is_empty() {
             true => refresh,
             false => ESCAPE_WAIT,
@@ -512,7 +539,7 @@ pub fn run(
                 pressed
             }
             (Input::Refreshed, _) => {
-                lines = frames.newest()?.unwrap_or(lines);
+                page = frames.newest()?.unwrap_or(page);
                 Vec::new()
             }
             // An escape nothing followed within the wait is the Esc key.
@@ -522,9 +549,9 @@ pub fn run(
         if pressed.contains(&Key::Quit) {
             return Ok(());
         }
-        window = pressed.into_iter().fold(window, |window, key| {
-            window.moved(key, &lines, height, columns)
-        });
+        window = pressed
+            .into_iter()
+            .fold(window, |window, key| window.moved(key, &page, height, columns));
     }
     Ok(())
 }
@@ -584,13 +611,13 @@ mod tests {
         let mut made = 0;
         let frames = Frames::start(Duration::from_millis(5), move || {
             made += 1;
-            vec![made.to_string()]
+            Page { fixed: Vec::new(), scrolled: vec![made.to_string()] }
         })
         .unwrap();
         assert!(announced(&frames.woken));
         let newest = frames.newest().unwrap().unwrap();
-        assert!(newest[0].parse::<u32>().unwrap() >= 1, "{newest:?}");
-        let failing = Frames::start(Duration::from_millis(5), || -> Vec<String> {
+        assert!(newest.scrolled[0].parse::<u32>().unwrap() >= 1, "{newest:?}");
+        let failing = Frames::start(Duration::from_millis(5), || -> Page {
             panic!("the source of the lines failed")
         })
         .unwrap();
@@ -633,18 +660,40 @@ mod tests {
         assert!(interrupted(std::io::Error::from_raw_os_error(libc::EIO)).is_err());
     }
 
+    fn scrolled(lines: Vec<String>) -> Page {
+        Page { fixed: Vec::new(), scrolled: lines }
+    }
+
     #[test]
     fn the_window_counts_display_columns() {
-        let lines = vec!["显卡显卡".to_string(), "a\tb".to_string()];
+        let lines = scrolled(vec!["显卡显卡".to_string(), "a\tb".to_string()]);
         assert_eq!(Window { top: 0, left: 9 }.within(&lines, 2, 4).left, 4);
         assert_eq!(Window { top: 7, left: 9 }.offset(), (7, 9));
     }
 
+    /// The fixed lines stay in view: the scrolled ones fill the rest of the screen, the window scrolls only them,
+    /// and a wide fixed line still lets every line scroll sideways.
+    #[test]
+    fn the_scrolled_lines_fill_the_screen_under_the_fixed_ones() {
+        let page = Page {
+            fixed: vec!["GPU".into(), "ID  NAME".into(), "x".repeat(30)],
+            scrolled: (0..20).map(|n| n.to_string()).collect(),
+        };
+        assert_eq!(page.rows(10), (3, 6), "(a) the status line takes one row, the fixed lines three");
+        assert_eq!(page.rows(3), (2, 0), "(b) a short screen shows what fixed lines fit");
+        let (_, rows) = page.rows(10);
+        assert_eq!(Window::default().moved(Key::End, &page, rows, 12), Window { top: 14, left: 0 }, "(c)");
+        assert_eq!(Window::default().moved(Key::PageDown, &page, rows, 12).top, 6, "(d) a screenful of rows");
+        assert_eq!(Window::default().moved(Key::Right, &page, rows, 12).left, 8, "(e) the fixed line is wider");
+    }
+
     #[test]
     fn the_window_scrolls_within_the_lines_and_never_wraps_them() {
-        let lines: Vec<String> = (0..10)
-            .map(|n| format!("line {n} {}", "x".repeat(n * 4)))
-            .collect();
+        let lines = scrolled(
+            (0..10)
+                .map(|n| format!("line {n} {}", "x".repeat(n * 4)))
+                .collect(),
+        );
         let window =
             Window::default()
                 .moved(Key::Down, &lines, 4, 12)

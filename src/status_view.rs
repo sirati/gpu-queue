@@ -1,7 +1,10 @@
 //! A status snapshot as lines of text: the serving line, the GPU panel and one table of every job. Cells the
-//! daemon gives no data for stay empty. `gpu-run status` prints the snapshot, `status --live` redraws it.
+//! daemon gives no data for stay empty. `gpu-run status` prints the snapshot, `status --live` redraws it as a page
+//! whose job rows scroll under the panel and the table's header.
 use crate::cells::{printable, width};
+use crate::live::Page;
 use crate::protocol::{Card, JobState, LineKind, Mode, OwnJob, Status, Telemetry, ThrottleCause};
+use std::cmp::Ordering;
 
 pub fn profile_line(current: Option<&str>, pending: Option<&str>) -> String {
     let current = current.unwrap_or("-");
@@ -162,19 +165,62 @@ pub fn serving(s: &Status) -> String {
 }
 
 /// Where a job's row goes: finished, then running, then waiting in line order.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+/// Which jobs a job table lists, and in what order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Listing {
+    /// `gpu-run status`: the ten own jobs that finished last, the earliest of them first, then the running jobs,
+    /// then the line.
+    Recent,
+    /// `gpu-run status --live`: the running jobs, the line, then every finished own job the daemon keeps, the last
+    /// to finish first.
+    Whole,
+}
+
+/// Where a row stands: finished (when, then its ID), running (its ID) or waiting (its place in the line).
 enum Place {
-    Finished(u64),
+    Finished(f64, u64),
     Running(u64),
     Waiting(usize),
 }
 
-fn place(state: JobState, position: Option<usize>, order: u64) -> Place {
+impl Listing {
+    /// How many finished own jobs the table lists.
+    fn finished(self) -> usize {
+        match self {
+            Listing::Recent => 10,
+            Listing::Whole => usize::MAX,
+        }
+    }
+
+    /// The table's order of two rows by their places.
+    fn order(self, a: &Place, b: &Place) -> Ordering {
+        let rank = |place: &Place| match (self, place) {
+            (Listing::Recent, Place::Finished(..)) | (Listing::Whole, Place::Running(_)) => 0,
+            (Listing::Recent, Place::Running(_)) | (Listing::Whole, Place::Waiting(_)) => 1,
+            (Listing::Recent, Place::Waiting(_)) | (Listing::Whole, Place::Finished(..)) => 2,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+            (Place::Finished(at, id), Place::Finished(other_at, other_id)) => match self {
+                Listing::Recent => at.total_cmp(other_at).then(id.cmp(other_id)),
+                Listing::Whole => other_at.total_cmp(at).then(other_id.cmp(id)),
+            },
+            (Place::Running(id), Place::Running(other)) => id.cmp(other),
+            (Place::Waiting(position), Place::Waiting(other)) => position.cmp(other),
+            _ => Ordering::Equal,
+        })
+    }
+}
+
+fn place(state: JobState, position: Option<usize>, order: u64, finished_at: Option<f64>) -> Place {
     match state {
         JobState::Queued => Place::Waiting(position.unwrap_or(usize::MAX)),
         JobState::Running | JobState::Stopping => Place::Running(order),
-        _ => Place::Finished(order),
+        _ => Place::Finished(finished_at.unwrap_or(0.0), order),
     }
+}
+
+fn own_place(j: &OwnJob) -> Place {
+    place(j.state, j.position, j.id, j.finished_at)
 }
 
 fn mode(mode: Mode) -> Option<String> {
@@ -185,12 +231,14 @@ fn cooperation(flag: bool) -> Option<String> {
     Some(if flag { "yes" } else { "no" }.to_string())
 }
 
-/// The viewer's own jobs worth listing: the last ten finished and every unfinished one.
-fn listed(s: &Status) -> Vec<&OwnJob> {
-    let finished: Vec<&OwnJob> = s.jobs.iter().filter(|j| j.state.is_terminal()).collect();
-    finished[finished.len().saturating_sub(10)..]
-        .iter()
-        .copied()
+/// The viewer's own jobs `listing` lists: as many as it takes of those that finished last, and every unfinished one.
+fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
+    let mut finished: Vec<&OwnJob> = s.jobs.iter().filter(|j| j.state.is_terminal()).collect();
+    finished.sort_by(|a, b| Listing::Recent.order(&own_place(a), &own_place(b)));
+    let earlier = finished.len().saturating_sub(listing.finished());
+    finished
+        .split_off(earlier)
+        .into_iter()
         .chain(s.jobs.iter().filter(|j| !j.state.is_terminal()))
         .collect()
 }
@@ -222,9 +270,10 @@ fn telemetry_cells(j: &OwnJob) -> ([Option<String>; 2], [Option<String>; 5]) {
     )
 }
 
-/// One table of every job the viewer may see: its own listed ones, the other side's, and NInfer's place in
-/// the line. Each own job carries its telemetry (`telemetry_cells`) around its name.
-pub fn jobs(s: &Status, show_command: bool) -> Vec<String> {
+/// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
+/// NInfer's place in the line. Each own job carries its telemetry (`telemetry_cells`) around its name. The first
+/// line is the header.
+pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
     use Align::{Left, Right};
     let mut table = Table::new(&[
         ("ID", Right),
@@ -258,7 +307,7 @@ pub fn jobs(s: &Status, show_command: bool) -> Vec<String> {
         ("HW-SLOWDOWN", Right),
         ("SHARED", Right),
     ]);
-    let mut rows: Vec<(Place, Vec<Option<String>>)> = listed(s)
+    let mut rows: Vec<(Place, Vec<Option<String>>)> = listed(s, listing)
         .into_iter()
         .map(|j| {
             let timing = j.timing.as_ref();
@@ -272,7 +321,7 @@ pub fn jobs(s: &Status, show_command: bool) -> Vec<String> {
             };
             let ([utilisation, power], after) = telemetry_cells(j);
             (
-                place(j.state, j.position, j.id),
+                own_place(j),
                 [
                     vec![
                     Some(j.id.to_string()),
@@ -303,7 +352,7 @@ pub fn jobs(s: &Status, show_command: bool) -> Vec<String> {
     // The daemon tells another side's job's handle, state, place, mode, VRAM, priority and cooperation only.
     rows.extend(s.other_jobs.iter().enumerate().map(|(order, j)| {
         (
-            place(j.state, j.position, order as u64),
+            place(j.state, j.position, order as u64, None),
             vec![
                 Some(j.handle.clone()),
                 None,
@@ -366,7 +415,7 @@ pub fn jobs(s: &Status, show_command: bool) -> Vec<String> {
                 )
             }),
     );
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| listing.order(&a.0, &b.0));
     for (_, cells) in rows {
         table.row(cells);
     }
@@ -457,9 +506,9 @@ pub fn panel(s: &Status) -> Vec<String> {
     lines
 }
 
-/// Each GPU usage contract warning of the viewer's listed jobs.
-fn warnings(s: &Status) -> Vec<String> {
-    listed(s)
+/// Each GPU usage contract warning of the viewer's jobs `listing` lists.
+fn warnings(s: &Status, listing: Listing) -> Vec<String> {
+    listed(s, listing)
         .into_iter()
         .flat_map(|j| j.warnings(&format!("{} ({})", what(j), j.id)))
         .map(|warning| printable(&warning))
@@ -476,22 +525,24 @@ pub fn snapshot(s: &Status, show_command: bool) -> Vec<String> {
             .map(|e| printable(&format!("NInfer last error: {e}"))),
     );
     lines.extend(panel(s));
-    lines.extend(jobs(s, show_command));
-    lines.extend(warnings(s));
+    lines.extend(jobs(s, show_command, Listing::Recent));
+    lines.extend(warnings(s, Listing::Recent));
     lines
 }
 
-/// `gpu-run status --live`: the summary and the serving line only while serving (the line then waits for
-/// NInfer), the GPU panel, the job table and the jobs' contract warnings.
-pub fn live(s: &Status, show_command: bool) -> Vec<String> {
-    let mut lines: Vec<String> = match s.serve_wanted {
+/// `gpu-run status --live`: in view, the summary and the serving line only while serving (the line then waits for
+/// NInfer), the GPU panel and the job table's header; under them, scrolling, every job row (`Listing::Whole`) and
+/// the jobs' contract warnings.
+pub fn live(s: &Status, show_command: bool) -> Page {
+    let mut fixed: Vec<String> = match s.serve_wanted {
         true => vec![printable(&s.summary), printable(&serving(s))],
         false => Vec::new(),
     };
-    lines.extend(panel(s));
-    lines.extend(jobs(s, show_command));
-    lines.extend(warnings(s));
-    lines
+    fixed.extend(panel(s));
+    let mut scrolled = jobs(s, show_command, Listing::Whole);
+    fixed.push(scrolled.remove(0));
+    scrolled.extend(warnings(s, Listing::Whole));
+    Page { fixed, scrolled }
 }
 
 #[cfg(test)]
@@ -566,7 +617,7 @@ mod tests {
             job: None,
             priority: 0,
         }];
-        let lines = jobs(&s, false);
+        let lines = jobs(&s, false, Listing::Recent);
         let ids: Vec<&str> = lines[1..]
             .iter()
             .map(|line| line.split_whitespace().next().unwrap_or(""))
@@ -666,7 +717,7 @@ mod tests {
         let mut queued = own(6, JobState::Queued);
         queued.label = Some("next".into());
         let s = with_card(status(vec![done, running, queued], Vec::new()));
-        let lines = jobs(&s, false);
+        let lines = jobs(&s, false, Listing::Recent);
         let column = |name: &str| lines[0].find(name).unwrap();
         let (util, power, name) = (column("UTIL MEAN/P90"), column("POWER MEAN/P90"), column("NAME"));
         let (memory, limited, shared) = (column("MEM-CTRL MEAN/P90"), column("POWER-LIMITED"), column("SHARED"));
@@ -724,13 +775,15 @@ mod tests {
         let mut s = with_card(status(vec![own(1, JobState::Running)], Vec::new()));
         s.summary = "OFF: serving is off".into();
         let view = live(&s, false);
-        assert!(view[0].starts_with("GPU "), "{view:#?}");
-        assert!(!view.iter().any(|line| line.contains("OFF: serving is off")));
+        assert!(view.fixed[0].starts_with("GPU "), "{view:#?}");
+        assert!(!view.fixed.iter().chain(&view.scrolled).any(|line| line.contains("OFF: serving is off")));
+        assert!(view.fixed.last().unwrap().starts_with("ID"), "the table's header stays in view: {view:#?}");
+        assert!(view.scrolled[0].trim_start().starts_with('1'), "the rows scroll: {view:#?}");
         assert_eq!(snapshot(&s, false)[0], "OFF: serving is off");
         s.serve_wanted = true;
         s.summary = "SERVING: jobs wait for 'switch-gpu'".into();
         assert_eq!(
-            live(&s, false)[..2],
+            live(&s, false).fixed[..2],
             [
                 "SERVING: jobs wait for 'switch-gpu'",
                 "serving: on, GPU owner: queue, profile: -, host cache: unset"
@@ -738,11 +791,47 @@ mod tests {
         );
     }
 
+    /// Finished jobs go by when they finished, not by their IDs: the snapshot lists the ten that finished last,
+    /// the earliest first, above the running jobs and the line; the live view lists the running jobs, the line,
+    /// then every finished job, the last to finish first.
+    #[test]
+    fn finished_jobs_are_listed_by_when_they_finished() {
+        // Job 1, a long exclusive one, finished last, after eleven later-numbered short ones.
+        let mut finished: Vec<OwnJob> = (1..=12)
+            .map(|id| {
+                let mut job = own(id, JobState::Done);
+                job.finished_at = Some(match id {
+                    1 => 1000.0,
+                    id => 100.0 + id as f64,
+                });
+                job
+            })
+            .collect();
+        finished.push(own(13, JobState::Running));
+        let mut queued = own(14, JobState::Queued);
+        queued.position = Some(1);
+        finished.push(queued);
+        let s = status(finished, Vec::new());
+        let ids = |lines: &[String]| -> Vec<String> {
+            lines.iter().map(|line| line.split_whitespace().next().unwrap_or("").to_string()).collect()
+        };
+        assert_eq!(
+            ids(&jobs(&s, false, Listing::Recent)[1..]),
+            ["4", "5", "6", "7", "8", "9", "10", "11", "12", "1", "13", "14"],
+            "(a) the ten that finished last, the earliest first"
+        );
+        assert_eq!(
+            ids(&live(&s, false).scrolled),
+            ["13", "14", "1", "12", "11", "10", "9", "8", "7", "6", "5", "4", "3", "2"],
+            "(b) running, waiting, then every finished job, the last to finish first"
+        );
+    }
+
     #[test]
     fn a_name_stays_one_line_and_wide_characters_keep_the_columns_aligned() {
         let mut job = own(9, JobState::Running);
         job.label = Some("two\nlines\x1b[2J".into());
-        let lines = jobs(&status(vec![job], Vec::new()), false);
+        let lines = jobs(&status(vec![job], Vec::new()), false, Listing::Recent);
         assert!(lines[1].ends_with("two?lines?[2J"), "{}", lines[1]);
         let mut table = Table::new(&[("NAME", Align::Left), ("ID", Align::Right)]);
         table.row(vec![Some("显卡".into()), Some("1".into())]);
@@ -756,7 +845,7 @@ mod tests {
 
     #[test]
     fn known_non_cooperation_reads_no() {
-        let lines = jobs(&status(vec![own(1, JobState::Running)], Vec::new()), false);
+        let lines = jobs(&status(vec![own(1, JobState::Running)], Vec::new()), false, Listing::Recent);
         let coop = lines[0].find("COOP").unwrap();
         assert_eq!(&lines[1][coop..coop + 2], "no", "{lines:#?}");
     }
