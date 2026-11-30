@@ -860,13 +860,16 @@ fn finished_jobs_move_to_the_history_and_are_found_there() {
     let finished_in_memory = |h: &Harness| -> usize {
         h.status(Who::Host)["jobs"].as_array().unwrap().iter().filter(|job| job["state"] == "done").count()
     };
-    wait_until("the history pass", Duration::from_secs(10), || finished_in_memory(&h) == 1);
-    let first = h.job(Who::Host, ids[0]);
-    assert_eq!((&first["id"], &first["state"]), (&json!(ids[0]), &json!("done")), "(a) status ID from the history: {first}");
-    assert_eq!(h.wait_job(Who::Host, ids[0]), 0, "(a) wait ID answers from the history");
     let listed = |h: &Harness, who: Who| -> Vec<u64> {
         h.run_ok(who, &["history", "--json"]).lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].as_u64().unwrap()).collect()
     };
+    // A pass may drop an earlier job before the next pass writes the last: wait for both.
+    wait_until("the history passes", Duration::from_secs(10), || {
+        finished_in_memory(&h) == 1 && listed(&h, Who::Host).len() == 3
+    });
+    let first = h.job(Who::Host, ids[0]);
+    assert_eq!((&first["id"], &first["state"]), (&json!(ids[0]), &json!("done")), "(a) status ID from the history: {first}");
+    assert_eq!(h.wait_job(Who::Host, ids[0]), 0, "(a) wait ID answers from the history");
     assert_eq!(listed(&h, Who::Host), [ids[2], ids[1], ids[0]], "(b) every finished job, the last first");
     assert!(listed(&h, Who::Cont).is_empty(), "(c) the other side's history is not its own");
     assert!(h.run_ok(Who::Host, &["history", "--limit", "1"]).lines().count() == 2, "(d) a header and one row");
