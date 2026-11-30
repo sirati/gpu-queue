@@ -166,6 +166,7 @@ fn status_reports_independent_job_timings_instead_of_age() {
     assert_eq!(done["timing"], h.job(Who::Host, 1)["timing"]);
 }
 
+/// The grant idles 0.3 s, computes 0.6 s, then idles 0.3 s: its figures cover only the 0.6 s it used the card.
 #[test]
 fn status_reports_the_card_and_the_jobs_processes_as_sampled_over_its_grant() {
     let h = Harness::start("status-telemetry", Opts::default());
@@ -179,16 +180,17 @@ fn status_reports_the_card_and_the_jobs_processes_as_sampled_over_its_grant() {
     std::thread::sleep(Duration::from_millis(300));
     let job = h.job(Who::Host, 1);
     let telemetry = &job["telemetry"];
-    assert!(telemetry["samples"].as_u64().unwrap() >= 4, "sampled again and again, however slow a loaded host's polls: {job}");
-    assert!(telemetry["seconds"].as_f64().unwrap() >= 0.5, "most of the 1.2 s grant, however late a loaded host's last sample: {job}");
+    assert!(telemetry["samples"].as_u64().unwrap() >= 3, "sampled again and again, however slow a loaded host's polls: {job}");
+    let seconds = telemetry["seconds"].as_f64().unwrap();
+    assert!((0.3..1.0).contains(&seconds), "the 0.6 s of use, not the 1.2 s grant: {job}");
     assert_eq!(
         (&telemetry["power_watts"]["peak"], &telemetry["power_limit_watts"]["peak"]),
         (&json!(580.25), &json!(600.0)),
         "{job}"
     );
     let power = telemetry["power_watts"]["mean"].as_f64().unwrap();
-    assert!(35.5 < power && power < 580.25, "busy for part of the grant: {job}");
-    assert_eq!(telemetry["power_watts"]["p90"], json!(580.0), "busy for more than a tenth of it: {job}");
+    assert!((power - 580.25).abs() < 1e-6, "busy throughout what counts; the idle 35.5 W never counts: {job}");
+    assert_eq!(telemetry["power_watts"]["p90"], json!(580.0), "{job}");
     assert_eq!(
         (&telemetry["process_sm_utilization"]["peak"], &telemetry["process_memory_utilization"]["peak"]),
         (&json!(80.0), &json!(40.0)),
@@ -199,14 +201,13 @@ fn status_reports_the_card_and_the_jobs_processes_as_sampled_over_its_grant() {
         (&json!(512.0), &json!(2700.0)),
         "{job}"
     );
-    let throttled = |reason: &str| telemetry["throttle_seconds"][reason].as_f64().unwrap();
-    assert!(throttled("sw_power_cap") > 0.0 && throttled("gpu_idle") > 0.0, "{job}");
+    let throttled = |reason: &str| telemetry["throttle_seconds"][reason].as_f64();
+    assert_eq!(throttled("gpu_idle"), None, "the idle stretches left: {job}");
     assert!(
-        (throttled("sw_power_cap") + throttled("gpu_idle") - telemetry["seconds"].as_f64().unwrap()).abs() < 1e-6,
-        "the mock limits every interval by one reason: {job}"
+        (throttled("sw_power_cap").unwrap() - seconds).abs() < 1e-6,
+        "the mock limits every computing interval by its power cap: {job}"
     );
-    let cause = |name: &str| telemetry["throttle_cause_seconds"][name].as_f64().unwrap();
-    assert_eq!((cause("power"), cause("idle")), (throttled("sw_power_cap"), throttled("gpu_idle")), "{job}");
+    assert_eq!(telemetry["throttle_cause_seconds"]["power"].as_f64(), throttled("sw_power_cap"), "{job}");
     let energy = &telemetry["energy"];
     let (joules, seconds) = (energy["joules"].as_f64().unwrap(), energy["seconds"].as_f64().unwrap());
     assert!((joules - 100.0 * seconds).abs() < 5.0, "the mock's steady 100 W: {job}");

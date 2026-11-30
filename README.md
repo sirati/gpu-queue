@@ -86,14 +86,20 @@ A Python lease reads its grant's loss as `Lease.device_lost`, a JSON text: `{"st
 Every poll of the card also adds its figures to each open grant (`src/switch/telemetry.rs`): a grant is open while
 it runs and until its final report. Each job carries them as `telemetry` in `status --json`, as one line in
 `gpu-run status ID` and `gpu-run wait --report`, and a lease receives them in its final report at release, read in
-Python as `Lease.telemetry` (a dict, or None before the release or from a gpu-switch that sends none):
+Python as `Lease.telemetry` (a dict, or None before the release or from a gpu-switch that sends none).
 
-- `seconds`, `samples`: the span the weighted intervals cover, and the samples taken;
+Only the time a job uses the card counts. A sample shows use when the card computes (or does not say) and the job's
+own processes do, or no other process does: a use the driver attributes to no process counts as the job's, the best
+a shared card allows. Each grant's figures start with its first sample that shows use; samples that
+show none count only once use resumes within a second of the last that did. A longer idle stretch, and the idle at
+the end of a grant, leave every figure below, energy and throttling included.
+
+- `seconds`, `samples`: the span the weighted intervals cover, and the samples counted;
 - `power_watts`, `power_limit_watts`, `gpu_utilization`, `memory_utilization` (percent of the driver's sample period
   in which a kernel ran, and in which device memory was read or written), `temperature_celsius`, `sm_clock_mhz`:
   the first card's figures, each `{mean, p90, peak}`;
 - `process_sm_utilization`, `process_memory_utilization`, `vram_mib`: the job's own processes on the card, summed;
-- `energy` `{joules, seconds}`: the card's energy counter over the grant;
+- `energy` `{joules, seconds}`: the card's energy counter over the counted intervals;
 - `throttle_seconds`: seconds each NVML clock-limiting reason was active (`sw_power_cap`, `hw_slowdown`,
   `gpu_idle`, …), and `throttle_cause_seconds`: seconds in which a reason of each cause was: `power` (the cap, an
   external power brake), `heat`, `hardware` (NVML's hardware slowdown, which too much heat or power engages),

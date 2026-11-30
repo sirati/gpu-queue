@@ -1,8 +1,12 @@
-//! A job's card figures over its grants. Each sample is weighted by the interval before it, since NVML's power and
-//! utilisation readings average the period before the read; an interval counts only inside one grant and no longer
-//! than the poll's gap bound, and a peak counts every sample. A figure's 90th percentile comes from the seconds
-//! spent at each of its values, rounded to the figure's quantum. The energy counter's growth counts inside one grant
-//! across any gap: the counter itself spans it.
+//! A job's card figures over the time it used its grants. Each sample is weighted by the interval before it, since
+//! NVML's power and utilisation readings average the period before the read; an interval counts only inside one
+//! grant and no longer than the poll's gap bound, and a peak counts every sample. A figure's 90th percentile comes
+//! from the seconds spent at each of its values, rounded to the figure's quantum. The energy counter's growth counts
+//! inside one grant across any gap: the counter itself spans it.
+//!
+//! Only use counts (`Reading::used`): a grant's figures start with its first sample that shows the job using the
+//! card; samples that show no use are held back and count only once use resumes within `IDLE_KEPT`, so a longer idle
+//! stretch, and the idle at a grant's end, leave every figure.
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
@@ -12,6 +16,9 @@ use crate::gpu::Figures;
 use crate::protocol::{Energy, Figure, JobTelemetry};
 
 const MIB: f64 = (1u64 << 20) as f64;
+
+/// The longest stretch without use, from one sample that shows use to the next, that still counts.
+const IDLE_KEPT: u64 = 1_000_000_000;
 
 /// The value step a figure's percentile is exact to.
 trait Step {
@@ -56,6 +63,16 @@ pub struct Reading<'a> {
     pub memory: u32,
     /// Whether a process other than its own computes.
     pub shared: bool,
+}
+
+impl Reading<'_> {
+    /// Whether the sample shows the job using the card: the card computes (or does not say), and the job's own
+    /// processes do or no other process does. A use the driver attributes to no process counts as the job's, the
+    /// best a shared card allows. The card's figure decides first: a process's last utilisation sample stays
+    /// recent for a while after it stops.
+    fn used(&self) -> bool {
+        self.card.utilization.is_none_or(|utilization| utilization > 0) && (self.sm > 0 || !self.shared)
+    }
 }
 
 fn seconds(ns: u64) -> f64 {
@@ -106,41 +123,41 @@ impl<S: Step> Weighted<S> {
             peak,
         })
     }
+
+    fn merge(&mut self, other: Weighted<S>) {
+        self.seconds += other.seconds;
+        self.integral += other.integral;
+        self.peak = self.peak.into_iter().chain(other.peak).reduce(f64::max);
+        for (step, seconds) in other.spent {
+            *self.spent.entry(step).or_default() += seconds;
+        }
+    }
 }
 
-/// The energy counter's growth between readings of one grant; a reading below the last (a driver reload) restarts
-/// the count from it.
+/// The energy counter's growth over the samples counted.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Counter {
     joules: f64,
     seconds: f64,
-    /// The last reading: its time and millijoules.
-    last: Option<(u64, u64)>,
 }
 
 impl Counter {
-    fn observe(&mut self, at: u64, millijoules: Option<u64>) {
-        let Some(millijoules) = millijoules else { return };
-        if let Some((then, before)) = self.last.filter(|&(_, before)| millijoules >= before) {
-            self.joules += (millijoules - before) as f64 / 1000.0;
-            self.seconds += seconds(at - then);
-        }
-        self.last = Some((at, millijoules));
-    }
-
     fn energy(&self) -> Option<Energy> {
         (self.seconds > 0.0).then_some(Energy {
             joules: self.joules,
             seconds: self.seconds,
         })
     }
+
+    fn merge(&mut self, other: Counter) {
+        self.joules += other.joules;
+        self.seconds += other.seconds;
+    }
 }
 
+/// What counted samples add up to.
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Record {
-    /// The start of the grant the last sample was in, and the sample's time.
-    window: Option<u64>,
-    at: Option<u64>,
+struct Totals {
     samples: u64,
     seconds: f64,
     power: Weighted<Watt>,
@@ -159,23 +176,9 @@ pub struct Record {
     shared: f64,
 }
 
-impl Record {
-    /// Adds the sample read at `at` to the grant that began at `window`; a sample read before the grant began is
-    /// not its.
-    pub fn observe(&mut self, window: u64, at: u64, reading: &Reading, max_gap: u64) {
-        if at < window || self.at.is_some_and(|previous| self.window == Some(window) && at < previous) {
-            return;
-        }
-        if self.window != Some(window) {
-            self.window = Some(window);
-            self.at = None;
-            self.energy.last = None;
-        }
-        let interval = self
-            .at
-            .filter(|&previous| at - previous <= max_gap)
-            .map(|previous| seconds(at - previous));
-        self.at = Some(at);
+impl Totals {
+    /// Adds one sample: weighted by `interval` (none for a grant's first), with the energy counter's `grown`.
+    fn add(&mut self, reading: &Reading, interval: Option<f64>, grown: Option<Counter>) {
         self.samples += 1;
         let card = reading.card;
         self.power.observe(card.power_draw, interval);
@@ -187,7 +190,7 @@ impl Record {
         self.process_sm.observe(Some(f64::from(reading.sm)), interval);
         self.process_memory.observe(Some(f64::from(reading.memory)), interval);
         self.vram.observe(reading.vram.map(|bytes| bytes as f64 / MIB), interval);
-        self.energy.observe(at, card.energy);
+        self.energy.merge(grown.unwrap_or_default());
         let Some(interval) = interval else { return };
         self.seconds += interval;
         let reasons = card.throttle.iter().flatten();
@@ -200,13 +203,29 @@ impl Record {
         self.shared += if reading.shared { interval } else { 0.0 };
     }
 
-    /// No sample yet.
-    pub fn is_empty(&self) -> bool {
-        self.samples == 0
+    fn merge(&mut self, other: Totals) {
+        self.samples += other.samples;
+        self.seconds += other.seconds;
+        self.power.merge(other.power);
+        self.power_limit.merge(other.power_limit);
+        self.utilization.merge(other.utilization);
+        self.memory_utilization.merge(other.memory_utilization);
+        self.temperature.merge(other.temperature);
+        self.sm_clock.merge(other.sm_clock);
+        self.process_sm.merge(other.process_sm);
+        self.process_memory.merge(other.process_memory);
+        self.vram.merge(other.vram);
+        self.energy.merge(other.energy);
+        for (reason, seconds) in other.throttle {
+            *self.throttle.entry(reason).or_default() += seconds;
+        }
+        for (cause, seconds) in other.throttle_causes {
+            *self.throttle_causes.entry(cause).or_default() += seconds;
+        }
+        self.shared += other.shared;
     }
 
-    /// The figures so far; none before the first sample.
-    pub fn summary(&self) -> Option<JobTelemetry> {
+    fn summary(&self) -> Option<JobTelemetry> {
         (self.samples > 0).then(|| JobTelemetry {
             seconds: self.seconds,
             samples: self.samples,
@@ -224,6 +243,76 @@ impl Record {
             throttle_cause_seconds: self.throttle_causes.clone(),
             shared_seconds: self.shared,
         })
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Record {
+    /// The start of the grant the last sample was in, and the sample's time.
+    window: Option<u64>,
+    at: Option<u64>,
+    /// The energy counter's last reading in this grant: its time and millijoules.
+    #[serde(default)]
+    energy_at: Option<(u64, u64)>,
+    /// When this grant's last sample that showed use was read; none before its first.
+    #[serde(default)]
+    used_at: Option<u64>,
+    #[serde(flatten)]
+    totals: Totals,
+    /// The samples since `used_at` that showed no use, while they may still count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle: Option<Totals>,
+}
+
+impl Record {
+    /// Adds the sample read at `at` to the grant that began at `window`; a sample read before the grant began is
+    /// not its. A sample showing use counts, with the idle samples since the last one if use resumed within
+    /// `IDLE_KEPT`; one showing no use waits for that, and before the grant's first use, or past the bound, it
+    /// never counts.
+    pub fn observe(&mut self, window: u64, at: u64, reading: &Reading, max_gap: u64) {
+        if at < window || self.at.is_some_and(|previous| self.window == Some(window) && at < previous) {
+            return;
+        }
+        if self.window != Some(window) {
+            *self = Record { window: Some(window), totals: std::mem::take(&mut self.totals), ..Record::default() };
+        }
+        let interval = self
+            .at
+            .filter(|&previous| at - previous <= max_gap)
+            .map(|previous| seconds(at - previous));
+        self.at = Some(at);
+        let mut sample = Totals::default();
+        sample.add(reading, interval, self.grown(at, reading.card.energy));
+        let resumed = self.used_at.is_some_and(|used_at| at - used_at <= IDLE_KEPT);
+        match reading.used() {
+            true => {
+                let idle = self.idle.take().filter(|_| resumed);
+                self.totals.merge(idle.unwrap_or_default());
+                self.totals.merge(sample);
+                self.used_at = Some(at);
+            }
+            false if resumed => self.idle.get_or_insert_default().merge(sample),
+            false => self.idle = None,
+        }
+    }
+
+    /// The energy counter's growth since its last reading in this grant; a reading below the last (a driver
+    /// reload) restarts the count from it.
+    fn grown(&mut self, at: u64, millijoules: Option<u64>) -> Option<Counter> {
+        let millijoules = millijoules?;
+        let before = self.energy_at.replace((at, millijoules));
+        let (then, before) = before.filter(|&(_, before)| millijoules >= before)?;
+        Some(Counter { joules: (millijoules - before) as f64 / 1000.0, seconds: seconds(at - then) })
+    }
+
+    /// No sample counted yet.
+    pub fn is_empty(&self) -> bool {
+        self.totals.samples == 0
+    }
+
+    /// The figures so far; none before the first counted sample.
+    pub fn summary(&self) -> Option<JobTelemetry> {
+        self.totals.summary()
     }
 }
 
@@ -400,6 +489,70 @@ mod tests {
         let summary = record.summary().unwrap();
         assert_eq!(summary.throttle_cause_seconds, BTreeMap::from([("hardware".into(), 2.0), ("heat".into(), 2.0)]));
         assert_eq!(summary.throttle_seconds.values().sum::<f64>(), 6.0, "each reason its own seconds");
+    }
+
+    /// A card that computes nothing.
+    fn unused(power: f64, energy: u64) -> Figures {
+        Figures { utilization: Some(0), ..card(power, energy, vec![IDLE]) }
+    }
+
+    /// Q-U1: a grant counts from its first sample showing use; an idle stretch of at most a second between uses
+    /// counts, a longer one leaves every figure and the energy, and so does the idle at the end.
+    #[test]
+    fn only_the_time_the_job_uses_the_card_counts() {
+        let mut record = Record::default();
+        let busy = |energy| card(500.0, energy, vec![POWER_CAP]);
+        record.observe(S, S, &reading(&unused(30.0, 0), 0, false), GAP);
+        record.observe(S, 2 * S, &reading(&unused(30.0, 100), 0, false), GAP);
+        assert!(record.summary().is_none(), "(a) nothing before the first use");
+        record.observe(S, 3 * S, &reading(&busy(1_100), 80, false), GAP);
+        record.observe(S, 3 * S + S / 2, &reading(&unused(30.0, 1_200), 0, false), GAP);
+        record.observe(S, 4 * S, &reading(&busy(1_700), 80, false), GAP);
+        let short = record.summary().unwrap();
+        assert_eq!((short.samples, short.seconds), (3, 2.0), "(b) a half-second gap counts: {short:?}");
+        for step in 1..=4 {
+            record.observe(S, 4 * S + step * S / 2, &reading(&unused(30.0, 1_700 + step * 1_000), 0, false), GAP);
+        }
+        assert_eq!(record.summary().unwrap().samples, 3, "(c) idle samples wait");
+        record.observe(S, 6 * S + S / 2, &reading(&busy(5_800), 80, false), GAP);
+        let long = record.summary().unwrap();
+        assert_eq!((long.samples, long.seconds), (4, 2.5), "(d) the two-second stretch left: {long:?}");
+        let energy = long.energy.unwrap();
+        assert!((energy.joules - 1.7).abs() < 1e-9 && energy.seconds == 2.5, "(d) and its energy: {energy:?}");
+        record.observe(S, 7 * S, &reading(&unused(30.0, 5_900), 0, false), GAP);
+        let ended = record.summary().unwrap();
+        assert_eq!(ended.samples, 4, "(e) the idle at the end never counts");
+        assert_eq!(ended.power_watts.unwrap().peak, 500.0);
+        assert_eq!(ended.throttle_cause_seconds, BTreeMap::from([("idle".into(), 0.5), ("power".into(), 2.0)]));
+    }
+
+    /// Q-U2: use needs a computing card (or one that does not say), and is the job's when its own processes
+    /// compute or no other process does.
+    #[test]
+    fn use_is_the_jobs_own_or_one_no_other_process_claims() {
+        let (busy, idle) = (card(400.0, 0, Vec::new()), unused(30.0, 0));
+        let silent = Figures { utilization: None, ..idle.clone() };
+        assert!(reading(&busy, 0, false).used(), "(a) the card computes and no other process does");
+        assert!(!reading(&busy, 0, true).used(), "(b) another process computes");
+        assert!(reading(&busy, 30, true).used(), "(c) its own processes compute beside another's");
+        assert!(!reading(&idle, 0, false).used(), "(d) an idle card");
+        assert!(!reading(&idle, 30, false).used(), "(e) a process's stale sample over an idle card");
+        assert!(reading(&silent, 0, false).used() && !reading(&silent, 0, true).used(), "(f) a card that does not say");
+        assert!(reading(&silent, 30, true).used(), "(f)");
+    }
+
+    /// Q-U3: a new grant drops the idle held from the last and starts at its own first use.
+    #[test]
+    fn a_new_grant_drops_the_last_grants_trailing_idle() {
+        let mut record = Record::default();
+        let busy = card(400.0, 0, Vec::new());
+        record.observe(S, S, &reading(&busy, 50, false), GAP);
+        record.observe(S, S + S / 2, &reading(&unused(30.0, 0), 0, false), GAP);
+        record.observe(2 * S, 2 * S + S / 4, &reading(&unused(30.0, 0), 0, false), GAP);
+        record.observe(2 * S, 2 * S + S / 2, &reading(&busy, 50, false), GAP);
+        let summary = record.summary().unwrap();
+        assert_eq!((summary.samples, summary.seconds), (2, 0.25), "{summary:?}");
+        assert_eq!(summary.power_watts.unwrap().peak, 400.0);
     }
 
     #[test]

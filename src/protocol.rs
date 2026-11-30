@@ -733,7 +733,8 @@ pub struct Energy {
     pub seconds: f64,
 }
 
-/// The card as gpu-switch sampled it while a job held its grants (`switch::telemetry`). The card-wide figures are
+/// The card as gpu-switch sampled it while a job used its grants (`switch::telemetry`): from each grant's first use,
+/// without idle stretches of more than a second or the idle at its end. The card-wide figures are
 /// the job's own only while no other process computed (`shared_seconds`); the `process_*` figures and `vram_mib`
 /// are its own processes' alone. A figure the card does not report is absent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
