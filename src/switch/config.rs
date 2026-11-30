@@ -72,6 +72,12 @@ pub struct SwitchConfig {
     pub shared_turn_secs: f64,
     #[serde(default = "d_shared_idle")]
     pub shared_idle_yield_secs: f64,
+    /// How often finished jobs move to the history on disk (`switch::history`), at most.
+    #[serde(default = "d_history_interval")]
+    pub history_interval_secs: f64,
+    /// The finished jobs memory keeps per side, those that finished last; the history keeps every one.
+    #[serde(default = "d_finished_kept")]
+    pub finished_kept: usize,
     /// Where the line survives a restart; else `$STATE_DIRECTORY` (systemd).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
@@ -137,6 +143,12 @@ fn d_shared_turn() -> f64 {
 }
 fn d_shared_idle() -> f64 {
     60.0
+}
+fn d_history_interval() -> f64 {
+    10.0
+}
+fn d_finished_kept() -> usize {
+    200
 }
 fn d_reattach() -> f64 {
     60.0
@@ -210,6 +222,7 @@ impl SwitchConfig {
             ("gpu_poll_interval_secs", self.gpu_poll_interval_secs),
             ("gpu_reopen_interval_secs", self.gpu_reopen_interval_secs),
             ("gpu_read_deadline_secs", self.gpu_read_deadline_secs),
+            ("history_interval_secs", self.history_interval_secs),
         ] {
             if !v.is_finite() || v <= 0.0 {
                 return Err(format!("{name} must be > 0"));

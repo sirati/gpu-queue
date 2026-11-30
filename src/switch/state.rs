@@ -137,6 +137,8 @@ pub struct Job {
     pub submitted_at: f64,
     pub started_at: Option<f64>,
     pub finished_at: Option<f64>,
+    /// Finished and written to the history (`super::history`): it may leave memory.
+    pub archived: bool,
     /// Place in the line while queued.
     pub key: Placement,
     /// Re-queued after a yield: behind the head, before fresh waiters.

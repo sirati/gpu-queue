@@ -152,6 +152,7 @@ async fn connection(
             Request::Cancel { id } => d.update(|s| cancel(&d, s, side, id)),
             Request::Kill { handle } => d.update(|s| kill(&d, s, side, &handle)),
             Request::Wait { id } => wait(&d, side, id).await,
+            Request::History { id, limit } => history(&d, side, id, limit).await,
             Request::SetHostCache { mib, apply_now } => d.update(|s| {
                 s.host_cache_override = Some(mib);
                 let active = s.ninfer_owns() && s.host_cache_current == Some(mib);
@@ -376,16 +377,30 @@ async fn wait(d: &Arc<Daemon>, side: Side, id: u64) -> Reply {
             Some(_) => None,
         })
         .await;
-    if !done {
-        return Reply::error(format!("no job {id}"));
+    let job = match done {
+        true => d.with(|s| s.job(side, id).map(|j| view::own_job_of(s, side, j))),
+        false => None,
+    };
+    match job {
+        Some(job) => Reply { job: Some(job), ..Reply::ok() },
+        None => history(d, side, Some(id), None).await,
     }
-    d.with(|s| match s.job(side, id) {
-        Some(j) => Reply {
-            job: Some(view::own_job_of(s, side, j)),
-            ..Reply::ok()
-        },
-        None => Reply::error(format!("no job {id}")),
+}
+
+/// The viewer's finished jobs from the history on disk, read off the runtime's threads: job `id`, or the last
+/// `limit` (default 50) written.
+async fn history(d: &Arc<Daemon>, side: Side, id: Option<u64>, limit: Option<usize>) -> Reply {
+    let d = d.clone();
+    let read = tokio::task::spawn_blocking(move || match id {
+        Some(id) => d.history.find(side, id).map(|job| Reply { job: Some(job), ..Reply::ok() }),
+        None => Some(Reply { history: Some(d.history.recent(side, limit.unwrap_or(50))), ..Reply::ok() }),
     })
+    .await;
+    match (read, id) {
+        (Ok(Some(reply)), _) => reply,
+        (Ok(None), Some(id)) => Reply::error(format!("no job {id}")),
+        (Ok(None), None) | (Err(_), _) => Reply::error("the history cannot be read"),
+    }
 }
 
 fn side_prefix(s: &State, side: Side) -> String {
@@ -493,6 +508,7 @@ fn new_job(
             violations: Vec::new(),
             device_lost: Vec::new(),
             gpu_processes: Vec::new(),
+            archived: false,
             id,
             handle,
             side,

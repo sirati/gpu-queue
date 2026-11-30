@@ -122,6 +122,9 @@ struct SavedJob {
     submitted_at: f64,
     started_at: Option<f64>,
     finished_at: Option<f64>,
+    /// Written to the history; none before it.
+    #[serde(default)]
+    archived: bool,
     key: Placement,
     requeued: bool,
     runs: u32,
@@ -240,6 +243,7 @@ fn saved(s: &State, boot_id: &str) -> Saved {
                         submitted_at: j.submitted_at,
                         started_at: j.started_at,
                         finished_at: j.finished_at,
+                        archived: j.archived,
                         key: j.key,
                         requeued: j.requeued,
                         runs: j.runs,
@@ -422,6 +426,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     submitted_at: j.submitted_at,
                     started_at: j.started_at,
                     finished_at: j.finished_at,
+                    archived: j.archived,
                     key: j.key,
                     requeued: j.requeued,
                     runs: j.runs,

@@ -40,6 +40,9 @@ usage: gpu-run [--socket PATH] COMMAND
                                  if PATH appears first, 75 if gpu-switch is unreachable or has
                                  no places, 74 if a told place was lost, 2 on a usage error
   status [ID] [--json] [--command] [--live]  serving state, the card, every job; --live redraws it
+                                 (ID: also a job finished long ago, from the history on disk)
+  history [--limit N] [--json]   your finished jobs on disk, the last finished first (N: 50); --json
+                                 prints one job per line, as status ID --json does
   switch-gpu                     stop NInfer and hand the GPU to the queued work
   switch-ninfer                  hold the line, let resident jobs finish, start NInfer
   wait ID [--report]             block until job ID ends; exit with its exit code
@@ -138,6 +141,7 @@ fn main() -> ExitCode {
             }
         }
         cli::LOGS => logs(&socket, &rest_str),
+        cli::HISTORY => history(&socket, &rest_str),
         cli::CANCEL => match one_id(&rest_str) {
             Some(id) => simple(&socket, Request::Cancel { id }),
             None => return usage(),
@@ -490,20 +494,16 @@ fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     if live {
         return live_status(socket, show_command);
     }
-    let s = get_status(socket)?;
     if let Some(id) = id {
-        let j = s
-            .jobs
-            .iter()
-            .find(|j| j.id == id)
-            .ok_or(format!("no job {id}"))?;
+        let j = find_job(socket, id)?;
         if json {
-            println!("{}", serde_json::to_string_pretty(j).expect("serializable"));
+            println!("{}", serde_json::to_string_pretty(&j).expect("serializable"));
         } else {
-            print_job(j, show_command);
+            print_job(&j, show_command);
         }
         return Ok(ExitCode::SUCCESS);
     }
+    let s = get_status(socket)?;
     if json {
         println!(
             "{}",
@@ -512,6 +512,39 @@ fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     for line in status_view::snapshot(&s, show_command) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `history [--limit N] [--json]`: the viewer's finished jobs from the history on disk, the last finished first.
+fn history(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let (mut limit, mut json) = (None, false);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            cli::JSON => json = true,
+            cli::LIMIT => {
+                limit = Some(
+                    words
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .ok_or("--limit takes a number of jobs")?,
+                )
+            }
+            _ => return Err(format!("history takes --limit N and --json, not {word:?}")),
+        }
+    }
+    let reply = client::request(socket, &Request::History { id: None, limit })?;
+    let jobs = match (reply.ok, reply.history) {
+        (true, Some(jobs)) => jobs,
+        _ => return Err(reply.error.unwrap_or_else(|| "gpu-switch keeps no history; upgrade it".into())),
+    };
+    let lines = match json {
+        true => jobs.iter().map(|job| serde_json::to_string(job).expect("serializable")).collect(),
+        false => status_view::history(&jobs, false),
+    };
+    for line in lines {
         println!("{line}");
     }
     Ok(ExitCode::SUCCESS)

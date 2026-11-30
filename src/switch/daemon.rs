@@ -35,6 +35,8 @@ pub struct Daemon {
     pub(crate) saves: super::persist::Saves,
     sample: Notify,
     pub journal: super::journal::Journal,
+    /// The finished jobs on disk (`super::history`).
+    pub history: super::history::History,
     /// The card, reached through NVML; unconfigured when the configuration names no NVML library.
     pub card: Arc<super::card_reader::CardReader>,
     /// This switch process in its boot: what identifies the losses it publishes.
@@ -76,6 +78,7 @@ impl Daemon {
                 .join("gpu-queue-state")
         });
         let journal = super::journal::Journal::open(&journal_dir)?;
+        let history = super::history::History::open(&journal_dir)?;
         let card = Arc::new(super::card_reader::CardReader::new(
             driver,
             secs(config.gpu_reopen_interval_secs),
@@ -94,6 +97,7 @@ impl Daemon {
             saves: super::persist::Saves::new(),
             sample: Notify::new(),
             journal,
+            history,
             card,
             incarnation,
             lifecycle: super::lifecycle::Lifecycle::new(),
@@ -956,7 +960,6 @@ pub fn finish_run(
         job.handle,
         state.as_str()
     );
-    prune(s, side);
 }
 
 /// The run stops holding its grant: its timing stops and the contract judges its working phase.
@@ -986,30 +989,6 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
     }
     if was_running {
         s.left_gpu_at = Some(Instant::now());
-    }
-    prune(s, side);
-}
-
-const KEEP_FINISHED: usize = 200;
-
-/// The finished history: at most `KEEP_FINISHED` jobs, each keeping only its telemetry's figures.
-fn prune(s: &mut State, side: Side) {
-    let Some(sj) = s.sides.get_mut(&side) else {
-        return;
-    };
-    let done: Vec<u64> = sj
-        .jobs
-        .values_mut()
-        .filter(|j| j.state.is_terminal())
-        .map(|j| {
-            j.telemetry.seal();
-            j.id
-        })
-        .collect();
-    if done.len() > KEEP_FINISHED {
-        for id in &done[..done.len() - KEEP_FINISHED] {
-            sj.jobs.remove(id);
-        }
     }
 }
 

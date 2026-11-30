@@ -15,6 +15,7 @@ pub const SWITCH_GPU: &str = "switch-gpu";
 pub const SWITCH_NINFER: &str = "switch-ninfer";
 pub const WAIT: &str = "wait";
 pub const LOGS: &str = "logs";
+pub const HISTORY: &str = "history";
 pub const CANCEL: &str = "cancel";
 pub const KILL: &str = "kill";
 pub const SET_HOST_CACHE: &str = "set-host-cache";
@@ -30,6 +31,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     SWITCH_NINFER,
     WAIT,
     LOGS,
+    HISTORY,
     CANCEL,
     KILL,
     SET_HOST_CACHE,
@@ -63,6 +65,7 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     VRAM,
     CATEGORY,
     COOPERATIVE,
+    TURN,
     PRIORITY,
     TIMEOUT,
     EXPECTED,
@@ -72,7 +75,7 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     END,
 ];
 /// Flags followed by a value.
-pub const VALUED: &[&str] = &[VRAM, CATEGORY, PRIORITY, TIMEOUT, EXPECTED, WATCHDOG, SHARE, NAME];
+pub const VALUED: &[&str] = &[VRAM, CATEGORY, TURN, PRIORITY, TIMEOUT, EXPECTED, WATCHDOG, SHARE, NAME];
 
 pub const APPLY_NOW: &str = "--apply-now";
 pub const JSON: &str = "--json";
@@ -80,6 +83,9 @@ pub const LIVE: &str = "--live";
 pub const FOLLOW: &str = "-f";
 
 pub const STATUS_FLAGS: [&str; 3] = [JSON, COMMAND, LIVE];
+
+pub const LIMIT: &str = "--limit";
+pub const HISTORY_FLAGS: [&str; 2] = [LIMIT, JSON];
 
 /// A word of `status`: one of its flags, or the id of an own job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +210,7 @@ pub fn complete(
                     .iter()
                     .map(|c| c.as_str().to_string())
                     .collect(),
-                VRAM | PRIORITY | TIMEOUT | EXPECTED | SHARE | NAME => Vec::new(),
+                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | NAME => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     SUBMIT_FLAGS
@@ -231,6 +237,12 @@ pub fn complete(
             v
         }
         WAIT | CANCEL if before.is_empty() => own_ids(sub == CANCEL),
+        HISTORY if prev == LIMIT => Vec::new(),
+        HISTORY => HISTORY_FLAGS
+            .iter()
+            .filter(|flag| !before.iter().any(|w| w == *flag))
+            .map(|flag| flag.to_string())
+            .collect(),
         LOGS => {
             let mut v = if before.iter().any(|w| w != FOLLOW) {
                 Vec::new()

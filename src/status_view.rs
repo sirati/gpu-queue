@@ -270,12 +270,10 @@ fn telemetry_cells(j: &OwnJob) -> ([Option<String>; 2], [Option<String>; 5]) {
     )
 }
 
-/// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
-/// NInfer's place in the line. Each own job carries its telemetry (`telemetry_cells`) around its name. The first
-/// line is the header.
-pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
+/// The job table's columns.
+fn job_table(show_command: bool) -> Table {
     use Align::{Left, Right};
-    let mut table = Table::new(&[
+    Table::new(&[
         ("ID", Right),
         ("QUEUED", Right),
         ("STATE", Left),
@@ -306,48 +304,54 @@ pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
         ("HEAT-LIMITED", Right),
         ("HW-SLOWDOWN", Right),
         ("SHARED", Right),
-    ]);
+    ])
+}
+
+/// An own job's row, its telemetry (`telemetry_cells`) around its name.
+fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
+    let timing = j.timing.as_ref();
+    let name = match show_command {
+        true => format!("{} / {}", what(j), command_line(&j.cmd, 120)),
+        false => what(j),
+    };
+    let state = match j.behind_ninfer {
+        true => "waiting".to_string(),
+        false => display_state(j).to_string(),
+    };
+    let ([utilisation, power], after) = telemetry_cells(j);
+    [
+        vec![
+            Some(j.id.to_string()),
+            queued_time(j.submitted_at),
+            Some(state),
+            j.position.map(|p| p.to_string()),
+            mode(j.mode),
+            size(j.vram),
+            Some(j.priority.to_string()),
+            Some(j.category.as_str().to_string()),
+            cooperation(j.cooperative),
+            exit_of(j),
+            duration(j.expected_runtime_secs.map(|n| n as f64)),
+            duration(timing.map(|t| t.preparation_seconds)),
+            duration(timing.map(|t| t.gpu_seconds)),
+            duration(timing.map(|t| t.no_vram_seconds)),
+            duration(timing.map(|t| t.no_utilisation_seconds)),
+            utilisation,
+            power,
+            Some(name),
+        ],
+        after.to_vec(),
+    ]
+    .concat()
+}
+
+/// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
+/// NInfer's place in the line. The first line is the header.
+pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
+    let mut table = job_table(show_command);
     let mut rows: Vec<(Place, Vec<Option<String>>)> = listed(s, listing)
         .into_iter()
-        .map(|j| {
-            let timing = j.timing.as_ref();
-            let name = match show_command {
-                true => format!("{} / {}", what(j), command_line(&j.cmd, 120)),
-                false => what(j),
-            };
-            let state = match j.behind_ninfer {
-                true => "waiting".to_string(),
-                false => display_state(j).to_string(),
-            };
-            let ([utilisation, power], after) = telemetry_cells(j);
-            (
-                own_place(j),
-                [
-                    vec![
-                    Some(j.id.to_string()),
-                    queued_time(j.submitted_at),
-                    Some(state),
-                    j.position.map(|p| p.to_string()),
-                    mode(j.mode),
-                    size(j.vram),
-                    Some(j.priority.to_string()),
-                    Some(j.category.as_str().to_string()),
-                    cooperation(j.cooperative),
-                    exit_of(j),
-                    duration(j.expected_runtime_secs.map(|n| n as f64)),
-                    duration(timing.map(|t| t.preparation_seconds)),
-                    duration(timing.map(|t| t.gpu_seconds)),
-                    duration(timing.map(|t| t.no_vram_seconds)),
-                    duration(timing.map(|t| t.no_utilisation_seconds)),
-                    utilisation,
-                    power,
-                    Some(name),
-                    ],
-                    after.to_vec(),
-                ]
-                .concat(),
-            )
-        })
+        .map(|j| (own_place(j), own_row(j, show_command)))
         .collect();
     // The daemon tells another side's job's handle, state, place, mode, VRAM, priority and cooperation only.
     rows.extend(s.other_jobs.iter().enumerate().map(|(order, j)| {
@@ -454,6 +458,15 @@ fn card_table(card: &Card) -> Vec<String> {
             width = total.len()
         )),
     ]);
+    table.lines()
+}
+
+/// `gpu-run history`: the job table of finished own jobs from the history on disk, in the order given.
+pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
+    let mut table = job_table(show_command);
+    for job in jobs {
+        table.row(own_row(job, show_command));
+    }
     table.lines()
 }
 

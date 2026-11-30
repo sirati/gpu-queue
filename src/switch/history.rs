@@ -1,0 +1,228 @@
+//! The finished jobs on disk. Every `history_interval_secs` at most (10 s), each job that finished since is appended
+//! once, as its owner's status shows it (its outcome, timing and telemetry figures, no per-sample data), to its side's
+//! file of the day it finished, `history/<side>/<YYYY-MM-DD>.jsonl` beside the state; memory then keeps only the
+//! `finished_kept` jobs that finished last (200). A query for a job memory no longer holds reads it back from here.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::config::secs;
+use super::daemon::Daemon;
+use super::state::{Side, State};
+use super::view;
+use crate::protocol::OwnJob;
+
+/// One line of the history: a finished job of `side`.
+#[derive(Serialize, Deserialize)]
+struct Line {
+    side: Side,
+    job: OwnJob,
+}
+
+pub struct History {
+    directory: PathBuf,
+}
+
+impl History {
+    /// The history under `base`, the state's directory.
+    pub fn open(base: &Path) -> Result<History, String> {
+        let directory = base.join("history");
+        std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        Ok(History { directory })
+    }
+
+    fn side_directory(&self, side: Side) -> PathBuf {
+        self.directory.join(match side {
+            Side::Host(uid) => format!("host-{uid}"),
+            Side::Container => "container".into(),
+        })
+    }
+
+    /// The file of `side` that holds a job finished at `finished_at`.
+    fn file(&self, side: Side, finished_at: Option<f64>) -> PathBuf {
+        let day = finished_at
+            .and_then(crate::local_time::at)
+            .map_or_else(|| "undated".into(), |at| format!("{:04}-{:02}-{:02}", at.year, at.month, at.day));
+        self.side_directory(side).join(format!("{day}.jsonl"))
+    }
+
+    /// Appends `jobs`, each to its file: one write and one sync per file.
+    pub fn append(&self, jobs: Vec<(Side, OwnJob)>) -> Result<(), String> {
+        let mut files: std::collections::BTreeMap<PathBuf, Vec<u8>> = Default::default();
+        for (side, job) in jobs {
+            let lines = files.entry(self.file(side, job.finished_at)).or_default();
+            lines.extend(serde_json::to_vec(&Line { side, job }).map_err(|e| e.to_string())?);
+            lines.push(b'\n');
+        }
+        for (path, lines) in files {
+            let written = || -> std::io::Result<()> {
+                let directory = path.parent().expect("a side's directory");
+                std::fs::create_dir_all(directory)?;
+                let created = !path.exists();
+                let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&path)?;
+                file.write_all(&lines)?;
+                file.sync_data()?;
+                match created {
+                    true => std::fs::File::open(directory)?.sync_all(),
+                    false => Ok(()),
+                }
+            };
+            written().map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The files of `side`, the latest day first.
+    fn files(&self, side: Side) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(self.side_directory(side))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "jsonl"))
+            .collect();
+        files.sort_by(|a, b| b.cmp(a));
+        files
+    }
+
+    /// The jobs of `side` in the history that `keep` keeps, the last written first, until `enough` says so.
+    fn read(&self, side: Side, keep: impl Fn(&str) -> bool, enough: impl Fn(usize) -> bool) -> Vec<OwnJob> {
+        let mut found = Vec::new();
+        for path in self.files(side) {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for line in text.lines().rev().filter(|line| keep(line)) {
+                if let Ok(line) = serde_json::from_str::<Line>(line) {
+                    found.push(line.job);
+                }
+                if enough(found.len()) {
+                    return found;
+                }
+            }
+        }
+        found
+    }
+
+    /// The job `id` of `side`, if the history holds it.
+    pub fn find(&self, side: Side, id: u64) -> Option<OwnJob> {
+        let named = format!("\"id\":{id},");
+        self.read(side, |line| line.contains(&named), |found| found > 0)
+            .into_iter()
+            .find(|job| job.id == id)
+    }
+
+    /// The last `limit` jobs of `side` the history holds, the last written first.
+    pub fn recent(&self, side: Side, limit: usize) -> Vec<OwnJob> {
+        self.read(side, |_| true, |found| found >= limit)
+    }
+}
+
+/// The finished jobs not yet in the history, as their owners' status shows them, in the order they finished.
+fn unwritten(s: &State) -> Vec<(Side, OwnJob)> {
+    let mut jobs: Vec<(Side, OwnJob)> = s
+        .sides
+        .iter()
+        .flat_map(|(side, sj)| sj.jobs.values().map(move |job| (*side, job)))
+        .filter(|(_, job)| job.state.is_terminal() && !job.archived)
+        .map(|(side, job)| (side, view::own_job_of(s, side, job)))
+        .collect();
+    jobs.sort_by(|(_, a), (_, b)| a.finished_at.unwrap_or(0.0).total_cmp(&b.finished_at.unwrap_or(0.0)).then(a.id.cmp(&b.id)));
+    jobs
+}
+
+/// The written jobs leave memory but for the `kept` of each side that finished last; each finished job kept keeps
+/// only its telemetry's figures.
+fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
+    for (side, job) in jobs {
+        if let Some(kept) = s.job_mut(*side, job.id) {
+            kept.archived = true;
+        }
+    }
+    for sj in s.sides.values_mut() {
+        let mut finished: Vec<(f64, u64)> = sj
+            .jobs
+            .values_mut()
+            .filter(|job| job.state.is_terminal())
+            .map(|job| {
+                job.telemetry.seal();
+                (job.finished_at.unwrap_or(0.0), job.id)
+            })
+            .collect();
+        finished.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let earlier = finished.len().saturating_sub(kept);
+        for (_, id) in &finished[..earlier] {
+            if sj.jobs.get(id).is_some_and(|job| job.archived) {
+                sj.jobs.remove(id);
+            }
+        }
+    }
+}
+
+/// One pass: the finished jobs not yet written go to the history, then memory keeps what `written` keeps. A failed
+/// write keeps them in memory for the next pass.
+pub fn archive(d: &Daemon) {
+    let jobs = d.with(|s| unwritten(s));
+    if jobs.is_empty() {
+        return;
+    }
+    match d.history.append(jobs.clone()) {
+        Ok(()) => d.update(|s| written(s, &jobs, d.config.finished_kept)),
+        Err(error) => eprintln!("gpu-switch: finished jobs stay in memory: the history cannot be written: {error}"),
+    }
+}
+
+/// Archives every `history_interval_secs`, until the daemon is dropped.
+pub async fn run(d: Arc<Daemon>) {
+    let mut period = tokio::time::interval(secs(d.config.history_interval_secs));
+    period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        period.tick().await;
+        let pass = d.clone();
+        if tokio::task::spawn_blocking(move || archive(&pass)).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::own;
+    use crate::protocol::JobState;
+
+    fn finished(id: u64, at: f64) -> OwnJob {
+        let mut job = own(id, JobState::Done);
+        job.finished_at = Some(at);
+        job.exit_code = Some(0);
+        job
+    }
+
+    /// Q-H1: each job lands in its side's file of the day it finished; a job is found by its id alone (never by a
+    /// pid of the same digits) and only on its own side; the recent ones come the last written first, across days.
+    #[test]
+    fn finished_jobs_are_written_by_side_and_day_and_read_back() {
+        let directory = std::env::temp_dir().join(format!("gpu-switch-history-{}", std::process::id()));
+        let history = History::open(&directory).unwrap();
+        let day = 86_400.0;
+        let mut pid_alike = finished(3, 1_800_000_000.0 + day);
+        pid_alike.pid = Some(7);
+        history
+            .append(vec![
+                (Side::Host(1000), finished(7, 1_800_000_000.0)),
+                (Side::Host(1000), finished(8, 1_800_000_000.0 + 10.0)),
+                (Side::Container, finished(7, 1_800_000_000.0)),
+                (Side::Host(1000), pid_alike),
+            ])
+            .unwrap();
+        let files = history.files(Side::Host(1000));
+        assert_eq!(files.len(), 2, "(a) one file a day: {files:?}");
+        assert_eq!(history.find(Side::Host(1000), 7).map(|job| job.finished_at), Some(Some(1_800_000_000.0)), "(b)");
+        assert!(history.find(Side::Host(1000), 9).is_none(), "(b) no such job");
+        assert!(history.find(Side::Host(2000), 7).is_none(), "(c) another side's history is not read");
+        let ids: Vec<u64> = history.recent(Side::Host(1000), 10).iter().map(|job| job.id).collect();
+        assert_eq!(ids, [3, 8, 7], "(d) the last written first, across days");
+        assert_eq!(history.recent(Side::Host(1000), 2).len(), 2, "(d) as many as asked");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

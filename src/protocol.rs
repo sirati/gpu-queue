@@ -197,6 +197,14 @@ pub enum Request {
     Wait {
         id: u64,
     },
+    /// The viewer's finished jobs from the history on disk (`switch::history`): job `id`, or the last `limit`
+    /// written, the last first.
+    History {
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Kill {
         handle: String,
     },
@@ -483,6 +491,9 @@ pub struct Reply {
     pub serve: Option<ServeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub census: Option<Census>,
+    /// `History`'s jobs, the last written first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<OwnJob>>,
     /// A submitted job's resume token and place in the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Resume>,

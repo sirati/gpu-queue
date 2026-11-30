@@ -425,17 +425,11 @@ impl Server {
 
     fn status(&self, args: &Value) -> Result<String, String> {
         let socket = self.socket()?;
-        let s = client::get_status(socket)?;
         if let Some(id) = args.get("id").filter(|v| !v.is_null()) {
             let id = id.as_u64().ok_or("id is a job id")?;
-            let job = s
-                .jobs
-                .iter()
-                .find(|j| j.id == id)
-                .ok_or(format!("no job {id}"))?;
-            return Ok(job_detail(job));
+            return Ok(job_detail(&client::find_job(socket, id)?));
         }
-        Ok(overview(&s))
+        Ok(overview(&client::get_status(socket)?))
     }
 
     fn logs(&self, args: &Value) -> Result<String, String> {

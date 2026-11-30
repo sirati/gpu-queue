@@ -841,6 +841,42 @@ fn a_gpu_run_job_names_its_cooperative_turn() {
     h.run_ok(Who::Cont, &["cancel", &c.to_string()]);
 }
 
+/// Finished jobs move to the history on disk: memory keeps the `finished_kept` that finished last, and a job it no
+/// longer holds is still found by `status ID` and `wait ID`, and listed by `history`, the last finished first, on
+/// its own side only. A restart writes nothing twice.
+#[test]
+fn finished_jobs_move_to_the_history_and_are_found_there() {
+    let mut h = Harness::start(
+        "history",
+        Opts { switch: json!({"history_interval_secs": 0.2, "finished_kept": 1}), ..Opts::default() },
+    );
+    let ids: Vec<u64> = (0..3)
+        .map(|_| {
+            let id = h.submit(Who::Host, EXCL, &["true"]);
+            assert_eq!(h.wait_job(Who::Host, id), 0);
+            id
+        })
+        .collect();
+    let finished_in_memory = |h: &Harness| -> usize {
+        h.status(Who::Host)["jobs"].as_array().unwrap().iter().filter(|job| job["state"] == "done").count()
+    };
+    wait_until("the history pass", Duration::from_secs(10), || finished_in_memory(&h) == 1);
+    let first = h.job(Who::Host, ids[0]);
+    assert_eq!((&first["id"], &first["state"]), (&json!(ids[0]), &json!("done")), "(a) status ID from the history: {first}");
+    assert_eq!(h.wait_job(Who::Host, ids[0]), 0, "(a) wait ID answers from the history");
+    let listed = |h: &Harness, who: Who| -> Vec<u64> {
+        h.run_ok(who, &["history", "--json"]).lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(listed(&h, Who::Host), [ids[2], ids[1], ids[0]], "(b) every finished job, the last first");
+    assert!(listed(&h, Who::Cont).is_empty(), "(c) the other side's history is not its own");
+    assert!(h.run_ok(Who::Host, &["history", "--limit", "1"]).lines().count() == 2, "(d) a header and one row");
+    h.stop_switch();
+    h.start_switch();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(listed(&h, Who::Host).len(), 3, "(e) a restart writes nothing twice");
+    assert_eq!(finished_in_memory(&h), 1, "(e) and keeps what memory kept");
+}
+
 #[test]
 fn ninfer_failure_releases_the_gpu_and_retries() {
     let h = Harness::start(

@@ -10,7 +10,7 @@ use crate::switch::config::SwitchConfig;
 use crate::switch::control::{self, Role};
 use crate::switch::daemon::{self, Daemon};
 use crate::switch::lifecycle::Serving;
-use crate::switch::{listen_fds, persist, poller, startup};
+use crate::switch::{history, listen_fds, persist, poller, startup};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -62,6 +62,7 @@ pub async fn serve(
     tokio::spawn(poller::run(d.clone()));
     tokio::spawn(startup::run(d.clone()));
     tokio::spawn(daemon::run(d.clone()));
+    tokio::spawn(history::run(d.clone()));
     let saver = persist::Saver::spawn(d.clone());
     stop.await;
     self::stop(serving, saver, &d).await;

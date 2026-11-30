@@ -51,6 +51,8 @@ Nothing is configured at build time.
 | `sigterm_to_sigkill_secs` | 10 | every escalation: SIGTERM, then SIGKILL after this |
 | `coop_min_hold_secs` | 180 | a cooperative job yields only after this |
 | `coop_max_turn_secs` | 3600 | the longest turn a cooperative job may name (`--turn-secs`, `turn_secs=`); a longer one is granted this, with a warning |
+| `history_interval_secs` | 10 | how often finished jobs move to the history on disk, at most ("The history") |
+| `finished_kept` | 200 | finished jobs memory keeps per side, those that finished last |
 
 ## A lost card
 
@@ -111,8 +113,7 @@ A mean and a 90th percentile weight each sample by the interval before it, since
 readings average the period before the read; an interval longer than three polls (a stalled or restarted gpu-switch)
 counts in neither, and a peak counts every sample. A percentile is exact to 1 W, 1 %, 1 °C, 1 MHz and 16 MiB. A figure the card does not support is absent. The figures of a job run more than
 once accumulate over its runs, as its `timing` does. A finished job keeps only its figures, not the time spent at each
-value; they are not saved with the state, which every save rewrites whole: they were reported, and after a restart
-of gpu-switch its finished jobs show none.
+value, and the history on disk keeps them ("The history").
 
 `gpu-run status` and `status --live` show each job's telemetry in its own row of the job table: before the name,
 its own processes' SM share and the card's power, each as mean/p90 over its grants; after it, its processes'
@@ -292,11 +293,26 @@ namespace, plus its descendants. That tree is used for room accounting,
 idle policing and the foreign-compute check. The label is shown to its
 own side only.
 
+## The history
+
+Every finished job is written once to the history beside the state (`src/switch/history.rs`):
+`<state>/history/<side>/<YYYY-MM-DD>.jsonl`, one line `{"side": ..., "job": ...}` per job in the file of the day
+it finished, its `job` exactly as `gpu-run status ID --json` shows it: its outcome, times, timing and telemetry
+figures, never the samples behind them. A pass writes every job that finished since the last, at most every
+`history_interval_secs` (10 s), with one write and one sync per file; memory then keeps per side only the
+`finished_kept` (200) that finished last, and only jobs already written leave it, so a write that fails keeps them
+for the next pass. A restart writes nothing twice: the state records which jobs are written.
+
+`gpu-run status ID` and `gpu-run wait ID` find a job memory no longer holds in the history; `gpu-run history
+[--limit N] [--json]` lists the viewer's own finished jobs from it, the last finished first (50 unless N), as the
+job table or one JSON job per line. A viewer reads its own side's history only.
+
 ## Jobs
 
 ```
 gpu-run submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--priority N] [--timeout SECS] [--] CMD...
 gpu-run status [ID] [--json] [--command] [--live]   gpu-run wait ID [--report]   gpu-run logs ID [-f]
+gpu-run history [--limit N] [--json]
 gpu-run cancel ID                gpu-run kill HANDLE    gpu-run switch-gpu
 gpu-run switch-ninfer            gpu-run completions bash
 gpu-run set-host-cache MIB [--apply-now]                gpu-run set-profile NAME [--apply-now]

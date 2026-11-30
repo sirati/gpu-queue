@@ -104,12 +104,21 @@ fn status_of(reply: Reply) -> Result<Status, String> {
         .ok_or_else(|| "reply without status".into())
 }
 
+/// The viewer's job `id`: as status shows it, or from the history on disk once gpu-switch no longer holds it.
 pub fn find_job(socket: &Path, id: u64) -> Result<OwnJob, String> {
-    get_status(socket)?
-        .jobs
-        .into_iter()
-        .find(|j| j.id == id)
-        .ok_or(format!("no job {id}"))
+    match get_status(socket)?.jobs.into_iter().find(|j| j.id == id) {
+        Some(job) => Ok(job),
+        None => archived(socket, id),
+    }
+}
+
+/// Job `id` from the history on disk.
+fn archived(socket: &Path, id: u64) -> Result<OwnJob, String> {
+    let reply = request(socket, &Request::History { id: Some(id), limit: None })?;
+    match (reply.ok, reply.job) {
+        (true, Some(job)) => Ok(job),
+        _ => Err(reply.error.unwrap_or_else(|| format!("no job {id}"))),
+    }
 }
 
 /// Queue `cmd` and return gpu-switch's reply. The runner is this binary
