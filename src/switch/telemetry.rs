@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::gpu::Figures;
 use crate::protocol::{Energy, Figure, JobTelemetry};
@@ -86,10 +86,42 @@ struct Weighted<S: Step> {
     integral: f64,
     peak: Option<f64>,
     /// Seconds spent at each value, in steps of `S`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "steps")]
     spent: BTreeMap<i64, f32>,
     #[serde(skip)]
     step: PhantomData<S>,
+}
+
+/// A step of a figure, as a map key: JSON writes it as a string, and a record read through its flattened sums
+/// (`Record::totals`) hands it over as one, so it reads back from a string as well as from a number.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct StepKey(i64);
+
+impl<'de> Deserialize<'de> for StepKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<StepKey, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = StepKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a step, as an integer or its decimal text")
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<StepKey, E> {
+                Ok(StepKey(value))
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<StepKey, E> {
+                i64::try_from(value).map(StepKey).map_err(E::custom)
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<StepKey, E> {
+                value.parse().map(StepKey).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn steps<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<i64, f32>, D::Error> {
+    let keyed = BTreeMap::<StepKey, f32>::deserialize(deserializer)?;
+    Ok(keyed.into_iter().map(|(StepKey(step), seconds)| (step, seconds)).collect())
 }
 
 impl<S: Step> Weighted<S> {
@@ -553,6 +585,23 @@ mod tests {
         let summary = record.summary().unwrap();
         assert_eq!((summary.samples, summary.seconds), (2, 0.25), "{summary:?}");
         assert_eq!(summary.power_watts.unwrap().peak, 400.0);
+    }
+
+    /// Q-U4: a record the state saved reads back the same, its sums flattened as every earlier gpu-switch saved
+    /// them, the idle it holds back included.
+    #[test]
+    fn a_saved_record_reads_back_whole() {
+        let mut record = Record::default();
+        record.observe(S, S, &reading(&card(500.0, 1_000, vec![POWER_CAP]), 80, false), GAP);
+        record.observe(S, 2 * S, &reading(&card(580.0, 1_500, vec![POWER_CAP]), 80, false), GAP);
+        record.observe(S, 2 * S + S / 2, &reading(&unused(30.0, 1_600), 0, false), GAP);
+        let saved = serde_json::to_value(&record).unwrap();
+        assert!(saved["power"]["spent"].is_object() && saved.get("totals").is_none(), "(a) the earlier shape: {saved}");
+        let read: Record = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved, "(b) read back whole");
+        let mut resumed = read.clone();
+        resumed.observe(S, 3 * S, &reading(&card(580.0, 1_700, vec![POWER_CAP]), 80, false), GAP);
+        assert_eq!(resumed.summary().unwrap().samples, 4, "(c) the idle it held back counts once use resumes");
     }
 
     #[test]
