@@ -388,8 +388,12 @@ async fn wait(d: &Arc<Daemon>, side: Side, id: u64) -> Reply {
 }
 
 /// The viewer's finished jobs from the history on disk, read off the runtime's threads: job `id`, or the last
-/// `limit` (default 50) written.
+/// `limit` (default 50) written. An id the side never issued is not looked for.
 async fn history(d: &Arc<Daemon>, side: Side, id: Option<u64>, limit: Option<usize>) -> Reply {
+    let issued = d.with(|s| s.sides.get(&side).map_or(1, |sj| sj.next_id));
+    if let Some(id) = id.filter(|&id| id >= issued) {
+        return Reply::error(format!("no job {id}"));
+    }
     let d = d.clone();
     let read = tokio::task::spawn_blocking(move || match id {
         Some(id) => d.history.find(side, id).map(|job| Reply { job: Some(job), ..Reply::ok() }),

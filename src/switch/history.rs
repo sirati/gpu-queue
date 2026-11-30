@@ -131,8 +131,7 @@ fn unwritten(s: &State) -> Vec<(Side, OwnJob)> {
     jobs
 }
 
-/// The written jobs leave memory but for the `kept` of each side that finished last; each finished job kept keeps
-/// only its telemetry's figures.
+/// The written jobs leave memory but for the `kept` of each side that finished last.
 fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
     for (side, job) in jobs {
         if let Some(kept) = s.job_mut(*side, job.id) {
@@ -142,12 +141,9 @@ fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
     for sj in s.sides.values_mut() {
         let mut finished: Vec<(f64, u64)> = sj
             .jobs
-            .values_mut()
+            .values()
             .filter(|job| job.state.is_terminal())
-            .map(|job| {
-                job.telemetry.seal();
-                (job.finished_at.unwrap_or(0.0), job.id)
-            })
+            .map(|job| (job.finished_at.unwrap_or(0.0), job.id))
             .collect();
         finished.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let earlier = finished.len().saturating_sub(kept);

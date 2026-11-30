@@ -955,6 +955,7 @@ pub fn finish_run(
         }
     }
     job.runner(RunnerEvent::Done);
+    job.telemetry.seal();
     eprintln!(
         "gpu-switch: job {} {}: exit {exit:?} signal {sig:?}",
         job.handle,
@@ -984,6 +985,7 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
     job.error = Some(error);
     job.finished_at = Some(now_unix());
     job.kill = None;
+    job.telemetry.seal();
     if let Err(error) = d.journal.record("terminal_failure", job) {
         eprintln!("gpu-queue: {error}");
     }
