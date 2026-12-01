@@ -11,6 +11,7 @@ use super::{
     model::Purpose,
     party::{self, Attribution},
     precedence::{self, At, Candidate, Catalogue, Class, Figures, Registration, Head, Lacks, Precedence, RequestId, Standing, Work},
+    protection::Protection,
     resources::{ProcessTree, Snapshot},
     store::{Operation, Store},
     watch::{Reply, Watches},
@@ -35,6 +36,14 @@ fn unread_owner(unread: Unread) -> String {
 const ACQUIRE_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long, in seconds, a granted claim's estimate stands before its processes are read exactly again.
 const EXACT_EVERY: f64 = 60.0;
+/// A protection request's id: the shape a claim's id takes.
+fn protection_id(request: &Value) -> Result<&str, String> {
+    request["protection_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .ok_or_else(|| "invalid host memory protection identity".into())
+}
+
 /// Twice the error bound of a process's `RssAnon`: `/proc/<pid>/status` reads the kernel's per-CPU counter without
 /// the CPUs' local counts, each of which the kernel folds in once it reaches a batch of max(32, 2 x CPUs) pages, so
 /// one read is off by less than CPUs x batch pages; an estimate compares two reads. The configured CPUs are at
@@ -258,6 +267,9 @@ struct Claims<P = String> {
     boot: String,
     sequence: u64,
     claims: BTreeMap<String, Claim<P>>,
+    /// The live protections (`super::protection`); generations before 25 neither save nor read them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    protections: BTreeMap<String, Protection>,
 }
 pub struct HostMemory {
     path: PathBuf,
@@ -335,6 +347,7 @@ impl HostMemory {
             boot: saved.boot,
             sequence: saved.sequence,
             claims,
+            protections: saved.protections,
         };
         Ok(Self {
             path,
@@ -424,6 +437,7 @@ impl HostMemory {
             "claimed_bytes":self.state.claims.values().filter(|c|c.granted).fold(0u64,|n,c|n.saturating_add(c.bytes)),"parked_waits":self.watches.len(),
             "unallocated_bytes":sample.map(|s|self.reserved(s)),
             "admissible_bytes":self.admissible,
+            "protections":self.state.protections.values().map(Protection::status).collect::<Vec<_>>(),
             "claims":self.state.claims.values().map(|claim| {
                 let mut status = Self::status(claim);
                 status["party"] = json!(claim.party);
@@ -595,6 +609,11 @@ impl HostMemory {
         attribution: &Attribution,
     ) -> Result<Value, String> {
         let requester = Identity::from(peer.process().map_err(unread_owner)?);
+        match request["op"].as_str() {
+            Some("host_memory_protect") => return self.protect(request, &requester, attribution).await,
+            Some("host_memory_unprotect") => return self.unprotect(request, &requester).await,
+            _ => {}
+        }
         let id = request["claim_id"]
             .as_str()
             .filter(|s| {
@@ -744,6 +763,55 @@ impl HostMemory {
             _ => Err("unknown host memory operation".into()),
         }
     }
+    /// Registers the requester for protection from the host running out of memory (`super::protection`): it
+    /// reserves nothing and is answered at once. Re-registering the same id from its owner answers it again.
+    async fn protect(&mut self, request: &Value, requester: &Identity, attribution: &Attribution) -> Result<Value, String> {
+        let id = protection_id(request)?;
+        let label: String = request["label"].as_str().unwrap_or("").chars().take(200).collect();
+        if let Some(protection) = self.state.protections.get(id) {
+            return match protection.owner_pid == requester.pid && protection.owner_birth == requester.birth {
+                true => Ok(protection.status()),
+                false => Err("host memory protection belongs to a different process identity".into()),
+            };
+        }
+        let party = attribution.party(requester.pid, requester.birth).map_err(|unread| match unread {
+            Unread::Gone => OWNER_GONE.to_owned(),
+            Unread::Failed(error) => format!("host memory owner's cgroup cannot be read: {error}"),
+        })?;
+        let protection = Protection {
+            id: id.into(),
+            owner_pid: requester.pid,
+            owner_birth: requester.birth,
+            label,
+            party,
+            registered_at: self.clock.wall(),
+        };
+        let status = protection.status();
+        self.committed(format!("protect {id}"), |state| {
+            state.protections.insert(id.into(), protection);
+            Ok(status)
+        })
+        .await
+    }
+    /// Ends the requester's protection `id`; idempotent once it is gone.
+    async fn unprotect(&mut self, request: &Value, requester: &Identity) -> Result<Value, String> {
+        let id = protection_id(request)?;
+        let Some(protection) = self.state.protections.get(id) else {
+            return Ok(json!({"protection_id": id, "protected": false}));
+        };
+        if protection.owner_pid != requester.pid || protection.owner_birth != requester.birth {
+            return Err("host memory protection belongs to a different process identity".into());
+        }
+        self.committed(format!("unprotect {id}"), |state| {
+            state.protections.remove(id);
+            Ok(json!({"protection_id": id, "protected": false}))
+        })
+        .await
+    }
+    /// Whether a protection lives.
+    pub fn protecting(&self) -> bool {
+        !self.state.protections.is_empty()
+    }
     /// The owner gives its claim to `to`, a live descendant that owns no claim. The transfer is durable before
     /// it is answered. A resent transfer from the previous owner naming the current one is answered again.
     async fn transfer(&mut self, id: &str, requester: &Identity, to: Identity) -> Result<Value, String> {
@@ -821,6 +889,9 @@ impl HostMemory {
     ) -> Result<Opened, String> {
         let mut changed = false;
         let mut ended = Vec::new();
+        let protections = self.state.protections.len();
+        self.state.protections.retain(|_, protection| protection.alive());
+        changed |= self.state.protections.len() != protections;
         self.state.claims.retain(|id, claim| {
             let keep = (claim.owner.alive() && !claim.retiring)
                 || (claim.granted && claim.workers.values().any(Identity::alive));
@@ -1693,6 +1764,37 @@ mod tests {
         assert_eq!(m.reserved(&s), 600);
         let m = HostMemory::restore(&dir, "different-boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
         assert!(m.empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Q-O3: a protection is its owner's while it lives: answered at once and again to its owner, refused to another
+    /// process, beside a claim of the same process, saved with the claims and read back, gone once its owner exits
+    /// or across a reboot.
+    #[tokio::test]
+    async fn a_protection_lives_with_its_owner_and_is_saved() {
+        let (a, b) = (Owner::new(), Owner::new());
+        let dir = directory();
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        let mut journal = Journal::new(Instance::default());
+        let s = sample(&[a.pid(), b.pid()]);
+        let protect = |pid: u32, id: &str| -> Asked {
+            (json!({"op":"host_memory_protect","protection_id":id,"label":"qad"}), Peer::opened(pid))
+        };
+        let status = m.asked(&protect(a.pid(), "p"), Some(&s), 0).await.unwrap();
+        assert_eq!((&status["protected"], &status["owner_pid"], &status["label"]), (&json!(true), &json!(a.pid()), &json!("qad")));
+        assert_eq!(m.asked(&protect(a.pid(), "p"), Some(&s), 0).await.unwrap(), status, "(a) answered again");
+        assert!(m.asked(&protect(b.pid(), "p"), Some(&s), 0).await.unwrap_err().contains("different process"), "(b)");
+        m.asked(&acquire(a.pid(), "claim", 100), Some(&s), 0).await.unwrap();
+        assert!(m.protecting() && m.health(Some(&s))["protections"][0]["protection_id"] == "p", "(c) beside a claim");
+        drop(m);
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        assert!(m.protecting(), "(d) saved and read back");
+        drop(a);
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new())).await.unwrap();
+        assert!(!m.protecting(), "(e) gone with its owner");
+        m.asked(&protect(b.pid(), "q"), Some(&s), 0).await.unwrap();
+        drop(m);
+        let m = HostMemory::restore(&dir, "another-boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        assert!(!m.protecting(), "(f) not across a reboot");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]

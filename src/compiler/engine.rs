@@ -11,6 +11,7 @@ use super::{
     host_memory::{Compiles, Opened, Turn},
     memory_growth::Growth,
     model::{Cell, Group, Job, EXPECTED_MEMORY},
+    protection,
     party::{self, Attribution, Parties},
     precedence::{self, At, Attempt, Candidate, Capacity, Catalogue, Class, Head, Lacks, RequestId, Standing, Units, Work},
     progress::Progress,
@@ -32,7 +33,10 @@ const RETENTION: f64 = 3600.0;
 
 /// What clients may rely on beyond protocol 1, which gen-16 clients require exactly. A capability is never
 /// removed: running campaigns may use it at any time.
-const CAPABILITIES: &[&str] = &["peaks", "purpose", "transfer", "preparation_wait", "result_sink", EXPECTED_MEMORY];
+/// Why a compile ended for a host-memory protection; its job runs again.
+const PREEMPTED: &str = "ended to keep a protected process from the host running out of memory; it runs again";
+const CAPABILITIES: &[&str] =
+    &["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", EXPECTED_MEMORY];
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
 
@@ -181,6 +185,8 @@ pub struct Engine {
     /// What the last tick's ordinary launches left, which a non-head job could still have launched from; none
     /// after a restart.
     left_after_launch: Option<u64>,
+    /// No compile starts before this contract-clock reading: one was ended for a host-memory protection.
+    protection_hold: f64,
     journal: Journal,
     /// Why a complete group's results could not be written to its result sink.
     sink_errors: BTreeMap<String, String>,
@@ -352,6 +358,7 @@ impl Engine {
             growth: Growth::default(),
             bounds: BTreeMap::new(),
             left_after_launch: None,
+            protection_hold: 0.0,
             journal: Journal::new(instance),
             sink_errors: BTreeMap::new(),
             read_memory: std::sync::Arc::new(super::resources::memory),
@@ -1538,6 +1545,7 @@ impl Engine {
             .host_memory
             .open(&sample, fresh, charged, headroom, own, &mut record)
             .await?;
+        self.protect(&sample, fresh).await?;
         let candidates = self.compile_candidates(opened, now);
         let standing = self.compile_standing();
         self.host_memory
@@ -1554,7 +1562,8 @@ impl Engine {
             lendable: record.lendable(),
         };
         let oldest = self.oldest_unfinished();
-        if !self.draining {
+        let launching = !self.draining && self.clock.monotonic() >= self.protection_hold;
+        if launching {
             self.launch_ordinary(&sample, &mut slots, &mut purse, &oldest, &mut record).await?;
         }
         self.left_after_launch = Some(purse.memory.floor());
@@ -1564,7 +1573,7 @@ impl Engine {
             .close(&sample, headroom, self.ram_held(), Persisting::Close, purse.memory, &mut record)
             .await?;
         record.persisted(Persisting::Close, self.clock.monotonic(), purse.memory);
-        if !self.draining {
+        if launching {
             self.launch_large(&sample, &mut slots, &mut purse, &oldest, &mut record).await?;
         }
         let left = self
@@ -1576,6 +1585,69 @@ impl Engine {
         let mut decisions = self.decisions(opened.serviceable);
         decisions.extend(self.host_memory.decisions());
         self.journal.finish(record, decisions);
+        Ok(())
+    }
+    /// While a host-memory protection lives and `available` is under the protection floor, the youngest running
+    /// compiles end (`protection::victims`), and no compile starts for `protection::HOLD_SECS`; their jobs run
+    /// again (`reap`). What compiles already ending for a protection hold counts as freed.
+    async fn protect(&mut self, sample: &Snapshot, available: u64) -> Result<(), String> {
+        if !self.host_memory.protecting() {
+            return Ok(());
+        }
+        let processes = sample.process_tree();
+        let holds = |id: &str, running: &Running| {
+            self.containment
+                .sample(id)
+                .map_or_else(|| processes.rss(running.record["pid"].as_u64().map(|pid| pid as u32)), |(memory, _)| memory)
+        };
+        let ending: u64 = self.running.iter().filter(|(_, running)| running.record["preempted"] == true).map(|(id, running)| holds(id, running)).sum();
+        let candidates = self
+            .running
+            .iter()
+            .filter(|(_, running)| !running.record["termination_reason"].is_string())
+            .map(|(id, running)| protection::Candidate {
+                job: id.clone(),
+                started: running.record["started_monotonic"].as_f64().unwrap_or(0.0),
+                memory: holds(id, running),
+            })
+            .collect();
+        let floor = protection::floor(self.config.minimum_ram);
+        let victims = protection::victims(available, floor, ending, candidates);
+        if victims.is_empty() {
+            return Ok(());
+        }
+        self.protection_hold = self.clock.monotonic() + protection::HOLD_SECS;
+        eprintln!(
+            "compile-queue: available memory {} MiB is under the protection floor of {} MiB; ending {}",
+            available >> 20,
+            floor >> 20,
+            victims.join(", ")
+        );
+        for id in victims {
+            self.preempt(sample, &id).await?;
+        }
+        Ok(())
+    }
+    /// Ends the running compile `id` at once for a host-memory protection; `reap` re-queues its job, its cell as
+    /// it was.
+    async fn preempt(&mut self, sample: &Snapshot, id: &str) -> Result<(), String> {
+        let Some(running) = self.running.get_mut(id) else {
+            return Ok(());
+        };
+        running.record["termination_reason"] = json!(PREEMPTED);
+        running.record["preempted"] = json!(true);
+        self.store
+            .write(Operation::new("protection", id), &self.config.state.join("running").join(format!("{id}.json")), &running.record)
+            .await?;
+        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(self.config.state.join("logs").join(format!("{id}.log"))) {
+            let _ = writeln!(log, "compile-queue: {PREEMPTED}");
+        }
+        self.containment.kill(id);
+        let pid = running.record["pid"].as_u64().unwrap_or(0) as u32;
+        let root = running.record["start_ticks"].as_u64().map(|birth| (pid, birth));
+        for (process, birth) in sample.group_members(pid).into_iter().chain(root) {
+            signal(process, birth, libc::SIGKILL);
+        }
         Ok(())
     }
     /// Pending jobs with impossible declarations, or whose prerequisites failed, fail before work is chosen.
@@ -1833,6 +1905,12 @@ impl Engine {
                 if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // The host's OOM killer takes a compilation, which runs again, before anything else.
+                let adjust = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if adjust >= 0 {
+                    libc::write(adjust, b"1000".as_ptr().cast(), 4);
+                    libc::close(adjust);
+                }
                 let mut empty: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut empty);
                 let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
@@ -2014,6 +2092,13 @@ impl Engine {
             let record = &running.record;
             let job: Job =
                 serde_json::from_value(record["job"].clone()).map_err(|e| e.to_string())?;
+            if record["preempted"] == true {
+                self.progress.requeue(id);
+                let path = self.config.state.join("running").join(format!("{id}.json"));
+                self.store.remove_file(Operation::new("preempted running record", id), &path).await?;
+                finished.insert(id.clone());
+                continue;
+            }
             let reason = record["termination_reason"].as_str();
             let limit = record["memory_bytes"].as_u64().unwrap_or(0);
             let ceiling = job.error_memory_bytes.unwrap_or(u64::MAX);
@@ -2227,6 +2312,67 @@ mod tests {
             let cell = self.cell(&job);
             self.launch(group, job, cpu, started, cell, Charge::held(cell.limit, lending)).await
         }
+    }
+
+    /// Q-O2: under the protection floor (half the 10 GiB headroom) nothing ends while no protection lives; once one
+    /// does, the running compile ends at once and its job waits again, not failed and its cell as it was; no
+    /// compile starts during the hold, and after it the job runs again. The protection reserves nothing.
+    #[tokio::test]
+    async fn a_protection_ends_running_compiles_under_the_floor_and_they_run_again() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        sample.available = 64 << 30;
+        admit_group(&mut engine, "g", 1 << 30, 0.0).await;
+        let started = |engine: &Engine| engine.running.get("g").is_some_and(|running| !running.record["pid"].is_null());
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if started(&engine) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started(&engine), "the compile runs");
+        engine.read_memory = Arc::new(|| Ok((1 << 30, 128 << 30)));
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(engine.running["g"].record["preempted"].is_null(), "(a) no protection, nothing ends");
+        let protected = engine
+            .requested(json!({"protocol":1,"op":"host_memory_protect","protection_id":"qad-1","label":"qad"}))
+            .await
+            .unwrap();
+        assert_eq!((&protected["protected"], &protected["owner_pid"]), (&json!(true), &json!(std::process::id())), "{protected}");
+        assert_eq!(engine.host_memory.reserved(&sample), 0, "(b) a protection reserves nothing");
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.running["g"].record["preempted"], true, "(c) ended at once under the floor");
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if !engine.running.contains_key("g") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!engine.running.contains_key("g") && !engine.results.contains_key("g"), "(d) no result: it runs again");
+        assert_eq!(engine.progress.pending("g").count(), 1, "(d) waiting again");
+        let log = std::fs::read_to_string(engine.config.state.join("logs").join("g.log")).unwrap();
+        assert!(log.contains(PREEMPTED), "(d) its log says why: {log}");
+        engine.read_memory = sample_alone();
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(!engine.running.contains_key("g"), "(e) nothing starts during the hold");
+        engine.protection_hold = 0.0;
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if started(&engine) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started(&engine), "(f) after the hold it runs again");
+        assert_eq!(engine.running["g"].record["memory_bytes"], json!(1u64 << 30), "(f) its cell as it was");
+        let released = engine
+            .requested(json!({"protocol":1,"op":"host_memory_unprotect","protection_id":"qad-1"}))
+            .await
+            .unwrap();
+        assert_eq!(released["protected"], false);
+        assert!(!engine.host_memory.protecting());
+        finish_fixture(engine, sample).await;
     }
 
     #[tokio::test]

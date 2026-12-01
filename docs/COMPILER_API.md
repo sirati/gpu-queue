@@ -484,7 +484,7 @@ claims are ordinary and never counted. Python acquisition declares none.
 ### The `host-claim` front-end, and handing a claim on
 
 ```
-host-claim --bytes N [--label L] [--priority P] [--state-dir D] (--gpu-place | --host-only) \
+host-claim [--bytes N (--gpu-place | --host-only)] [--protect] [--label L] [--priority P] [--state-dir D] \
            [--cancel-file PATH] [--outage-file PATH] -- ARGV
 ```
 
@@ -511,6 +511,37 @@ again; anything else the previous owner asks is refused with "transferred
 to <pid>". An unreachable service or a missing capability raises
 `gpu_queue.AuthorityUnavailable`; a refusal raises `RuntimeError`.
 `gpu_queue.LARGE_REQUEST` is the 10 GB large class.
+
+### Protection from the host running out of memory
+
+A job that holds much host memory can register for protection instead of claiming it (generation 25, capability
+`oom_protection`). A protection reserves nothing and never waits: admission is as it was, so compiles keep running
+while memory is available. While one lives:
+
+- once the available memory (MemAvailable, bounded by the service's cgroups) falls under the protection floor, half
+  the service's `--minimum-ram` headroom (5 GiB at 10 GiB), the service ends its own running compiles, the youngest
+  first, until what their cells hold covers the floor and 1 GiB beyond (less what compiles already ending still
+  hold). It kills them at once (their cell, then their process group), and re-queues their jobs with their cells as
+  they were: such an attempt is neither a failure nor an outgrown cell, and its log says why;
+- no compile starts for 60 s after one was ended, so a re-queued compile does not start into the growth that ended
+  it.
+
+Independently of protections, every compile process runs with `oom_score_adj` 1000, so the kernel's OOM killer
+takes a compile, which runs again, before anything else.
+
+A protection belongs to the process that registered it, by pid and birth, and ends when that process exits or at its
+release; the same process may also hold a claim. Register it with `host-claim --protect [--label L] -- ARGV`, alone
+or beside `--bytes N --gpu-place|--host-only`: the program, executed in the same process, holds it, and finds it in
+`HOST_MEMORY_PROTECTION={"protection_id","state_dir"}`. In Python:
+
+```python
+with gpu_queue.HostMemoryProtection(label="inkling-qad") as protection:
+    ...  # allocate and train; protection.protection_id names it
+gpu_queue.HostMemoryProtection.inherited()  # the one host-claim --protect handed over
+```
+
+The operations are `host_memory_protect` and `host_memory_unprotect` (`protection_id`, `label`); health lists each live
+protection under `host_memory.protections`.
 
 ### Result sinks
 

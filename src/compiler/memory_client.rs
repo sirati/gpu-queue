@@ -311,3 +311,80 @@ impl Drop for HostMemoryClaim {
         }
     }
 }
+
+/// The environment variable through which a front-end hands its protection to the program it executes.
+pub const PROTECTION_HANDOVER: &str = "HOST_MEMORY_PROTECTION";
+
+/// A protection as a front-end hands it on.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProtectionHandover {
+    pub protection_id: String,
+    pub state_dir: PathBuf,
+}
+impl ProtectionHandover {
+    pub fn of_environment() -> Result<Self, String> {
+        let text = std::env::var(PROTECTION_HANDOVER).map_err(|_| format!("{PROTECTION_HANDOVER} is not set"))?;
+        serde_json::from_str(&text).map_err(|e| format!("{PROTECTION_HANDOVER}: {e}"))
+    }
+}
+
+/// This process's protection from the host running out of memory (`super::protection`): it reserves nothing and
+/// is answered at once. While it lives the compile service ends its own compiles before available memory runs out,
+/// and the host's OOM killer takes compiles first. It ends at `release` or when this process exits.
+pub struct HostMemoryProtection {
+    client: Client,
+    state: PathBuf,
+    id: String,
+    label: String,
+    protected: bool,
+}
+impl HostMemoryProtection {
+    pub fn new(state: &std::path::Path, label: String) -> Result<Self, Failure> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map_err(|e| Failure::Invalid(e.to_string()))?
+            .trim()
+            .to_owned();
+        Ok(Self { client: Client::new(state)?, state: state.to_owned(), id, label: label.chars().take(200).collect(), protected: false })
+    }
+    /// The protection a front-end handed to this process, now held by it: registering it again from its owner
+    /// answers its status, which another process is refused.
+    pub async fn inherited(handover: &ProtectionHandover) -> Result<Self, Failure> {
+        let mut protection = Self {
+            client: Client::new(&handover.state_dir)?,
+            state: handover.state_dir.clone(),
+            id: handover.protection_id.clone(),
+            label: String::new(),
+            protected: false,
+        };
+        let status = protection.protect().await?;
+        protection.label = status["label"].as_str().unwrap_or("").to_owned();
+        Ok(protection)
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// What a front-end hands to the program it executes.
+    pub fn handover(&self) -> ProtectionHandover {
+        ProtectionHandover { protection_id: self.id.clone(), state_dir: self.state.clone() }
+    }
+    /// Registers the protection; a compile service without the `oom_protection` capability is unavailable.
+    pub async fn protect(&mut self) -> Result<Value, Failure> {
+        self.client.require(&["oom_protection"], Deadline::snapshot()).await?;
+        let status = self
+            .client
+            .request(json!({"op":"host_memory_protect","protection_id":self.id,"label":self.label}), Deadline::snapshot())
+            .await?;
+        self.protected = true;
+        Ok(status)
+    }
+    /// Ends the protection; idempotent.
+    pub async fn release(&mut self) -> Result<(), Failure> {
+        if self.protected {
+            self.client
+                .request(json!({"op":"host_memory_unprotect","protection_id":self.id}), Deadline::after(CLEANUP_PATIENCE))
+                .await?;
+            self.protected = false;
+        }
+        Ok(())
+    }
+}

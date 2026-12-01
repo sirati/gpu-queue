@@ -20,6 +20,7 @@ mod memory_python;
 pub mod model;
 mod party;
 mod precedence;
+mod protection;
 mod progress;
 #[cfg(feature = "python")]
 pub(crate) mod python;

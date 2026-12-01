@@ -186,6 +186,12 @@ impl Containment {
         let _ = std::fs::remove_dir(&cell);
         usage
     }
+    /// Every process in the job's cell, killed at once.
+    pub fn kill(&self, job: &str) {
+        if let Self::Cgroups(root) = self {
+            let _ = std::fs::write(Self::cell(root, job).join("cgroup.kill"), "1");
+        }
+    }
     /// Cells whose job no longer runs.
     pub fn prune(&self, running: impl Fn(&str) -> bool) {
         let Self::Cgroups(root) = self else {

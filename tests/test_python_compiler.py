@@ -279,6 +279,16 @@ class PythonCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'between -10 and 10'):
             self.queue.submit(self.api.CompileGroup('invalid', [self.job('never', 'pass')]), priority=11)
 
+    def test_a_protection_reserves_nothing_and_is_held_until_released(self):
+        with self.api.HostMemoryProtection(label='qad', state_dir=str(self.state)) as protection:
+            host_memory = self.queue.health()['host_memory']
+            self.assertEqual([(p['protection_id'], p['owner_pid'], p['label']) for p in host_memory['protections']],
+                             [(protection.protection_id, os.getpid(), 'qad')])
+            self.assertEqual((host_memory['granted'], host_memory['pending'], host_memory['claimed_bytes']), (0, 0, 0))
+            with self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state)):
+                self.assertEqual(len(self.queue.health()['host_memory']['protections']), 1, 'beside a claim')
+        self.assertEqual(self.queue.health()['host_memory']['protections'], [])
+
     def test_host_memory_refuses_release_until_registered_worker_joins(self):
         with self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state)) as claim:
             worker = subprocess.Popen([sys.executable, '-S', '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE)

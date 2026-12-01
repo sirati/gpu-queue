@@ -1,7 +1,7 @@
 //! PyO3 owns a native RAM claim handle, never the admission policy.
 use super::{
     client::{CancelToken, Client},
-    memory_client::{Handover, HostMemoryClaim, LARGE_REQUEST},
+    memory_client::{Handover, HostMemoryClaim, HostMemoryProtection, ProtectionHandover, LARGE_REQUEST},
     party,
     python::{answered, raised, runtime, PythonCancel},
 };
@@ -106,7 +106,63 @@ impl PythonMemory {
         result
     }
 }
+/// This process's protection from the host running out of memory: it reserves nothing and is answered at once.
+/// While it lives the compile service ends its own compiles before available memory runs out. It ends at
+/// `release` or when this process exits.
+#[pyclass(name = "HostMemoryProtection", module = "gpu_queue._native")]
+pub struct PythonProtection {
+    protection: HostMemoryProtection,
+}
+#[pymethods]
+impl PythonProtection {
+    #[new]
+    #[pyo3(signature=(*,label="",state_dir=None))]
+    fn new(py: Python<'_>, label: &str, state_dir: Option<String>) -> PyResult<Self> {
+        let state = state_dir.map_or_else(super::default_state, std::path::PathBuf::from);
+        let protection = HostMemoryProtection::new(&state, label.into()).map_err(|failure| raised(py, failure))?;
+        Ok(Self { protection })
+    }
+    /// The protection a `host-claim --protect` front-end handed to this process through `HOST_MEMORY_PROTECTION`.
+    #[staticmethod]
+    fn inherited(py: Python<'_>) -> PyResult<Self> {
+        let handover = ProtectionHandover::of_environment().map_err(PyValueError::new_err)?;
+        let runtime = runtime()?;
+        let protection = py.detach(|| runtime.block_on(answered(HostMemoryProtection::inherited(&handover))))?;
+        Ok(Self { protection })
+    }
+    #[getter]
+    fn protection_id(&self) -> &str {
+        self.protection.id()
+    }
+    /// Registers the protection; returns its status.
+    fn protect(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let runtime = runtime()?;
+        let protection = &mut self.protection;
+        let status = py.detach(|| runtime.block_on(answered(protection.protect())))?;
+        super::python::json_object(py, status)
+    }
+    fn release(&mut self, py: Python<'_>) -> PyResult<()> {
+        let runtime = runtime()?;
+        let protection = &mut self.protection;
+        py.detach(|| runtime.block_on(protection.release())).map_err(|failure| raised(py, failure))
+    }
+    fn __enter__<'py>(mut slf: PyRefMut<'py, Self>, py: Python<'py>) -> PyResult<PyRefMut<'py, Self>> {
+        slf.protect(py)?;
+        Ok(slf)
+    }
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _kind: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _trace: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        self.release(py)?;
+        Ok(false)
+    }
+}
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("LARGE_REQUEST", LARGE_REQUEST)?;
-    module.add_class::<PythonMemory>()
+    module.add_class::<PythonMemory>()?;
+    module.add_class::<PythonProtection>()
 }

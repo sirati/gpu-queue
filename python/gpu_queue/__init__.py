@@ -2,7 +2,8 @@
 from ._native import (
     AuthorityUnavailable, CancelToken, CompilationFailed, CompileAttempt, CompileGroup, CompileJob, CompileLaunch,
     CompileMove, CompileResult, CompileStatus,
-    CompilerQueue, DEVICE_LOSS_NONE, EXECUTABLES, FrontEndOutage, HostMemoryClaim, GpuLeaseInterrupted, LARGE_REQUEST,
+    CompilerQueue, DEVICE_LOSS_NONE, EXECUTABLES, FrontEndOutage, HostMemoryClaim, HostMemoryProtection,
+    GpuLeaseInterrupted, LARGE_REQUEST,
     Lease, Place, PlaceHandover, PlaceLost, inherited_place, place_handover, transfer_place,
 )
 
@@ -10,6 +11,7 @@ __all__ = [
     'AuthorityUnavailable', 'CancelToken', 'CompilationFailed', 'CompileAttempt', 'CompileGroup', 'CompileJob',
     'CompileLaunch', 'CompileMove', 'CompileResult',
     'CompileStatus', 'CompilerQueue', 'DEVICE_LOSS_NONE', 'EXECUTABLES', 'FrontEndOutage', 'HostMemoryClaim',
+    'HostMemoryProtection',
     'GpuLeaseInterrupted', 'LARGE_REQUEST', 'Lease', 'Place', 'PlaceHandover', 'PlaceLost', 'inherited_place',
     'place_handover', 'transfer_place',
 ]

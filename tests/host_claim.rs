@@ -190,3 +190,42 @@ fn the_granted_claim_is_handed_to_the_program_in_the_same_process() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn a_protection_is_held_by_the_program_and_ends_with_it() {
+    let service = Service::start("protect", 1048576);
+    let state = service.state.to_str().unwrap();
+    for (args, reason) in [
+        (&["--state-dir", state, "--", "true"][..], "--protect"),
+        (&["--gpu-place", "--protect", "--state-dir", state, "--", "true"][..], "give --bytes N"),
+    ] {
+        let output = host_claim(args, &[]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let mut child = host_claim(
+        &["--protect", "--label", "qad", "--state-dir", state, "--", "/bin/sh", "-c", "echo \"$$ $HOST_MEMORY_PROTECTION\"; read line; exit 0"],
+        &[],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let pid = child.id();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut line).unwrap();
+    let (shell, handover) = line.trim().split_once(' ').unwrap();
+    assert_eq!(shell.parse::<u32>().unwrap(), pid, "the program keeps the front-end's pid");
+    let handover: Value = serde_json::from_str(handover).unwrap();
+    let protections = service.health()["host_memory"]["protections"].clone();
+    assert_eq!(protections.as_array().map(Vec::len), Some(1), "{protections}");
+    assert_eq!((&protections[0]["protection_id"], &protections[0]["owner_pid"], &protections[0]["label"]), (&handover["protection_id"], &json!(pid), &json!("qad")));
+    assert!(service.health()["host_memory"]["claims"].as_array().is_some_and(Vec::is_empty), "nothing is claimed");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while service.health()["host_memory"]["protections"].as_array().is_some_and(|all| !all.is_empty()) {
+        assert!(Instant::now() < deadline, "the protection ends with its program");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

@@ -1,22 +1,31 @@
 //! host-claim: waits for a host memory claim in a process that holds nothing else, then executes the program
-//! that uses the memory, in the same process, with the granted claim in `HOST_MEMORY_CLAIM`.
+//! that uses the memory, in the same process, with the granted claim in `HOST_MEMORY_CLAIM`; or, with `--protect`,
+//! registers the process for protection from the host running out of memory, which reserves nothing, and executes
+//! the program holding it (`HOST_MEMORY_PROTECTION`).
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use gpu_arbiter::compiler::client::{CancelToken, Client, Deadline, Failure};
-use gpu_arbiter::compiler::memory_client::{HostMemoryClaim, PreparationWait, Unplaced, HANDOVER};
+use gpu_arbiter::compiler::memory_client::{
+    HostMemoryClaim, HostMemoryProtection, PreparationWait, Unplaced, HANDOVER, PROTECTION_HANDOVER,
+};
 use gpu_arbiter::compiler::model::Purpose;
 use gpu_arbiter::front_end::{self, CancelFile, OutageFile};
 use gpu_arbiter::lease::{PlaceError, PlaceHandover, Told, PLACE_HANDOVER};
 use gpu_arbiter::outage::Outage;
 
 const USAGE: &str = "\
-usage: host-claim --bytes N [--label L] [--priority P] [--state-dir D] (--gpu-place | --host-only)
+usage: host-claim [--bytes N (--gpu-place | --host-only)] [--protect] [--label L] [--priority P] [--state-dir D]
                   [--cancel-file PATH] [--outage-file PATH] -- ARGV
   Waits for a host memory claim of N bytes, then executes ARGV in this process with
   HOST_MEMORY_CLAIM={\"claim_id\",\"memory_bytes\",\"state_dir\"} set.
+  --protect     registers this process (and so ARGV, executed in it) for protection from
+                the host running out of memory, with
+                HOST_MEMORY_PROTECTION={\"protection_id\",\"state_dir\"} set: nothing is reserved
+                or waited for; while it lives the compile service ends its own compiles
+                before available memory runs out. Alone or beside a claim.
   --gpu-place   the claim is held for work next on the GPU; a place handed over in
                 GPU_QUEUE_PLACE hears why its preparation waits, parked for a large
                 claim, and is handed on to ARGV
@@ -31,11 +40,12 @@ if the handed-over place was lost, 2 on a usage error.";
 const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 struct Arguments {
-    bytes: u64,
+    /// The claim's bytes and purpose, if a claim is asked for.
+    claim: Option<(u64, Purpose)>,
+    protect: bool,
     label: String,
     priority: i8,
     state: PathBuf,
-    purpose: Purpose,
     cancel: CancelFile,
     outage: OutageFile,
     argv: Vec<OsString>,
@@ -50,6 +60,7 @@ impl Arguments {
         let mut purposes = Vec::new();
         let mut cancel = None;
         let mut outage = None;
+        let mut protect = false;
         loop {
             let Some(flag) = args.next() else {
                 return Err("missing -- ARGV".into());
@@ -80,26 +91,31 @@ impl Arguments {
                 "--outage-file" => outage = Some(PathBuf::from(value()?)),
                 "--gpu-place" => purposes.push(Purpose::GpuPlace),
                 "--host-only" => purposes.push(Purpose::HostOnly),
+                "--protect" => protect = true,
                 "--" => break,
                 other => return Err(format!("unknown option {other}")),
             }
         }
         let argv: Vec<OsString> = args.collect();
-        let [purpose] = purposes[..] else {
-            return Err("give exactly one of --gpu-place and --host-only".into());
+        let claim = match (bytes, &purposes[..]) {
+            (None, []) if protect => None,
+            (None, []) => return Err("give --bytes N for a claim, --protect for a protection, or both".into()),
+            (None, _) => return Err("--gpu-place and --host-only belong to a claim: give --bytes N".into()),
+            (Some(bytes), [purpose]) => Some((bytes, *purpose)),
+            (Some(_), _) => return Err("give exactly one of --gpu-place and --host-only".into()),
         };
-        if std::env::var_os(PLACE_HANDOVER).is_some() && purpose != Purpose::GpuPlace {
+        if std::env::var_os(PLACE_HANDOVER).is_some() && claim.is_some_and(|(_, purpose)| purpose != Purpose::GpuPlace) {
             return Err(format!("{PLACE_HANDOVER} is set: a claim beside a GPU place is --gpu-place"));
         }
         if argv.is_empty() {
             return Err("missing ARGV after --".into());
         }
         Ok(Self {
-            bytes: bytes.ok_or("--bytes is required")?,
+            claim,
+            protect,
             label,
             priority,
             state,
-            purpose,
             cancel: CancelFile::new(cancel),
             outage: OutageFile::new(outage),
             argv,
@@ -172,25 +188,42 @@ fn main() -> ExitCode {
         Some(place) => place,
         None => &mut Unplaced,
     };
-    match runtime.block_on(claim(&arguments, reporting)) {
-        Ok(claim) => {
-            let claimed = serde_json::to_string(&claim.handover()).expect("serializable");
-            // The place session keeps one reader: this process until the exec, then the program.
-            let placed = place.map(|place| serde_json::to_string(&place.handover()).expect("serializable"));
-            let mut variables = vec![(HANDOVER, claimed.as_str())];
-            variables.extend(placed.as_deref().map(|placed| (PLACE_HANDOVER, placed)));
-            // Executed, the program holds the claim in this same process; only a failed exec returns, and
-            // dropping the claim then withdraws it.
-            let error = front_end::execute(&arguments.argv, &variables);
-            Ended::NotExecuted(format!("{:?}: {error}", arguments.argv[0])).exit(&arguments.outage)
+    let claimed = match arguments.claim.map(|(bytes, purpose)| runtime.block_on(claim(&arguments, bytes, purpose, reporting))) {
+        Some(Ok(claim)) => Some(claim),
+        None => None,
+        Some(Err(ended)) => {
+            return place.as_ref().and_then(Told::failure).cloned().map_or(ended, Ended::Place).exit(&arguments.outage)
         }
-        Err(ended) => place
-            .as_ref()
-            .and_then(Told::failure)
-            .cloned()
-            .map_or(ended, Ended::Place)
-            .exit(&arguments.outage),
-    }
+    };
+    let protection = match arguments.protect.then(|| runtime.block_on(protect(&arguments))) {
+        Some(Ok(protection)) => Some(protection),
+        None => None,
+        Some(Err(ended)) => return ended.exit(&arguments.outage),
+    };
+    let claimed = claimed.as_ref().map(|claim| handed(&claim.handover()));
+    let protected = protection.as_ref().map(|protection| handed(&protection.handover()));
+    // The place session keeps one reader: this process until the exec, then the program.
+    let placed = place.map(|place| handed(&place.handover()));
+    let variables: Vec<(&str, &str)> = [(HANDOVER, &claimed), (PROTECTION_HANDOVER, &protected), (PLACE_HANDOVER, &placed)]
+        .into_iter()
+        .filter_map(|(name, value)| value.as_deref().map(|value| (name, value)))
+        .collect();
+    // Executed, the program holds the claim and the protection in this same process; only a failed exec returns,
+    // and dropping the claim then withdraws it, as this process's exit ends the protection.
+    let error = front_end::execute(&arguments.argv, &variables);
+    Ended::NotExecuted(format!("{:?}: {error}", arguments.argv[0])).exit(&arguments.outage)
+}
+
+/// What a front-end hands to its program, as the text of its environment variable.
+fn handed(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).expect("serializable")
+}
+
+/// This process registered for protection from the host running out of memory.
+async fn protect(arguments: &Arguments) -> Result<HostMemoryProtection, Ended> {
+    let mut protection = HostMemoryProtection::new(&arguments.state, arguments.label.clone())?;
+    protection.protect().await?;
+    Ok(protection)
 }
 
 /// The told place `gpu-run place` handed this process, if any.
@@ -209,15 +242,17 @@ fn handed_place() -> Result<Option<Told>, String> {
 /// within a bounded request; the service also withdraws it once this process has exited.
 async fn claim(
     arguments: &Arguments,
+    bytes: u64,
+    purpose: Purpose,
     place: &mut dyn PreparationWait,
 ) -> Result<HostMemoryClaim, Ended> {
     let client = Client::new(&arguments.state)?;
     let mut claim = HostMemoryClaim::new(
         client.clone(),
-        arguments.bytes,
+        bytes,
         arguments.label.clone(),
         arguments.priority,
-        Some(arguments.purpose),
+        Some(purpose),
     )
     .map_err(Ended::Refused)?;
     tokio::select! {
