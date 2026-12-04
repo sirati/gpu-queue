@@ -388,3 +388,91 @@ impl HostMemoryProtection {
         Ok(())
     }
 }
+
+/// A short-lived host-exclusive window (`super::exclusivity`): while held, the compile service starts no new
+/// compiles or host-memory grants, freezes running compile cells (or stops unconfined compiles), and pauses other
+/// granted host-memory claim trees. Ends on `release`, owner exit, or `max_secs`.
+pub struct HostExclusivity {
+    client: Client,
+    id: String,
+    label: String,
+    max_secs: f64,
+    held: bool,
+    checked: bool,
+}
+impl HostExclusivity {
+    pub fn new(state: &std::path::Path, label: String, max_secs: f64) -> Result<Self, Failure> {
+        if !max_secs.is_finite() || max_secs <= 0.0 || max_secs > super::exclusivity::MAX_HOLD_SECS {
+            return Err(Failure::Invalid(format!(
+                "host exclusivity max_secs must be positive and at most {} s",
+                super::exclusivity::MAX_HOLD_SECS
+            )));
+        }
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map_err(|e| Failure::Invalid(e.to_string()))?
+            .trim()
+            .to_owned();
+        Ok(Self {
+            client: Client::new(state)?,
+            id,
+            label: label.chars().take(200).collect(),
+            max_secs,
+            held: false,
+            checked: false,
+        })
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Acquires host exclusivity, waiting if another process currently holds it; requires the
+    /// `host_exclusivity` capability.
+    pub async fn acquire(&mut self, cancel: &CancelToken) -> Result<Value, Failure> {
+        if !self.checked {
+            cancel
+                .or_cancelled(self.client.require(&[super::exclusivity::CAPABILITY], Deadline::snapshot()))
+                .await?;
+            self.checked = true;
+        }
+        let status = self
+            .client
+            .waiting(
+                json!({
+                    "op": "host_exclusive_acquire",
+                    "exclusivity_id": self.id,
+                    "label": self.label,
+                    "max_secs": self.max_secs,
+                }),
+                cancel,
+            )
+            .await?;
+        if status["exclusive"] != true {
+            return Err(Failure::Refused("host exclusivity acquisition failed".into()));
+        }
+        self.held = true;
+        Ok(status)
+    }
+    /// Releases host exclusivity, thawing frozen compiles and resuming paused processes; idempotent.
+    pub async fn release(&mut self) -> Result<(), Failure> {
+        if self.held {
+            self.client
+                .request(
+                    json!({"op": "host_exclusive_release", "exclusivity_id": self.id}),
+                    Deadline::after(CLEANUP_PATIENCE),
+                )
+                .await?;
+            self.held = false;
+        }
+        Ok(())
+    }
+}
+impl Drop for HostExclusivity {
+    fn drop(&mut self) {
+        if self.held {
+            let client = self.client.clone();
+            let release = json!({"op": "host_exclusive_release", "exclusivity_id": self.id});
+            let deadline = Deadline::after(std::time::Duration::from_secs(2));
+            let _ = blocking(async move { client.request(release, deadline).await });
+            self.held = false;
+        }
+    }
+}

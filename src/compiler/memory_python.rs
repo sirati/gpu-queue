@@ -1,7 +1,7 @@
 //! PyO3 owns a native RAM claim handle, never the admission policy.
 use super::{
     client::{CancelToken, Client},
-    memory_client::{Handover, HostMemoryClaim, HostMemoryProtection, ProtectionHandover, LARGE_REQUEST},
+    memory_client::{Handover, HostExclusivity, HostMemoryClaim, HostMemoryProtection, ProtectionHandover, LARGE_REQUEST},
     party,
     python::{answered, raised, runtime, PythonCancel},
 };
@@ -161,8 +161,60 @@ impl PythonProtection {
         Ok(false)
     }
 }
+/// Short-lived host-exclusive window for host-bound exclusive GPU timing checks: while held, the compile service
+/// starts no new compiles or host-memory grants, freezes running compile cells (or stops unconfined compiles), and
+/// pauses other granted host-memory claim trees. Ends on `release`, owner exit, or `max_secs`.
+#[pyclass(name = "HostExclusivity", module = "gpu_queue._native")]
+pub struct PythonExclusivity {
+    exclusivity: HostExclusivity,
+}
+#[pymethods]
+impl PythonExclusivity {
+    #[new]
+    #[pyo3(signature=(*,label="",max_secs=super::exclusivity::MAX_HOLD_SECS,state_dir=None))]
+    fn new(py: Python<'_>, label: &str, max_secs: f64, state_dir: Option<String>) -> PyResult<Self> {
+        let state = state_dir.map_or_else(super::default_state, std::path::PathBuf::from);
+        let exclusivity = HostExclusivity::new(&state, label.into(), max_secs).map_err(|failure| raised(py, failure))?;
+        Ok(Self { exclusivity })
+    }
+    #[getter]
+    fn exclusivity_id(&self) -> &str {
+        self.exclusivity.id()
+    }
+    /// Acquires host exclusivity, waiting if another process currently holds it; cancels with `token`.
+    fn acquire(&mut self, py: Python<'_>, token: &Bound<'_, PythonCancel>) -> PyResult<Py<PyAny>> {
+        let runtime = runtime()?;
+        let exclusivity = &mut self.exclusivity;
+        let latch = token.get().latch();
+        let status = py.detach(|| runtime.block_on(answered(exclusivity.acquire(&latch))))?;
+        super::python::json_object(py, status)
+    }
+    fn release(&mut self, py: Python<'_>) -> PyResult<()> {
+        let runtime = runtime()?;
+        let exclusivity = &mut self.exclusivity;
+        py.detach(|| runtime.block_on(exclusivity.release())).map_err(|failure| raised(py, failure))
+    }
+    fn __enter__<'py>(mut slf: PyRefMut<'py, Self>, py: Python<'py>) -> PyResult<PyRefMut<'py, Self>> {
+        let runtime = runtime()?;
+        let exclusivity = &mut slf.exclusivity;
+        let cancel = CancelToken::new();
+        py.detach(|| runtime.block_on(answered(exclusivity.acquire(&cancel))))?;
+        Ok(slf)
+    }
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _kind: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _trace: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        self.release(py)?;
+        Ok(false)
+    }
+}
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("LARGE_REQUEST", LARGE_REQUEST)?;
     module.add_class::<PythonMemory>()?;
-    module.add_class::<PythonProtection>()
+    module.add_class::<PythonProtection>()?;
+    module.add_class::<PythonExclusivity>()
 }

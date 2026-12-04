@@ -198,6 +198,17 @@ class PythonCompilerTests(unittest.TestCase):
             self.assertEqual(os.sched_getaffinity(0), before_affinity)
         self.assertEqual(self.queue.health()['host_memory']['granted'], 0)
 
+    def test_host_exclusivity_pauses_other_work_and_resumes_on_exit(self):
+        self.assertIn('host_exclusivity', self.queue.health()['capabilities'])
+        with self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), label='holder-own') as own:
+            with self.api.HostExclusivity(label='table-step', max_secs=10.0, state_dir=str(self.state)) as window:
+                health = self.queue.health()
+                self.assertEqual(health['host_exclusivity']['holder']['exclusivity_id'], window.exclusivity_id)
+                self.assertEqual(health['host_exclusivity']['holder']['owner_pid'], os.getpid())
+                self.assertEqual(health['host_exclusivity']['waiting'], 0)
+            self.assertIsNone(self.queue.health()['host_exclusivity']['holder'])
+            self.assertEqual(own.memory_bytes, 8 << 20)
+
     def test_compiles_declare_their_runtime_and_results_report_the_contract(self):
         with self.assertRaises(TypeError):
             self.api.CompileJob('timeless', [sys.executable, '-S', '-c', 'pass'], str(self.directory))

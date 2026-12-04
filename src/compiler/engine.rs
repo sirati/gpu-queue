@@ -7,6 +7,7 @@ use super::{
     containment::{Containment, Placement},
     contract::{self, Samples},
     decision::{Ahead, Counted, Decision, Decisions, Entry, Journal, Launching, Persisting, Record, Subject},
+    exclusivity::{self, Exclusivity, Holder, Waiter},
     fairness::{self, LastTurn, Shares},
     host_memory::{Compiles, Opened, Turn},
     memory_growth::Growth,
@@ -35,8 +36,16 @@ const RETENTION: f64 = 3600.0;
 /// removed: running campaigns may use it at any time.
 /// Why a compile ended for a host-memory protection; its job runs again.
 const PREEMPTED: &str = "ended to keep a protected process from the host running out of memory; it runs again";
-const CAPABILITIES: &[&str] =
-    &["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", EXPECTED_MEMORY];
+const CAPABILITIES: &[&str] = &[
+    "peaks",
+    "purpose",
+    "transfer",
+    "preparation_wait",
+    "result_sink",
+    "oom_protection",
+    exclusivity::CAPABILITY,
+    EXPECTED_MEMORY,
+];
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
 
@@ -187,6 +196,8 @@ pub struct Engine {
     left_after_launch: Option<u64>,
     /// No compile starts before this contract-clock reading: one was ended for a host-memory protection.
     protection_hold: f64,
+    /// Active host-exclusive timing window and any queued waiters.
+    exclusivity: Exclusivity,
     journal: Journal,
     /// Why a complete group's results could not be written to its result sink.
     sink_errors: BTreeMap<String, String>,
@@ -333,6 +344,8 @@ impl Engine {
             super::host_memory::HostMemory::restore(&config.state, &instance.boot_id, clock.clone(), store.clone(), &attribution)
                 .await?;
         let containment = Containment::establish();
+        containment.thaw_all();
+        let cgroup_root = containment.root().map(std::path::Path::to_path_buf);
         let overcommit = config.lent(containment.caps());
         let mut engine = Self {
             config,
@@ -359,6 +372,7 @@ impl Engine {
             bounds: BTreeMap::new(),
             left_after_launch: None,
             protection_hold: 0.0,
+            exclusivity: Exclusivity { holder: None, waiters: VecDeque::new(), cgroup_root },
             journal: Journal::new(instance),
             sink_errors: BTreeMap::new(),
             read_memory: std::sync::Arc::new(super::resources::memory),
@@ -1179,9 +1193,15 @@ impl Engine {
     }
     pub fn drain(&mut self) {
         self.draining = true;
+        self.release_exclusivity_for_handover();
     }
     pub fn drained(&self) -> bool {
         self.draining && self.running.is_empty() && self.host_memory.empty()
+    }
+    /// End any active host-exclusive window and drop waiters without promoting them, before shutdown or handover.
+    pub fn release_exclusivity_for_handover(&mut self) {
+        self.release_exclusivity(false);
+        self.exclusivity.waiters.clear();
     }
     /// Every request enters here. A wait is answered once its state is reached;
     /// every other operation is answered immediately. Once the store has stopped, every request is refused with its
@@ -1197,6 +1217,7 @@ impl Engine {
         }
         match request["op"].as_str() {
             Some("group_wait") => self.wait_group(&request, reply),
+            Some("host_exclusive_acquire") => self.acquire_exclusivity(&request, &peer, reply).await,
             Some("host_memory_acquire" | "host_memory_wait") => {
                 self.host_memory
                     .wait(
@@ -1212,6 +1233,254 @@ impl Engine {
             _ => {
                 let _ = reply.send(self.request(request, &peer).await);
             }
+        }
+    }
+    async fn acquire_exclusivity(&mut self, request: &Value, peer: &Peer, reply: Reply) {
+        self.expire_exclusivity();
+        if self.draining {
+            let _ = reply.send(Err("compiler daemon is draining".into()));
+            return;
+        }
+        let id = match exclusivity::parse_id(request) {
+            Ok(id) => id.to_owned(),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let max_secs = match exclusivity::parse_max_secs(request) {
+            Ok(secs) => secs,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let sender = match peer.process() {
+            Ok(process) => process,
+            Err(Unread::Gone) => {
+                let _ = reply.send(Err("host exclusivity owner is gone".into()));
+                return;
+            }
+            Err(Unread::Failed(error)) => {
+                let _ = reply.send(Err(format!("host exclusivity owner's identity cannot be read: {error}")));
+                return;
+            }
+        };
+        let party = match self.attribution.party(sender.pid, sender.birth) {
+            Ok(party) => party,
+            Err(Unread::Gone) => {
+                let _ = reply.send(Err("host exclusivity owner is gone".into()));
+                return;
+            }
+            Err(Unread::Failed(error)) => {
+                let _ = reply.send(Err(format!("host exclusivity owner's cgroup cannot be read: {error}")));
+                return;
+            }
+        };
+        let label: String = request["label"].as_str().unwrap_or("").chars().take(200).collect();
+        if let Some(holder) = &self.exclusivity.holder {
+            if holder.id == id {
+                if holder.owner_pid == sender.pid && holder.owner_birth == sender.birth {
+                    self.quiet_host();
+                    let status = self.exclusivity.holder.as_ref().unwrap().status();
+                    let _ = reply.send(Ok(status));
+                } else {
+                    let _ = reply.send(Err("host exclusivity belongs to a different process identity".into()));
+                }
+                return;
+            }
+            self.exclusivity.park(Waiter {
+                id,
+                owner_pid: sender.pid,
+                owner_birth: sender.birth,
+                label,
+                party,
+                max_secs,
+                reply,
+            });
+            return;
+        }
+        self.exclusivity.holder = Some(Holder {
+            id,
+            owner_pid: sender.pid,
+            owner_birth: sender.birth,
+            label,
+            party,
+            acquired_at: self.clock.monotonic(),
+            max_secs,
+            frozen_jobs: BTreeSet::new(),
+            stopped_processes: BTreeMap::new(),
+        });
+        self.quiet_host();
+        self.await_frozen().await;
+        let status = self.exclusivity.holder.as_ref().unwrap().status();
+        let _ = reply.send(Ok(status));
+    }
+    fn release_exclusivity_request(&mut self, request: &Value, peer: &Peer) -> Result<Value, String> {
+        self.expire_exclusivity();
+        let id = exclusivity::parse_id(request)?;
+        let sender = peer.process().map_err(|unread| match unread {
+            Unread::Gone => "host exclusivity owner is gone".to_owned(),
+            Unread::Failed(error) => format!("host exclusivity owner's identity cannot be read: {error}"),
+        })?;
+        let Some(holder) = &self.exclusivity.holder else {
+            return Ok(json!({"exclusivity_id": id, "exclusive": false}));
+        };
+        if holder.id != id {
+            return Ok(json!({"exclusivity_id": id, "exclusive": false}));
+        }
+        if holder.owner_pid != sender.pid || holder.owner_birth != sender.birth {
+            return Err("host exclusivity belongs to a different process identity".into());
+        }
+        self.release_exclusivity(!self.draining);
+        Ok(json!({"exclusivity_id": id, "exclusive": false}))
+    }
+    /// Freeze every running compile cell (or stop unconfined compiles) and pause every granted host-memory claim
+    /// tree disjoint from the active exclusivity holder's own process lineage.
+    fn quiet_host(&mut self) {
+        let Some(owner_pid) = self.exclusivity.holder.as_ref().map(|h| h.owner_pid) else {
+            return;
+        };
+        let tree = self.sample.as_ref().map(Snapshot::process_tree);
+        let mut exempt = exclusivity::ancestors(owner_pid);
+        exempt.insert(std::process::id());
+        if let Some(ref tree) = tree {
+            exempt.extend(tree.descendants([owner_pid]));
+        }
+        let running_ids: Vec<(String, u32, Option<u64>)> = self
+            .running
+            .iter()
+            .map(|(id, r)| (id.clone(), r.record["pid"].as_u64().unwrap_or(0) as u32, r.record["start_ticks"].as_u64()))
+            .collect();
+        let mut to_stop: Vec<(u32, u64)> = Vec::new();
+        let mut frozen: Vec<String> = Vec::new();
+        for (id, pid, birth) in running_ids {
+            if self.exclusivity.holder.as_ref().is_some_and(|h| h.frozen_jobs.contains(&id)) {
+                continue;
+            }
+            if self.containment.freeze(&id) {
+                frozen.push(id);
+                continue;
+            }
+            if let Some(sample) = &self.sample {
+                for (member, mbirth) in sample.group_members(pid) {
+                    if !exempt.contains(&member) {
+                        to_stop.push((member, mbirth));
+                    }
+                }
+            }
+            if let Some(ref tree) = tree {
+                for member in tree.descendants([pid]) {
+                    if !exempt.contains(&member) {
+                        if let Some(mbirth) = crate::procs::living(member) {
+                            to_stop.push((member, mbirth));
+                        }
+                    }
+                }
+            }
+            if pid > 0 && !exempt.contains(&pid) {
+                if let Some(mbirth) = birth.or_else(|| crate::procs::living(pid)) {
+                    to_stop.push((pid, mbirth));
+                }
+            }
+        }
+        for roots in self.host_memory.granted_claim_roots() {
+            let pids: BTreeSet<u32> = match &tree {
+                Some(tree) => tree.descendants(roots.iter().copied()),
+                None => roots.into_iter().collect(),
+            };
+            if !pids.is_disjoint(&exempt) {
+                continue;
+            }
+            for pid in pids {
+                if !exempt.contains(&pid) {
+                    if let Some(birth) = crate::procs::living(pid) {
+                        to_stop.push((pid, birth));
+                    }
+                }
+            }
+        }
+        let Some(holder) = &mut self.exclusivity.holder else {
+            return;
+        };
+        holder.frozen_jobs.extend(frozen);
+        for (pid, birth) in to_stop {
+            if holder.stopped_processes.get(&pid) != Some(&birth) {
+                signal(pid, birth, libc::SIGSTOP);
+                holder.stopped_processes.insert(pid, birth);
+            }
+        }
+    }
+    /// Wait briefly (at most 100 ms) for frozen cgroups to report `frozen 1` in `cgroup.events`.
+    async fn await_frozen(&self) {
+        let Some(holder) = &self.exclusivity.holder else {
+            return;
+        };
+        if holder.frozen_jobs.is_empty() {
+            return;
+        }
+        for _ in 0..50 {
+            if holder.frozen_jobs.iter().all(|id| self.containment.frozen(id)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+    /// Release the active host-exclusive window if its owner died or exceeded `max_secs`.
+    fn expire_exclusivity(&mut self) {
+        self.exclusivity.prune_waiters();
+        let now = self.clock.monotonic();
+        let expired = self
+            .exclusivity
+            .holder
+            .as_ref()
+            .is_some_and(|holder| !holder.alive() || holder.expired(now));
+        if expired {
+            self.release_exclusivity(!self.draining);
+        }
+    }
+    /// Thaw all frozen compile cells, resume all stopped processes, shift paused compile runtime clocks forward,
+    /// and optionally promote the next live waiter.
+    fn release_exclusivity(&mut self, promote: bool) {
+        let Some(holder) = self.exclusivity.holder.take() else {
+            return;
+        };
+        let paused = (self.clock.monotonic() - holder.acquired_at).max(0.0);
+        for id in &holder.frozen_jobs {
+            self.containment.thaw(id);
+        }
+        for (&pid, &birth) in &holder.stopped_processes {
+            signal(pid, birth, libc::SIGCONT);
+        }
+        if paused > 0.0 {
+            for running in self.running.values_mut() {
+                if let Some(started) = running.record["started_monotonic"].as_f64() {
+                    running.record["started_monotonic"] = json!(started + paused);
+                }
+            }
+        }
+        if !promote {
+            return;
+        }
+        while let Some(waiter) = self.exclusivity.waiters.pop_front() {
+            if !waiter.live() {
+                continue;
+            }
+            self.exclusivity.holder = Some(Holder {
+                id: waiter.id,
+                owner_pid: waiter.owner_pid,
+                owner_birth: waiter.owner_birth,
+                label: waiter.label,
+                party: waiter.party,
+                acquired_at: self.clock.monotonic(),
+                max_secs: waiter.max_secs,
+                frozen_jobs: BTreeSet::new(),
+                stopped_processes: BTreeMap::new(),
+            });
+            self.quiet_host();
+            let status = self.exclusivity.holder.as_ref().unwrap().status();
+            let _ = waiter.reply.send(Ok(status));
+            break;
         }
     }
     fn wait_group(&mut self, request: &Value, reply: Reply) {
@@ -1266,6 +1535,9 @@ impl Engine {
     }
     async fn request(&mut self, request: Value, peer: &Peer) -> Result<Value, String> {
         let operation = request["op"].as_str().ok_or("missing compiler operation")?;
+        if operation == "host_exclusive_release" {
+            return self.release_exclusivity_request(&request, peer);
+        }
         if operation.starts_with("host_memory_") {
             return self
                 .host_memory
@@ -1294,6 +1566,7 @@ impl Engine {
                     "boot_id":self.instance.boot_id,"running":self.running.len(),"draining":self.draining,"memory_containment":self.containment.describe(),"resources":resources,"subqueues":subqueues,
                     "parked_group_waits":self.group_watches.len(),
                     "host_memory":self.host_memory.health(self.sample.as_ref()),
+                    "host_exclusivity":self.exclusivity.health(),
                     "heads":self.host_memory.heads(),
                     "admission":self.journal.last(),
                     "lending":self.lending_health(),
@@ -1530,6 +1803,12 @@ impl Engine {
             self.unchecked_capacity.extend(active);
         }
         self.sample = Some(sample.clone());
+        self.expire_exclusivity();
+        if self.exclusivity.active() {
+            self.quiet_host();
+            self.reap().await?;
+            return Ok(());
+        }
         self.observe().await?;
         self.reap().await?;
         if !self.draining {
@@ -2372,6 +2651,130 @@ mod tests {
             .unwrap();
         assert_eq!(released["protected"], false);
         assert!(!engine.host_memory.protecting());
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn host_exclusivity_quiets_compiles_and_other_claims_and_resumes_on_release_and_expiry() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        sample.available = 64 << 30;
+        let (manual, clock) = Manual::new();
+        engine.clock = clock;
+        // Start one running compile job.
+        admit_group(&mut engine, "running-compile", 1 << 30, 0.0).await;
+        let started = |engine: &Engine, id: &str| {
+            engine.running.get(id).is_some_and(|running| !running.record["pid"].is_null())
+        };
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if started(&engine, "running-compile") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started(&engine, "running-compile"), "initial compile runs");
+        let compile_pid = engine.running["running-compile"].record["pid"].as_u64().unwrap() as u32;
+        let started_before = engine.running["running-compile"].record["started_monotonic"].as_f64().unwrap();
+        // Start a separate child process that holds another granted HostMemoryClaim.
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        shared(&other);
+        let other_pid = other.id();
+        let mut owner_child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        shared(&owner_child);
+        let holder_pid = owner_child.id();
+        let grant_claim = |pid: u32, id: &str| {
+            (
+                json!({"protocol":1,"op":"host_memory_register","claim_id":id,"memory_bytes":1u64 << 20,"label":id,"purpose":"host_only"}),
+                Peer::opened(pid),
+            )
+        };
+        engine.requested(grant_claim(other_pid, "other-claim")).await.unwrap();
+        engine.requested(grant_claim(holder_pid, "holder-claim")).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        // Ensure sample contains live processes for process_tree.
+        let fresh_sample = crate::compiler::resources::Sampler::default().sample().unwrap();
+        sample.processes = fresh_sample.processes;
+        sample.groups = fresh_sample.groups;
+        engine.sample = Some(sample.clone());
+
+        // Acquire host exclusivity as holder_pid.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        engine
+            .serve(
+                json!({"protocol":1,"op":"host_exclusive_acquire","exclusivity_id":"win-1","label":"table_step","max_secs":10.0}),
+                Peer::opened(holder_pid),
+                tx,
+            )
+            .await;
+        let granted = rx.await.unwrap().unwrap();
+        assert_eq!(granted["exclusive"], true);
+        assert!(engine.exclusivity.active());
+        let stopped = &engine.exclusivity.holder.as_ref().unwrap().stopped_processes;
+        assert!(stopped.contains_key(&other_pid), "other granted claim paused: {stopped:?}");
+        assert!(!stopped.contains_key(&holder_pid), "holder's own claim exempt: {stopped:?}");
+        assert!(
+            engine.exclusivity.holder.as_ref().unwrap().frozen_jobs.contains("running-compile")
+                || stopped.contains_key(&compile_pid),
+            "running compile frozen or stopped"
+        );
+
+        // New compiles and new host-memory claims wait while exclusivity is held.
+        let mut third = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        shared(&third);
+        let third_pid = third.id();
+        admit_group(&mut engine, "queued-during-win", 1 << 30, 0.0).await;
+        engine.requested(grant_claim(third_pid, "pending-during-win")).await.unwrap();
+        manual.advance(4.0);
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(!engine.running.contains_key("queued-during-win"), "no new compile launches during exclusivity");
+        let pending_status = engine
+            .requested((json!({"protocol":1,"op":"host_memory_status","claim_id":"pending-during-win"}), Peer::opened(third_pid)))
+            .await
+            .unwrap();
+        assert_eq!(pending_status["state"], "pending", "no new claim grants during exclusivity");
+
+        // Second waiter parks until win-1 releases.
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        engine
+            .serve(
+                json!({"protocol":1,"op":"host_exclusive_acquire","exclusivity_id":"win-2","label":"prefetch","max_secs":5.0}),
+                Peer::opened(std::process::id()),
+                tx2,
+            )
+            .await;
+        assert!(rx2.try_recv().is_err(), "second waiter parks while win-1 is active");
+
+        // Release win-1 -> shifts compile runtime clock and promotes win-2.
+        let rel = engine
+            .requested((
+                json!({"protocol":1,"op":"host_exclusive_release","exclusivity_id":"win-1"}),
+                Peer::opened(holder_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rel["exclusive"], false);
+        let started_after = engine.running["running-compile"].record["started_monotonic"].as_f64().unwrap();
+        assert!((started_after - (started_before + 4.0)).abs() < 1e-6, "paused time shifted: {started_before} -> {started_after}");
+        let promoted = rx2.try_recv().unwrap().unwrap();
+        assert_eq!(promoted["exclusivity_id"], "win-2");
+
+        // Advancing past win-2's max_secs (5.0) expires it automatically on the next tick and resumes admissions.
+        manual.advance(6.0);
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(!engine.exclusivity.active(), "win-2 expired after max_secs");
+        let after_status = engine
+            .requested((json!({"protocol":1,"op":"host_memory_status","claim_id":"pending-during-win"}), Peer::opened(third_pid)))
+            .await
+            .unwrap();
+        assert_eq!(after_status["state"], "granted", "claims resume after exclusivity ends");
+        assert!(started(&engine, "queued-during-win"), "compiles resume after exclusivity ends");
+
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = owner_child.kill();
+        let _ = owner_child.wait();
+        let _ = third.kill();
+        let _ = third.wait();
         finish_fixture(engine, sample).await;
     }
 
@@ -3695,7 +4098,7 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "expected_memory"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory"])
         );
         finish_fixture(engine, sample).await;
     }

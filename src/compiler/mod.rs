@@ -9,6 +9,7 @@ mod contract;
 mod decision;
 mod engine;
 mod environment;
+mod exclusivity;
 mod fairness;
 mod handoff;
 pub mod heap;
@@ -288,6 +289,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                 Some(Message::CommitUpgrade(path))=>{
                     if pending_upgrade.as_ref()==Some(&path) {
                         pending_upgrade=None;
+                        engine.release_exclusivity_for_handover();
                         engine.publish_reaper_custody().await?;
                         match handoff::successor(&path,&engine.handoff_config(),&listener,&engine.reaping_ids()).await {
                             Ok((mut process,mut stream))=>{

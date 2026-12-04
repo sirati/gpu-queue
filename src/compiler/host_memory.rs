@@ -812,6 +812,20 @@ impl HostMemory {
     pub fn protecting(&self) -> bool {
         !self.state.protections.is_empty()
     }
+    /// Root PIDs (owner and registered workers) for each currently granted host-memory claim.
+    pub fn granted_claim_roots(&self) -> Vec<Vec<u32>> {
+        self.state
+            .claims
+            .values()
+            .filter(|claim| claim.granted)
+            .map(|claim| {
+                let mut roots = Vec::with_capacity(1 + claim.workers.len());
+                roots.push(claim.owner.pid);
+                roots.extend(claim.workers.keys().copied());
+                roots
+            })
+            .collect()
+    }
     /// The owner gives its claim to `to`, a live descendant that owns no claim. The transfer is durable before
     /// it is answered. A resent transfer from the previous owner naming the current one is answered again.
     async fn transfer(&mut self, id: &str, requester: &Identity, to: Identity) -> Result<Value, String> {

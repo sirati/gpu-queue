@@ -543,6 +543,28 @@ gpu_queue.HostMemoryProtection.inherited()  # the one host-claim --protect hande
 The operations are `host_memory_protect` and `host_memory_unprotect` (`protection_id`, `label`); health lists each live
 protection under `host_memory.protections`.
 
+### Host-exclusive timing windows
+
+A short-lived host-bound exclusive GPU timing check can request host exclusivity (generation 26, capability
+`host_exclusivity`, capped at 15 s) while it holds its GPU lease. While a host-exclusive window is active:
+
+- the compile service starts no new compiles and grants no new host-memory claims;
+- every running compile job's memory cell is frozen via `cgroup.freeze` (or stopped via `SIGSTOP` when unconfined),
+  and its runtime contract clock shifts forward by the paused duration on release so no compile is penalized for the pause;
+- every other granted host-memory claim's process tree (disjoint from the holder's own process lineage) is paused via
+  `SIGSTOP` and resumed via `SIGCONT` on release.
+
+The window ends automatically on `release`, owner exit, `max_secs` expiry, daemon drain, or handover (never persisted
+across restarts). In Python:
+
+```python
+with gpu_queue.HostExclusivity(label="table-step", max_secs=15.0):
+    ...  # <= 10 s host-bound DMA timing window
+```
+
+The operations are `host_exclusive_acquire` (`exclusivity_id`, `label`, optional `max_secs`) and
+`host_exclusive_release` (`exclusivity_id`); health exposes the active holder and waiter count under `host_exclusivity`.
+
 ### Result sinks
 
 `CompileGroup(..., result_sink=DIR)` names a directory the submitter owns.

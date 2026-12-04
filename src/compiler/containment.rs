@@ -192,6 +192,46 @@ impl Containment {
             let _ = std::fs::write(Self::cell(root, job).join("cgroup.kill"), "1");
         }
     }
+    /// Freeze every process and thread in the job's cell; false when unconfined or writing fails.
+    pub fn freeze(&self, job: &str) -> bool {
+        match self {
+            Self::Cgroups(root) => std::fs::write(Self::cell(root, job).join("cgroup.freeze"), "1").is_ok(),
+            Self::Unconfined(_) => false,
+        }
+    }
+    /// Whether the job's cell has finished entering the frozen state (`cgroup.events` reports `frozen 1`).
+    pub fn frozen(&self, job: &str) -> bool {
+        match self {
+            Self::Cgroups(root) => std::fs::read_to_string(Self::cell(root, job).join("cgroup.events"))
+                .map(|text| text.lines().any(|line| line.trim() == "frozen 1"))
+                .unwrap_or(true),
+            Self::Unconfined(_) => true,
+        }
+    }
+    /// Resume every process and thread in the job's cell.
+    pub fn thaw(&self, job: &str) {
+        if let Self::Cgroups(root) = self {
+            let _ = std::fs::write(Self::cell(root, job).join("cgroup.freeze"), "0");
+        }
+    }
+    /// Root cgroup path when contained; none when unconfined.
+    pub fn root(&self) -> Option<&Path> {
+        match self {
+            Self::Cgroups(root) => Some(root),
+            Self::Unconfined(_) => None,
+        }
+    }
+    /// Resume any cell left frozen (e.g. across daemon crash, restart, or handover).
+    pub fn thaw_all(&self) {
+        let Self::Cgroups(root) = self else {
+            return;
+        };
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with("job-")) {
+                let _ = std::fs::write(entry.path().join("cgroup.freeze"), "0");
+            }
+        }
+    }
     /// Cells whose job no longer runs.
     pub fn prune(&self, running: impl Fn(&str) -> bool) {
         let Self::Cgroups(root) = self else {
