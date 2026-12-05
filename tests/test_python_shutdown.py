@@ -478,7 +478,10 @@ class PythonShutdownTests(unittest.TestCase):
         self.bin.mkdir()
         package = self.directory / 'gpu_queue'
         package.mkdir()
-        (package / '__init__.py').write_text('from ._native import Lease, GpuLeaseInterrupted\n')
+        (package / '__init__.py').write_text(
+            'from ._native import (AuthorityUnavailable, CardProcess, CardSample, CardWatcher, '
+            'GpuLeaseInterrupted, Lease, card_snapshot)\n'
+        )
         (package / '_native.so').symlink_to(EXTENSION)
         self.socket = self.directory / 'host.sock'
         self.state = self.directory / 'state'
@@ -911,6 +914,110 @@ print(json.dumps(claim.release()), flush=True)
                     connection.connect(str(runtime_socket))
                     pid, _, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     os.kill(pid, signal.SIGKILL)
+
+    def test_card_snapshot_and_watcher_return_service_telemetry(self):
+        script = textwrap.dedent('''
+            import os, sys, time
+            from pathlib import Path
+            import gpu_queue
+
+            sock = sys.argv[1]
+            gpu_dir = Path(sys.argv[2])
+            # Wait for daemon's first sample.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    snap = gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+                    break
+                except RuntimeError:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+
+            assert snap.name == 'Mock GPU', snap
+            assert snap.uuids == ['GPU-00000000-0000-0000-0000-00000000c0de'], snap.uuids
+            assert snap.power_limit_watts == 600.0, snap.power_limit_watts
+            assert snap.memory_total_bytes and snap.memory_total_bytes > 0
+            assert snap.to_dict()['name'] == 'Mock GPU'
+
+            # Unreachable socket raises AuthorityUnavailable naming gpu-switch.
+            try:
+                gpu_queue.card_snapshot(socket=sock + '.missing', timeout=1.0)
+                raise AssertionError('expected AuthorityUnavailable')
+            except gpu_queue.AuthorityUnavailable as err:
+                assert err.source == 'gpu-switch', err.source
+                assert err.operation == 'card_snapshot', err.operation
+
+            # Advertise our own process on the mock card and watch updates stream in.
+            claim = gpu_dir / str(os.getpid())
+            claim.write_text('mem=512 sm=80 type=C')
+            try:
+                seen = []
+                with gpu_queue.CardWatcher(socket=sock, timeout=2.0) as watcher:
+                    for sample in watcher:
+                        seen.append(sample)
+                        if any(p.pid == os.getpid() and p.computing for p in sample.processes) and len(seen) >= 2:
+                            break
+                        assert len(seen) < 40, seen[-1]
+                busy = seen[-1]
+                proc = next(p for p in busy.processes if p.pid == os.getpid())
+                assert proc.compute and proc.computing and proc.sm_utilization == 80
+                assert proc.memory_bytes == (512 << 20), proc
+                assert busy.gpu_utilization == 100
+                assert busy.sm_clock_mhz == 2700
+                assert busy.compute_process_count == 1
+                assert any(name == 'sw_power_cap' and cause == 'power' for name, cause in busy.throttle_reasons)
+            finally:
+                claim.unlink(missing_ok=True)
+        ''')
+        proc = subprocess.run([sys.executable, '-c', script, str(self.socket), str(self.gpu)],
+                              env=self.environment, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_card_watcher_raises_active_poll_rate_from_idle_and_releases_on_close(self):
+        config = self.directory / 'config.json'
+        config.write_text(json.dumps(dict(json.loads(config.read_text()),
+                                          gpu_poll_interval_secs=0.05,
+                                          gpu_idle_poll_interval_secs=2.0)))
+        self.restart_daemon()
+        script = textwrap.dedent('''
+            import sys, time
+            import gpu_queue
+
+            sock = sys.argv[1]
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+                    break
+                except RuntimeError:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+
+            time.sleep(0.15)
+            a = gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+            time.sleep(0.3)
+            b = gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+            assert a.sampled_at == b.sampled_at, (a.sampled_at, b.sampled_at)
+
+            stamps = []
+            started = time.monotonic()
+            with gpu_queue.CardWatcher(socket=sock, timeout=2.0) as watcher:
+                for sample in watcher:
+                    if not stamps or sample.sampled_at != stamps[-1]:
+                        stamps.append(sample.sampled_at)
+                    if len(stamps) >= 4:
+                        break
+            assert time.monotonic() - started < 1.5, f'watcher did not accelerate polling: {stamps}'
+
+            time.sleep(0.15)
+            c = gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+            time.sleep(0.35)
+            d = gpu_queue.card_snapshot(socket=sock, timeout=2.0)
+            assert c.sampled_at == d.sampled_at, (c.sampled_at, d.sampled_at)
+        ''')
+        proc = subprocess.run([sys.executable, '-c', script, str(self.socket)],
+                              env=self.environment, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == '__main__':

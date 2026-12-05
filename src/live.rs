@@ -227,7 +227,23 @@ enum Input {
     Interrupted,
 }
 
-/// The pages, made on a thread of their own once every `refresh`; each new one is announced by a byte on
+/// Delivers pushed pages to the live view from a producer thread. Returns `false` once the view has closed.
+pub struct FrameSink {
+    made: mpsc::Sender<Page>,
+    wake: UnixStream,
+}
+
+impl FrameSink {
+    pub fn send(&self, page: Page) -> bool {
+        if self.made.send(page).is_err() {
+            return false;
+        }
+        let _ = (&self.wake).write_all(&[0]);
+        true
+    }
+}
+
+/// The pages, produced on a thread of their own; each new one is announced by a byte on
 /// `woken`. The thread runs with the view's signals blocked, so they reach the input thread's wait.
 struct Frames {
     frames: mpsc::Receiver<Page>,
@@ -236,6 +252,16 @@ struct Frames {
 
 impl Frames {
     fn start(refresh: Duration, mut frame: impl FnMut() -> Page + Send + 'static) -> Result<Frames, String> {
+        Self::stream(move |sink| loop {
+            let began = Instant::now();
+            if !sink.send(frame()) {
+                return;
+            }
+            thread::sleep(refresh.saturating_sub(began.elapsed()));
+        })
+    }
+
+    fn stream(produce: impl FnOnce(FrameSink) + Send + 'static) -> Result<Frames, String> {
         let (wake, woken) = UnixStream::pair().map_err(|e| format!("live view: {e}"))?;
         woken
             .set_nonblocking(true)
@@ -244,14 +270,7 @@ impl Frames {
         let blocked = Blocked::signals(&handlers().map(|(signal, _)| signal));
         let started = thread::Builder::new()
             .name("live-frames".into())
-            .spawn(move || loop {
-                let began = Instant::now();
-                if made.send(frame()).is_err() {
-                    return;
-                }
-                let _ = (&wake).write_all(&[0]);
-                thread::sleep(refresh.saturating_sub(began.elapsed()));
-            });
+            .spawn(move || produce(FrameSink { made, wake }));
         drop(blocked);
         started.map_err(|e| format!("live view: {e}"))?;
         Ok(Frames { frames, woken })
@@ -510,23 +529,49 @@ extern "C" fn stopped(_: libc::c_int) {
 
 /// Shows `frame()` until the viewer quits, made anew every `refresh`.
 pub fn run(refresh: Duration, frame: impl FnMut() -> Page + Send + 'static) -> Result<(), String> {
-    let mut screen = Screen::enter()?;
     let frames = Frames::start(refresh, frame)?;
+    drive(refresh, frames)
+}
+
+/// Shows pages pushed into `FrameSink` until the viewer quits.
+pub fn stream(
+    wake_poll: Duration,
+    produce: impl FnOnce(FrameSink) + Send + 'static,
+) -> Result<(), String> {
+    let frames = Frames::stream(produce)?;
+    drive(wake_poll, frames)
+}
+
+fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
+    let mut screen = Screen::enter()?;
     let mut window = Window::default();
     let mut page = Page::default();
     let mut pending: Vec<u8> = Vec::new();
+    let mut last_size = (0, 0);
+    let mut dirty = true;
     while !STOP.load(Ordering::Relaxed) {
         let (rows, columns) = screen.size();
+        if (rows, columns) != last_size {
+            last_size = (rows, columns);
+            dirty = true;
+        }
         let (_, height) = page.rows(rows);
-        window = window.within(&page, height, columns);
-        let status = format!(
-            " q quit  \u{2191}\u{2193} PgUp PgDn Home End rows  \u{2190}\u{2192} columns   rows {}-{} of {}, column {}",
-            window.top + 1,
-            (window.top + height).min(page.scrolled.len()),
-            page.scrolled.len(),
-            window.left + 1
-        );
-        screen.draw(&page, window, &status)?;
+        let bounded = window.within(&page, height, columns);
+        if bounded != window {
+            window = bounded;
+            dirty = true;
+        }
+        if dirty {
+            let status = format!(
+                " q quit  \u{2191}\u{2193} PgUp PgDn Home End rows  \u{2190}\u{2192} columns   rows {}-{} of {}, column {}",
+                window.top + 1,
+                (window.top + height).min(page.scrolled.len()),
+                page.scrolled.len(),
+                window.left + 1
+            );
+            screen.draw(&page, window, &status)?;
+            dirty = false;
+        }
         let wait = match pending.is_empty() {
             true => refresh,
             false => ESCAPE_WAIT,
@@ -539,19 +584,32 @@ pub fn run(refresh: Duration, frame: impl FnMut() -> Page + Send + 'static) -> R
                 pressed
             }
             (Input::Refreshed, _) => {
-                page = frames.newest()?.unwrap_or(page);
+                if let Some(next) = frames.newest()? {
+                    if next != page {
+                        page = next;
+                        dirty = true;
+                    }
+                }
                 Vec::new()
             }
             // An escape nothing followed within the wait is the Esc key.
             (Input::Quiet, false) => vec![Key::Quit],
-            (Input::Quiet, true) | (Input::Interrupted, _) => Vec::new(),
+            (Input::Quiet, true) => Vec::new(),
+            (Input::Interrupted, _) => {
+                dirty = true;
+                Vec::new()
+            }
         };
         if pressed.contains(&Key::Quit) {
             return Ok(());
         }
-        window = pressed
+        let next_window = pressed
             .into_iter()
             .fold(window, |window, key| window.moved(key, &page, height, columns));
+        if next_window != window {
+            window = next_window;
+            dirty = true;
+        }
     }
     Ok(())
 }

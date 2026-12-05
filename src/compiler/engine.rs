@@ -1546,7 +1546,8 @@ impl Engine {
         }
         match operation {
             "health" if request["brief"] == true => Ok(json!({"protocol":1,"pid":self.instance.pid,"start_ticks":self.instance.start_ticks,
-                "boot_id":self.instance.boot_id,"draining":self.draining,"capabilities":CAPABILITIES})),
+                "boot_id":self.instance.boot_id,"draining":self.draining,"capabilities":CAPABILITIES,
+                "host_memory":{"protocol":1}})),
             "health" => {
                 let held = self.holdings();
                 let subqueues: Vec<_> = self.progress.active().map(|id| &self.groups[id])
@@ -6582,8 +6583,9 @@ mod tests {
         publish(&mut engine, "p", "g", &[("g-job", GIB)], 0.0, 1).await;
         let brief = engine.requested(json!({"protocol":1,"op":"health","brief":true})).await.unwrap();
         let keys: BTreeSet<&str> = brief.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, BTreeSet::from(["boot_id", "capabilities", "draining", "pid", "protocol", "start_ticks"]), "{brief}");
+        assert_eq!(keys, BTreeSet::from(["boot_id", "capabilities", "draining", "host_memory", "pid", "protocol", "start_ticks"]), "{brief}");
         assert_eq!(brief["capabilities"], json!(CAPABILITIES));
+        assert_eq!(brief["host_memory"], json!({"protocol": 1}));
         let full = engine.requested(json!({"protocol":1,"op":"health"})).await.unwrap();
         assert_eq!((&full["subqueues"][0]["group_id"], &full["subqueues"][0]["running"]), (&json!("g"), &json!(0)), "{full}");
         finish_fixture(engine, sample).await;

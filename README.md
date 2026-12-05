@@ -35,7 +35,8 @@ Nothing is configured at build time.
 | `listen` | required | `[{name, path?}]`. `name` is `host`, `container` or `arbiter` (the arbiter's link, nothing else). Uses the `LISTEN_FDNAMES` fd of that name, otherwise binds `path` (mode 0660). |
 | `nvml` | null | the NVIDIA driver's NVML library (`libnvidia-ml.so.1`), read in the daemon. Null disables card checks, room accounting, policing and the NInfer-off-card wait. A configured library that cannot open is a lost card (see "A lost card"); the card must answer its memory, its process lists, per-process utilisation and its UUID, or no grant is admitted. |
 | `linger_secs` | 60 | how long the line stays empty before NInfer queues again |
-| `gpu_poll_interval_secs` | 0.1 | card and process-tree poll |
+| `gpu_poll_interval_secs` | 0.1 | card and process-tree poll while jobs are active/queued, NInfer transitions, or a live viewer/card watcher is connected |
+| `gpu_idle_poll_interval_secs` | 1.0 | card poll while the line is quiet, NInfer is steady, and no live viewer or card watcher is connected |
 | `gpu_reopen_interval_secs` | 10 | while the card is lost: re-open NVML at most this often, counted from the last failure's return |
 | `gpu_read_deadline_secs` | 2 | a card read outstanding longer than this closes admission until it returns; it never makes the card lost |
 | `job_kill_grace_secs` | 10 | `cancel`: SIGTERM, then SIGKILL after this |
@@ -467,14 +468,30 @@ holder may already act on it.
 
 One JSON object per line.
 
-Requests (`op`): `status`, `serve_status`, `serve {on}`, `switch_gpu`,
+Requests (`op`): `status`, `watch_status`, `card_snapshot`, `watch_card`, `serve_status`, `serve {on}`, `switch_gpu`,
 `switch_ninfer`, `cancel {id}`, `wait {id}`, `kill {handle}`,
 `set_host_cache {mib, apply_now}`, `set_profile {profile, apply_now}`,
 `submit {cmd, cwd, spec, log_dir}`, `lease {mode, vram, label, priority}`
 (above). `arbiter_attach` is taken on the `arbiter` socket only, which takes
 nothing else.
 
-Reply: `{ok, error?, message?, status?, job?, serve?}`.
+`gpu-run status --live` opens one persistent `watch_status` stream on `gpu-switch` (falling back to
+persistent-socket `status` on older daemons). Multiple live viewers and `watch_card` subscribers share
+`gpu-switch`'s single poller without adding NVML queries; while any subscriber is connected, `gpu-switch`
+polls at `gpu_poll_interval_secs` and returns to `gpu_idle_poll_interval_secs` once all disconnect and the
+line is quiet.
+
+Python callers that do not need direct driver-call timing can read `gpu-switch`'s cached NVML data without
+loading NVML or adding driver queries:
+
+```python
+sample = gpu_queue.card_snapshot()  # latest cached CardSample
+with gpu_queue.CardWatcher() as watcher:
+    for sample in watcher:
+        ...  # pushed on each gpu-switch poll at the active cadence
+```
+
+Reply: `{ok, error?, message?, status?, job?, serve?, card_snapshot?}`.
 
 After `submit` (runner session):
 

@@ -149,6 +149,7 @@ impl Harness {
             "nvml": if opts.fake_gpu { json!(nvml_mock()) } else { Value::Null },
             "linger_secs": opts.linger,
             "gpu_poll_interval_secs": 0.05,
+            "gpu_idle_poll_interval_secs": 0.05,
             "job_kill_grace_secs": 1,
             "profiles": ["mtp", "dflash2"],
             "profile": "mtp",

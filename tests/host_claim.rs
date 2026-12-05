@@ -229,3 +229,110 @@ fn a_protection_is_held_by_the_program_and_ends_with_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn waiting_host_claim_uses_only_brief_health_and_sleeps_without_polling() {
+    use std::io::{BufRead, Write};
+    use std::sync::{Arc, Mutex};
+
+    let dir = directory("brief-quiet");
+    let cancel = dir.join("cancel-pending.json");
+    let address = gpu_arbiter::compiler::endpoint(&std::fs::canonicalize(&dir).unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut held = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut line = String::new();
+            if std::io::BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = req["op"].as_str().unwrap_or_default().to_owned();
+            seen.lock().unwrap().push(req);
+            match op.as_str() {
+                "health" => {
+                    let value = json!({
+                        "protocol": 1,
+                        "pid": 1,
+                        "start_ticks": 1,
+                        "boot_id": "test",
+                        "draining": false,
+                        "capabilities": ["transfer", "purpose"],
+                        "host_memory": {"protocol": 1}
+                    });
+                    let _ = stream.write_all(format!("{}\n", json!({"ok": true, "value": value})).as_bytes());
+                }
+                "host_memory_register" => {
+                    let _ = stream.write_all(format!("{}\n", json!({"ok": true, "value": {"warnings": []}})).as_bytes());
+                }
+                "host_memory_wait" => {
+                    held.push(stream);
+                    let _ = parked_tx.send(());
+                }
+                "host_memory_abandon" => {
+                    let _ = stream.write_all(format!("{}\n", json!({"ok": true, "value": {}})).as_bytes());
+                }
+                _ => {}
+            }
+        }
+        drop(held);
+    });
+
+    let mut child = host_claim(
+        &[
+            "--bytes",
+            "1048576",
+            "--host-only",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "--cancel-file",
+            cancel.to_str().unwrap(),
+            "--",
+            "true",
+        ],
+        &[],
+    )
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    parked_rx.recv_timeout(Duration::from_secs(5)).expect("host-claim parks on wait");
+    // Give initial setup a moment to settle, then verify zero periodic wakeups over 1.2 s.
+    std::thread::sleep(Duration::from_millis(200));
+    let vcs = |pid: u32| -> u64 {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:")?.trim().parse().ok())
+            .unwrap()
+    };
+    let before = vcs(child.id());
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = vcs(child.id());
+    assert!(
+        after - before <= 2,
+        "waiting host-claim should not poll periodically: voluntary context switches grew by {} in 1.2 s",
+        after - before
+    );
+
+    let captured = requests.lock().unwrap().clone();
+    let healths: Vec<&Value> = captured.iter().filter(|r| r["op"] == "health").collect();
+    assert_eq!(healths.len(), 1, "one brief health check before waiting: {captured:?}");
+    assert_eq!(healths[0]["brief"], json!(true), "health check must request brief=true: {healths:?}");
+
+    std::fs::write(&cancel, b"{}").unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(125));
+    let _ = stop_tx.send(());
+    server.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

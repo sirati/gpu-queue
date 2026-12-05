@@ -283,7 +283,7 @@ impl Client {
         patience.delivering(Instant::now());
         let mut leg = self.issued(framed, Duration::ZERO);
         let mut probe: Option<Pending<'_, Result<Value, Failure>>> = None;
-        let mut next_probe = Instant::now();
+        let mut next_probe = Instant::now() + PROBE_INTERVAL;
         loop {
             let expiry = patience.expiry();
             tokio::select! {
@@ -337,9 +337,10 @@ impl Client {
             self.deliver(framed).await.map(Leg::Delivered)
         })
     }
-    /// The service answers by `deadline` and names every capability in `required`.
+    /// The service answers by `deadline` and names every capability in `required`. Uses brief health so checking
+    /// capabilities never pulls the full queue and host-memory snapshot.
     pub async fn require(&self, required: &[&str], deadline: Deadline) -> Result<Value, Failure> {
-        let health = self.health(deadline).await?;
+        let health = self.brief_health(deadline).await?;
         let offered = health["capabilities"].as_array().cloned().unwrap_or_default();
         match required.iter().find(|name| !offered.contains(&json!(name))) {
             Some(missing) => Err(unavailable(
@@ -378,10 +379,15 @@ impl Client {
     pub async fn health(&self, deadline: Deadline) -> Result<Value, Failure> {
         self.request(json!({"op":"health"}), deadline).await
     }
+    /// Identity, capabilities and host-memory protocol without the subqueue or claim tables. A service that
+    /// ignores `brief` answers in full.
+    pub async fn brief_health(&self, deadline: Deadline) -> Result<Value, Failure> {
+        self.request(json!({"op":"health","brief":true}), deadline).await
+    }
     /// A liveness probe: a brief health, the service's identity and capabilities. A service that answers no brief
     /// health answers in full.
     async fn probe(&self, deadline: Deadline) -> Result<Value, Failure> {
-        self.request(json!({"op":"health","brief":true}), deadline).await
+        self.brief_health(deadline).await
     }
     pub async fn submit(
         &self,

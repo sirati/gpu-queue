@@ -13,16 +13,44 @@ use crate::protocol::JobState;
 use crate::switch::compute_watchdog::Thresholds;
 use crate::switch::config::{secs, SwitchConfig};
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{JobGpuProcess, State};
+use crate::switch::state::{JobGpuProcess, NPhase, State};
 use crate::switch::telemetry::Reading;
 
-/// Samples every `gpu_poll_interval_secs`, and at once whenever a decision
-/// waits on the card (at most every `gpu_wanted_poll_interval_secs`). A
+/// True while the daemon needs its active sampling cadence: a live viewer or card watcher is connected, a job is
+/// active or waiting, NInfer is transitioning, or the card has not yet produced a readable sample.
+fn fast_polling(d: &Daemon) -> bool {
+    d.has_live_watchers()
+        || d.with(|s| {
+            !s.queue_empty()
+                || s.jobs().any(|j| j.state == JobState::Stopping)
+                || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
+                || !s.view.card.is_readable()
+        })
+}
+
+/// True when a `/proc` walk is needed to attribute GPU processes, police running grants, or track NInfer.
+fn needs_process_walk(d: &Daemon, sample: &Option<Observation<Sample>>) -> bool {
+    let card_has_procs = matches!(
+        sample.as_ref().map(|o| &o.answer),
+        Some(Answer::Read(s)) if !s.compute.is_empty() || !s.graphics.is_empty()
+    );
+    card_has_procs
+        || d.with(|s| {
+            s.jobs()
+                .any(|j| matches!(j.state, JobState::Running | JobState::Stopping))
+                || s.ninfer.host_pid.is_some()
+        })
+}
+
+/// Samples every `gpu_poll_interval_secs` while active or watched, every `gpu_idle_poll_interval_secs` while
+/// quiet, and at once whenever a decision waits on the card (at most every `gpu_wanted_poll_interval_secs`). A
 /// sample is dated when it starts: it may have missed a later departure. A failed read is published at once,
 /// before the process walk; a sample is applied with the walk's tree.
 pub async fn run(d: Arc<Daemon>) {
-    let interval = secs(d.config.gpu_poll_interval_secs.min(1.0));
+    let active_interval = secs(d.config.gpu_poll_interval_secs.min(1.0));
+    let idle_interval = secs(d.config.gpu_idle_poll_interval_secs).max(active_interval);
     let wanted = secs(d.config.gpu_wanted_poll_interval_secs);
+    let mut bump = d.subscribe();
     loop {
         let started = Instant::now();
         let tick = super::state::monotonic_ns();
@@ -36,15 +64,53 @@ pub async fn run(d: Arc<Daemon>) {
         };
         #[cfg(test)]
         d.hooks.before_walk.pass().await;
-        if let Ok(processes) = tokio::task::spawn_blocking(procs::processes).await {
+        let processes = match needs_process_walk(&d, &sample) {
+            true => tokio::task::spawn_blocking(procs::processes).await.ok(),
+            false => Some(procs::Processes::default()),
+        };
+        if let Some(processes) = processes {
             d.observe(|s| apply(&d, s, sample, processes, started, tick));
         }
         tokio::time::sleep(wanted).await;
-        let _ = tokio::time::timeout(
-            interval.saturating_sub(started.elapsed()),
-            d.sample_wanted(),
-        )
-        .await;
+        bump.borrow_and_update();
+        if fast_polling(&d) {
+            let _ = tokio::time::timeout(
+                active_interval.saturating_sub(started.elapsed()),
+                d.sample_wanted(),
+            )
+            .await;
+            continue;
+        }
+        loop {
+            let remaining = idle_interval.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => break,
+                _ = d.sample_wanted() => break,
+                _ = d.live_woken() => {
+                    let wait = active_interval.saturating_sub(started.elapsed());
+                    if !wait.is_zero() {
+                        let _ = tokio::time::timeout(wait, d.sample_wanted()).await;
+                    }
+                    break;
+                }
+                changed = bump.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    bump.borrow_and_update();
+                    if fast_polling(&d) {
+                        let wait = active_interval.saturating_sub(started.elapsed());
+                        if !wait.is_zero() {
+                            let _ = tokio::time::timeout(wait, d.sample_wanted()).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -59,14 +125,17 @@ fn apply(
     tick: u64,
 ) {
     s.view.parents = processes.parents;
+    s.view.births = processes.births;
     let Some(Heard::Read(sample)) = sample.map(|sample| card::observe(d, s, sample)) else {
         return;
     };
     let parents = std::mem::take(&mut s.view.parents);
+    let births = std::mem::take(&mut s.view.births);
     police(d, s, &sample, &parents, now, tick);
-    attribute(s, &sample, &parents, &processes.births);
+    attribute(s, &sample, &parents, &births);
     record(s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
+    s.view.births = births;
 }
 
 /// The longest interval between two samples that still counts as observed: three polls.

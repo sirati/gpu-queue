@@ -5,7 +5,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use gpu_arbiter::compiler::client::{CancelToken, Client, Deadline, Failure};
 use gpu_arbiter::compiler::memory_client::{
@@ -35,9 +34,6 @@ usage: host-claim [--bytes N (--gpu-place | --host-only)] [--protect] [--label L
 exit 125 if PATH appears first, 75 if the compile service or gpu-switch is
 unreachable or the compile service lacks the transfer or purpose capability, 74
 if the handed-over place was lost, 2 on a usage error.";
-
-/// How often a waiting front-end looks for its cancel file: within a second of its appearance it exits.
-const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 struct Arguments {
     /// The claim's bytes and purpose, if a claim is asked for.
@@ -248,7 +244,7 @@ async fn claim(
 ) -> Result<HostMemoryClaim, Ended> {
     let client = Client::new(&arguments.state)?;
     let mut claim = HostMemoryClaim::new(
-        client.clone(),
+        client,
         bytes,
         arguments.label.clone(),
         arguments.priority,
@@ -256,18 +252,17 @@ async fn claim(
     )
     .map_err(Ended::Refused)?;
     tokio::select! {
-        acquired = acquire(&client, &mut claim, place) => acquired,
-        () = cancelled(&arguments.cancel) => Err(Ended::Cancelled),
+        acquired = acquire(&mut claim, place) => acquired,
+        () = arguments.cancel.wait() => Err(Ended::Cancelled),
     }?;
     Ok(claim)
 }
 
 async fn acquire(
-    client: &Client,
     claim: &mut HostMemoryClaim,
     place: &mut dyn PreparationWait,
 ) -> Result<(), Ended> {
-    client
+    claim
         .require(&["transfer", "purpose"], Deadline::snapshot())
         .await?;
     let registered = claim.register().await?;
@@ -276,10 +271,4 @@ async fn acquire(
     }
     // The cancel file ends this acquisition by dropping it; nothing else cancels its token.
     Ok(claim.acquire_reporting(place, &CancelToken::new()).await?)
-}
-
-async fn cancelled(cancel: &CancelFile) {
-    while !cancel.requested() {
-        tokio::time::sleep(CANCEL_POLL).await;
-    }
 }

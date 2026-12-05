@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,12 @@ pub struct Daemon {
     state_dir: Option<PathBuf>,
     state: Mutex<State>,
     bump: watch::Sender<u64>,
+    /// Bumped whenever a card observation is applied, so `WatchCard` subscribers wake only on fresh card reads.
+    card_bump: watch::Sender<u64>,
+    /// Active streaming viewers (`WatchStatus`, `WatchCard`) that keep the daemon's active card sampling cadence.
+    live_watchers: AtomicUsize,
+    /// Wakes an idle poller immediately when the first live viewer connects.
+    live_notify: Notify,
     /// Bumped by a change worth saving at once; an observation bumps only `bump`.
     kept: watch::Sender<u64>,
     /// `kept` and `bump` as the daemon was built, never read: the saver starts from them, so it sees every change
@@ -84,6 +91,7 @@ impl Daemon {
             secs(config.gpu_reopen_interval_secs),
         ));
         let (bump, observed) = watch::channel(0);
+        let (card_bump, _) = watch::channel(0);
         let (kept, worth_keeping) = watch::channel(0);
         Ok(Arc::new(Daemon {
             config,
@@ -92,6 +100,9 @@ impl Daemon {
             state_dir,
             state: Mutex::new(State::new(backoff, card.configured())),
             bump,
+            card_bump,
+            live_watchers: AtomicUsize::new(0),
+            live_notify: Notify::new(),
             kept,
             unsaved: (worth_keeping, observed),
             saves: super::persist::Saves::new(),
@@ -150,6 +161,33 @@ impl Daemon {
         self.bump.subscribe()
     }
 
+    /// Announces that a card observation was applied, waking `WatchCard` subscribers.
+    pub fn card_observed(&self) {
+        self.card_bump.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_card(&self) -> watch::Receiver<u64> {
+        self.card_bump.subscribe()
+    }
+
+    /// Registers a live viewer (`WatchStatus` or `WatchCard`) until the returned guard is dropped. The first
+    /// viewer wakes an idle poller immediately so live streams receive samples at the active cadence.
+    pub fn watch_live(self: &Arc<Self>) -> LiveWatch {
+        if self.live_watchers.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.live_notify.notify_one();
+        }
+        LiveWatch { daemon: self.clone() }
+    }
+
+    pub fn has_live_watchers(&self) -> bool {
+        self.live_watchers.load(Ordering::Acquire) > 0
+    }
+
+    /// Until a live viewer connects while none was active.
+    pub async fn live_woken(&self) {
+        self.live_notify.notified().await;
+    }
+
     /// The changes worth keeping and the observations, each as unseen since the daemon was built: the saver's, so
     /// a change published before the saver first runs still wakes it.
     pub fn unsaved(&self) -> (watch::Receiver<u64>, watch::Receiver<u64>) {
@@ -167,6 +205,17 @@ impl Daemon {
                 std::future::pending::<()>().await;
             }
         }
+    }
+}
+
+/// Active live-viewer registration on [`Daemon`]; dropping it releases the viewer's claim on fast polling.
+pub struct LiveWatch {
+    daemon: Arc<Daemon>,
+}
+
+impl Drop for LiveWatch {
+    fn drop(&mut self) {
+        self.daemon.live_watchers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

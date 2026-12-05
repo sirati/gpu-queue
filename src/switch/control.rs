@@ -142,6 +142,20 @@ async fn connection(
                 ),
                 ..Reply::ok()
             },
+            Request::WatchStatus => {
+                watch_status_session(d, side, namespace, lines, w).await;
+                return;
+            }
+            Request::CardSnapshot => Reply {
+                card_snapshot: Some(d.with(|s| {
+                    super::card::snapshot(&d, s, side, namespace.as_ref())
+                })),
+                ..Reply::ok()
+            },
+            Request::WatchCard => {
+                watch_card_session(d, side, namespace, lines, w).await;
+                return;
+            }
             Request::ServeStatus => Reply {
                 serve: Some(d.with(|s| view::serve_status(&d, s, Instant::now()))),
                 ..Reply::ok()
@@ -174,6 +188,113 @@ async fn connection(
                     })
                 }
             }
+        };
+        if write_line(&mut w, &reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Minimum spacing between pushed `WatchStatus` frames so bursts of state changes coalesce while preserving the
+/// live view's 10 Hz cadence.
+const LIVE_STATUS_PUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Keepalive spacing when an idle cardless daemon has no changes, staying well under the client's 5 s timeout.
+const LIVE_STATUS_KEEPALIVE: Duration = Duration::from_secs(1);
+
+async fn watch_status_session(
+    d: Arc<Daemon>,
+    side: Side,
+    namespace: Option<procs::PidNamespace>,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    let _live = d.watch_live();
+    let mut changes = d.subscribe();
+    changes.borrow_and_update();
+    let initial = Reply {
+        status: Some(d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now()))),
+        ..Reply::ok()
+    };
+    if write_line(&mut w, &initial).await.is_err() {
+        return;
+    }
+    let mut last_sent = Instant::now();
+    loop {
+        // Without a configured card (no NVML poller bumping `changes`), keep elapsed timers ticking while jobs
+        // run or NInfer lingers, and send a 1 s keepalive while idle so the client's read timeout stays clear.
+        let tick = match !d.card.configured()
+            && d.with(|s| !s.queue_empty() || s.empty_since.is_some())
+        {
+            true => LIVE_STATUS_PUSH_INTERVAL,
+            false => LIVE_STATUS_KEEPALIVE,
+        };
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(None) | Err(_) => return,
+                Ok(Some(_)) => {}
+            },
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(tick) => {}
+        }
+        let wait = LIVE_STATUS_PUSH_INTERVAL.saturating_sub(last_sent.elapsed());
+        if !wait.is_zero() {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(None) | Err(_) => return,
+                    Ok(Some(_)) => {}
+                },
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        changes.borrow_and_update();
+        let reply = Reply {
+            status: Some(d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now()))),
+            ..Reply::ok()
+        };
+        if write_line(&mut w, &reply).await.is_err() {
+            return;
+        }
+        last_sent = Instant::now();
+    }
+}
+
+async fn watch_card_session(
+    d: Arc<Daemon>,
+    side: Side,
+    namespace: Option<procs::PidNamespace>,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    let _live = d.watch_live();
+    let mut card_changes = d.subscribe_card();
+    card_changes.borrow_and_update();
+    let initial = Reply {
+        card_snapshot: Some(d.with(|s| super::card::snapshot(&d, s, side, namespace.as_ref()))),
+        ..Reply::ok()
+    };
+    if write_line(&mut w, &initial).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(None) | Err(_) => return,
+                Ok(Some(_)) => {}
+            },
+            changed = card_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        card_changes.borrow_and_update();
+        let reply = Reply {
+            card_snapshot: Some(d.with(|s| super::card::snapshot(&d, s, side, namespace.as_ref()))),
+            ..Reply::ok()
         };
         if write_line(&mut w, &reply).await.is_err() {
             return;

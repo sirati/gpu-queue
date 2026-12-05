@@ -2,14 +2,18 @@
 //! Every observation reaches the state through [`observe`], under the state lock, one at a time in publication
 //! order; a grant reaches a sample only through [`usable`], asked at the moment of granting.
 
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::gpu::{Failure, Sample};
-use crate::protocol::{now_unix, DeviceLoss, Telemetry};
+use crate::procs::PidNamespace;
+use crate::protocol::{
+    now_unix, CardProcess, CardSample, CardSnapshot, CardThrottle, DeviceLoss, JobState, Telemetry,
+};
 use crate::switch::card_reader::{Answer, Observation, Pending, Processes};
 use crate::switch::config::secs;
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{Association, State};
+use crate::switch::state::{Association, Side, State};
 
 /// What a restart keeps of the card (`persist`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -163,6 +167,10 @@ impl CardState {
         }
     }
 
+    pub fn is_readable(&self) -> bool {
+        matches!(self.known, Known::Readable { .. })
+    }
+
     /// The status summary: `rest`, today's summary, behind the loss while the card is lost.
     pub fn summary(&self, rest: String) -> String {
         match &self.known {
@@ -299,6 +307,130 @@ pub fn telemetry(d: &Daemon, s: &State) -> Telemetry {
         .telemetry_at(d.card.pending(), Instant::now(), secs(d.config.gpu_read_deadline_secs))
 }
 
+/// Complete cached card sample for `viewer`, filtering visible processes to `requester`'s pid namespace and
+/// excluding processes attributed to another side's active gpu-switch jobs. Issues no NVML query.
+pub fn snapshot(
+    d: &Daemon,
+    s: &State,
+    viewer: Side,
+    requester: Option<&PidNamespace>,
+) -> CardSnapshot {
+    let pending = d.card.pending();
+    let now = Instant::now();
+    let deadline = secs(d.config.gpu_read_deadline_secs);
+    let unavailable = |error: String| CardSnapshot::Unavailable { error };
+    match (&s.view.card.known, Closure::of(pending, now, deadline)) {
+        (Known::Unconfigured, _) => unavailable("gpu-switch has read no card".into()),
+        (Known::Lost { loss, latest }, _) => CardSnapshot::Lost {
+            error: format!(
+                "found lost at {}: {latest}",
+                crate::local_time::text(loss.observed)
+            ),
+            loss: loss.clone(),
+        },
+        (_, Some(Closure::Failed)) => unavailable(Closure::Failed.reason()),
+        (_, Some(closure)) => unavailable(match s.view.card.last_good {
+            Some((_, began)) => format!(
+                "{}; the last usable sample began at {}",
+                closure.reason(),
+                crate::local_time::text(began)
+            ),
+            None => closure.reason(),
+        }),
+        (Known::Unread { error: Some(error) }, None) => unavailable(error.clone()),
+        (Known::Unread { error: None }, None) => unavailable("gpu-switch has read no card".into()),
+        (Known::Readable { sample, .. }, None) => {
+            let sampled_at = s.view.card.last_good.map(|(_, unix)| unix).unwrap_or_default();
+            let other_side_pids: HashSet<u32> = s
+                .jobs()
+                .filter(|j| {
+                    j.side != viewer && matches!(j.state, JobState::Running | JobState::Stopping)
+                })
+                .flat_map(|j| j.gpu_processes.iter().map(|p| p.pid))
+                .collect();
+            let mut merged: BTreeMap<u32, (bool, bool, Option<u64>)> = BTreeMap::new();
+            for &(pid, mem) in &sample.compute {
+                let entry = merged.entry(pid).or_insert((false, false, None));
+                entry.0 = true;
+                if entry.2.is_none() {
+                    entry.2 = mem;
+                }
+            }
+            for &(pid, mem) in &sample.graphics {
+                let entry = merged.entry(pid).or_insert((false, false, None));
+                entry.1 = true;
+                if entry.2.is_none() {
+                    entry.2 = mem;
+                }
+            }
+            let processes = merged
+                .into_iter()
+                .filter(|(pid, _)| !other_side_pids.contains(pid))
+                .filter_map(|(pid, (compute, graphics, memory_bytes))| {
+                    let birth = s
+                        .view
+                        .births
+                        .get(&pid)
+                        .copied()
+                        .or_else(|| crate::procs::living(pid))?;
+                    let visible_pid = requester?.sees(pid, birth)?;
+                    let used = sample.utilisation.get(&pid);
+                    Some(CardProcess {
+                        pid: visible_pid,
+                        device: sample.device_of.get(&pid).copied().unwrap_or(0),
+                        compute,
+                        graphics,
+                        memory_bytes,
+                        computing: sample.computing.contains(&pid),
+                        sm_utilization: used.map(|u| u.sm),
+                        memory_utilization: used.map(|u| u.memory),
+                    })
+                })
+                .collect();
+            let (memory_total_bytes, memory_free_bytes, memory_used_bytes) =
+                match (sample.first_memory, sample.memory) {
+                    (Some((total, free, used)), _) => (Some(total), Some(free), Some(used)),
+                    (None, Some((total, free))) => {
+                        (Some(total), Some(free), Some(total.saturating_sub(free)))
+                    }
+                    (None, None) if sample.card.memory_total_mib > 0 => {
+                        let total = sample.card.memory_total_mib << 20;
+                        let used = sample.card.memory_used_mib << 20;
+                        (Some(total), Some(total.saturating_sub(used)), Some(used))
+                    }
+                    (None, None) => (None, None, None),
+                };
+            let throttle_reasons = sample.figures.throttle.as_ref().map(|reasons| {
+                reasons
+                    .iter()
+                    .map(|r| CardThrottle {
+                        name: r.name.to_string(),
+                        cause: r.cause.as_str().to_string(),
+                    })
+                    .collect()
+            });
+            CardSnapshot::Read(CardSample {
+                sampled_at,
+                uuids: sample.identity.uuids().to_vec(),
+                name: sample.card.name.clone(),
+                power_draw_watts: sample.figures.power_draw,
+                power_limit_watts: sample.figures.power_limit,
+                temperature_celsius: sample.figures.temperature,
+                gpu_utilization: sample.figures.utilization,
+                memory_utilization: sample.figures.memory_utilization,
+                sm_clock_mhz: sample.figures.sm_clock,
+                energy_millijoules: sample.figures.energy,
+                throttle_reasons,
+                memory_total_bytes,
+                memory_free_bytes,
+                memory_used_bytes,
+                compute_process_count: sample.compute.len(),
+                processes,
+            })
+        }
+    }
+}
+
 /// The one way an observation reaches the state (PLAN-L §3.3, rules 1 to 6).
 pub fn observe<T: Reading>(d: &Daemon, s: &mut State, observation: Observation<T>) -> Heard<T> {
     let card = &s.view.card;
@@ -308,7 +440,13 @@ pub fn observe<T: Reading>(d: &Daemon, s: &mut State, observation: Observation<T
             || (succeeded && card.floor.is_some_and(|floor| observation.began <= floor)));
     let heard = match discarded {
         true => card.discarded(),
-        false => apply(d, s, &observation),
+        false => {
+            let applied = apply(d, s, &observation);
+            if !matches!(observation.answer, Answer::Unconfigured) {
+                d.card_observed();
+            }
+            applied
+        }
     };
     match observation.answer {
         Answer::Failed(_) | Answer::Panicked(_) => d.card.applied(&observation),

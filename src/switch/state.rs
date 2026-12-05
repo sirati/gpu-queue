@@ -400,6 +400,8 @@ pub struct View {
     /// What the switch knows of the card (`super::card`).
     pub card: super::card::CardState,
     pub parents: HashMap<u32, u32>,
+    /// Start times of the processes read in the same walk as `parents`.
+    pub births: HashMap<u32, u64>,
 }
 
 /// One waiting entry of the line.
@@ -458,6 +460,7 @@ impl State {
             view: View {
                 card: super::card::CardState::new(configured),
                 parents: HashMap::new(),
+                births: HashMap::new(),
             },
             empty_since: None,
             skip_linger: false,

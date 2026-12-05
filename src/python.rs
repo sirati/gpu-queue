@@ -6,14 +6,19 @@
 //! A holder with safe boundaries of its own takes resumable requests there instead:
 //! with `yields="boundary"` they wait for pending_shutdown(), and only requests that
 //! end the job interrupt. The request deadline holds either way.
+use crate::client::{CardError, CardStream};
 use crate::lease::{PlaceError, PlaceHandover, Told, PLACE_HANDOVER};
-use crate::protocol::{Category, LeaseRequest, Mode, ReadyFigures, ShutdownRequest, WatchdogPolicy};
+use crate::protocol::{
+    CardProcess, CardSample, Category, LeaseRequest, Mode, ReadyFigures, ShutdownRequest,
+    WatchdogPolicy,
+};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyStopIteration, PyValueError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pyo3::create_exception!(_native, GpuLeaseInterrupted, PyKeyboardInterrupt);
 // An authority is unreachable, lacks a capability the caller needs, or did not come back in time: an outage
@@ -672,6 +677,279 @@ impl PythonOutage {
     }
 }
 
+fn card_timeout(timeout: f64) -> PyResult<Duration> {
+    if !timeout.is_finite() || timeout <= 0.0 || timeout > 3600.0 {
+        return Err(PyValueError::new_err(
+            "timeout must be positive finite seconds, at most 3600",
+        ));
+    }
+    Ok(Duration::from_secs_f64(timeout))
+}
+
+fn card_raised(
+    py: Python<'_>,
+    operation: &str,
+    error: CardError,
+    interruption: Option<PyErr>,
+) -> PyErr {
+    interruption.unwrap_or_else(|| match error {
+        CardError::Unavailable(reason) => {
+            let err = AuthorityUnavailable::new_err(reason);
+            let _ = err.value(py).setattr("source", "gpu-switch");
+            let _ = err.value(py).setattr("operation", operation);
+            err
+        }
+        CardError::Card(reason) | CardError::Interrupted(reason) => PyRuntimeError::new_err(reason),
+    })
+}
+
+/// One process on the card reported by gpu-switch's cached NVML sample.
+#[pyclass(name = "CardProcess", module = "gpu_queue._native", frozen, get_all)]
+#[derive(Clone)]
+struct PythonCardProcess {
+    pid: u32,
+    device: u32,
+    compute: bool,
+    graphics: bool,
+    memory_bytes: Option<u64>,
+    computing: bool,
+    sm_utilization: Option<u32>,
+    memory_utilization: Option<u32>,
+}
+
+impl From<CardProcess> for PythonCardProcess {
+    fn from(p: CardProcess) -> Self {
+        Self {
+            pid: p.pid,
+            device: p.device,
+            compute: p.compute,
+            graphics: p.graphics,
+            memory_bytes: p.memory_bytes,
+            computing: p.computing,
+            sm_utilization: p.sm_utilization,
+            memory_utilization: p.memory_utilization,
+        }
+    }
+}
+
+#[pymethods]
+impl PythonCardProcess {
+    fn __repr__(&self) -> String {
+        format!(
+            "CardProcess(pid={}, device={}, compute={}, graphics={}, memory_bytes={:?}, computing={}, sm_utilization={:?}, memory_utilization={:?})",
+            self.pid,
+            self.device,
+            self.compute,
+            self.graphics,
+            self.memory_bytes,
+            self.computing,
+            self.sm_utilization,
+            self.memory_utilization
+        )
+    }
+}
+
+/// One cached card sample read by gpu-switch's NVML poller.
+#[pyclass(name = "CardSample", module = "gpu_queue._native", frozen)]
+struct PythonCardSample {
+    inner: CardSample,
+}
+
+#[pymethods]
+impl PythonCardSample {
+    #[getter]
+    fn sampled_at(&self) -> f64 {
+        self.inner.sampled_at
+    }
+    #[getter]
+    fn uuids(&self) -> Vec<String> {
+        self.inner.uuids.clone()
+    }
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+    #[getter]
+    fn power_draw_watts(&self) -> Option<f64> {
+        self.inner.power_draw_watts
+    }
+    #[getter]
+    fn power_limit_watts(&self) -> Option<f64> {
+        self.inner.power_limit_watts
+    }
+    #[getter]
+    fn temperature_celsius(&self) -> Option<u32> {
+        self.inner.temperature_celsius
+    }
+    #[getter]
+    fn gpu_utilization(&self) -> Option<u32> {
+        self.inner.gpu_utilization
+    }
+    #[getter]
+    fn memory_utilization(&self) -> Option<u32> {
+        self.inner.memory_utilization
+    }
+    #[getter]
+    fn sm_clock_mhz(&self) -> Option<u32> {
+        self.inner.sm_clock_mhz
+    }
+    #[getter]
+    fn energy_millijoules(&self) -> Option<u64> {
+        self.inner.energy_millijoules
+    }
+    #[getter]
+    fn throttle_reasons(&self) -> Option<Vec<(String, String)>> {
+        self.inner.throttle_reasons.as_ref().map(|reasons| {
+            reasons
+                .iter()
+                .map(|r| (r.name.clone(), r.cause.clone()))
+                .collect()
+        })
+    }
+    #[getter]
+    fn memory_total_bytes(&self) -> Option<u64> {
+        self.inner.memory_total_bytes
+    }
+    #[getter]
+    fn memory_free_bytes(&self) -> Option<u64> {
+        self.inner.memory_free_bytes
+    }
+    #[getter]
+    fn memory_used_bytes(&self) -> Option<u64> {
+        self.inner.memory_used_bytes
+    }
+    #[getter]
+    fn compute_process_count(&self) -> usize {
+        self.inner.compute_process_count
+    }
+    #[getter]
+    fn processes(&self) -> Vec<PythonCardProcess> {
+        self.inner
+            .processes
+            .iter()
+            .cloned()
+            .map(PythonCardProcess::from)
+            .collect()
+    }
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let encoded = serde_json::to_string(&self.inner)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(py.import("json")?.call_method1("loads", (encoded,))?.unbind())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "CardSample(name={:?}, utilization={:?}%, power={:?}W, temp={:?}C, processes={})",
+            self.inner.name,
+            self.inner.gpu_utilization,
+            self.inner.power_draw_watts,
+            self.inner.temperature_celsius,
+            self.inner.processes.len()
+        )
+    }
+}
+
+/// Returns gpu-switch's latest cached NVML sample without issuing a new driver query.
+#[pyfunction]
+#[pyo3(signature = (*, socket="/run/gpu-switch/host.sock", timeout=5.0))]
+fn card_snapshot(py: Python<'_>, socket: &str, timeout: f64) -> PyResult<PythonCardSample> {
+    let limit = card_timeout(timeout)?;
+    let path = PathBuf::from(socket);
+    let sample = py
+        .detach(|| crate::client::card_snapshot(&path, limit))
+        .map_err(|error| card_raised(py, "card_snapshot", error, None))?;
+    Ok(PythonCardSample { inner: sample })
+}
+
+/// Persistent subscription to gpu-switch's card telemetry stream (`WatchCard`). Holding one keeps the daemon
+/// at its active sampling rate while adding no driver queries of its own; closing it releases that claim.
+#[pyclass(name = "CardWatcher", module = "gpu_queue._native", weakref)]
+struct PythonCardWatcher {
+    stream: Option<CardStream>,
+    owner: u32,
+}
+
+#[pymethods]
+impl PythonCardWatcher {
+    #[new]
+    #[pyo3(signature = (*, socket="/run/gpu-switch/host.sock", timeout=5.0))]
+    fn new(py: Python<'_>, socket: &str, timeout: f64) -> PyResult<Py<Self>> {
+        let limit = card_timeout(timeout)?;
+        let path = PathBuf::from(socket);
+        let stream = py
+            .detach(|| CardStream::connect(&path, limit))
+            .map_err(|error| card_raised(py, "watch_card", error, None))?;
+        let watcher = Py::new(
+            py,
+            Self {
+                stream: Some(stream),
+                owner: std::process::id(),
+            },
+        )?;
+        py.import("gpu_queue._native")?
+            .getattr("_card_watchers")?
+            .call_method1("add", (&watcher,))?;
+        Ok(watcher)
+    }
+
+    #[pyo3(signature = (timeout=None))]
+    fn next(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PythonCardSample> {
+        let limit = timeout.map(card_timeout).transpose()?;
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(PyRuntimeError::new_err("CardWatcher is closed"));
+        };
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while watching card".into())
+                }
+            })
+        };
+        let result = py.detach(|| stream.next_sample(limit, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let sample = result.map_err(|error| card_raised(py, "watch_card", error, interrupted))?;
+        Ok(PythonCardSample { inner: sample })
+    }
+
+    fn close(&mut self) {
+        self.stream = None;
+    }
+
+    fn inherited_close(&mut self) {
+        if self.owner != std::process::id() {
+            self.stream = None;
+        }
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<PythonCardSample> {
+        if self.stream.is_none() {
+            return Err(PyStopIteration::new_err(()));
+        }
+        self.next(py, None)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::compiler::python::register(py, module)?;
@@ -679,6 +957,9 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonPlace>()?;
     module.add_class::<PythonHandover>()?;
     module.add_class::<PythonOutage>()?;
+    module.add_class::<PythonCardProcess>()?;
+    module.add_class::<PythonCardSample>()?;
+    module.add_class::<PythonCardWatcher>()?;
     module.add("GpuLeaseInterrupted", py.get_type::<GpuLeaseInterrupted>())?;
     let unavailable = py.get_type::<AuthorityUnavailable>();
     // Every outage names its source and operation; one raised without them (a place's) names neither.
@@ -690,6 +971,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(place_handover, module)?)?;
     module.add_function(wrap_pyfunction!(transfer_place, module)?)?;
     module.add_function(wrap_pyfunction!(inherited_place, module)?)?;
+    module.add_function(wrap_pyfunction!(card_snapshot, module)?)?;
     // A package build names its executables; a development build has none to name.
     let executables = pyo3::types::PyDict::new(py);
     if let Some(bin) = option_env!("GPU_QUEUE_BIN") {
@@ -705,6 +987,10 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add(
         "_places",
+        py.import("weakref")?.getattr("WeakSet")?.call0()?,
+    )?;
+    module.add(
+        "_card_watchers",
         py.import("weakref")?.getattr("WeakSet")?.call0()?,
     )?;
     module.add_function(wrap_pyfunction!(_after_fork, module)?)?;
@@ -723,6 +1009,9 @@ fn _after_fork(py: Python<'_>) -> PyResult<()> {
     }
     for place in native.getattr("_places")?.try_iter()? {
         place?.call_method0("inherited_close")?;
+    }
+    for watcher in native.getattr("_card_watchers")?.try_iter()? {
+        watcher?.call_method0("inherited_close")?;
     }
     Ok(())
 }

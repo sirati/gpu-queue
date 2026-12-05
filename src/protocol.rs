@@ -188,6 +188,14 @@ pub fn turn_echoed(asked: Option<f64>, echoed: Option<f64>) -> Result<(), String
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// Turns the connection into a push stream of `Status` replies, keeping the daemon's active card sampling
+    /// cadence while connected.
+    WatchStatus,
+    /// Latest cached card observation from the daemon's own NVML poller; issues no extra driver query.
+    CardSnapshot,
+    /// Turns the connection into a push stream of `CardSnapshot` replies on each daemon card poll, keeping the
+    /// daemon's active card sampling cadence while connected.
+    WatchCard,
     SwitchGpu,
     /// Hold the line, let the GPU-resident jobs finish, then start NInfer.
     SwitchNinfer,
@@ -497,6 +505,9 @@ pub struct Reply {
     /// A submitted job's resume token and place in the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Resume>,
+    /// The daemon's latest cached card sample (`CardSnapshot` / `WatchCard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_snapshot: Option<CardSnapshot>,
 }
 
 impl Reply {
@@ -904,6 +915,73 @@ impl Default for Telemetry {
             error: "gpu-switch has read no card".into(),
         }
     }
+}
+
+/// A process on the card in the daemon's latest NVML sample, visible in the requester's pid namespace and
+/// excluding processes attributed to another side's gpu-switch jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardProcess {
+    pub pid: u32,
+    pub device: u32,
+    pub compute: bool,
+    pub graphics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    pub computing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_utilization: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_utilization: Option<u32>,
+}
+
+/// One active NVML clock-limiting reason in a card snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardThrottle {
+    pub name: String,
+    pub cause: String,
+}
+
+/// Complete card figures and visible processes from gpu-switch's latest cached NVML sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardSample {
+    pub sampled_at: f64,
+    #[serde(default)]
+    pub uuids: Vec<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_draw_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_limit_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_utilization: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_millijoules: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle_reasons: Option<Vec<CardThrottle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    pub compute_process_count: usize,
+    #[serde(default)]
+    pub processes: Vec<CardProcess>,
+}
+
+/// The card as gpu-switch last sampled it, or why no usable sample stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CardSnapshot {
+    Read(CardSample),
+    Unavailable { error: String },
+    Lost { error: String, loss: DeviceLoss },
 }
 
 /// One interval in which gpu-switch found the card lost, identified by the switch process's incarnation and its

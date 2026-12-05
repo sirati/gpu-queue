@@ -86,11 +86,13 @@ pub fn processes() -> Processes {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
     };
+    let mut path = String::with_capacity(32);
+    let mut buffer = Vec::with_capacity(4096);
     for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        if let Some((ppid, birth)) = lineage(pid) {
+        if let Ok((ppid, birth)) = stat_into(pid, &mut path, &mut buffer) {
             out.parents.insert(pid, ppid);
             out.births.insert(pid, birth);
         }
@@ -132,6 +134,25 @@ pub fn read_whole<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::i
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The parent and start time of `pid`, reusing caller-owned `path` and `buffer` with no per-PID heap allocations.
+fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64), Unread> {
+    use std::fmt::Write as _;
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/stat");
+    let read = read_whole(std::path::Path::new(path.as_str()), buffer).map_err(|error| unread(path, error))?;
+    let stat = std::str::from_utf8(read).map_err(|error| Unread::Failed(format!("{path}: {error}")))?;
+    let tail = stat
+        .rfind(')')
+        .and_then(|end| stat.get(end + 2..))
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let mut fields = tail.split_whitespace();
+    let ppid = fields.nth(1).and_then(|v| v.parse().ok());
+    // Index 19 is 18 fields after index 1 (nth(17)).
+    let birth = fields.nth(17).and_then(|v| v.parse().ok());
+    ppid.zip(birth)
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))
 }
 
 /// What `parse` takes from the fields of `/proc/<pid>/stat` after its command name, its state first, from one read.

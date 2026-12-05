@@ -1316,3 +1316,121 @@ fn vram_retention_begins_once_the_duty_is_judged() {
     assert_eq!(rules(&h.job(Who::Host, 1)), [json!("low_compute_duty")]);
     assert_eq!(computing.release(), [(json!("low_compute_duty"), json!(1))]);
 }
+
+#[test]
+fn watch_status_streams_and_adaptive_idle_polling_scales_with_watchers() {
+    use gpu_arbiter::client::{card_snapshot, watch_status};
+
+    let h = Harness::start(
+        "watch-adaptive",
+        Opts {
+            switch: json!({
+                "gpu_poll_interval_secs": 0.05,
+                "gpu_idle_poll_interval_secs": 2.0
+            }),
+            ..Opts::default()
+        },
+    );
+    // Wait until the daemon has produced its initial readable sample.
+    wait_until("initial card sample", T, || {
+        card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).is_ok()
+    });
+    // Settle past the initial startup tick into idle cadence.
+    std::thread::sleep(Duration::from_millis(150));
+    let first = card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let second = card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        first.sampled_at, second.sampled_at,
+        "card_snapshot reads cached data without triggering extra NVML queries while idle"
+    );
+
+    // Connect two concurrent WatchStatus streams; both receive pushed frames at active cadence.
+    let sock1 = h.sock(Who::Host).to_path_buf();
+    let sock2 = h.sock(Who::Host).to_path_buf();
+    let collect = |sock: std::path::PathBuf| {
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut frames = 0usize;
+            watch_status(
+                &sock,
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+                |frame| {
+                    assert!(frame.is_ok(), "{frame:?}");
+                    frames += 1;
+                    frames < 5 && started.elapsed() < Duration::from_secs(2)
+                },
+            );
+            (frames, started.elapsed())
+        })
+    };
+    let t1 = collect(sock1);
+    let t2 = collect(sock2);
+    let (f1, d1) = t1.join().unwrap();
+    let (f2, d2) = t2.join().unwrap();
+    assert!(f1 >= 5 && d1 < Duration::from_millis(1200), "stream 1: {f1} frames in {d1:?}");
+    assert!(f2 >= 5 && d2 < Duration::from_millis(1200), "stream 2: {f2} frames in {d2:?}");
+
+    // Once both watchers close, the daemon drops back to the 2.0 s idle cadence.
+    std::thread::sleep(Duration::from_millis(150));
+    let after1 = card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let after2 = card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        after1.sampled_at, after2.sampled_at,
+        "daemon returned to idle cadence after all watchers disconnected"
+    );
+}
+
+#[test]
+fn card_snapshot_and_watch_card_share_cached_samples_and_enforce_privacy() {
+    use gpu_arbiter::client::{card_snapshot, CardStream};
+
+    let h = Harness::start("card-privacy", Opts::default());
+    let mut holder = Client::start(
+        &h,
+        Who::Host,
+        &["--exclusive", "--mem", "256", "--sm", "80"],
+    );
+    assert!(holder.granted(T));
+    let pid = holder.pid() as u32;
+    wait_until("holder visible in host card snapshot", T, || {
+        card_snapshot(h.sock(Who::Host), Duration::from_secs(2))
+            .is_ok_and(|s| s.processes.iter().any(|p| p.pid == pid && p.computing))
+    });
+
+    let host_snap = card_snapshot(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    assert_eq!(host_snap.name, "Mock GPU");
+    assert_eq!(host_snap.uuids, ["GPU-00000000-0000-0000-0000-00000000c0de"]);
+    assert_eq!(host_snap.compute_process_count, 1);
+    assert_eq!(host_snap.gpu_utilization, Some(100));
+    assert_eq!(host_snap.memory_utilization, Some(50));
+    assert_eq!(host_snap.sm_clock_mhz, Some(2_700));
+    assert!(host_snap.energy_millijoules.is_some_and(|e| e > 0));
+    assert!(host_snap.memory_total_bytes.is_some_and(|b| b > 0));
+    assert!(host_snap.memory_used_bytes.is_some_and(|b| b >= 256 << 20));
+    let proc_info = host_snap.processes.iter().find(|p| p.pid == pid).unwrap();
+    assert!(proc_info.compute && proc_info.computing);
+    assert_eq!(proc_info.memory_bytes, Some(256 << 20));
+    assert_eq!(proc_info.sm_utilization, Some(80));
+    assert_eq!(proc_info.memory_utilization, Some(40));
+
+    // Container side sees card figures and process count, never host job PIDs.
+    let cont_snap = card_snapshot(h.sock(Who::Cont), Duration::from_secs(2)).unwrap();
+    assert_eq!(cont_snap.name, "Mock GPU");
+    assert_eq!(cont_snap.compute_process_count, 1);
+    assert!(
+        !cont_snap.processes.iter().any(|p| p.pid == pid),
+        "container side must not see host job PID {pid}: {:?}",
+        cont_snap.processes
+    );
+
+    // WatchCard streams fresh samples from the daemon's poller.
+    let mut stream = CardStream::connect(h.sock(Who::Host), Duration::from_secs(2)).unwrap();
+    let s1 = stream.next_sample(None, &|| Ok(())).unwrap();
+    let s2 = stream.next_sample(None, &|| Ok(())).unwrap();
+    assert!(s2.sampled_at >= s1.sampled_at);
+    drop(stream);
+    holder.release();
+}

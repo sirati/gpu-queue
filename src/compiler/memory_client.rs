@@ -64,6 +64,25 @@ pub struct HostMemoryClaim {
     /// answer clears or renews it.
     cleanup: Option<Deadline>,
 }
+/// Whether a health answer proves host-memory protocol 1: `Some(true)` if it does, `Some(false)` if it
+/// explicitly lacks protocol 1, and `None` if an older brief reply omitted `host_memory` and named no capability
+/// that implies it.
+fn host_memory_supported(health: &Value) -> Option<bool> {
+    if health["host_memory"]["protocol"] == 1 {
+        return Some(true);
+    }
+    if health.get("host_memory").is_some() {
+        return Some(false);
+    }
+    if health["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|cap| cap == "transfer"))
+    {
+        return Some(true);
+    }
+    None
+}
+
 impl HostMemoryClaim {
     /// `purpose` none is unknown, what every gen-16 client declares.
     pub fn new(
@@ -182,6 +201,27 @@ impl HostMemoryClaim {
         }
         Ok(())
     }
+    /// Checks that the service offers every capability in `required` and host-memory protocol 1, in one brief
+    /// health exchange. A later `acquire` needs no second health check.
+    pub async fn require(&mut self, required: &[&str], deadline: Deadline) -> Result<Value, Failure> {
+        let health = self.client.require(required, deadline).await?;
+        self.verify_host_memory(&health, deadline).await?;
+        Ok(health)
+    }
+    async fn verify_host_memory(&mut self, health: &Value, deadline: Deadline) -> Result<(), Failure> {
+        let supported = match host_memory_supported(health) {
+            Some(supported) => supported,
+            None => self.client.health(deadline).await?["host_memory"]["protocol"] == 1,
+        };
+        if !supported {
+            return Err(Failure::Refused(
+                "native daemon does not support host memory admission; use the updated service"
+                    .into(),
+            ));
+        }
+        self.checked = true;
+        Ok(())
+    }
     /// Registers the claim without waiting for it; the answer carries the
     /// daemon's warnings about the request.
     pub async fn register(&mut self) -> Result<Value, Failure> {
@@ -197,16 +237,13 @@ impl HostMemoryClaim {
     pub async fn acquire(&mut self, cancel: &CancelToken) -> Result<(), Failure> {
         self.check().map_err(Failure::Invalid)?;
         if !self.checked {
+            let deadline = Deadline::snapshot();
             let health = cancel
-                .or_cancelled(self.client.health(Deadline::snapshot()))
+                .or_cancelled(self.client.brief_health(deadline))
                 .await?;
-            if health["host_memory"]["protocol"] != 1 {
-                return Err(Failure::Refused(
-                    "native daemon does not support host memory admission; use the updated service"
-                        .into(),
-                ));
-            }
-            self.checked = true;
+            cancel
+                .or_cancelled(self.verify_host_memory(&health, deadline))
+                .await?;
         }
         self.attempted = true;
         // Every reissue carries the whole declaration from this owner, as the daemon requires of a replay.

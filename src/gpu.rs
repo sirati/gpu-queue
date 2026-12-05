@@ -249,6 +249,10 @@ pub struct Sample {
     pub utilisation: HashMap<u32, Use>,
     /// `(total, free)` bytes of the device with least free memory.
     pub memory: Option<(u64, u64)>,
+    /// First device's `(total, free, used)` bytes, read in the same sample.
+    pub first_memory: Option<(u64, u64, u64)>,
+    /// Device index of each process reported in `compute` or `graphics` (defaults to 0 when absent).
+    pub device_of: HashMap<u32, u32>,
     /// The devices read.
     pub identity: Identity,
     /// The first device's figures.
@@ -284,12 +288,16 @@ impl Reader for Handle {
                 total.memory += latest.memory;
             }
         }
-        let memory = devices
+        let memories = devices
             .0
             .iter()
             .map(|device| device.memory_info().map_err(failed("nvmlDeviceGetMemoryInfo_v2")))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let first_memory = memories
+            .first()
+            .map(|memory| (memory.total, memory.free, memory.used));
+        let memory = memories
+            .iter()
             .min_by_key(|memory| memory.free)
             .map(|memory| (memory.total, memory.free));
         let identity = Identity::of(
@@ -300,22 +308,30 @@ impl Reader for Handle {
                 .collect::<Result<_, _>>()?,
         );
         let figures = figures(devices.first())?;
+        let mut device_of = HashMap::new();
+        let compute = processes_indexed(
+            &devices,
+            "nvmlDeviceGetComputeRunningProcesses_v3",
+            Device::running_compute_processes,
+            &mut device_of,
+        )?;
+        let graphics = processes_indexed(
+            &devices,
+            "nvmlDeviceGetGraphicsRunningProcesses_v3",
+            Device::running_graphics_processes,
+            &mut device_of,
+        )?;
+        let card = card(devices.first(), &figures, &memories[0])?;
         Ok(Sample {
-            compute: processes(
-                &devices,
-                "nvmlDeviceGetComputeRunningProcesses_v3",
-                Device::running_compute_processes,
-            )?,
-            graphics: processes(
-                &devices,
-                "nvmlDeviceGetGraphicsRunningProcesses_v3",
-                Device::running_graphics_processes,
-            )?,
+            compute,
+            graphics,
             computing,
             utilisation,
             memory,
+            first_memory,
+            device_of,
             identity,
-            card: card(devices.first(), &figures)?,
+            card,
             figures,
         })
     }
@@ -374,13 +390,26 @@ fn processes<'nvml>(
     call: &str,
     list: impl Fn(&Device<'nvml>) -> Result<Vec<ProcessInfo>, NvmlError>,
 ) -> Result<Vec<(u32, Option<u64>)>, Failure> {
+    let mut ignored = HashMap::new();
+    processes_indexed(devices, call, list, &mut ignored)
+}
+
+/// Like [`processes`], also recording each process's device index in `device_of`.
+fn processes_indexed<'nvml>(
+    devices: &Devices<'nvml>,
+    call: &str,
+    list: impl Fn(&Device<'nvml>) -> Result<Vec<ProcessInfo>, NvmlError>,
+    device_of: &mut HashMap<u32, u32>,
+) -> Result<Vec<(u32, Option<u64>)>, Failure> {
     let mut found = Vec::new();
-    for device in &devices.0 {
+    for (index, device) in devices.0.iter().enumerate() {
+        let index = u32::try_from(index).unwrap_or(0);
         found.extend(list(device).map_err(failed(call))?.into_iter().map(|process| {
             let memory = match process.used_gpu_memory {
                 UsedGpuMemory::Used(bytes) => Some(bytes),
                 UsedGpuMemory::Unavailable => None,
             };
+            device_of.entry(process.pid).or_insert(index);
             (process.pid, memory)
         }));
     }
@@ -452,10 +481,11 @@ fn figures(device: &Device<'_>) -> Result<Figures, Failure> {
 
 /// The panel's view of the first device: a figure the card does not support holds its type's default and is
 /// listed by field in `unsupported`.
-fn card(device: &Device<'_>, figures: &Figures) -> Result<Card, Failure> {
-    let memory = device
-        .memory_info()
-        .map_err(failed("nvmlDeviceGetMemoryInfo_v2"))?;
+fn card(
+    device: &Device<'_>,
+    figures: &Figures,
+    memory: &nvml_wrapper::struct_wrappers::device::MemoryInfo,
+) -> Result<Card, Failure> {
     let name = supported("nvmlDeviceGetName", device.name())?;
     let unsupported = [
         ("name", name.is_none()),

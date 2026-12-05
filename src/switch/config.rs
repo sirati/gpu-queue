@@ -24,6 +24,10 @@ pub struct SwitchConfig {
     pub linger_secs: f64,
     #[serde(default = "d_poll")]
     pub gpu_poll_interval_secs: f64,
+    /// Card poll interval while no job is active/queued, NInfer is steady, and no live viewer or card watcher is
+    /// connected.
+    #[serde(default = "d_idle_poll")]
+    pub gpu_idle_poll_interval_secs: f64,
     /// Card samples while an admission waits on one: at most this often.
     #[serde(default = "d_wanted_poll")]
     pub gpu_wanted_poll_interval_secs: f64,
@@ -98,6 +102,9 @@ fn d_linger() -> f64 {
 }
 fn d_poll() -> f64 {
     0.1
+}
+fn d_idle_poll() -> f64 {
+    1.0
 }
 fn d_wanted_poll() -> f64 {
     0.05
@@ -220,6 +227,7 @@ impl SwitchConfig {
         }
         for (name, v) in [
             ("gpu_poll_interval_secs", self.gpu_poll_interval_secs),
+            ("gpu_idle_poll_interval_secs", self.gpu_idle_poll_interval_secs),
             ("gpu_reopen_interval_secs", self.gpu_reopen_interval_secs),
             ("gpu_read_deadline_secs", self.gpu_read_deadline_secs),
             ("history_interval_secs", self.history_interval_secs),

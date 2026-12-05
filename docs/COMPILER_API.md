@@ -579,4 +579,7 @@ These are service generation 17. Memory admission as described above is
 generation 19, which serves `gpu_place` claims as ordinary where generation 18 served
 them first. Parties as described above are generation 20: a claim's or group's party is the
 systemd unit of its registrant or submitter, read once and saved; `--handoff-capabilities` is
-unchanged and a successor of a lower generation is refused.
+unchanged and a successor of a lower generation is refused. Generation 27 adds `host_memory`
+protocol version to brief health so `host-claim` and `HostMemoryClaim` never fetch the full
+queue/claim tables before waiting, and `host-claim` watches `--cancel-file` via Linux `inotify`
+instead of polling every 200 ms.

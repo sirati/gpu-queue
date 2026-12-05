@@ -553,16 +553,22 @@ fn history(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
 /// How long the live view waits for each status before showing the daemon as unreachable.
 const LIVE_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The queue and the card as they are now, ten times a second, until the viewer quits.
+/// The queue and the card streamed over one persistent connection to gpu-switch, until the viewer quits.
 fn live_status(socket: &Path, show_command: bool) -> Result<ExitCode, String> {
     let socket = socket.to_path_buf();
-    live::run(
-        Duration::from_millis(100),
-        move || match client::get_status_within(&socket, LIVE_STATUS_TIMEOUT) {
-            Ok(s) => status_view::live(&s, show_command),
-            Err(error) => live::Page { fixed: vec![format!("gpu-switch unreachable: {error}")], scrolled: Vec::new() },
-        },
-    )?;
+    let refresh = Duration::from_millis(100);
+    live::stream(refresh, move |sink| {
+        client::watch_status(&socket, LIVE_STATUS_TIMEOUT, refresh, |frame| {
+            let page = match frame {
+                Ok(s) => status_view::live(&s, show_command),
+                Err(error) => live::Page {
+                    fixed: vec![format!("gpu-switch unreachable: {error}")],
+                    scrolled: Vec::new(),
+                },
+            };
+            sink.send(page)
+        });
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
