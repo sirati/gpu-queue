@@ -168,12 +168,36 @@ pub fn archive(d: &Daemon) {
     }
 }
 
-/// Archives every `history_interval_secs`, until the daemon is dropped.
-pub async fn run(d: Arc<Daemon>) {
+/// The one task that archives finished jobs while gpu-switch serves. `finish` stops it and waits
+/// until any pass in flight has marked its appended jobs archived, so the final save never records
+/// a job as unarchived after it was written to history.
+pub(crate) struct Archiver {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Archiver {
+    pub(crate) fn spawn(d: Arc<Daemon>) -> Archiver {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        Archiver { stop, task: tokio::spawn(run(d, stopped)) }
+    }
+
+    pub(crate) async fn finish(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// Archives every `history_interval_secs`, until stopped or the daemon is dropped.
+async fn run(d: Arc<Daemon>, mut stopped: tokio::sync::oneshot::Receiver<()>) {
     let mut period = tokio::time::interval(secs(d.config.history_interval_secs));
     period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        period.tick().await;
+        tokio::select! {
+            biased;
+            _ = &mut stopped => return,
+            _ = period.tick() => {}
+        }
         let pass = d.clone();
         if tokio::task::spawn_blocking(move || archive(&pass)).await.is_err() {
             return;

@@ -62,20 +62,22 @@ pub async fn serve(
     tokio::spawn(poller::run(d.clone()));
     tokio::spawn(startup::run(d.clone()));
     tokio::spawn(daemon::run(d.clone()));
-    tokio::spawn(history::run(d.clone()));
+    let archiver = history::Archiver::spawn(d.clone());
     let saver = persist::Saver::spawn(d.clone());
     stop.await;
-    self::stop(serving, saver, &d).await;
+    self::stop(serving, archiver, saver, &d).await;
     Ok(())
 }
 
-/// Publishes that the daemon stops, then finishes the saver: its join, the last save and everything after them fall
-/// inside the interval in which settlement's choices read `Stopping`.
-async fn stop(serving: Serving<'_>, saver: persist::Saver, d: &Daemon) {
+/// Publishes that the daemon stops, then finishes the archiver and saver: their joins, the last save and everything
+/// after them fall inside the interval in which settlement's choices read `Stopping`.
+async fn stop(serving: Serving<'_>, archiver: history::Archiver, saver: persist::Saver, d: &Daemon) {
     #[cfg(test)]
     let _scope = shutdown::ShutdownScope::open(d);
     serving.stop();
     let _ = writeln!(std::io::stderr(), "gpu-switch: stopping");
+    // Finish any in-flight history append before the last save so appended jobs are saved as archived.
+    archiver.finish().await;
     // Saved before any connection closes: the clients resume what it holds.
     saver.finish(d).await;
     eprintln!("gpu-switch: shutting down");
@@ -195,7 +197,15 @@ mod tests {
     /// saver here, and the saver, first polled after the stop was sent, returns without saving.
     fn stopped(d: &Arc<Daemon>) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async { stop(d.lifecycle.serving(), persist::Saver::spawn(d.clone()), d).await });
+        runtime.block_on(async {
+            stop(
+                d.lifecycle.serving(),
+                history::Archiver::spawn(d.clone()),
+                persist::Saver::spawn(d.clone()),
+                d,
+            )
+            .await
+        });
     }
 
     #[test]
