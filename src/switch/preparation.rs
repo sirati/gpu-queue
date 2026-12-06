@@ -3,14 +3,14 @@
 //! than K counted entries of its own share (the share floor). Counted are the waiting entries that arrived
 //! ready and the told places that are not parked; a parked place waits for a large host claim in a process
 //! that holds nothing. Telling is never taken back.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    now_unix, Blocker, BlockerKind, ClientMsg, JobSpec, JobState, PreparationView, ProcessIdentity,
-    ReadyFigures,
+    now_unix, Blocker, BlockerKind, ClientMsg, JobSpec, JobState, Mode, PreparationView,
+    ProcessIdentity, ReadyFigures,
 };
 use crate::switch::config::secs;
 use crate::switch::daemon::Daemon;
@@ -84,19 +84,47 @@ impl Telling {
 /// continuously idle (`State::idle_since`) for its dwell window.
 pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blocker> {
     let (places, per_share) = (d.config.preparation_places, d.config.preparation_places_per_share);
+    let foreign_card = if s.view.card.fresh_after(s.left_gpu_at) {
+        match super::card::usable(d, s) {
+            super::card::Usable::Card(Some(card))
+                if super::daemon::foreign_busy(s, Some(card), &HashSet::new()) > 0 =>
+            {
+                Some(card)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let foreign_active = foreign_card.is_some();
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
     let mut ahead: BTreeSet<String> = BTreeSet::new();
+    // While foreign GPU compute blocks exclusive entries, shared places count only non-foreign-blocked
+    // entries ahead of them so blocked exclusives do not prevent shared places from preparing and skipping ahead.
+    let mut shared_counted = 0usize;
+    let mut shared_by_share: HashMap<String, usize> = HashMap::new();
+    let mut shared_ahead: BTreeSet<String> = BTreeSet::new();
     let mut told = Vec::new();
     let mut untold = HashMap::new();
     for (_, entry) in s.line() {
         let Entry::Job(side, id) = entry else {
             counted += 1;
+            if !foreign_active || s.switch_to_ninfer {
+                shared_counted += 1;
+            }
             continue;
         };
         let Some(job) = s.job(side, id) else { continue };
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
+        let shared_share_ahead = shared_by_share.get(&job.share).copied().unwrap_or(0);
         let waiting_untold = job.place.as_ref().is_some_and(|place| !place.told());
+        let shared_bypass = foreign_active && !job.spec.idle_only && job.mode() == Mode::Shared;
+        let (eff_counted, eff_share_ahead) = if shared_bypass {
+            (shared_counted, shared_share_ahead)
+        } else {
+            (counted, share_ahead)
+        };
         let tells = if job.spec.idle_only {
             let dwell = secs(job.spec.idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs));
             let dwelled = s
@@ -104,25 +132,26 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .is_some_and(|since| now.saturating_duration_since(since) >= dwell);
             waiting_untold && counted == 0 && dwelled && (places > 0 || per_share > 0)
         } else {
-            waiting_untold && (counted < places || share_ahead < per_share)
+            waiting_untold && (eff_counted < places || eff_share_ahead < per_share)
         };
         if tells {
             told.push((
                 side,
                 id,
                 Telling {
-                    counted_ahead: counted,
-                    counted_share_ahead: share_ahead,
+                    counted_ahead: eff_counted,
+                    counted_share_ahead: eff_share_ahead,
                     places,
                     per_share,
                 },
             ));
         } else if waiting_untold {
+            let shares_set = if shared_bypass { &shared_ahead } else { &ahead };
             untold.insert(
                 (side, id),
                 Blocker {
                     kind: BlockerKind::PreparingAhead,
-                    shares: ahead.iter().cloned().collect(),
+                    shares: shares_set.iter().cloned().collect(),
                 },
             );
         }
@@ -130,6 +159,15 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             counted += 1;
             *by_share.entry(job.share.clone()).or_default() += 1;
             ahead.insert(job.share.clone());
+            let job_foreign_blocked = foreign_card.is_some_and(|card| {
+                job.mode() == Mode::Exclusive
+                    && super::daemon::foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
+            });
+            if !job_foreign_blocked {
+                shared_counted += 1;
+                *shared_by_share.entry(job.share.clone()).or_default() += 1;
+                shared_ahead.insert(job.share.clone());
+            }
         }
     }
     let mut records = Vec::new();

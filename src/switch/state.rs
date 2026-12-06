@@ -552,16 +552,26 @@ impl State {
         }
     }
 
-    /// An admissible non-idle exclusive entry or NInfer waits in the line; a place still preparing or an
-    /// `--idle-only` job does not count (idle-only work never asks cooperative jobs to yield).
+    /// An admissible non-idle exclusive entry or NInfer waits in the line and is not blocked by a foreign GPU
+    /// compute process; a place still preparing, an `--idle-only` job, or an exclusive entry that cannot run
+    /// while a foreign process holds the card does not count (yielding managed jobs would not free the card).
+    /// A sample taken before `left_gpu_at` may still list a just-departed managed job, so ignore stale samples.
     pub fn exclusive_waiting(&self) -> bool {
+        let card = self
+            .view
+            .card
+            .fresh_after(self.left_gpu_at)
+            .then(|| self.view.card.sample())
+            .flatten();
         self.line().iter().any(|(_, e)| {
             self.entry_mode(*e) == Mode::Exclusive
                 && match e {
-                    Entry::Job(side, id) => {
-                        self.job(*side, *id).is_some_and(|j| !j.spec.idle_only && j.admissible())
-                    }
-                    Entry::Ninfer => true,
+                    Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
+                        !j.spec.idle_only
+                            && j.admissible()
+                            && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
+                    }),
+                    Entry::Ninfer => super::daemon::foreign_busy(self, card, &HashSet::new()) == 0,
                 }
         })
     }

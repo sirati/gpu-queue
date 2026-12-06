@@ -164,6 +164,14 @@ Admission scans the waiting line in priority order:
   and its estimated duration fits in the longest remaining declared runtime of
   the currently running jobs. Estimates are per admission; elapsed grant time
   is deducted. Unknown or expired estimates do not authorise a queue jump.
+- While unmanaged foreign GPU compute processes are on the card, exclusive
+  entries (and queued NInfer without an explicit `switch-ninfer`) cannot run,
+  so normal shared jobs that fit in the remaining free VRAM always skip past
+  foreign-blocked waiters (and foreign-blocked exclusive places do not block
+  shared places from preparing) regardless of runtime estimate, even if
+  exclusive jobs wait longer. Shared admission checks remaining free VRAM
+  beside foreign processes even when zero managed jobs are running;
+  `--idle-only` jobs still wait for the GPU to be completely empty.
 - Running exclusives and NInfer still prevent shared admission. A queued
   NInfer switch retains its explicit barrier.
 - Decisions use a card sample taken after the last time anything left the

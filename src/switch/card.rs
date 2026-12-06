@@ -171,6 +171,14 @@ impl CardState {
         matches!(self.known, Known::Readable { .. })
     }
 
+    /// The latest readable card sample, if any. Grants must still gate on [`usable`].
+    pub fn sample(&self) -> Option<&Sample> {
+        match &self.known {
+            Known::Readable { sample, .. } => Some(sample),
+            Known::Unconfigured | Known::Unread { .. } | Known::Lost { .. } => None,
+        }
+    }
+
     /// The status summary: `rest`, today's summary, behind the loss while the card is lost.
     pub fn summary(&self, rest: String) -> String {
         match &self.known {

@@ -447,7 +447,11 @@ fn ninfer_off_gpu(d: &Daemon, s: &State) -> bool {
 /// Compute pids on the card that belong to no job of ours and no NInfer,
 /// minus idle graphics/compute clients (as tools/_gpu_card.py:22-30).
 /// `except`: the candidate's own tree. No card, on a host without one: none.
-fn foreign_busy(s: &State, card: Option<&crate::gpu::Sample>, except: &HashSet<u32>) -> usize {
+pub(crate) fn foreign_busy(
+    s: &State,
+    card: Option<&crate::gpu::Sample>,
+    except: &HashSet<u32>,
+) -> usize {
     let Some(g) = card else { return 0 };
     let mut ours: HashSet<u32> = except.clone();
     for j in s.running() {
@@ -464,17 +468,39 @@ fn foreign_busy(s: &State, card: Option<&crate::gpu::Sample>, except: &HashSet<u
         .count()
 }
 
-/// The room rule against the running jobs (see room.rs), on the usable sample `card`; on a host without a card,
-/// admit.
-fn room_for(s: &State, card: Option<&crate::gpu::Sample>, need: u64) -> Result<(), String> {
-    if s.running().next().is_none() {
-        return Ok(());
+/// Outcome of checking VRAM room for a shared candidate.
+struct RoomCheck {
+    admitted: Result<(), String>,
+    /// True when `need` exceeds the VRAM left by foreign GPU processes even if all running managed jobs exited.
+    blocked_by_foreign: bool,
+}
+
+/// The room rule against the running jobs and any foreign GPU compute processes (see room.rs), on the usable
+/// sample `card`; on a host without a card, admit. When foreign compute processes occupy the card, a shared job
+/// is not alone and must fit in the remaining free VRAM even with zero managed jobs running.
+fn room_for(
+    s: &State,
+    card: Option<&crate::gpu::Sample>,
+    need: u64,
+    foreign: usize,
+) -> RoomCheck {
+    if s.running().next().is_none() && foreign == 0 {
+        return RoomCheck {
+            admitted: Ok(()),
+            blocked_by_foreign: false,
+        };
     }
     let Some(g) = card else {
-        return Ok(());
+        return RoomCheck {
+            admitted: Ok(()),
+            blocked_by_foreign: false,
+        };
     };
     let Some((total, free)) = g.memory else {
-        return Err("waiting for a GPU sample".into());
+        return RoomCheck {
+            admitted: Err("waiting for a GPU sample".into()),
+            blocked_by_foreign: false,
+        };
     };
     let mut parties: HashMap<Party, Holder> = HashMap::new();
     for j in s.running() {
@@ -496,7 +522,12 @@ fn room_for(s: &State, card: Option<&crate::gpu::Sample>, need: u64) -> Result<(
                 match mem {
                     Some(m) => actual += m,
                     // tools/_gpu_card.py:79-80: unverifiable means no.
-                    None => return Err("GPU memory of a running job cannot be verified".into()),
+                    None => {
+                        return RoomCheck {
+                            admitted: Err("GPU memory of a running job cannot be verified".into()),
+                            blocked_by_foreign: false,
+                        }
+                    }
                 }
             }
         }
@@ -509,16 +540,46 @@ fn room_for(s: &State, card: Option<&crate::gpu::Sample>, need: u64) -> Result<(
     }
     let others: Vec<Holder> = parties.into_values().collect();
     let used = total.saturating_sub(free);
-    if room::admits(total, used, &others, false, need) {
-        Ok(())
+    let avail_signed = room::available(total, used, &others);
+    let fits = if foreign > 0 {
+        avail_signed >= need as i128
     } else {
-        let avail = room::available(total, used, &others).max(0) as u64;
-        Err(format!(
-            "waiting for {} of VRAM beside {} job(s): {} available",
+        room::admits(total, used, &others, false, need)
+    };
+    if fits {
+        return RoomCheck {
+            admitted: Ok(()),
+            blocked_by_foreign: false,
+        };
+    }
+    let avail = avail_signed.max(0) as u64;
+    let has_unattr = others.iter().any(|h| h.actual.is_none());
+    let attr_actual: u64 = others
+        .iter()
+        .filter_map(|h| h.actual)
+        .fold(0u64, u64::saturating_add);
+    let free_without_managed = total.saturating_sub(used.saturating_sub(attr_actual));
+    let blocked_by_foreign = foreign > 0 && !has_unattr && need > free_without_managed;
+    let why = match (others.len(), foreign) {
+        (0, n) => format!(
+            "waiting for {} of VRAM beside {n} foreign GPU process(es): {} available",
             mib(need),
-            others.len(),
             mib(avail)
-        ))
+        ),
+        (m, 0) => format!(
+            "waiting for {} of VRAM beside {m} job(s): {} available",
+            mib(need),
+            mib(avail)
+        ),
+        (m, n) => format!(
+            "waiting for {} of VRAM beside {m} job(s) and {n} foreign GPU process(es): {} available",
+            mib(need),
+            mib(avail)
+        ),
+    };
+    RoomCheck {
+        admitted: Err(why),
+        blocked_by_foreign,
     }
 }
 
@@ -746,8 +807,12 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     let mut reasons: Vec<(Entry, Wait, Option<Blocker>)> = Vec::new();
     // Why every later entry waits once one is reached that holds the line.
     let mut blocked = s.ninfer_owns().then(ninfer);
-    // What the first entry that could not be admitted waits for, once one could not.
-    let mut bypassing: Option<Option<Blocker>> = None;
+    // What the first un-admitted entry waits for (keeps later exclusive entries in line order).
+    let mut exclusive_ahead: Option<Option<Blocker>> = None;
+    // What the first managed-blocked entry waits for (enforces backfill horizon on later shared jobs).
+    // Entries blocked by a foreign GPU compute process do not set this, so fitting shared jobs skip them
+    // instead of idling the GPU while the unmanaged foreign process runs.
+    let mut shared_horizon: Option<Option<Blocker>> = None;
     let mut holders = Holders::of(s);
     for (pos, (_, entry)) in line.iter().enumerate() {
         if let Entry::Job(side, id) = *entry {
@@ -831,20 +896,33 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
         let running = holders.count;
         match *entry {
             Entry::Ninfer => {
-                match (running, foreign_busy(s, card, &HashSet::new())) {
-                    (0, 0) => start_ninfer(d, s),
-                    (0, n) => reasons.push((
-                        Entry::Ninfer,
-                        Wait::Card(format!("waiting for {n} foreign GPU process(es) to exit")),
-                        None,
-                    )),
-                    _ => reasons.push((
-                        Entry::Ninfer,
-                        Wait::Event(format!("waiting for {running} job(s) on the GPU to finish")),
-                        None,
-                    )),
+                let foreign = foreign_busy(s, card, &HashSet::new());
+                match (running, foreign) {
+                    (0, 0) => {
+                        start_ninfer(d, s);
+                        blocked = Some(ninfer());
+                    }
+                    (_, n) if n > 0 => {
+                        reasons.push((
+                            Entry::Ninfer,
+                            Wait::Card(format!("waiting for {n} foreign GPU process(es) to exit")),
+                            None,
+                        ));
+                        if switching {
+                            blocked = Some(ninfer());
+                        } else if exclusive_ahead.is_none() {
+                            exclusive_ahead = Some(ninfer());
+                        }
+                    }
+                    _ => {
+                        reasons.push((
+                            Entry::Ninfer,
+                            Wait::Event(format!("waiting for {running} job(s) on the GPU to finish")),
+                            None,
+                        ));
+                        blocked = Some(ninfer());
+                    }
                 }
-                blocked = Some(ninfer());
             }
             Entry::Job(side, id) => {
                 let (mode, vram, root, detached, share, idle_only, idle_dwell_secs) = match s.job(side, id) {
@@ -861,11 +939,12 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                 };
                 let room = Holders::blocker(BlockerKind::VramRoom, &holders.shares);
                 let exclusive = Holders::blocker(BlockerKind::ExclusiveRunning, &holders.exclusive_shares);
+                let foreign = foreign_busy(s, card, &s.tree(root));
                 let idle_check = if idle_only {
                     if let Some((why, blocker)) = idle_hard_blocker(d, s) {
-                        Err((why, blocker))
+                        Err((why, blocker, false))
                     } else if let Some(why) = idle_card_pending(d, s) {
-                        Err((Wait::Card(why), None))
+                        Err((Wait::Card(why), None, false))
                     } else if running > 0 {
                         Err((
                             Wait::Event(format!(
@@ -875,6 +954,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                                 true => exclusive.clone(),
                                 false => room.clone(),
                             },
+                            false,
                         ))
                     } else {
                         let dwell = secs(idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs));
@@ -888,6 +968,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                                     format_dwell(dwell)
                                 )),
                                 None,
+                                false,
                             ))
                         } else {
                             Ok(())
@@ -902,41 +983,53 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                             "waiting for its client to come back after gpu-switch restarted".into(),
                         ),
                         None,
+                        false,
                     )),
-                    Mode::Exclusive if bypassing.is_some() => Err((
+                    Mode::Exclusive if exclusive_ahead.is_some() => Err((
                         Wait::Event("waiting behind an earlier job".into()),
-                        bypassing.clone().flatten(),
+                        exclusive_ahead.clone().flatten(),
+                        foreign > 0,
                     )),
-                    Mode::Shared
-                        if bypassing.is_some() && !super::backfill::fits(s, side, id, now) =>
-                    {
-                        Err((
-                            Wait::Event(
-                                "expected runtime does not fit the running jobs' remaining time"
-                                    .into(),
-                            ),
-                            bypassing.clone().flatten(),
-                        ))
-                    }
+                    Mode::Exclusive if foreign > 0 => Err((
+                        Wait::Card(format!(
+                            "waiting for {foreign} foreign GPU process(es) to exit"
+                        )),
+                        None,
+                        true,
+                    )),
                     Mode::Exclusive if running > 0 => Err((
                         Wait::Event(format!("waiting for {running} job(s) on the GPU to finish")),
                         match holders.exclusive {
                             true => exclusive,
                             false => room,
                         },
+                        false,
                     )),
-                    Mode::Exclusive => match foreign_busy(s, card, &s.tree(root)) {
-                        0 => Ok(()),
-                        n => Err((
-                            Wait::Card(format!("waiting for {n} foreign GPU process(es) to exit")),
-                            None,
-                        )),
-                    },
+                    Mode::Exclusive => Ok(()),
+                    Mode::Shared
+                        if shared_horizon.is_some() && !super::backfill::fits(s, side, id, now) =>
+                    {
+                        Err((
+                            Wait::Event(
+                                "expected runtime does not fit the running jobs' remaining time"
+                                    .into(),
+                            ),
+                            shared_horizon.clone().flatten(),
+                            false,
+                        ))
+                    }
                     Mode::Shared if holders.exclusive => Err((
                         Wait::Event("waiting for an exclusive job on the GPU to finish".into()),
                         exclusive,
+                        false,
                     )),
-                    Mode::Shared => room_for(s, card, vram).map_err(|why| (Wait::Card(why), room)),
+                    Mode::Shared => {
+                        let check = room_for(s, card, vram, foreign);
+                        check.admitted.map_err(|why| {
+                            let blocker = if holders.count == 0 { None } else { room };
+                            (Wait::Card(why), blocker, check.blocked_by_foreign)
+                        })
+                    }
                 });
                 match verdict {
                     Ok(()) => {
@@ -946,16 +1039,20 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                             blocked = Some(Holders::blocker(BlockerKind::ExclusiveRunning, &[share]));
                         }
                     }
-                    Err((why, blocker)) => {
+                    Err((why, blocker, foreign_blocked)) => {
                         let (why, blocker) = match (fixed, idle_only) {
                             (Some(t), false) => (Wait::Event(t.to_string()), ninfer()),
                             _ => (why, blocker),
                         };
-                        if bypassing.is_none() {
-                            bypassing = Some(match mode {
-                                Mode::Exclusive => Holders::blocker(BlockerKind::ExclusiveAhead, &[share]),
-                                Mode::Shared => blocker.clone(),
-                            });
+                        let ahead_blocker = match mode {
+                            Mode::Exclusive => Holders::blocker(BlockerKind::ExclusiveAhead, &[share]),
+                            Mode::Shared => blocker.clone(),
+                        };
+                        if exclusive_ahead.is_none() {
+                            exclusive_ahead = Some(ahead_blocker.clone());
+                        }
+                        if shared_horizon.is_none() && !foreign_blocked && !idle_only {
+                            shared_horizon = Some(ahead_blocker);
                         }
                         reasons.push((Entry::Job(side, id), why, blocker));
                     }
@@ -3461,6 +3558,415 @@ mod tests {
                     }
                 }
                 assert!(p2_revoked, "p2 must receive ClientMsg::Revoked when serve_wanted turns on");
+            }
+        }
+
+        mod foreign_shared_bypass {
+            use super::*;
+            use crate::protocol::{JobSpec, ReadyFigures};
+            use crate::switch::control::tests::{daemon, enter, spec};
+
+            const SIDE: Side = Side::Host(1000);
+            const GIB: u64 = 1 << 30;
+            const FOREIGN_PID: u32 = 999_999;
+
+            fn observe(d: &Arc<Daemon>, sample: crate::gpu::Sample) {
+                let obs = crate::switch::card::tests::sampled(sample, Instant::now());
+                d.observe(|s| crate::switch::card::observe(d, s, obs));
+            }
+
+            fn foreign_sample(total: u64, foreign_used: u64, other_compute: &[(u32, u64)]) -> crate::gpu::Sample {
+                let mut compute = vec![(FOREIGN_PID, Some(foreign_used))];
+                let mut used = foreign_used;
+                for &(pid, mem) in other_compute {
+                    compute.push((pid, Some(mem)));
+                    used += mem;
+                }
+                crate::gpu::Sample {
+                    compute,
+                    memory: Some((total, total.saturating_sub(used))),
+                    ..Default::default()
+                }
+            }
+
+            #[test]
+            fn shared_jobs_skip_foreign_blocked_exclusives_when_vram_fits_and_respect_free_vram() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({"nvml": mock}));
+                // Foreign Python process holds 18 GiB of 32 GiB (14 GiB free).
+                observe(&d, foreign_sample(32 * GIB, 18 * GIB, &[]));
+
+                let (excl, _rx_e) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("excl"))
+                    },
+                    false,
+                    None,
+                );
+                let (too_big, _rx_big) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 20 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("big"))
+                    },
+                    false,
+                    None,
+                );
+                let (fits1, _rx_f1) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        cooperative: true,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s1"))
+                    },
+                    false,
+                    None,
+                );
+                let (fits2, _rx_f2) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s2"))
+                    },
+                    false,
+                    None,
+                );
+                let (fits3, _rx_f3) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 4 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s3"))
+                    },
+                    false,
+                    None,
+                );
+                let now = Instant::now();
+                d.with(|s| schedule_at(&d, s, now));
+                d.with(|s| {
+                    assert_eq!(s.job(SIDE, excl).unwrap().state, JobState::Queued);
+                    assert!(
+                        s.job(SIDE, excl)
+                            .unwrap()
+                            .reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("foreign GPU process")),
+                        "{:?}",
+                        s.job(SIDE, excl).unwrap().reason
+                    );
+                    assert_eq!(
+                        s.job(SIDE, too_big).unwrap().state,
+                        JobState::Queued,
+                        "20 GiB shared job must not be admitted into 14 GiB free VRAM"
+                    );
+                    assert!(
+                        s.job(SIDE, too_big)
+                            .unwrap()
+                            .reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("foreign GPU process")),
+                        "{:?}",
+                        s.job(SIDE, too_big).unwrap().reason
+                    );
+                    assert_eq!(
+                        s.job(SIDE, fits1).unwrap().state,
+                        JobState::Running,
+                        "8 GiB shared job skips foreign-blocked exclusive and oversized shared jobs"
+                    );
+                    assert_eq!(
+                        s.job(SIDE, fits2).unwrap().state,
+                        JobState::Queued,
+                        "only 6 GiB remain after 18 GiB foreign + 8 GiB s1"
+                    );
+                    assert_eq!(
+                        s.job(SIDE, fits3).unwrap().state,
+                        JobState::Queued,
+                        "s2 fits without s1 (8 <= 14 GiB), so s3 waits behind s2 without a runtime horizon"
+                    );
+                    assert!(
+                        !s.exclusive_waiting(),
+                        "foreign-blocked exclusive must not force cooperative shared jobs to yield"
+                    );
+                });
+
+                // Cancel s2 (leaving only excl and too_big ahead of s3): s3 skips both and runs on the remaining 6 GiB!
+                d.with(|s| {
+                    s.job_mut(SIDE, fits2).unwrap().state = JobState::Cancelled;
+                    schedule_at(&d, s, now + Duration::from_secs(1));
+                });
+                d.with(|s| {
+                    assert_eq!(
+                        s.job(SIDE, fits3).unwrap().state,
+                        JobState::Running,
+                        "4 GiB shared job skips foreign-blocked exclusive even on a later tick while s1 is already running"
+                    );
+                    assert!(
+                        s.job(SIDE, excl)
+                            .unwrap()
+                            .reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("foreign GPU process")),
+                        "exclusive still reports foreign GPU process while foreign remains on the card"
+                    );
+                });
+
+                // Foreign Python exits: exclusive immediately re-engages normal horizon blocking and exclusive_waiting!
+                observe(
+                    &d,
+                    crate::gpu::Sample {
+                        compute: Vec::new(),
+                        memory: Some((32 * GIB, 20 * GIB)),
+                        ..Default::default()
+                    },
+                );
+                let (late, _rx_late) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 4 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("late"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    s.job_mut(SIDE, too_big).unwrap().state = JobState::Cancelled;
+                    schedule_at(&d, s, now + Duration::from_secs(2));
+                });
+                d.with(|s| {
+                    assert!(s.exclusive_waiting(), "once foreign exits, exclusive_waiting becomes true");
+                    assert_eq!(
+                        s.job(SIDE, late).unwrap().state,
+                        JobState::Queued,
+                        "once foreign exits, normal backfill horizon blocks shared jobs behind exclusive"
+                    );
+                    assert!(
+                        s.job(SIDE, excl)
+                            .unwrap()
+                            .reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("on the GPU to finish")),
+                        "{:?}",
+                        s.job(SIDE, excl).unwrap().reason
+                    );
+                });
+            }
+
+            #[test]
+            fn shared_skips_foreign_blocked_ninfer_but_respects_switch_ninfer_and_idle_only() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({"nvml": mock}));
+                observe(&d, foreign_sample(32 * GIB, 12 * GIB, &[]));
+
+                let (shared, _rx_s) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s"))
+                    },
+                    false,
+                    None,
+                );
+                let (idle, _rx_i) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 2 * GIB,
+                        idle_only: true,
+                        idle_dwell_secs: Some(0.0),
+                        expected_runtime_secs: None,
+                        ..spec(Some("bg"))
+                    },
+                    false,
+                    None,
+                );
+                let now = Instant::now();
+                d.with(|s| {
+                    s.serve_wanted = true;
+                    s.ninfer.phase = NPhase::Queued;
+                    s.ninfer.key = Placement { class: 0, ns: 1 };
+                    s.switch_to_ninfer = false;
+                    schedule_at(&d, s, now);
+                });
+                d.with(|s| {
+                    assert_eq!(
+                        s.job(SIDE, shared).unwrap().state,
+                        JobState::Running,
+                        "shared job skips queued NInfer when NInfer is blocked by foreign GPU process"
+                    );
+                    assert_eq!(
+                        s.job(SIDE, idle).unwrap().state,
+                        JobState::Queued,
+                        "idle-only shared job must still wait while foreign GPU process is on the card"
+                    );
+                });
+
+                // With explicit switch_to_ninfer, queued NInfer retains its barrier even with foreign processes.
+                let (blocked_shared, _rx_b) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 4 * GIB,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s2"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    s.switch_to_ninfer = true;
+                    s.ninfer.key = Placement { class: 0, ns: 0 };
+                    schedule_at(&d, s, now + Duration::from_secs(1));
+                });
+                d.with(|s| {
+                    assert_eq!(s.job(SIDE, blocked_shared).unwrap().state, JobState::Queued);
+                });
+            }
+
+            #[test]
+            fn shared_places_are_told_past_foreign_blocked_exclusive_places() {
+                let mock = crate::roles::nvml_mock();
+                let (d, dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "preparation_places": 2,
+                    "preparation_places_per_share": 2
+                }));
+                observe(&d, foreign_sample(32 * GIB, 8 * GIB, &[]));
+
+                let excl_spec = || JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("s"))
+                };
+                let (e1, _r1) = enter(&d, SIDE, excl_spec(), true, None);
+                let (e2, _r2) = enter(&d, SIDE, excl_spec(), true, None);
+                let (e3, _r3) = enter(&d, SIDE, excl_spec(), true, None);
+                let (sh, _rs) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 0,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s"))
+                    },
+                    true,
+                    None,
+                );
+                let now = Instant::now();
+                d.with(|s| schedule_at(&d, s, now));
+                d.with(|s| {
+                    assert!(s.job(SIDE, e1).unwrap().place.as_ref().unwrap().told());
+                    assert!(s.job(SIDE, e2).unwrap().place.as_ref().unwrap().told());
+                    assert!(
+                        !s.job(SIDE, e3).unwrap().place.as_ref().unwrap().told(),
+                        "third exclusive place stays untold under limit 2"
+                    );
+                    assert!(
+                        s.job(SIDE, sh).unwrap().place.as_ref().unwrap().told(),
+                        "shared place is told despite foreign-blocked exclusives ahead"
+                    );
+                });
+                let journal = std::fs::read_to_string(dir.path().join("failures.jsonl")).unwrap();
+                let mut told_count = 0usize;
+                for line in journal.lines() {
+                    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if record["event"] == "told" {
+                        crate::switch::preparation::Telling::obeyed(&record).unwrap();
+                        told_count += 1;
+                    }
+                }
+                assert_eq!(told_count, 3, "e1, e2, and sh must each have a valid told record");
+                // Once ready with 6 GiB (<= 24 GiB free), the shared place skips all exclusives and starts.
+                d.with(|s| {
+                    crate::switch::preparation::ready(
+                        s.job_mut(SIDE, sh).unwrap(),
+                        ReadyFigures {
+                            vram: 6 * GIB,
+                            expected_runtime_secs: None,
+                            max_runtime_secs: None,
+                            shutdown_grace_secs: None,
+                        },
+                    )
+                    .unwrap();
+                    schedule_at(&d, s, now + Duration::from_secs(1));
+                });
+                assert_eq!(d.with(|s| s.job(SIDE, sh).unwrap().state), JobState::Running);
+            }
+
+            #[test]
+            fn stale_sample_after_departure_does_not_trigger_foreign_bypass() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "preparation_places": 1,
+                    "preparation_places_per_share": 1
+                }));
+                // Sample lists PID 999999 (as if a managed job had just exited before the next poll).
+                observe(&d, foreign_sample(32 * GIB, 8 * GIB, &[]));
+                let now = Instant::now();
+                d.with(|s| s.left_gpu_at = Some(now));
+
+                let (e1, _re) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("s"))
+                    },
+                    false,
+                    None,
+                );
+                let (sh_place, _rs) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 0,
+                        expected_runtime_secs: None,
+                        ..spec(Some("s"))
+                    },
+                    true,
+                    None,
+                );
+                d.with(|s| {
+                    schedule_at(&d, s, now);
+                    assert_eq!(s.job(SIDE, e1).unwrap().state, JobState::Queued);
+                    assert!(
+                        s.exclusive_waiting(),
+                        "stale sample before left_gpu_at must not suppress exclusive_waiting"
+                    );
+                    assert!(
+                        !s.job(SIDE, sh_place).unwrap().place.as_ref().unwrap().told(),
+                        "stale sample before left_gpu_at must not treat departed job as foreign in preparation::tell"
+                    );
+                });
             }
         }
     }
