@@ -399,6 +399,8 @@ impl Server {
             watchdog: WatchdogPolicy::Standard,
             share: None,
             turn_secs: None,
+            idle_only: false,
+            idle_dwell_secs: None,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;

@@ -95,6 +95,8 @@ fn run() -> Result<i32, String> {
             resume: None,
             share: None,
             prepares: false,
+            idle_only: false,
+            idle_dwell_secs: None,
             shutdown_grace_secs: None,
             watchdog,
         },

@@ -22,6 +22,8 @@ pub fn own(id: u64, state: JobState) -> OwnJob {
         category: Cat::Other,
         cooperative: false,
         turn_secs: None,
+        idle_only: false,
+        idle_dwell_secs: None,
         priority: 0,
         position: None,
         behind_ninfer: false,

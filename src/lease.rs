@@ -77,12 +77,17 @@ enum SessionError {
     Interrupted(String),
     /// The resuming process gave its place away; the place belongs to this process now.
     Transferred(ProcessIdentity),
+    /// gpu-switch revoked an idle-only place while it was preparing or waiting for its grant.
+    Revoked(String),
 }
 
 impl SessionError {
     fn reason(self) -> String {
         match self {
-            Self::Retry(reason) | Self::Refused(reason) | Self::Interrupted(reason) => reason,
+            Self::Retry(reason)
+            | Self::Refused(reason)
+            | Self::Interrupted(reason)
+            | Self::Revoked(reason) => reason,
             Self::Transferred(owner) => format!("the place was transferred to pid {}", owner.pid),
         }
     }
@@ -98,12 +103,17 @@ pub enum PlaceError {
     Interrupted(String),
     /// gpu-switch lost a told place and registered it again untold: what was prepared holds no place.
     Lost,
+    /// gpu-switch revoked an idle-only place while it was preparing or waiting for its grant.
+    Revoked(String),
 }
 
 impl PlaceError {
     pub fn reason(&self) -> String {
         match self {
-            Self::Unavailable(reason) | Self::Refused(reason) | Self::Interrupted(reason) => reason.clone(),
+            Self::Unavailable(reason)
+            | Self::Refused(reason)
+            | Self::Interrupted(reason)
+            | Self::Revoked(reason) => reason.clone(),
             Self::Lost => "gpu-switch lost the told place and registered it again untold".into(),
         }
     }
@@ -114,6 +124,7 @@ impl From<SessionError> for PlaceError {
         match error {
             SessionError::Retry(reason) => Self::Unavailable(reason),
             SessionError::Interrupted(reason) => Self::Interrupted(reason),
+            SessionError::Revoked(reason) => Self::Revoked(reason),
             other => Self::Refused(other.reason()),
         }
     }
@@ -178,6 +189,9 @@ fn open(
     }
     if let Ok(owner) = serde_json::from_value::<ProcessIdentity>(reply["transferred"].clone()) {
         return Err(SessionError::Transferred(owner));
+    }
+    if let Some(reason) = reply["revoked"].as_str() {
+        return Err(SessionError::Revoked(reason.to_owned()));
     }
     if let Some(warning) = reply["warning"].as_str() {
         eprintln!("gpu-queue: warning: {warning}");
@@ -317,6 +331,8 @@ struct Session {
     ready: Option<ReadyFigures>,
     /// What the session heard, and whether every connection could report a card loss.
     notices: Notices,
+    /// Cached revocation reason once `ClientMsg::Revoked` has been observed on this session.
+    revoked: Option<String>,
 }
 
 /// How a reattachment ended.
@@ -327,10 +343,80 @@ enum Reattached {
 }
 
 impl Session {
+    /// Non-blocking inspection of already-buffered and kernel-queued session messages for a `Revoked` notice.
+    /// Preserves every non-revocation complete line in `self.kept` and any partial trailing bytes in `self.reader`'s
+    /// `prefix`. Does not treat bare EOF as revocation, so daemon restarts still reattach normally.
+    fn poll_revoked(&mut self) -> Option<String> {
+        if let Some(reason) = &self.revoked {
+            return Some(reason.clone());
+        }
+        for line in &self.kept {
+            if let Ok(ClientMsg::Revoked { revoked }) = serde_json::from_str::<ClientMsg>(line) {
+                self.revoked = Some(revoked.clone());
+                return Some(revoked);
+            }
+        }
+        let mut pending = Vec::new();
+        pending.extend_from_slice(self.reader.buffer());
+        let dummy = BufReader::new(ReadStream {
+            stream: self.stream.clone(),
+            prefix: Cursor::new(Vec::new()),
+        });
+        let old = std::mem::replace(&mut self.reader, dummy);
+        let inner = old.into_inner();
+        let pos = inner.prefix.position() as usize;
+        let slice = inner.prefix.get_ref();
+        if pos < slice.len() {
+            pending.extend_from_slice(&slice[pos..]);
+        }
+        drop(inner);
+
+        struct BlockingGuard<'a>(&'a UnixStream);
+        impl Drop for BlockingGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+        if self.stream.set_nonblocking(true).is_ok() {
+            let _guard = BlockingGuard(&self.stream);
+            let mut buf = [0u8; 4096];
+            loop {
+                match (&*self.stream).read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let mut start = 0usize;
+        while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel + 1;
+            let line = String::from_utf8_lossy(&pending[start..end]).into_owned();
+            start = end;
+            if let Ok(ClientMsg::Revoked { revoked }) = serde_json::from_str::<ClientMsg>(&line) {
+                self.revoked = Some(revoked);
+            } else {
+                self.kept.push_back(line);
+            }
+        }
+        let tail = pending[start..].to_vec();
+        self.reader = BufReader::new(ReadStream {
+            stream: self.stream.clone(),
+            prefix: Cursor::new(tail),
+        });
+        self.revoked.clone()
+    }
+
     /// The next line, reattaching across a restart of gpu-switch.
     fn line(&mut self, check: &impl Fn() -> Result<(), String>) -> Result<String, PlaceError> {
         if let Some(line) = self.kept.pop_front() {
             return Ok(line);
+        }
+        if let Some(reason) = &self.revoked {
+            return Err(PlaceError::Revoked(reason.clone()));
         }
         loop {
             let mut line = String::new();
@@ -353,15 +439,23 @@ impl Session {
     /// Sends `request`, reattaching first if gpu-switch went away; what a told place declared is declared
     /// again by the reattachment itself.
     fn send(&mut self, request: &Request, check: &impl Fn() -> Result<(), String>) -> Result<(), PlaceError> {
+        if let Some(reason) = self.poll_revoked() {
+            return Err(PlaceError::Revoked(reason));
+        }
         match send(&self.stream, request) {
             Ok(()) => Ok(()),
-            Err(_) => match self.reattach(check)? {
-                Reattached::Attached => Ok(()),
-                Reattached::Transferred(owner) => Err(PlaceError::Refused(format!(
-                    "the place was transferred to pid {}",
-                    owner.pid
-                ))),
-            },
+            Err(_) => {
+                if let Some(reason) = self.poll_revoked() {
+                    return Err(PlaceError::Revoked(reason));
+                }
+                match self.reattach(check)? {
+                    Reattached::Attached => Ok(()),
+                    Reattached::Transferred(owner) => Err(PlaceError::Refused(format!(
+                        "the place was transferred to pid {}",
+                        owner.pid
+                    ))),
+                }
+            }
         }
     }
 
@@ -601,6 +695,7 @@ impl Placed {
                     session.told = true;
                     return Ok(Told(session));
                 }
+                Ok(ClientMsg::Revoked { revoked }) => return Err(PlaceError::Revoked(revoked)),
                 Ok(ClientMsg::Waiting { waiting }) => report(&waiting),
                 _ => {
                     if let Some(refused) = Session::refusal(&line) {
@@ -647,6 +742,7 @@ impl Told {
             failure: None,
             waiting: None,
             ready: None,
+            revoked: None,
         }))
     }
 
@@ -661,9 +757,15 @@ impl Told {
             job,
             kept,
             notices,
+            revoked,
             ..
         } = self.0;
         let mut unread: Vec<u8> = kept.into_iter().flat_map(String::into_bytes).collect();
+        if let Some(reason) = revoked {
+            let mut line = serde_json::to_vec(&ClientMsg::Revoked { revoked: reason }).expect("serializable");
+            line.push(b'\n');
+            unread.extend_from_slice(&line);
+        }
         unread.extend_from_slice(reader.buffer());
         let rest = reader.into_inner();
         unread.extend_from_slice(&rest.prefix.get_ref()[rest.prefix.position() as usize..]);
@@ -681,6 +783,16 @@ impl Told {
             unread,
             capability: notices.capability(),
         }
+    }
+
+    /// The live session descriptor for `select`/`poll` wakeups while preparing (pair with [`Told::revoked`]).
+    pub fn fd(&self) -> RawFd {
+        self.0.stream.as_raw_fd()
+    }
+
+    /// Non-blocking check for whether gpu-switch revoked this told place (returns the reason if revoked).
+    pub fn revoked(&mut self) -> Option<String> {
+        self.0.poll_revoked()
     }
 
     /// Why the last preparation report through `PreparationWait` failed.
@@ -714,6 +826,9 @@ impl Told {
     /// gpu-switch acknowledged it durably: on this session, or by answering this process's resume with the
     /// place's new owner. Lines read meanwhile stay unread for the new owner.
     pub fn transfer(&mut self, to_pid: u32) -> Result<(), PlaceError> {
+        if let Some(reason) = self.0.poll_revoked() {
+            return Err(PlaceError::Revoked(reason));
+        }
         let to = ProcessIdentity {
             pid: to_pid,
             birth: crate::procs::started(to_pid)
@@ -726,24 +841,35 @@ impl Told {
             let mut line = String::new();
             let read = match sent {
                 true => read_checked(&mut self.0.reader, &mut line, &check),
-                false => Ok(0),
+                false => {
+                    if let Some(reason) = self.0.poll_revoked() {
+                        return Err(PlaceError::Revoked(reason));
+                    }
+                    Ok(0)
+                }
             };
             match read {
-                Ok(0) | Err(SessionError::Retry(_)) => match self.0.reattach(&check)? {
-                    Reattached::Transferred(owner) if owner == to => return Ok(()),
-                    Reattached::Transferred(owner) => {
-                        return Err(PlaceError::Refused(format!(
-                            "the place was transferred to pid {}, not {to_pid}",
-                            owner.pid
-                        )))
+                Ok(0) | Err(SessionError::Retry(_)) => {
+                    if let Some(reason) = self.0.poll_revoked() {
+                        return Err(PlaceError::Revoked(reason));
                     }
-                    Reattached::Attached => {
-                        sent = send(&self.0.stream, &request).is_ok();
+                    match self.0.reattach(&check)? {
+                        Reattached::Transferred(owner) if owner == to => return Ok(()),
+                        Reattached::Transferred(owner) => {
+                            return Err(PlaceError::Refused(format!(
+                                "the place was transferred to pid {}, not {to_pid}",
+                                owner.pid
+                            )))
+                        }
+                        Reattached::Attached => {
+                            sent = send(&self.0.stream, &request).is_ok();
+                        }
                     }
-                },
+                }
                 Err(error) => return Err(error.into()),
                 Ok(_) => match serde_json::from_str::<ClientMsg>(&line) {
                     Ok(ClientMsg::Transferred { transferred }) if transferred == to => return Ok(()),
+                    Ok(ClientMsg::Revoked { revoked }) => return Err(PlaceError::Revoked(revoked)),
                     _ => {
                         if let Some(refused) = Session::refusal(&line) {
                             return Err(refused);
@@ -764,17 +890,23 @@ impl Told {
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Lease, PlaceError> {
         let mut session = self.0;
+        if let Some(reason) = session.poll_revoked() {
+            return Err(PlaceError::Revoked(reason));
+        }
         if session.request.prepares {
             session.ready = Some(ready.clone());
             session.send(&Request::Ready(ready), check)?;
         }
         loop {
             let line = session.line(check)?;
-            if matches!(serde_json::from_str(&line), Ok(ClientMsg::Granted { granted: true })) {
-                return Ok(session.lease(notify));
-            }
-            if let Some(refused) = Session::refusal(&line) {
-                return Err(refused);
+            match serde_json::from_str::<ClientMsg>(&line) {
+                Ok(ClientMsg::Granted { granted: true }) => return Ok(session.lease(notify)),
+                Ok(ClientMsg::Revoked { revoked }) => return Err(PlaceError::Revoked(revoked)),
+                _ => {
+                    if let Some(refused) = Session::refusal(&line) {
+                        return Err(refused);
+                    }
+                }
             }
         }
     }
@@ -791,14 +923,22 @@ impl Told {
 
     /// Ends the place before its grant.
     pub fn leave(mut self, reason: &str) -> Result<(), PlaceError> {
-        self.0.send(
+        if self.0.poll_revoked().is_some() {
+            let _ = self.0.stream.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
+        match self.0.send(
             &Request::Cancelled {
                 reason: reason.to_owned(),
             },
             &|| Ok(()),
-        )?;
-        let _ = self.0.stream.shutdown(std::net::Shutdown::Both);
-        Ok(())
+        ) {
+            Ok(()) | Err(PlaceError::Revoked(_)) => {
+                let _ = self.0.stream.shutdown(std::net::Shutdown::Both);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -828,11 +968,21 @@ impl Lease {
         notify: impl Fn(ShutdownRequest) + Send + 'static,
         check: impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
+        Self::acquire_place_checked(socket, request, notify, check).map_err(|error| error.reason())
+    }
+
+    /// Places, waits to be told (at once for an entry ready on arrival), and waits for the grant,
+    /// preserving typed [`PlaceError`] outcomes (e.g. `Unavailable` on missing daemon capabilities).
+    pub fn acquire_place_checked(
+        socket: &Path,
+        request: LeaseRequest,
+        notify: impl Fn(ShutdownRequest) + Send + 'static,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<Self, PlaceError> {
         let ready = ReadyFigures::of(&request);
         Self::place(socket, request, &check)
             .and_then(|placed| placed.told(&check, &mut |_| {}))
             .and_then(|told| told.granted(ready, notify, &check))
-            .map_err(|error| error.reason())
     }
 
     /// Enters the line. A place needs a gpu-switch that speaks the preparation protocol; without one it is
@@ -849,6 +999,8 @@ impl Lease {
                 "gpu-switch does not tell places when to prepare (preparation_protocol); update it".into(),
             ));
         }
+        crate::protocol::idle_echoed(request.idle_only, job.idle_only)
+            .map_err(PlaceError::Unavailable)?;
         if job.watchdog != request.watchdog {
             return Err(PlaceError::Refused(format!(
                 "gpu-switch cannot apply the {} watchdog policy; upgrade the service",
@@ -869,6 +1021,7 @@ impl Lease {
             failure: None,
             waiting: None,
             ready: None,
+            revoked: None,
         }))
     }
 
@@ -1169,6 +1322,8 @@ mod place_tests {
             watchdog: WatchdogPolicy::Standard,
             share: Some("kernel-test".into()),
             prepares,
+            idle_only: false,
+            idle_dwell_secs: None,
         }
     }
 
@@ -1441,5 +1596,96 @@ mod place_tests {
         text.as_object_mut().unwrap().remove("capability");
         let handover: PlaceHandover = serde_json::from_value(text).unwrap();
         assert_eq!(handover.capability, Capability::Unreported, "an ed650d4 gpu-run's hand-over kept no history");
+    }
+
+    #[test]
+    fn idle_only_place_and_lease_are_refused_by_old_daemon_without_echo() {
+        let mut req = request(true);
+        req.idle_only = true;
+        req.idle_dwell_secs = Some(5.0);
+        let (socket, serving) = fake(
+            "old-idle",
+            vec![
+                Box::new(|reader, stream| {
+                    let sent = heard(reader);
+                    assert_eq!(sent["idle_only"], true);
+                    write(stream, &[reply(true)]);
+                }),
+                Box::new(|reader, stream| {
+                    let sent = heard(reader);
+                    assert_eq!(sent["idle_only"], true);
+                    write(stream, &[reply(true)]);
+                }),
+            ],
+        );
+        let err = Lease::place(&socket, req.clone(), &|| Ok(())).err().unwrap();
+        assert!(matches!(err, PlaceError::Unavailable(_)), "{err:?}");
+        assert_eq!(crate::front_end::place_exit(&err), crate::front_end::UNAVAILABLE);
+
+        let mut direct = req;
+        direct.prepares = false;
+        let err = Lease::acquire_place_checked(&socket, direct, |_| {}, || Ok(())).err().unwrap();
+        assert!(matches!(err, PlaceError::Unavailable(_)), "{err:?}");
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn revoked_idle_place_is_detected_nonblocking_and_eof_is_not_revocation() {
+        let mut req = request(true);
+        req.idle_only = true;
+        let mut idle_reply = reply(true);
+        idle_reply["job"]["idle_only"] = json!(true);
+        let idle_reply_clone = idle_reply.clone();
+        let (socket, serving) = fake(
+            "revoked",
+            vec![
+                // Connection 1: Prepare, Waiting, then Revoked + close.
+                Box::new(move |reader, stream| {
+                    heard(reader);
+                    write(
+                        stream,
+                        &[
+                            idle_reply,
+                            json!({"prepare": true}),
+                            json!({"waiting": "something"}),
+                            json!({"revoked": "idle-only place revoked: normal job arrived"}),
+                        ],
+                    );
+                }),
+                // Connection 2: Prepare, then bare EOF (daemon restart), NOT revocation.
+                Box::new(move |reader, stream| {
+                    heard(reader);
+                    write(stream, &[idle_reply_clone, json!({"prepare": true})]);
+                }),
+            ],
+        );
+        let mut told = Lease::place(&socket, req.clone(), &|| Ok(()))
+            .unwrap()
+            .told(&|| Ok(()), &mut |_| {})
+            .unwrap();
+        assert!(told.fd() >= 0);
+        assert_eq!(
+            told.revoked().as_deref(),
+            Some("idle-only place revoked: normal job arrived")
+        );
+        // Repeated check returns the cached reason, and preparation_wait / granted map to PlaceError::Revoked (74).
+        let err = told.preparation_wait("loading", false).unwrap_err();
+        assert!(matches!(err, PlaceError::Revoked(ref r) if r.contains("normal job arrived")), "{err:?}");
+        assert_eq!(crate::front_end::place_exit(&err), crate::front_end::PLACE_LOST);
+        assert!(crate::front_end::place_outage(&err).is_none());
+        let err = told
+            .granted(ReadyFigures::of(&req), |_| {}, &|| Ok(()))
+            .err()
+            .unwrap();
+        assert!(matches!(err, PlaceError::Revoked(ref r) if r.contains("normal job arrived")), "{err:?}");
+
+        // Bare EOF must NOT be treated as revoked (so daemon restarts still reattach).
+        let mut told2 = Lease::place(&socket, req, &|| Ok(()))
+            .unwrap()
+            .told(&|| Ok(()), &mut |_| {})
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(told2.revoked(), None);
+        serving.join().unwrap();
     }
 }

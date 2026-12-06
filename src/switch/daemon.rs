@@ -399,10 +399,21 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             }
         }
     }
-    schedule(d, s);
+    if let Some((why, _)) = idle_hard_blocker(d, s) {
+        s.idle_since = None;
+        if revoke_idle_places(d, s, why.reason()) {
+            d.keep();
+        }
+    } else if idle_card_pending(d, s).is_some() {
+        s.idle_since = None;
+    } else {
+        s.idle_since = Some(s.idle_since.unwrap_or(now));
+    }
+    schedule_at(d, s, now);
 }
 
 fn start_ninfer(d: &Daemon, s: &mut State) {
+    s.idle_since = None;
     let profile = s.profile_next(&d.config.profile);
     let host_cache = s.host_cache_next(d.config.host_context_mib);
     s.profile_current = profile.clone();
@@ -515,7 +526,146 @@ fn mib(b: u64) -> String {
     format!("{} MiB", b >> 20)
 }
 
+/// Formats an idle dwell duration for status / wait messages.
+fn format_dwell(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if (secs - secs.round()).abs() < 1e-6 {
+        format!("{}s", secs.round() as u64)
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+/// Hard idle blockers: anything active, wanted, queued (non-idle), lost card, or foreign GPU compute.
+/// When present, the GPU is not idle, `State::idle_since` resets, and preparing idle-only places are revoked.
+fn idle_hard_blocker(d: &Daemon, s: &State) -> Option<(Wait, Option<Blocker>)> {
+    if let super::card::Usable::Lost(text) = super::card::usable(d, s) {
+        return Some((Wait::Event(text), None));
+    }
+    if s.serve_wanted || s.ninfer.phase != NPhase::Idle || s.switch_to_ninfer {
+        let why = if s.ninfer_owns() {
+            "idle-only: NInfer holds the GPU"
+        } else if s.switch_to_ninfer {
+            "idle-only: the GPU is switching to NInfer"
+        } else {
+            "idle-only: NInfer serving is enabled"
+        };
+        return Some((
+            Wait::Event(why.into()),
+            Holders::blocker(BlockerKind::Ninfer, &[]),
+        ));
+    }
+    let running: Vec<&Job> = s
+        .jobs()
+        .filter(|j| matches!(j.state, JobState::Running | JobState::Stopping))
+        .collect();
+    if !running.is_empty() {
+        let exclusive_shares: Vec<String> = running
+            .iter()
+            .filter(|j| j.mode() == Mode::Exclusive)
+            .map(|j| j.share.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let all_shares: Vec<String> = running
+            .iter()
+            .map(|j| j.share.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let blocker = if !exclusive_shares.is_empty() {
+            Holders::blocker(BlockerKind::ExclusiveRunning, &exclusive_shares)
+        } else {
+            Holders::blocker(BlockerKind::VramRoom, &all_shares)
+        };
+        return Some((
+            Wait::Event(format!(
+                "idle-only: waiting for {} job(s) on the GPU to finish",
+                running.len()
+            )),
+            blocker,
+        ));
+    }
+    let normal_queued: Vec<&Job> = s
+        .jobs()
+        .filter(|j| j.state == JobState::Queued && !j.spec.idle_only)
+        .collect();
+    if !normal_queued.is_empty() {
+        let shares: Vec<String> = normal_queued
+            .iter()
+            .map(|j| j.share.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        return Some((
+            Wait::Event(format!(
+                "idle-only: waiting for {} normal queued job(s)",
+                normal_queued.len()
+            )),
+            Holders::blocker(BlockerKind::PreparingAhead, &shares),
+        ));
+    }
+    if let super::card::Usable::Card(card) = super::card::usable(d, s) {
+        if s.view.card.fresh_after(s.left_gpu_at) {
+            let n = foreign_busy(s, card, &HashSet::new());
+            if n > 0 {
+                return Some((
+                    Wait::Card(format!(
+                        "idle-only: waiting for {n} foreign GPU process(es) to exit"
+                    )),
+                    None,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Soft idle blockers: the card has not yet answered or has not produced a sample newer than the last departure.
+/// Prevents starting/completing idle dwell without spuriously revoking an already-preparing place.
+fn idle_card_pending(d: &Daemon, s: &State) -> Option<String> {
+    match super::card::usable(d, s) {
+        super::card::Usable::Unanswered(text) => Some(text),
+        super::card::Usable::Card(_) if !s.view.card.fresh_after(s.left_gpu_at) => {
+            Some("waiting for a GPU sample after the last job left".into())
+        }
+        super::card::Usable::Card(_) | super::card::Usable::Lost(_) => None,
+    }
+}
+
+/// Immediately revokes every queued idle-only place that was already told to prepare (whether still preparing or
+/// prepared-but-not-yet-admitted) so its client aborts CPU prep and releases host memory at once.
+fn revoke_idle_places(d: &Daemon, s: &mut State, reason: String) -> bool {
+    let doomed: Vec<(Side, u64)> = s
+        .jobs()
+        .filter(|j| {
+            j.state == JobState::Queued
+                && j.spec.idle_only
+                && j.place.as_ref().is_some_and(|p| p.told())
+        })
+        .map(|j| (j.side, j.id))
+        .collect();
+    if doomed.is_empty() {
+        return false;
+    }
+    let why = format!("idle-only place revoked: {reason}");
+    for (side, id) in doomed {
+        if let Some(job) = s.job_mut(side, id) {
+            if let Conn::Client(tx) = &job.conn {
+                let _ = tx.send(crate::protocol::ClientMsg::Revoked {
+                    revoked: why.clone(),
+                });
+            }
+            super::control::hang_up(job);
+            eprintln!("gpu-switch: revoking idle-only place {}: {why}", job.handle);
+        }
+        end_job(d, s, side, id, JobState::Cancelled, why.clone());
+    }
+    true
+}
+
 fn admit(s: &mut State, side: Side, id: u64, now: Instant) {
+    s.idle_since = None;
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
@@ -575,10 +725,14 @@ impl Holders {
 /// Admit fitting jobs in line order. A blocked waiter does not prevent a later
 /// shared job from using spare capacity. An admitted exclusive remains exclusive.
 /// Places not yet prepared are told first, then skipped: they block nothing.
+#[cfg(test)]
 fn schedule(d: &Daemon, s: &mut State) {
-    let now = Instant::now();
+    schedule_at(d, s, Instant::now());
+}
+
+fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     admit_members(d, s, now);
-    let untold = super::preparation::tell(d, s);
+    let untold = super::preparation::tell(d, s, now);
     let line = s.line();
     let switching = s.switch_to_ninfer && s.ninfer.phase == NPhase::Queued;
     let fixed = if s.ninfer_owns() {
@@ -597,15 +751,54 @@ fn schedule(d: &Daemon, s: &mut State) {
     let mut holders = Holders::of(s);
     for (pos, (_, entry)) in line.iter().enumerate() {
         if let Entry::Job(side, id) = *entry {
-            if let Some(place) = s.job(side, id).filter(|j| !j.admissible()).and_then(|j| j.place.as_ref()) {
-                let reason = Wait::Event(place.reason(pos + 1));
-                reasons.push((*entry, reason, untold.get(&(side, id)).cloned()));
-                continue;
+            if let Some(job) = s.job(side, id).filter(|j| !j.admissible()) {
+                if let Some(place) = job.place.as_ref() {
+                    if job.spec.idle_only && !place.told() {
+                        let (reason, blocker) = if let Some((why, blocker)) = idle_hard_blocker(d, s) {
+                            (why, blocker)
+                        } else if let Some(why) = idle_card_pending(d, s) {
+                            (Wait::Card(why), None)
+                        } else {
+                            let dwell = secs(
+                                job.spec
+                                    .idle_dwell_secs
+                                    .unwrap_or(d.config.idle_only_dwell_secs),
+                            );
+                            let dwelled = s
+                                .idle_since
+                                .is_some_and(|since| now.saturating_duration_since(since) >= dwell);
+                            if !dwelled {
+                                (
+                                    Wait::Event(format!(
+                                        "idle-only: waiting for GPU to stay idle for {}",
+                                        format_dwell(dwell)
+                                    )),
+                                    None,
+                                )
+                            } else {
+                                (
+                                    Wait::Event(place.reason(pos + 1)),
+                                    untold.get(&(side, id)).cloned(),
+                                )
+                            }
+                        };
+                        reasons.push((*entry, reason, blocker));
+                        continue;
+                    }
+                    let reason = Wait::Event(place.reason(pos + 1));
+                    reasons.push((*entry, reason, untold.get(&(side, id)).cloned()));
+                    continue;
+                }
             }
         }
-        let behind = || match fixed {
-            Some(t) => t.to_string(),
-            None => format!("position {} in line", pos + 1),
+        let is_idle_only = matches!(
+            *entry,
+            Entry::Job(side, id) if s.job(side, id).is_some_and(|j| j.spec.idle_only)
+        );
+        let behind = || match (fixed, is_idle_only) {
+            (Some(_), true) => "idle-only: NInfer holds the GPU".to_string(),
+            (Some(t), false) => t.to_string(),
+            (None, _) => format!("position {} in line", pos + 1),
         };
         // Every entry asks the card at its verdict; a lost card's text comes before every other reason. Decide on a
         // usable sample newer than the last departure, or a fast successor could be admitted beside processes the
@@ -654,19 +847,56 @@ fn schedule(d: &Daemon, s: &mut State) {
                 blocked = Some(ninfer());
             }
             Entry::Job(side, id) => {
-                let (mode, vram, root, detached, share) = match s.job(side, id) {
+                let (mode, vram, root, detached, share, idle_only, idle_dwell_secs) = match s.job(side, id) {
                     Some(j) => (
                         j.mode(),
                         j.reserved_vram(),
                         j.pid_host,
                         j.detached().is_some(),
                         j.share.clone(),
+                        j.spec.idle_only,
+                        j.spec.idle_dwell_secs,
                     ),
                     None => continue,
                 };
                 let room = Holders::blocker(BlockerKind::VramRoom, &holders.shares);
                 let exclusive = Holders::blocker(BlockerKind::ExclusiveRunning, &holders.exclusive_shares);
-                let verdict = match mode {
+                let idle_check = if idle_only {
+                    if let Some((why, blocker)) = idle_hard_blocker(d, s) {
+                        Err((why, blocker))
+                    } else if let Some(why) = idle_card_pending(d, s) {
+                        Err((Wait::Card(why), None))
+                    } else if running > 0 {
+                        Err((
+                            Wait::Event(format!(
+                                "idle-only: waiting for {running} job(s) on the GPU to finish"
+                            )),
+                            match holders.exclusive {
+                                true => exclusive.clone(),
+                                false => room.clone(),
+                            },
+                        ))
+                    } else {
+                        let dwell = secs(idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs));
+                        let dwelled = s
+                            .idle_since
+                            .is_some_and(|since| now.saturating_duration_since(since) >= dwell);
+                        if !dwelled {
+                            Err((
+                                Wait::Event(format!(
+                                    "idle-only: waiting for GPU to stay idle for {}",
+                                    format_dwell(dwell)
+                                )),
+                                None,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+                let verdict = idle_check.and_then(|()| match mode {
                     _ if detached => Err((
                         Wait::Event(
                             "waiting for its client to come back after gpu-switch restarted".into(),
@@ -707,7 +937,7 @@ fn schedule(d: &Daemon, s: &mut State) {
                         exclusive,
                     )),
                     Mode::Shared => room_for(s, card, vram).map_err(|why| (Wait::Card(why), room)),
-                };
+                });
                 match verdict {
                     Ok(()) => {
                         admit(s, side, id, now);
@@ -717,9 +947,9 @@ fn schedule(d: &Daemon, s: &mut State) {
                         }
                     }
                     Err((why, blocker)) => {
-                        let (why, blocker) = match fixed {
-                            Some(t) => (Wait::Event(t.to_string()), ninfer()),
-                            None => (why, blocker),
+                        let (why, blocker) = match (fixed, idle_only) {
+                            (Some(t), false) => (Wait::Event(t.to_string()), ninfer()),
+                            _ => (why, blocker),
                         };
                         if bypassing.is_none() {
                             bypassing = Some(match mode {
@@ -810,17 +1040,21 @@ pub struct Waiting<'a> {
 }
 
 /// Where a new entry of priority `p` and share `share` sorts (`place_in`).
-pub fn placement(s: &State, p: i8, share: &str) -> Placement {
+/// Idle-only entries live strictly in class 2, behind every normal entry and NInfer,
+/// with priority/share ordering only among themselves.
+pub fn placement(s: &State, p: i8, share: &str, idle_only: bool) -> Placement {
     let line: Vec<Waiting> = s
         .line()
         .into_iter()
+        .filter(|(key, _)| if idle_only { key.class == 2 } else { key.class < 2 })
         .map(|(key, e)| Waiting {
             key,
             priority: s.entry_priority(e),
             share: s.entry_share(e),
         })
         .collect();
-    place_in(&line, p, share, monotonic_ns())
+    let class = if idle_only { 2 } else { 1 };
+    place_in_class(&line, class, p, share, monotonic_ns())
 }
 
 /// One backward walk from the back of the line. A fresh entry of priority p passes a waiting entry e of
@@ -832,7 +1066,11 @@ pub fn placement(s: &State, p: i8, share: &str) -> Placement {
 /// never passes a higher priority or a re-queued entry, and with one share this is the priority rule alone.
 /// Fresh entries are class 1.
 pub fn place_in(line: &[Waiting], p: i8, share: &str, now: u64) -> Placement {
-    let back = Placement { class: 1, ns: now };
+    place_in_class(line, 1, p, share, now)
+}
+
+fn place_in_class(line: &[Waiting], class: u8, p: i8, share: &str, now: u64) -> Placement {
+    let back = Placement { class, ns: now };
     let mut counted = std::collections::HashMap::<Option<&str>, usize>::new();
     let ahead: Vec<usize> = line
         .iter()
@@ -850,7 +1088,7 @@ pub fn place_in(line: &[Waiting], p: i8, share: &str, now: u64) -> Placement {
         let q = e.priority;
         let level = (q - crate::protocol::PRIORITY_MIN) as usize;
         let by_priority = e.key.class != 0 && q < p && used[level] < (p - q) as usize;
-        let by_turn = e.key.class == 1
+        let by_turn = e.key.class == class
             && q == p
             && e.share.is_some_and(|other| other != share)
             && ahead[idx - 1] > waiting;
@@ -884,11 +1122,13 @@ pub fn place_in(line: &[Waiting], p: i8, share: &str, now: u64) -> Placement {
 
 /// Key of a re-queued entry: right behind the head, after every entry
 /// re-queued before it, before every fresh waiter (tools/_gpu_line.py:3-6,
-/// GPU_LOCK_RECIPE.md "Queue order").
-pub fn behind_head(s: &State) -> Placement {
+/// GPU_LOCK_RECIPE.md "Queue order"). Idle-only re-queues stay in class 2,
+/// never promoting into class 0 ahead of normal work.
+pub fn behind_head(s: &State, idle_only: bool) -> Placement {
     let line: Vec<(Placement, bool)> = s
         .line()
         .into_iter()
+        .filter(|(k, _)| if idle_only { k.class == 2 } else { k.class < 2 })
         .map(|(k, e)| {
             let requeued = match e {
                 Entry::Job(side, id) => s.job(side, id).is_some_and(|j| j.requeued),
@@ -901,19 +1141,29 @@ pub fn behind_head(s: &State) -> Placement {
     while idx < line.len() && line[idx].1 {
         idx += 1;
     }
-    after(&line.iter().map(|(k, _)| *k).collect::<Vec<_>>(), idx)
+    let default_class = if idle_only { 2 } else { 0 };
+    after_in_class(
+        &line.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        idx,
+        default_class,
+    )
 }
 
 /// A key sorting after `keys[idx-1]` and before `keys[idx]`, or the first
 /// gap further back.
-fn after(keys: &[Placement], mut idx: usize) -> Placement {
+#[cfg_attr(not(test), allow(dead_code))]
+fn after(keys: &[Placement], idx: usize) -> Placement {
+    after_in_class(keys, idx, 0)
+}
+
+fn after_in_class(keys: &[Placement], mut idx: usize, default_class: u8) -> Placement {
     loop {
         let a = idx.checked_sub(1).map(|i| keys[i]);
         let b = keys.get(idx).copied();
         let c = match (a, b) {
             (None, None) => {
                 return Placement {
-                    class: 0,
+                    class: default_class,
                     ns: monotonic_ns(),
                 }
             }
@@ -965,7 +1215,8 @@ pub fn finish_run(
     sig: Option<i32>,
 ) {
     s.left_gpu_at = Some(Instant::now());
-    let behind = behind_head(s);
+    let idle_only = s.job(side, id).is_some_and(|j| j.spec.idle_only);
+    let behind = behind_head(s, idle_only);
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
@@ -3003,6 +3254,213 @@ mod tests {
                     assert_eq!(order[order.len() - 3..], [Call::Close, Call::Open, Call::Sample]);
                     assert_eq!((gate.script.count(Call::Close), gate.script.count(Call::Open)), (1, 2));
                 }
+            }
+        }
+
+        mod idle_only {
+            use super::*;
+            use crate::protocol::{ClientMsg, JobSpec, ReadyFigures};
+            use crate::switch::control::tests::{daemon, enter, spec};
+
+            const SIDE: Side = Side::Host(1000);
+
+            fn idle_spec(priority: i8, dwell: Option<f64>) -> JobSpec {
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    priority,
+                    idle_only: true,
+                    idle_dwell_secs: dwell,
+                    ..spec(Some("bg"))
+                }
+            }
+
+            #[test]
+            fn idle_only_tier_stays_in_class_2_never_ages_and_requeues_behind_normal_work() {
+                let (d, _dir) = daemon(serde_json::json!({}));
+                let (idle_hi, _rx1) = enter(&d, SIDE, idle_spec(10, Some(5.0)), false, None);
+                let (normal_lo, _rx2) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        priority: -10,
+                        ..spec(Some("fg"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    let order: Vec<u64> = s
+                        .line()
+                        .into_iter()
+                        .filter_map(|(_, e)| match e {
+                            Entry::Job(_, id) => Some(id),
+                            Entry::Ninfer => None,
+                        })
+                        .collect();
+                    assert_eq!(order, [normal_lo, idle_hi], "normal -10 always precedes idle-only +10");
+                    assert_eq!(s.job(SIDE, normal_lo).unwrap().key.class, 1);
+                    assert_eq!(s.job(SIDE, idle_hi).unwrap().key.class, 2);
+
+                    // Removing normal job: only idle-only queued -> queue_empty() is true and exclusive_waiting() is false.
+                    s.job_mut(SIDE, normal_lo).unwrap().state = JobState::Done;
+                    assert!(s.queue_empty(), "queued idle-only jobs must not block NInfer linger");
+                    assert!(!s.exclusive_waiting(), "queued idle-only exclusive must not force cooperative yields");
+
+                    // Normal behind_head when only idle-only is queued lands in class 0 (ahead of class 2).
+                    let normal_rq = behind_head(s, false);
+                    assert_eq!(normal_rq.class, 0);
+                    assert!(normal_rq < s.job(SIDE, idle_hi).unwrap().key);
+
+                    // Idle-only behind_head stays in class 2, never promoting to class 0.
+                    let idle_rq = behind_head(s, true);
+                    assert_eq!(idle_rq.class, 2);
+
+                    // Once an idle-only job is running, queue_empty() becomes false.
+                    s.job_mut(SIDE, idle_hi).unwrap().state = JobState::Running;
+                    assert!(!s.queue_empty());
+                });
+            }
+
+            #[test]
+            fn idle_only_place_dwells_tells_one_and_revokes_immediately_on_normal_or_serve_arrival() {
+                let (d, _dir) = daemon(serde_json::json!({"idle_only_dwell_secs": 10.0}));
+                let t0 = Instant::now();
+
+                // Normal job holds the GPU initially.
+                let (fg, _fg_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        ..spec(Some("fg"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| reconcile(&d, s, t0));
+                assert_eq!(d.with(|s| s.job(SIDE, fg).unwrap().state), JobState::Running);
+
+                // Two idle-only places arrive while fg runs: neither is told despite preparation_places == 4.
+                let (p1, mut rx1) = enter(&d, SIDE, idle_spec(0, Some(10.0)), true, None);
+                let (p2, mut rx2) = enter(&d, SIDE, idle_spec(0, Some(10.0)), true, None);
+                d.with(|s| reconcile(&d, s, t0 + Duration::from_secs(1)));
+                d.with(|s| {
+                    assert!(s.idle_since.is_none());
+                    assert!(!s.job(SIDE, p1).unwrap().place.as_ref().unwrap().told());
+                    assert!(!s.job(SIDE, p2).unwrap().place.as_ref().unwrap().told());
+                });
+
+                // Foreground job finishes -> dwell clock starts at t = 2s.
+                d.with(|s| finish_run(&d, s, SIDE, fg, Some(0), None));
+                let t_empty = t0 + Duration::from_secs(2);
+                d.with(|s| reconcile(&d, s, t_empty));
+                d.with(|s| {
+                    assert_eq!(s.idle_since, Some(t_empty));
+                    assert!(!s.job(SIDE, p1).unwrap().place.as_ref().unwrap().told());
+                });
+
+                // At t = 7s (5s elapsed < 10s dwell): still not told.
+                d.with(|s| reconcile(&d, s, t_empty + Duration::from_secs(5)));
+                assert!(!d.with(|s| s.job(SIDE, p1).unwrap().place.as_ref().unwrap().told()));
+
+                // A brief normal job arrives mid-dwell at t = 8s and exits at t = 9s: resets dwell clock!
+                let (brief, _br_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        ..spec(Some("fg2"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| reconcile(&d, s, t_empty + Duration::from_secs(6)));
+                assert_eq!(d.with(|s| s.job(SIDE, brief).unwrap().state), JobState::Running);
+                assert!(d.with(|s| s.idle_since.is_none()));
+                d.with(|s| finish_run(&d, s, SIDE, brief, Some(0), None));
+                let t_reset = t_empty + Duration::from_secs(7);
+                d.with(|s| reconcile(&d, s, t_reset));
+                // 9s after reset (< 10s): still NOT told.
+                d.with(|s| reconcile(&d, s, t_reset + Duration::from_secs(9)));
+                assert!(!d.with(|s| s.job(SIDE, p1).unwrap().place.as_ref().unwrap().told()));
+
+                // 10s continuous idle after reset: p1 IS told, p2 stays untold (at most one at a time).
+                let t_tell = t_reset + Duration::from_secs(10);
+                d.with(|s| reconcile(&d, s, t_tell));
+                d.with(|s| {
+                    assert!(s.job(SIDE, p1).unwrap().place.as_ref().unwrap().told());
+                    assert!(!s.job(SIDE, p2).unwrap().place.as_ref().unwrap().told());
+                });
+                let mut saw_prepare = false;
+                while let Ok(msg) = rx1.try_recv() {
+                    if matches!(msg, ClientMsg::Prepare { prepare: true }) {
+                        saw_prepare = true;
+                    }
+                }
+                assert!(saw_prepare, "p1 must receive Prepare once dwelled");
+                while let Ok(msg) = rx2.try_recv() {
+                    assert!(!matches!(msg, ClientMsg::Prepare { .. }), "p2 must not be told while p1 prepares");
+                }
+
+                // A normal job arrives while p1 is preparing: p1 is IMMEDIATELY revoked and normal job is admitted!
+                let (fg3, _fg3_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        ..spec(Some("fg3"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| reconcile(&d, s, t_tell + Duration::from_secs(1)));
+                d.with(|s| {
+                    assert_eq!(s.job(SIDE, p1).unwrap().state, JobState::Cancelled);
+                    assert_eq!(s.job(SIDE, fg3).unwrap().state, JobState::Running);
+                    // Late Ready on revoked place is refused.
+                    let late = crate::switch::preparation::ready(
+                        s.job_mut(SIDE, p1).unwrap(),
+                        ReadyFigures {
+                            vram: 0,
+                            expected_runtime_secs: Some(60),
+                            max_runtime_secs: None,
+                            shutdown_grace_secs: Some(5.0),
+                        },
+                    );
+                    assert!(late.is_err());
+                });
+                let mut saw_revoked = false;
+                while let Ok(msg) = rx1.try_recv() {
+                    if matches!(msg, ClientMsg::Revoked { .. }) {
+                        saw_revoked = true;
+                    }
+                }
+                assert!(saw_revoked, "p1 must receive ClientMsg::Revoked immediately");
+
+                // Finish fg3, dwell again -> p2 is told; then serve_wanted turns on -> p2 is revoked immediately!
+                d.with(|s| finish_run(&d, s, SIDE, fg3, Some(0), None));
+                let t_p2_start = t_tell + Duration::from_secs(2);
+                d.with(|s| reconcile(&d, s, t_p2_start));
+                d.with(|s| reconcile(&d, s, t_p2_start + Duration::from_secs(10)));
+                assert!(d.with(|s| s.job(SIDE, p2).unwrap().place.as_ref().unwrap().told()));
+                d.with(|s| {
+                    s.serve_wanted = true;
+                    reconcile(&d, s, t_p2_start + Duration::from_secs(11));
+                });
+                assert_eq!(d.with(|s| s.job(SIDE, p2).unwrap().state), JobState::Cancelled);
+                let mut p2_revoked = false;
+                while let Ok(msg) = rx2.try_recv() {
+                    if matches!(msg, ClientMsg::Revoked { .. }) {
+                        p2_revoked = true;
+                    }
+                }
+                assert!(p2_revoked, "p2 must receive ClientMsg::Revoked when serve_wanted turns on");
             }
         }
     }

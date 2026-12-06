@@ -229,6 +229,9 @@ fn lease_client(args: &[String]) -> ExitCode {
     let mut requeued = false;
     let mut cooperative = false;
     let mut turn_secs: Option<f64> = None;
+    let mut idle_only = false;
+    let mut idle_dwell_secs: Option<f64> = None;
+    let mut prepares = false;
     let mut hold_ms: Option<u64> = None;
     let mut p = GpuProc {
         mem: 0,
@@ -252,6 +255,9 @@ fn lease_client(args: &[String]) -> ExitCode {
             "--requeued" => requeued = true,
             "--cooperative" => cooperative = true,
             "--turn-secs" => turn_secs = it.next().and_then(|v| v.parse().ok()),
+            "--idle-only" => idle_only = true,
+            "--idle-dwell-secs" => idle_dwell_secs = it.next().and_then(|v| v.parse().ok()),
+            "--prepares" => prepares = true,
             "--hold-ms" => hold_ms = it.next().and_then(|v| v.parse().ok()),
             "--mem" => p.mem = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--sm" => p.sm = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -317,6 +323,15 @@ fn lease_client(args: &[String]) -> ExitCode {
     req["expected_runtime_secs"] = json!(expected_runtime);
     if let Some(turn) = turn_secs {
         req["turn_secs"] = json!(turn);
+    }
+    if idle_only {
+        req["idle_only"] = json!(true);
+    }
+    if let Some(dwell) = idle_dwell_secs {
+        req["idle_dwell_secs"] = json!(dwell);
+    }
+    if prepares {
+        req["prepares"] = json!(true);
     }
     if let Some(v) = vram {
         req["vram"] = json!(v);

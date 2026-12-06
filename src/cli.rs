@@ -53,6 +53,8 @@ pub const COMMAND: &str = "--command";
 pub const EXPECTED: &str = "--expected-secs";
 pub const WATCHDOG: &str = "--watchdog";
 pub const SHARE: &str = "--share";
+pub const IDLE_ONLY: &str = "--idle-only";
+pub const IDLE_DWELL: &str = "--idle-dwell-secs";
 pub const MAX_RUNTIME: &str = "--max-runtime-secs";
 pub const SHUTDOWN_GRACE: &str = "--shutdown-grace-secs";
 pub const LABEL: &str = "--label";
@@ -71,11 +73,15 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     EXPECTED,
     WATCHDOG,
     SHARE,
+    IDLE_ONLY,
+    IDLE_DWELL,
     NAME,
     END,
 ];
 /// Flags followed by a value.
-pub const VALUED: &[&str] = &[VRAM, CATEGORY, TURN, PRIORITY, TIMEOUT, EXPECTED, WATCHDOG, SHARE, NAME];
+pub const VALUED: &[&str] = &[
+    VRAM, CATEGORY, TURN, PRIORITY, TIMEOUT, EXPECTED, WATCHDOG, SHARE, IDLE_DWELL, NAME,
+];
 
 pub const APPLY_NOW: &str = "--apply-now";
 pub const JSON: &str = "--json";
@@ -210,7 +216,7 @@ pub fn complete(
                     .iter()
                     .map(|c| c.as_str().to_string())
                     .collect(),
-                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | NAME => Vec::new(),
+                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     SUBMIT_FLAGS

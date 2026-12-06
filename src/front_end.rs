@@ -28,7 +28,7 @@ pub fn place_exit(error: &crate::lease::PlaceError) -> u8 {
     match error {
         crate::lease::PlaceError::Unavailable(_) => UNAVAILABLE,
         crate::lease::PlaceError::Interrupted(_) => CANCELLED,
-        crate::lease::PlaceError::Lost => PLACE_LOST,
+        crate::lease::PlaceError::Lost | crate::lease::PlaceError::Revoked(_) => PLACE_LOST,
         crate::lease::PlaceError::Refused(_) => 1,
     }
 }
@@ -167,6 +167,7 @@ pub fn place_outage(error: &crate::lease::PlaceError) -> Option<crate::outage::O
         )),
         crate::lease::PlaceError::Interrupted(_)
         | crate::lease::PlaceError::Lost
+        | crate::lease::PlaceError::Revoked(_)
         | crate::lease::PlaceError::Refused(_) => None,
     }
 }

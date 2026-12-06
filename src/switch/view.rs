@@ -83,7 +83,7 @@ fn line(s: &State, viewer: Side) -> Line {
 }
 
 fn behind_ninfer(s: &State, l: &Line, job: &Job) -> bool {
-    if job.state != JobState::Queued {
+    if job.state != JobState::Queued || job.spec.idle_only {
         return false;
     }
     if s.ninfer_owns() {
@@ -141,6 +141,8 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
         category: j.spec.category,
         cooperative: j.spec.cooperative,
         turn_secs: j.spec.turn_secs,
+        idle_only: j.spec.idle_only,
+        idle_dwell_secs: j.spec.idle_dwell_secs,
         priority: j.spec.priority,
         position: l.position.get(&(j.side, j.id)).copied(),
         behind_ninfer: behind_ninfer(s, l, j),
@@ -249,9 +251,13 @@ fn summary(
     let queued = format!("queued: {} yours, {} others'", own.queued, other.queued);
     let running = format!("running: {} yours, {} others'", own.running, other.running);
     let waiting = own.queued + other.queued;
+    let switchable = own.waiting + other.waiting;
     match word {
         "SERVING" | "STARTING" if waiting == 0 => {
             format!("{word}: NInfer holds the GPU; nothing queued")
+        }
+        "SERVING" | "STARTING" if switchable == 0 => {
+            format!("{word}: NInfer holds the GPU; {queued} (idle-only; waits for 'gpu-run serve off')")
         }
         "SERVING" | "STARTING" => format!(
             "{word}: NInfer holds the GPU; {queued}; NOT running until 'gpu-run switch-gpu'"

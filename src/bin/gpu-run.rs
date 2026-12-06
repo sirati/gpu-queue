@@ -20,7 +20,8 @@ use gpu_arbiter::status_view::{
 const USAGE: &str = "\
 usage: gpu-run [--socket PATH] COMMAND
   submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]]
-         [--name NAME] [--priority N] [--timeout SECS] [--expected-secs SECS] [--share S] [--] CMD...
+         [--name NAME] [--priority N] [--timeout SECS] [--expected-secs SECS] [--share S]
+         [--idle-only [--idle-dwell-secs D]] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
                                  C: train benchmark accuracy test eval inference other.
@@ -32,13 +33,17 @@ usage: gpu-run [--socket PATH] COMMAND
                                  T: a cooperative job's turn: it is asked to yield to a
                                  waiting exclusive job only after T s (at most gpu-switch's
                                  coop_max_turn_secs; default: gpu-switch's turn)
+                                 --idle-only: strictly behind all normal work and NInfer;
+                                 starts only after the GPU stays continuously empty for D s
+                                 (default: gpu-switch's idle_only_dwell_secs)
   place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
         [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N] [--label L]
-        [--watchdog W] [--share S] [--cancel-file PATH] -- ARGV
+        [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
-                                 if PATH appears first, 75 if gpu-switch is unreachable or has
-                                 no places, 74 if a told place was lost, 2 on a usage error
+                                 if PATH appears first, 75 if gpu-switch is unreachable or lacks
+                                 a needed capability, 74 if a told place was lost or revoked,
+                                 2 on a usage error
   status [ID] [--json] [--command] [--live]  serving state, the card, every job; --live redraws it
                                  (ID: also a job finished long ago, from the history on disk)
   history [--limit N] [--json]   your finished jobs on disk, the last finished first (N: 50); --json
@@ -240,6 +245,8 @@ struct SpecFlags {
     expected_runtime_secs: Option<i64>,
     watchdog: WatchdogPolicy,
     share: Option<String>,
+    idle_only: bool,
+    idle_dwell_secs: Option<f64>,
 }
 
 impl SpecFlags {
@@ -288,6 +295,14 @@ impl SpecFlags {
             }
             cli::WATCHDOG => self.watchdog = WatchdogPolicy::parse(&value()?)?,
             cli::SHARE => self.share = Some(value()?),
+            cli::IDLE_ONLY => self.idle_only = true,
+            cli::IDLE_DWELL => {
+                let v = value()?;
+                self.idle_dwell_secs = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("--idle-dwell-secs needs seconds, not {v:?}"))?,
+                );
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -308,6 +323,8 @@ impl SpecFlags {
             watchdog: self.watchdog,
             share: self.share,
             turn_secs: self.turn_secs,
+            idle_only: self.idle_only,
+            idle_dwell_secs: self.idle_dwell_secs,
         };
         spec.validate()?;
         Ok(spec)
@@ -415,6 +432,8 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             watchdog: spec.watchdog,
             share: spec.share,
             prepares: true,
+            idle_only: spec.idle_only,
+            idle_dwell_secs: spec.idle_dwell_secs,
         },
         cancel: CancelFile::new(cancel),
         argv,
@@ -440,7 +459,11 @@ fn place(socket: &Path, args: &[OsString]) -> ExitCode {
         placed.told(&check, &mut |reason| eprintln!("gpu-run: place: {reason}"))
     });
     match told {
-        Ok(told) => {
+        Ok(mut told) => {
+            if let Some(reason) = told.revoked() {
+                eprintln!("gpu-run: place: {reason}");
+                return ExitCode::from(front_end::PLACE_LOST);
+            }
             let handover = serde_json::to_string(&told.handover()).expect("serializable");
             let error = front_end::execute(&arguments.argv, &[(PLACE_HANDOVER, &handover)]);
             eprintln!("gpu-run: {:?}: {error}", arguments.argv[0]);
@@ -597,13 +620,20 @@ fn print_job(j: &OwnJob, show_command: bool) {
         println!("behind NInfer: NOT running until 'gpu-run switch-gpu'");
     }
     println!(
-        "mode: {}, VRAM: {}, priority: {}, category: {}, cooperative: {}{}",
+        "mode: {}, VRAM: {}, priority: {}, category: {}, cooperative: {}{}{}",
         j.mode.as_str(),
         dash(size(j.vram)),
         j.priority,
         j.category.as_str(),
         j.cooperative,
-        j.turn_secs.map(|turn| format!(", turn: {turn} s")).unwrap_or_default()
+        j.turn_secs.map(|turn| format!(", turn: {turn} s")).unwrap_or_default(),
+        if j.idle_only {
+            j.idle_dwell_secs
+                .map(|dwell| format!(", idle-only (dwell {dwell} s)"))
+                .unwrap_or_else(|| ", idle-only".into())
+        } else {
+            String::new()
+        }
     );
     println!("name: {}", what(j));
     println!("queued: {}", dash(queued_time(j.submitted_at)));

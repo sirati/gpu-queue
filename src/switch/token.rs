@@ -89,6 +89,9 @@ impl Claim<'_> {
         if let Some(share) = &self.spec.share {
             canonical.push_str(&format!("|share={share}"));
         }
+        if self.spec.idle_only {
+            canonical.push_str("|idle_only");
+        }
         canonical
     }
 }
@@ -206,6 +209,8 @@ mod tests {
             watchdog: WatchdogPolicy::Standard,
             share: None,
             turn_secs: None,
+            idle_only: false,
+            idle_dwell_secs: None,
         };
         let key = Placement { class: 1, ns: 42 };
         let claim = Claim {
@@ -246,6 +251,8 @@ mod tests {
             watchdog: WatchdogPolicy::Standard,
             share: None,
             turn_secs: None,
+            idle_only: false,
+            idle_dwell_secs: None,
         };
         let key = Placement { class: 1, ns: 42 };
         // The canonical form of gpu-switch 6d54736, which knew no shares.

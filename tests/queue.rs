@@ -1600,3 +1600,113 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     let left = shown_until(&terminal, Duration::from_secs(2), |seen| seen.contains("\x1b[?1049l"));
     assert!(left.contains("\x1b[?1049l"), "SIGTERM left the alternate screen up: {left:?}");
 }
+
+#[test]
+fn idle_only_submit_respects_ninfer_normal_priority_cooperative_yield_and_requeue_tier() {
+    let h = Harness::start(
+        "idle-submit",
+        Opts {
+            switch: json!({
+                "idle_only_dwell_secs": 0.25,
+                "coop_min_hold_secs": 0.1,
+                "coop_max_turn_secs": 10.0,
+            }),
+            ..Opts::default()
+        },
+    );
+
+    // 1. While NInfer serving is enabled, idle-only submit stays queued and switch-gpu ignores it.
+    h.run_ok(Who::Host, &["serve", "on"]);
+    h.wait_word("SERVING");
+    let idle1 = submit_cmd(
+        &h,
+        Who::Host,
+        &["--exclusive", "--idle-only", "--idle-dwell-secs", "0.2"],
+        &mark("IDLE1", "true"),
+    );
+    let sw = h.run(Who::Host, &["switch-gpu"]);
+    assert!(!sw.status.success(), "switch-gpu must not bounce NInfer for idle-only work");
+    assert!(
+        String::from_utf8_lossy(&sw.stderr).contains("nothing queued"),
+        "{}",
+        String::from_utf8_lossy(&sw.stderr)
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(h.job(Who::Host, idle1)["state"], "queued");
+    h.run_ok(Who::Host, &["serve", "off"]);
+    assert_eq!(h.wait_job(Who::Host, idle1), 0);
+    assert_eq!(order(&h), ["IDLE1"]);
+
+    // 2. Idle-only exclusive never forces a running cooperative shared job to yield;
+    // normal priority -10 still beats idle-only priority +10 and DOES trigger cooperative yield.
+    let coop_hold = h.hold("--ms 15000 --sm 50 --mem 1 --exit-on-yield");
+    let coop = h.submit(
+        Who::Host,
+        &["--shared", "--vram", "1G", "--cooperative", "--expected-secs", "60"],
+        &["sh", "-c", &format!("exec {coop_hold}")],
+    );
+    h.wait_job_state(Who::Host, coop, "running");
+
+    let idle_hi = submit_cmd(
+        &h,
+        Who::Host,
+        &["--exclusive", "--priority", "10", "--idle-only", "--idle-dwell-secs", "0.2"],
+        &mark("IDLE_HI", "true"),
+    );
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(
+        h.job(Who::Host, coop)["state"],
+        "running",
+        "idle-only exclusive must not force cooperative shared job to yield"
+    );
+    assert_eq!(h.job(Who::Host, idle_hi)["state"], "queued");
+
+    let normal_lo = submit_cmd(
+        &h,
+        Who::Host,
+        &["--exclusive", "--priority", "-10"],
+        &mark("NORMAL_LO", "true"),
+    );
+    assert_eq!(h.wait_job(Who::Host, normal_lo), 0);
+    // Cancel the re-queued cooperative job so idle_hi can run once GPU goes idle.
+    h.run_ok(Who::Host, &["cancel", &coop.to_string()]);
+    assert_eq!(h.wait_job(Who::Host, idle_hi), 0);
+    assert_eq!(order(&h), ["IDLE1", "NORMAL_LO", "IDLE_HI"]);
+
+    // 3. A running cooperative idle-only job yields to normal work and re-queues in class 2 (behind normal work).
+    let idle_coop_cmd = format!(
+        "echo IDLE_COOP_RUN >> order; exec {}",
+        h.hold("--ms 10000 --sm 50 --mem 1 --exit-on-yield")
+    );
+    let idle_coop = h.submit(
+        Who::Host,
+        &[
+            "--shared",
+            "--vram",
+            "1G",
+            "--cooperative",
+            "--idle-only",
+            "--idle-dwell-secs",
+            "0.2",
+            "--expected-secs",
+            "60",
+        ],
+        &["sh", "-c", &idle_coop_cmd],
+    );
+    h.wait_job_state(Who::Host, idle_coop, "running");
+    std::thread::sleep(Duration::from_millis(200));
+
+    let fg_a = submit_cmd(&h, Who::Host, EXCL, &mark("FG_A", "sleep 0.2"));
+    let fg_b = submit_cmd(&h, Who::Host, EXCL, &mark("FG_B", "true"));
+    assert_eq!(h.wait_job(Who::Host, fg_a), 0);
+    assert_eq!(h.wait_job(Who::Host, fg_b), 0);
+    // Wait for idle_coop to resume (second run) after both normal jobs finished and dwell elapsed.
+    wait_until("idle_coop resumed after normal jobs", Duration::from_secs(10), || {
+        order(&h).iter().filter(|s| s.as_str() == "IDLE_COOP_RUN").count() >= 2
+    });
+    h.run_ok(Who::Host, &["cancel", &idle_coop.to_string()]);
+    assert_eq!(
+        order(&h),
+        ["IDLE1", "NORMAL_LO", "IDLE_HI", "IDLE_COOP_RUN", "FG_A", "FG_B", "IDLE_COOP_RUN"]
+    );
+}

@@ -119,6 +119,14 @@ pub struct JobSpec {
     /// (`switch::fairness::Turn`). None takes the daemon's defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_secs: Option<f64>,
+    /// Opportunistic background tier: never ages over or competes with normal work or NInfer serving, and runs
+    /// only after the GPU has stayed continuously empty for `idle_dwell_secs` (or gpu-switch's default dwell).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_only: bool,
+    /// Continuous GPU emptiness required before an `idle_only` job is told to prepare or admitted.
+    /// None takes gpu-switch's `idle_only_dwell_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_dwell_secs: Option<f64>,
 }
 
 /// The longest share name a client may give.
@@ -144,6 +152,7 @@ impl JobSpec {
             return Err("the run-time limit must be at least one second".into());
         }
         validate_turn(self.turn_secs, self.cooperative)?;
+        validate_idle(self.idle_only, self.idle_dwell_secs)?;
         crate::estimate::validate(self.expected_runtime_secs)?;
         if !(PRIORITY_MIN..=PRIORITY_MAX).contains(&self.priority) {
             return Err(format!(
@@ -178,6 +187,26 @@ pub fn validate_turn(turn_secs: Option<f64>, cooperative: bool) -> Result<(), St
 pub fn turn_echoed(asked: Option<f64>, echoed: Option<f64>) -> Result<(), String> {
     match (asked, echoed) {
         (Some(_), None) => Err("gpu-switch cannot give a cooperative turn (--turn-secs); upgrade the service".into()),
+        _ => Ok(()),
+    }
+}
+
+/// An idle dwell belongs to an `--idle-only` job only, as a non-negative finite number of seconds.
+pub fn validate_idle(idle_only: bool, idle_dwell_secs: Option<f64>) -> Result<(), String> {
+    match idle_dwell_secs {
+        Some(_) if !idle_only => Err("--idle-dwell-secs requires --idle-only".into()),
+        Some(dwell) if !dwell.is_finite() || dwell < 0.0 => {
+            Err("idle dwell (--idle-dwell-secs) must be a non-negative finite number of seconds".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A client that asked for `--idle-only` refuses a gpu-switch that does not echo it: an older one would treat
+/// the request as a normal-priority job.
+pub fn idle_echoed(asked: bool, echoed: bool) -> Result<(), String> {
+    match (asked, echoed) {
+        (true, false) => Err("gpu-switch does not support idle-only scheduling (--idle-only); upgrade the service".into()),
         _ => Ok(()),
     }
 }
@@ -406,6 +435,12 @@ pub struct LeaseRequest {
     /// False is an entry ready on arrival, what every older client asks for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prepares: bool,
+    /// See `JobSpec::idle_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_only: bool,
+    /// See `JobSpec::idle_dwell_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_dwell_secs: Option<f64>,
 }
 
 /// A process by its pid and its start time, which tells it from a later process given the same pid.
@@ -650,6 +685,12 @@ pub struct OwnJob {
     /// The turn the daemon grants this cooperative job, if it asked for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_secs: Option<f64>,
+    /// Opportunistic idle-only tier, echoed when requested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_only: bool,
+    /// Effective idle dwell window in seconds for an `idle_only` job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_dwell_secs: Option<f64>,
     pub priority: i8,
     /// 1-based place in the joint line while waiting.
     pub position: Option<usize>,
@@ -1137,8 +1178,9 @@ pub enum ArbiterEvent {
 
 // ---- lease clients ----
 
-/// A line key: lower sorts first. Fresh entries are `(1, arrival ns)`,
-/// re-queued ones `(0, ns)`; `switch-ninfer` puts NInfer at `(0, 0)`.
+/// A line key: lower sorts first. Fresh normal entries are `(1, arrival ns)`,
+/// re-queued normal ones `(0, ns)`; `switch-ninfer` puts NInfer at `(0, 0)`;
+/// `--idle-only` entries are `(2, ns)`, strictly behind every normal entry and NInfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Placement {
     pub class: u8,
@@ -1171,6 +1213,11 @@ pub enum ClientMsg {
     /// A place is told to prepare: it is among the first places of the line, or of its share.
     Prepare {
         prepare: bool,
+    },
+    /// A told place was revoked before its grant (for example, normal work or NInfer serving arrived while an
+    /// `--idle-only` place was preparing).
+    Revoked {
+        revoked: String,
     },
     /// A place's transfer is durable: it belongs to this process now.
     Transferred {
@@ -1283,6 +1330,12 @@ pub struct LeaseJob {
     /// echo it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_secs: Option<f64>,
+    /// Echoed for `--idle-only` requests: a client asking for `idle_only` refuses a daemon that does not echo it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_only: bool,
+    /// Effective idle dwell window echoed for an `idle_only` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_dwell_secs: Option<f64>,
     pub id: u64,
     pub handle: String,
     pub resume: Resume,
@@ -1530,5 +1583,35 @@ mod device_loss_tests {
         assert!(card.unsupported.is_empty(), "an old status reads with nothing unsupported");
         let new = serde_json::to_value(Telemetry::Read(Card { unsupported: vec!["power_draw".into()], ..card })).unwrap();
         assert!(matches!(serde_json::from_value::<OldTelemetry>(new).unwrap(), OldTelemetry::Read(OldCard { memory_total_mib: 6, .. })));
+    }
+
+    #[test]
+    fn idle_only_validation_echo_and_revoked_wire_format() {
+        assert!(validate_idle(false, None).is_ok());
+        assert!(validate_idle(true, None).is_ok());
+        assert!(validate_idle(true, Some(0.0)).is_ok());
+        assert!(validate_idle(true, Some(15.5)).is_ok());
+        assert!(validate_idle(false, Some(5.0)).is_err());
+        assert!(validate_idle(true, Some(-0.1)).is_err());
+        assert!(validate_idle(true, Some(f64::NAN)).is_err());
+        assert!(validate_idle(true, Some(f64::INFINITY)).is_err());
+
+        assert!(idle_echoed(false, false).is_ok());
+        assert!(idle_echoed(true, true).is_ok());
+        assert!(idle_echoed(true, false).is_err());
+
+        let msg = serde_json::to_string(&ClientMsg::Revoked {
+            revoked: "idle-only place revoked: normal job arrived".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(&msg).unwrap(),
+            ClientMsg::Revoked { revoked } if revoked.contains("normal job arrived")
+        ));
+
+        // Older LeaseRequest JSON without idle fields deserializes with defaults.
+        let old: LeaseRequest =
+            serde_json::from_value(serde_json::json!({"mode": "exclusive"})).unwrap();
+        assert!(!old.idle_only && old.idle_dwell_secs.is_none());
     }
 }

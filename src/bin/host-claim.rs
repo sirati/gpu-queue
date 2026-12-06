@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use gpu_arbiter::compiler::client::{CancelToken, Client, Deadline, Failure};
 use gpu_arbiter::compiler::memory_client::{
-    HostMemoryClaim, HostMemoryProtection, PreparationWait, Unplaced, HANDOVER, PROTECTION_HANDOVER,
+    HostMemoryClaim, HostMemoryProtection, HANDOVER, LARGE_REQUEST, PROTECTION_HANDOVER,
 };
 use gpu_arbiter::compiler::model::Purpose;
 use gpu_arbiter::front_end::{self, CancelFile, OutageFile};
@@ -176,19 +176,26 @@ fn main() -> ExitCode {
             return ExitCode::from(front_end::USAGE);
         }
     };
+    if let Some(reason) = place.as_mut().and_then(Told::revoked) {
+        return Ended::Place(PlaceError::Revoked(reason)).exit(&arguments.outage);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("host-claim runtime");
-    let reporting: &mut dyn PreparationWait = match place.as_mut() {
-        Some(place) => place,
-        None => &mut Unplaced,
-    };
-    let claimed = match arguments.claim.map(|(bytes, purpose)| runtime.block_on(claim(&arguments, bytes, purpose, reporting))) {
+    let claimed = match arguments
+        .claim
+        .map(|(bytes, purpose)| runtime.block_on(claim(&arguments, bytes, purpose, &mut place)))
+    {
         Some(Ok(claim)) => Some(claim),
         None => None,
         Some(Err(ended)) => {
-            return place.as_ref().and_then(Told::failure).cloned().map_or(ended, Ended::Place).exit(&arguments.outage)
+            return place
+                .as_ref()
+                .and_then(Told::failure)
+                .cloned()
+                .map_or(ended, Ended::Place)
+                .exit(&arguments.outage)
         }
     };
     let protection = match arguments.protect.then(|| runtime.block_on(protect(&arguments))) {
@@ -196,6 +203,9 @@ fn main() -> ExitCode {
         None => None,
         Some(Err(ended)) => return ended.exit(&arguments.outage),
     };
+    if let Some(reason) = place.as_mut().and_then(Told::revoked) {
+        return Ended::Place(PlaceError::Revoked(reason)).exit(&arguments.outage);
+    }
     let claimed = claimed.as_ref().map(|claim| handed(&claim.handover()));
     let protected = protection.as_ref().map(|protection| handed(&protection.handover()));
     // The place session keeps one reader: this process until the exec, then the program.
@@ -234,13 +244,14 @@ fn handed_place() -> Result<Option<Told>, String> {
         .transpose()
 }
 
-/// The granted claim, unless the cancel file appears first. A claim given up is dropped, which withdraws it
-/// within a bounded request; the service also withdraws it once this process has exited.
+/// The granted claim, unless the cancel file appears or the handed-over GPU place is revoked first. A claim
+/// given up is dropped, which withdraws it within a bounded request; the service also withdraws it once this
+/// process has exited.
 async fn claim(
     arguments: &Arguments,
     bytes: u64,
     purpose: Purpose,
-    place: &mut dyn PreparationWait,
+    place: &mut Option<Told>,
 ) -> Result<HostMemoryClaim, Ended> {
     let client = Client::new(&arguments.state)?;
     let mut claim = HostMemoryClaim::new(
@@ -252,16 +263,30 @@ async fn claim(
     )
     .map_err(Ended::Refused)?;
     tokio::select! {
-        acquired = acquire(&mut claim, place) => acquired,
-        () = arguments.cancel.wait() => Err(Ended::Cancelled),
-    }?;
+        registered = register(&mut claim) => registered?,
+        () = arguments.cancel.wait() => return Err(Ended::Cancelled),
+        reason = wait_revoked(place) => return Err(Ended::Place(PlaceError::Revoked(reason))),
+    }
+    if let Some(told) = place.as_mut() {
+        told.preparation_wait(
+            &format!("waiting for host memory: {bytes} bytes"),
+            bytes > LARGE_REQUEST,
+        )
+        .map_err(Ended::Place)?;
+    }
+    let token = CancelToken::new();
+    tokio::select! {
+        acquired = claim.acquire(&token) => acquired?,
+        () = arguments.cancel.wait() => return Err(Ended::Cancelled),
+        reason = wait_revoked(place) => return Err(Ended::Place(PlaceError::Revoked(reason))),
+    }
+    if let Some(told) = place.as_mut() {
+        told.preparation_wait("", false).map_err(Ended::Place)?;
+    }
     Ok(claim)
 }
 
-async fn acquire(
-    claim: &mut HostMemoryClaim,
-    place: &mut dyn PreparationWait,
-) -> Result<(), Ended> {
+async fn register(claim: &mut HostMemoryClaim) -> Result<(), Ended> {
     claim
         .require(&["transfer", "purpose"], Deadline::snapshot())
         .await?;
@@ -269,6 +294,57 @@ async fn acquire(
     for warning in registered["warnings"].as_array().into_iter().flatten() {
         eprintln!("host-claim: warning: {}", warning.as_str().unwrap_or_default());
     }
-    // The cancel file ends this acquisition by dropping it; nothing else cancels its token.
-    Ok(claim.acquire_reporting(place, &CancelToken::new()).await?)
+    Ok(())
+}
+
+async fn wait_revoked(place: &mut Option<Told>) -> String {
+    let Some(told) = place.as_mut().filter(|told| told.request().idle_only) else {
+        return std::future::pending().await;
+    };
+    if let Some(reason) = told.revoked() {
+        return reason;
+    }
+    struct Raw(std::os::fd::RawFd);
+    impl std::os::fd::AsRawFd for Raw {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.0
+        }
+    }
+    let fd = told.fd();
+    // SAFETY: `fd` is owned by `told` for the entire lifetime of `watcher` inside this function.
+    let Ok(watcher) = (unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(Raw(fd), tokio::io::Interest::READABLE)
+    }) else {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(reason) = told.revoked() {
+                return reason;
+            }
+        }
+    };
+    loop {
+        if let Some(reason) = told.revoked() {
+            return reason;
+        }
+        let Ok(mut ready) = watcher.readable().await else {
+            return std::future::pending().await;
+        };
+        ready.clear_ready();
+        if let Some(reason) = told.revoked() {
+            return reason;
+        }
+        // Avoid spinning on bare EOF (e.g. daemon restart without Revoked).
+        let mut byte = 0u8;
+        let peek = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if peek == 0 {
+            return std::future::pending().await;
+        }
+    }
 }

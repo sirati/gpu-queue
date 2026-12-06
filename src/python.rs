@@ -35,6 +35,7 @@ fn place_raised(error: PlaceError, interruption: Option<PyErr>) -> PyErr {
     interruption.unwrap_or_else(|| match error {
         PlaceError::Unavailable(reason) => AuthorityUnavailable::new_err(reason),
         PlaceError::Lost => PlaceLost::new_err(PlaceError::Lost.reason()),
+        PlaceError::Revoked(reason) => PlaceLost::new_err(reason),
         PlaceError::Refused(reason) | PlaceError::Interrupted(reason) => PyRuntimeError::new_err(reason),
     })
 }
@@ -102,7 +103,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, cooperative=false, turn_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
     fn new(
         py: Python<'_>,
         mode: &str,
@@ -116,6 +117,8 @@ impl PythonLease {
         group: Option<String>,
         cooperative: bool,
         turn_secs: Option<f64>,
+        idle_only: bool,
+        idle_dwell_secs: Option<f64>,
         shutdown_grace_secs: f64,
         shutdown_handler: Option<Py<PyAny>>,
         independent: bool,
@@ -141,6 +144,7 @@ impl PythonLease {
         }
         crate::estimate::validate(expected_runtime_secs).map_err(PyValueError::new_err)?;
         crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
+        crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
         if (mode == Mode::Shared) != (vram > 0) {
             return Err(PyValueError::new_err(
                 "shared leases require vram > 0; exclusive leases require vram = 0",
@@ -171,6 +175,8 @@ impl PythonLease {
                     shutdown_grace_secs: Some(shutdown_grace_secs),
                     share: None,
                     prepares: false,
+                    idle_only,
+                    idle_dwell_secs,
                     watchdog,
                 },
                 native: None,
@@ -258,8 +264,7 @@ impl PythonLease {
                         .map_err(PlaceError::Unavailable)?,
                     None => socket,
                 };
-                crate::lease::Lease::acquire_checked(&socket, request, notify, check)
-                    .map_err(PlaceError::Refused)
+                crate::lease::Lease::acquire_place_checked(&socket, request, notify, check)
             }
         });
         match result {
@@ -576,9 +581,26 @@ struct PythonPlace {
 
 #[pymethods]
 impl PythonPlace {
+    /// The live session descriptor for `select`/`poll` wakeups while preparing (pair with `Place.revoked()`).
+    #[getter]
+    fn fd(&self) -> PyResult<i32> {
+        self.told
+            .as_ref()
+            .map(Told::fd)
+            .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
+    /// Non-blocking check for whether gpu-switch revoked this told place (returns the reason string, or None).
+    fn revoked(&mut self) -> PyResult<Option<String>> {
+        self.told
+            .as_mut()
+            .map(Told::revoked)
+            .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
     /// The lease of this told place: entering it sends `Ready` with these final figures and waits for the
     /// grant, interruptible as `Lease.acquire` is.
-    #[pyo3(signature = (*, vram, expected_runtime_secs=None, max_runtime_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None))]
+    #[pyo3(signature = (*, vram, expected_runtime_secs=None, max_runtime_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None, yields="interrupt"))]
     fn lease(
         &mut self,
         py: Python<'_>,
@@ -587,7 +609,9 @@ impl PythonPlace {
         max_runtime_secs: Option<u64>,
         shutdown_grace_secs: f64,
         shutdown_handler: Option<Py<PyAny>>,
+        yields: &str,
     ) -> PyResult<Py<PythonLease>> {
+        let boundary_yields = yields_at_boundaries(yields)?;
         let told = self
             .told
             .take()
@@ -613,7 +637,7 @@ impl PythonPlace {
                 native: None,
                 notices: Default::default(),
                 pending: Arc::new(Mutex::new(None)),
-                boundary_yields: Arc::new(AtomicBool::new(false)),
+                boundary_yields: Arc::new(AtomicBool::new(boundary_yields)),
                 handler: shutdown_handler,
                 old_signal: None,
                 cleanup_ran: false,

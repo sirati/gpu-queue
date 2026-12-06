@@ -227,6 +227,28 @@ Status shows each own job's `share`, its current `reason`, the `blocker`
 behind the head: after entries re-queued before it, before every fresh
 waiter. This mirrors ml-project's `_gpu_line.py`.
 
+**Idle-only scheduling** (`--idle-only [--idle-dwell-secs D]` on `gpu-run submit`
+and `gpu-run place`, `idle_only=True, idle_dwell_secs=...` on `gpu_queue.Lease`,
+`idle_only_dwell_secs` daemon config default 10.0 s). Idle-only entries live in
+a separate tier (`class = 2`) strictly behind all normal work (`class = 0, 1`)
+and NInfer, never age past normal jobs, never cause cooperative jobs to yield,
+and never block NInfer linger. They do not enter the normal `preparation_places`
+lookahead window: at most one idle-only place is told at a time, and only after
+the GPU has stayed continuously empty (no normal queued/running/stopping jobs,
+no running/stopping idle-only jobs, `serve_wanted` off and NInfer idle, no
+foreign GPU compute processes) for `idle_dwell_secs`. If any normal work,
+NInfer serving, foreign GPU process, or card loss arrives while an idle-only
+place is preparing (or ready before admission), `gpu-switch` immediately sends
+`{"revoked": "..."}` and cancels the place so the client aborts CPU preparation
+and releases host RAM (`PlaceLost` in Python, exit `74` in `gpu-run place` and
+`host-claim`); Python holders can poll `place.revoked()` or wait on `place.fd`
+with `select` during CPU preparation, and pass `yields="boundary"` to
+`place.lease(...)`. Older daemons that do not echo `idle_only: true` are
+refused (`AuthorityUnavailable` / exit `75`) rather than running idle-only work
+at normal priority. Once admitted, an idle-only job runs under standard
+runtime/grace/yield rules, and a cooperative yield re-queues back into the
+idle-only tier (`class = 2`).
+
 ## Owner states
 
 `serve_wanted` starts off at every daemon start. `gpu-run serve status`

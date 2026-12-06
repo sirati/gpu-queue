@@ -22,7 +22,12 @@ fn fast_polling(d: &Daemon) -> bool {
     d.has_live_watchers()
         || d.with(|s| {
             !s.queue_empty()
-                || s.jobs().any(|j| j.state == JobState::Stopping)
+                || s.jobs().any(|j| {
+                    j.state == JobState::Stopping
+                        || (j.state == JobState::Queued
+                            && j.spec.idle_only
+                            && j.place.as_ref().is_some_and(|p| p.told()))
+                })
                 || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
                 || !s.view.card.is_readable()
         })

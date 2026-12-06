@@ -480,7 +480,8 @@ class PythonShutdownTests(unittest.TestCase):
         package.mkdir()
         (package / '__init__.py').write_text(
             'from ._native import (AuthorityUnavailable, CardProcess, CardSample, CardWatcher, '
-            'GpuLeaseInterrupted, Lease, card_snapshot)\n'
+            'GpuLeaseInterrupted, Lease, Place, PlaceHandover, PlaceLost, card_snapshot, '
+            'inherited_place, place_handover)\n'
         )
         (package / '_native.so').symlink_to(EXTENSION)
         self.socket = self.directory / 'host.sock'
@@ -1018,6 +1019,131 @@ print(json.dumps(claim.release()), flush=True)
         proc = subprocess.run([sys.executable, '-c', script, str(self.socket)],
                               env=self.environment, capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_idle_only_place_select_revocation_and_boundary_yield(self):
+        # 1. Revocation during CPU prep: select([place.fd]) wakes immediately, place.revoked() returns reason,
+        # and attempting place.lease(...) raises PlaceLost while the normal job is admitted immediately.
+        prep_ready = self.directory / 'idle-prep-ready'
+        revoke_script = textwrap.dedent('''
+            import select, sys, time
+            from pathlib import Path
+            import gpu_queue
+
+            marker = Path(sys.argv[1])
+            handover = gpu_queue.place_handover()
+            assert handover is not None
+            place = gpu_queue.inherited_place(handover)
+            assert isinstance(place.fd, int) and place.fd >= 0
+            assert place.revoked() is None
+            marker.write_text('preparing')
+
+            started = time.monotonic()
+            readable, _, _ = select.select([place.fd], [], [], 5.0)
+            elapsed = time.monotonic() - started
+            assert readable == [place.fd], f'expected place.fd readable, got {readable}'
+            assert elapsed < 2.0, f'revocation wake too slow: {elapsed:.2f}s'
+            reason = place.revoked()
+            assert reason and 'idle-only place revoked:' in reason, reason
+
+            try:
+                with place.lease(vram=0, expected_runtime_secs=60, yields='boundary'):
+                    raise AssertionError('revoked place must not acquire lease')
+            except gpu_queue.PlaceLost as err:
+                assert 'idle-only place revoked:' in str(err), str(err)
+        ''')
+        idle_proc = subprocess.Popen(
+            [
+                str(BINS / 'gpu-run'), '--socket', str(self.socket),
+                'place', '--exclusive', '--idle-only', '--idle-dwell-secs', '0.2',
+                '--expected-secs', '60', '--label', 'py-idle-revoke', '--',
+                sys.executable, '-c', revoke_script, str(prep_ready),
+            ],
+            env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.wait_for(prep_ready.exists)
+            fg = subprocess.Popen(
+                [str(BINS / 'ninfer-mock'), 'lease-client',
+                 '--exclusive', '--expected-secs', '60', '--mem', '1', '--sm', '50', '--hold-ms', '200'],
+                env=dict(self.environment, GPU_SWITCH_SOCKET=str(self.socket)),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                granted = False
+                for line in fg.stdout:
+                    if line.strip() == 'granted':
+                        granted = True
+                        break
+                self.assertTrue(granted, 'normal job must be admitted immediately')
+                fg.wait(timeout=5)
+            finally:
+                fg.stdout.close()
+                fg.stderr.close()
+            _, stderr = idle_proc.communicate(timeout=5)
+            self.assertEqual(idle_proc.returncode, 0, stderr)
+        finally:
+            if idle_proc.poll() is None:
+                idle_proc.kill()
+                idle_proc.wait(timeout=5)
+            if idle_proc.stdout is not None:
+                idle_proc.stdout.close()
+            if idle_proc.stderr is not None:
+                idle_proc.stderr.close()
+
+        # 2. Successful idle-only place -> place.lease(..., yields='boundary') + direct Lease(idle_only=True).
+        run_script = textwrap.dedent('''
+            import os, sys
+            from pathlib import Path
+            import gpu_queue
+
+            gpu_dir = Path(sys.argv[1])
+            handover = gpu_queue.place_handover()
+            assert handover is not None
+            place = gpu_queue.inherited_place(handover)
+            assert place.revoked() is None
+            with place.lease(vram=0, expected_runtime_secs=60, yields='boundary') as lease:
+                assert lease.yields == 'boundary', lease.yields
+                claim = gpu_dir / str(os.getpid())
+                claim.write_text('mem=1 sm=50 type=C')
+                claim.unlink(missing_ok=True)
+        ''')
+        ok_proc = subprocess.run(
+            [
+                str(BINS / 'gpu-run'), '--socket', str(self.socket),
+                'place', '--exclusive', '--idle-only', '--idle-dwell-secs', '0.2',
+                '--expected-secs', '60', '--label', 'py-idle-ok', '--',
+                sys.executable, '-c', run_script, str(self.gpu),
+            ],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+        direct_script = textwrap.dedent('''
+            import os, sys
+            from pathlib import Path
+            import gpu_queue
+
+            sock, gpu_dir = sys.argv[1], Path(sys.argv[2])
+            try:
+                gpu_queue.Lease(mode='exclusive', socket=sock, expected_runtime_secs=60, idle_dwell_secs=1.0)
+                raise AssertionError('expected ValueError when idle_dwell_secs set without idle_only')
+            except ValueError:
+                pass
+
+            with gpu_queue.Lease(
+                mode='exclusive', socket=sock, expected_runtime_secs=60,
+                idle_only=True, idle_dwell_secs=0.2, yields='boundary',
+            ) as lease:
+                assert lease.yields == 'boundary'
+                claim = gpu_dir / str(os.getpid())
+                claim.write_text('mem=1 sm=50 type=C')
+                claim.unlink(missing_ok=True)
+        ''')
+        direct_proc = subprocess.run(
+            [sys.executable, '-c', direct_script, str(self.socket), str(self.gpu)],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(direct_proc.returncode, 0, direct_proc.stderr)
 
 
 if __name__ == '__main__':

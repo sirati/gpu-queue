@@ -4,12 +4,15 @@
 //! ready and the told places that are not parked; a parked place waits for a large host claim in a process
 //! that holds nothing. Telling is never taken back.
 use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    now_unix, Blocker, BlockerKind, ClientMsg, JobSpec, PreparationView, ProcessIdentity, ReadyFigures,
+    now_unix, Blocker, BlockerKind, ClientMsg, JobSpec, JobState, PreparationView, ProcessIdentity,
+    ReadyFigures,
 };
+use crate::switch::config::secs;
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Conn, Entry, Job, Side, State};
 
@@ -76,8 +79,10 @@ impl Telling {
 }
 
 /// Tells every untold place the line window or its share floor admits, in line order; returns, for each place
-/// left untold, the shares of the counted entries ahead of it.
-pub fn tell(d: &Daemon, s: &mut State) -> HashMap<(Side, u64), Blocker> {
+/// left untold, the shares of the counted entries ahead of it. Idle-only places never enter the normal lookahead
+/// window: at most one is told at a time, and only when nothing stands ahead of it and the GPU has remained
+/// continuously idle (`State::idle_since`) for its dwell window.
+pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blocker> {
     let (places, per_share) = (d.config.preparation_places, d.config.preparation_places_per_share);
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
@@ -92,7 +97,15 @@ pub fn tell(d: &Daemon, s: &mut State) -> HashMap<(Side, u64), Blocker> {
         let Some(job) = s.job(side, id) else { continue };
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
         let waiting_untold = job.place.as_ref().is_some_and(|place| !place.told());
-        let tells = waiting_untold && (counted < places || share_ahead < per_share);
+        let tells = if job.spec.idle_only {
+            let dwell = secs(job.spec.idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs));
+            let dwelled = s
+                .idle_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= dwell);
+            waiting_untold && counted == 0 && dwelled && (places > 0 || per_share > 0)
+        } else {
+            waiting_untold && (counted < places || share_ahead < per_share)
+        };
         if tells {
             told.push((
                 side,
@@ -148,10 +161,17 @@ pub fn prepare(job: &Job) {
 
 /// The told place of `job`, or why there is none.
 fn told(job: &mut Job) -> Result<&mut Place, String> {
-    job.place
+    let id = job.id;
+    let state = job.state;
+    let place = job
+        .place
         .as_mut()
         .filter(|place| place.told())
-        .ok_or_else(|| "this request is for a told place".into())
+        .ok_or_else(|| "this request is for a told place".to_string())?;
+    if state != JobState::Queued {
+        return Err(format!("job {id} is no longer queued: {}", state.as_str()));
+    }
+    Ok(place)
 }
 
 /// A told place is prepared, with the final figures of its run; a repeated identical `Ready` changes nothing.
@@ -204,6 +224,9 @@ pub fn transfer(job: &mut Job, requester: u32, to: ProcessIdentity) -> Result<()
         .is_some_and(|place| place.told() && place.ready.is_none());
     if !unready {
         return Err("only a told place before its Ready is transferred".into());
+    }
+    if job.state != JobState::Queued {
+        return Err(format!("job {} is no longer queued: {}", job.id, job.state.as_str()));
     }
     let live = crate::procs::living(to.pid) == Some(to.birth);
     if !live || to.pid == owner.pid || !descends(to.pid, owner.pid) {

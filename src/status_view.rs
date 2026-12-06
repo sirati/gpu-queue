@@ -327,7 +327,14 @@ fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
             j.position.map(|p| p.to_string()),
             mode(j.mode),
             size(j.vram),
-            Some(j.priority.to_string()),
+            Some(if j.idle_only {
+                match j.priority {
+                    0 => "idle".to_string(),
+                    p => format!("idle({p})"),
+                }
+            } else {
+                j.priority.to_string()
+            }),
             Some(j.category.as_str().to_string()),
             cooperation(j.cooperative),
             exit_of(j),

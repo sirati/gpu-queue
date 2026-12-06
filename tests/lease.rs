@@ -1434,3 +1434,132 @@ fn card_snapshot_and_watch_card_share_cached_samples_and_enforce_privacy() {
     drop(stream);
     holder.release();
 }
+
+#[test]
+fn idle_only_place_dwells_revokes_on_normal_or_serve_arrival_and_runs_when_idle() {
+    let h = Harness::start(
+        "idle-place",
+        Opts {
+            switch: json!({"idle_only_dwell_secs": 0.4}),
+            ..Opts::default()
+        },
+    );
+
+    // Hold the GPU with a normal job first.
+    let mut fg = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "60"]);
+    assert!(fg.granted(T));
+
+    // Start an idle-only place while the foreground job runs: must NOT be told early.
+    let told_marker = h.dir.join("place-told");
+    let script = format!("touch {}; sleep 30", told_marker.display());
+    let mut place = h
+        .gpu_run(Who::Host)
+        .args([
+            "place",
+            "--exclusive",
+            "--idle-only",
+            "--idle-dwell-secs",
+            "0.4",
+            "--expected-secs",
+            "60",
+            "--label",
+            "bg-prep",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Verify status shows the idle-only place as untold and renders PRIO as "idle".
+    let place_id = wait_until("idle-only place queued", T, || {
+        h.status(Who::Host)["jobs"]
+            .as_array()
+            .and_then(|jobs| {
+                jobs.iter()
+                    .find(|j| j["label"] == "bg-prep" && j["state"] == "queued")
+                    .and_then(|j| j["id"].as_u64())
+            })
+            .is_some()
+    });
+    let _ = place_id;
+    let status_json = h.status(Who::Host);
+    let place_job = status_json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["label"] == "bg-prep")
+        .unwrap();
+    let place_job_id = place_job["id"].as_u64().unwrap();
+    assert_eq!(place_job["idle_only"], true, "{place_job}");
+    assert_eq!(place_job["idle_dwell_secs"], 0.4, "{place_job}");
+    assert!(place_job["preparation"]["told_at"].is_null(), "{place_job}");
+    let text_status = h.run_ok(Who::Host, &["status"]);
+    assert!(text_status.contains("idle"), "{text_status}");
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!told_marker.exists(), "idle-only place must not be told while normal job runs");
+
+    // Release foreground job, then submit a brief normal job mid-dwell (150ms < 400ms): dwell resets.
+    fg.release();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!told_marker.exists(), "must not be told before dwell completes");
+    let mut brief = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "60"]);
+    assert!(brief.granted(T));
+    brief.release();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!told_marker.exists(), "dwell must reset after brief normal job");
+
+    // Once the GPU stays continuously empty for 0.4s, the idle-only place is told.
+    wait_until("idle-only place told after dwell", Duration::from_secs(5), || {
+        told_marker.exists()
+    });
+    assert!(
+        h.job(Who::Host, place_job_id)["preparation"]["told_at"].is_number(),
+        "told_at must be set once told"
+    );
+
+    // A normal exclusive job arrives while the idle-only place is preparing: immediate revocation + admission!
+    let mut fg2 = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "60"]);
+    assert!(fg2.granted(Duration::from_secs(3)), "normal job must be admitted immediately");
+    let revoked_job = h.wait_job_state(Who::Host, place_job_id, "cancelled");
+    assert!(
+        revoked_job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("idle-only place revoked:"),
+        "{revoked_job}"
+    );
+    let _ = place.kill();
+    let _ = place.wait();
+    fg2.release();
+
+    // Second check: raw preparing idle-only place gets ClientMsg::Revoked when `serve on` arrives.
+    let mut raw_place = Client::start(
+        &h,
+        Who::Host,
+        &[
+            "--exclusive",
+            "--idle-only",
+            "--idle-dwell-secs",
+            "0.25",
+            "--prepares",
+            "--expected-secs",
+            "60",
+        ],
+    );
+    let prep = raw_place.json(Duration::from_secs(5), "prepare").unwrap();
+    assert_eq!(prep["prepare"], true, "{prep}");
+    h.run_ok(Who::Host, &["serve", "on"]);
+    let revoked = raw_place.json(Duration::from_secs(3), "revoked").unwrap();
+    assert!(
+        revoked["revoked"].as_str().unwrap_or("").contains("NInfer"),
+        "{revoked}"
+    );
+    h.wait_word("SERVING");
+    h.run_ok(Who::Host, &["serve", "off"]);
+    h.wait_word("OFF");
+}

@@ -223,7 +223,11 @@ async fn watch_status_session(
         // Without a configured card (no NVML poller bumping `changes`), keep elapsed timers ticking while jobs
         // run or NInfer lingers, and send a 1 s keepalive while idle so the client's read timeout stays clear.
         let tick = match !d.card.configured()
-            && d.with(|s| !s.queue_empty() || s.empty_since.is_some())
+            && d.with(|s| {
+                !s.queue_empty()
+                    || s.empty_since.is_some()
+                    || s.jobs().any(|j| j.state == JobState::Queued)
+            })
         {
             true => LIVE_STATUS_PUSH_INTERVAL,
             false => LIVE_STATUS_KEEPALIVE,
@@ -343,7 +347,10 @@ fn switch_gpu(s: &mut State) -> Reply {
     }
     match s.ninfer.phase {
         NPhase::Starting | NPhase::Serving => {
-            let waiting = s.jobs().filter(|j| j.state == JobState::Queued).count();
+            let waiting = s
+                .jobs()
+                .filter(|j| j.state == JobState::Queued && !j.spec.idle_only)
+                .count();
             if waiting == 0 {
                 return Reply::error(
                     "nothing queued; switch-gpu hands the GPU to queued work. Submit with 'gpu-run submit' first",
@@ -409,7 +416,7 @@ fn pending_change(s: &mut State, what: &str, active: bool, apply_now: bool) -> R
 }
 
 /// A queued lease client is turned away by closing its connection.
-fn hang_up(job: &mut Job) {
+pub(crate) fn hang_up(job: &mut Job) {
     if job.is_lease() {
         job.conn = Conn::Client(mpsc::unbounded_channel().0);
     }
@@ -601,11 +608,11 @@ fn new_job(
     }
     let share = spec.share.clone().unwrap_or_else(|| side.pool());
     let key = match arrival {
-        Arrival::Requeued => behind_head(s),
+        Arrival::Requeued => behind_head(s, spec.idle_only),
         Arrival::At(key) => key,
-        Arrival::Fresh => placement(s, spec.priority, &share),
+        Arrival::Fresh => placement(s, spec.priority, &share, spec.idle_only),
     };
-    let requeued = key.class == 0;
+    let requeued = matches!(arrival, Arrival::Requeued) || key.class == 0;
     let token = secret.token(&Claim {
         side,
         spec: &spec,
@@ -686,6 +693,8 @@ enum Gone {
     Refused(String),
     /// Its client gave the place to this process.
     Transferred(crate::protocol::ProcessIdentity),
+    /// The daemon revoked this idle-only place before it could resume.
+    Revoked(String),
 }
 impl From<String> for Gone {
     fn from(error: String) -> Self {
@@ -700,6 +709,8 @@ struct Resumed {
     reregistered: bool,
     /// The client gave its place away: the place's owner now; nothing was attached.
     transferred: Option<crate::protocol::ProcessIdentity>,
+    /// The idle-only place was revoked while the client was detached; nothing was attached.
+    revoked: Option<String>,
 }
 
 /// A resuming client's job: re-attached if gpu-switch kept it, else
@@ -722,9 +733,24 @@ fn resume_job(
                 id: job.id,
                 reregistered: false,
                 transferred: Some(owner),
+                revoked: None,
             });
         }
         if !job.active() {
+            if job.state == JobState::Cancelled
+                && job.spec.idle_only
+                && job
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("idle-only place revoked:"))
+            {
+                return Ok(Resumed {
+                    id: job.id,
+                    reregistered: false,
+                    transferred: None,
+                    revoked: job.error.clone(),
+                });
+            }
             return Err(format!("job {} has ended: {}", job.id, job.state.as_str()));
         }
         if job.departing {
@@ -748,6 +774,7 @@ fn resume_job(
             id: job.id,
             reregistered: false,
             transferred: None,
+            revoked: None,
         });
     }
     let claim = Claim {
@@ -778,6 +805,7 @@ fn resume_job(
         id,
         reregistered: true,
         transferred: None,
+        revoked: None,
     })
 }
 
@@ -816,6 +844,9 @@ async fn runner_session(
         return;
     }
     let mut spec = spec;
+    if spec.idle_only && spec.idle_dwell_secs.is_none() {
+        spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
+    }
     let capped = super::fairness::Turn::grant(&mut spec, &d.config);
     let undeclared = crate::estimate::warning(spec.expected_runtime_secs).filter(|_| resume.is_none());
     let warning = joined([capped, undeclared.map(str::to_owned)]);
@@ -844,7 +875,12 @@ async fn runner_session(
         }
         j.replay_notices();
         let job = view::own_job_of(s, side, j);
-        let note = if !s.serve_wanted {
+        let note = if job.idle_only {
+            format!(
+                "job {id} queued (idle-only, dwell {}s); runs only when the GPU is idle",
+                job.idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs)
+            )
+        } else if !s.serve_wanted {
             format!("job {id} queued; serving is off, it runs in line order")
         } else if job.behind_ninfer {
             format!("job {id} queued behind NInfer; NOT running until 'gpu-run switch-gpu'")
@@ -1000,6 +1036,8 @@ async fn lease_session(
         watchdog,
         share,
         prepares,
+        idle_only,
+        idle_dwell_secs,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1020,10 +1058,15 @@ async fn lease_session(
         watchdog,
         share,
         turn_secs,
+        idle_only,
+        idle_dwell_secs,
     };
     if let Err(e) = spec.validate() {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
         return;
+    }
+    if spec.idle_only && spec.idle_dwell_secs.is_none() {
+        spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
     }
     let capped = super::fairness::Turn::grant(&mut spec, &d.config);
     let undeclared = crate::estimate::warning(spec.expected_runtime_secs).filter(|_| resume.is_none());
@@ -1045,16 +1088,20 @@ async fn lease_session(
         prepares,
     };
     let created = d.update(|s| {
-        let Resumed { id, reregistered, transferred } = match &resume {
+        let Resumed { id, reregistered, transferred, revoked } = match &resume {
             Some(resume) => resume_job(&d, s, side, peer_pid, Conn::Client(tx), new, resume)?,
             None => Resumed {
                 id: new_job(s, &d.secret, side, peer_pid, Conn::Client(tx), new),
                 reregistered: false,
                 transferred: None,
+                revoked: None,
             },
         };
         if let Some(owner) = transferred {
             return Err(Gone::Transferred(owner));
+        }
+        if let Some(reason) = revoked {
+            return Err(Gone::Revoked(reason));
         }
         let job = s.job_mut(side, id).expect("inserted");
         // A prepared place's grace is its Ready's; a resume keeps it.
@@ -1074,6 +1121,8 @@ async fn lease_session(
         let handle = job.handle.clone();
         let watchdog = job.spec.watchdog;
         let turn_secs = job.spec.turn_secs;
+        let idle_only = job.spec.idle_only;
+        let idle_dwell_secs = job.spec.idle_dwell_secs;
         let preparation = super::preparation::summary(job);
         let resume = resume_of(s, side, id).expect("inserted");
         Ok::<_, Gone>((
@@ -1087,6 +1136,8 @@ async fn lease_session(
                 watchdog,
                 device_loss_protocol: 1,
                 turn_secs,
+                idle_only,
+                idle_dwell_secs,
             },
             preparation,
             reregistered,
@@ -1100,6 +1151,10 @@ async fn lease_session(
         }
         Err(Gone::Transferred(owner)) => {
             let _ = write_lease(&mut w, &serde_json::json!({"ok": true, "transferred": owner})).await;
+            return;
+        }
+        Err(Gone::Revoked(reason)) => {
+            let _ = write_lease(&mut w, &serde_json::json!({"ok": true, "revoked": reason})).await;
             return;
         }
     };
@@ -1119,6 +1174,7 @@ async fn lease_session(
     if write_lease(&mut w, &reply).await.is_ok() {
         loop {
             tokio::select! {
+                biased;
                 msg = rx.recv() => match msg {
                     Some(msg) => if write_lease(&mut w, &msg).await.is_err() { break },
                     None => break,
@@ -1428,6 +1484,8 @@ pub(crate) mod tests {
             watchdog: WatchdogPolicy::Standard,
             share: share.map(String::from),
             turn_secs: None,
+            idle_only: false,
+            idle_dwell_secs: None,
         }
     }
 

@@ -423,6 +423,9 @@ pub struct State {
     pub sides: BTreeMap<Side, SideJobs>,
     pub view: View,
     pub empty_since: Option<Instant>,
+    /// When the GPU last became completely idle for `--idle-only` work (serving OFF, no non-idle jobs, no
+    /// running/stopping jobs, card usable and fresh with no foreign compute processes).
+    pub idle_since: Option<Instant>,
     pub skip_linger: bool,
     /// Last time a job or NInfer left the GPU: admissions need a newer sample.
     pub left_gpu_at: Option<Instant>,
@@ -463,6 +466,7 @@ impl State {
                 births: HashMap::new(),
             },
             empty_since: None,
+            idle_since: None,
             skip_linger: false,
             left_gpu_at: None,
             profile_override: None,
@@ -548,12 +552,15 @@ impl State {
         }
     }
 
-    /// An admissible exclusive entry or NInfer waits in the line; a place still preparing does not count.
+    /// An admissible non-idle exclusive entry or NInfer waits in the line; a place still preparing or an
+    /// `--idle-only` job does not count (idle-only work never asks cooperative jobs to yield).
     pub fn exclusive_waiting(&self) -> bool {
         self.line().iter().any(|(_, e)| {
             self.entry_mode(*e) == Mode::Exclusive
                 && match e {
-                    Entry::Job(side, id) => self.job(*side, *id).is_some_and(Job::admissible),
+                    Entry::Job(side, id) => {
+                        self.job(*side, *id).is_some_and(|j| !j.spec.idle_only && j.admissible())
+                    }
                     Entry::Ninfer => true,
                 }
         })
@@ -566,11 +573,12 @@ impl State {
         }
     }
 
-    /// No job queued or running.
+    /// No running job and no non-idle queued job; queued `--idle-only` jobs never block NInfer linger or
+    /// keep the card poller in its active 10 Hz cadence.
     pub fn queue_empty(&self) -> bool {
         !self
             .jobs()
-            .any(|j| matches!(j.state, JobState::Queued | JobState::Running))
+            .any(|j| j.state == JobState::Running || (j.state == JobState::Queued && !j.spec.idle_only))
     }
 
     pub fn running(&self) -> impl Iterator<Item = &Job> {

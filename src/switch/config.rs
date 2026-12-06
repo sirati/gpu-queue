@@ -95,6 +95,9 @@ pub struct SwitchConfig {
     /// K: and while fewer than K counted entries of their own share do, whatever other shares hold.
     #[serde(default = "d_places_per_share")]
     pub preparation_places_per_share: usize,
+    /// Default continuous GPU emptiness required before an `--idle-only` job is told to prepare or admitted.
+    #[serde(default = "d_idle_only_dwell")]
+    pub idle_only_dwell_secs: f64,
 }
 
 fn d_linger() -> f64 {
@@ -166,6 +169,9 @@ fn d_places() -> usize {
 fn d_places_per_share() -> usize {
     2
 }
+fn d_idle_only_dwell() -> f64 {
+    10.0
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -219,6 +225,7 @@ impl SwitchConfig {
             ("shared_idle_yield_secs", self.shared_idle_yield_secs),
             ("reattach_grace_secs", self.reattach_grace_secs),
             ("drain_timeout_secs", self.drain_timeout_secs.unwrap_or(0.0)),
+            ("idle_only_dwell_secs", self.idle_only_dwell_secs),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {
