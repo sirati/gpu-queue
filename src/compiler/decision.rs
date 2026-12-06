@@ -20,7 +20,7 @@ use super::{
     contract,
     model::{Cell, Purpose},
     precedence::{
-        aged, Attempt, Choice, Class, Figures, Registration, Head, Listed, Precedence, RequestId, Step, Turn, Work,
+        aged_for, Attempt, Choice, Class, Figures, Registration, Head, Listed, Precedence, RequestId, Step, Turn, Work,
     },
 };
 use agree::Unknown;
@@ -276,13 +276,13 @@ pub enum Decision {
     LargeWaiting,
 }
 impl Decision {
-    /// A pending request's decision, when it holds no head: by its class, its bytes and whether it gives way.
+    /// A pending request's decision, when it holds no head: by whether it gives way, its class and its bytes.
     pub fn waiting(class: Class, bytes: u64, serviceable: u64, giving_way: bool) -> Self {
-        match (class, giving_way, bytes > serviceable) {
-            (Class::Large, _, _) => Self::LargeWaiting,
-            (Class::Gpu | Class::Ordinary, true, _) => Self::GivingWay,
-            (Class::Gpu | Class::Ordinary, false, true) => Self::NotServiceable,
-            (Class::Gpu | Class::Ordinary, false, false) => Self::WaitingForTurn,
+        match (giving_way, class, bytes > serviceable) {
+            (true, _, _) => Self::GivingWay,
+            (false, Class::Large, _) => Self::LargeWaiting,
+            (false, Class::Gpu | Class::Ordinary, true) => Self::NotServiceable,
+            (false, Class::Gpu | Class::Ordinary, false) => Self::WaitingForTurn,
         }
     }
     pub fn head(fits: bool) -> Self {
@@ -677,8 +677,8 @@ fn derive_choice(
 }
 
 /// A choice's listing, as the tick's figures show its candidates: each party once, in name order, with a candidate
-/// of its own that is ordinary, at most S, aged by the tick's sample time, not giving way, a compile job only while
-/// the engine does not drain and only while it waits for memory, and no request the tick judged and dropped. A
+/// of its own that is at most S, aged for its class by the tick's sample time, not giving way, a compile job only
+/// while the engine does not drain and only while it waits for memory, and no request the tick judged and dropped. A
 /// compile job waits for memory when its cell exceeds `waiting`, the smaller of `left` and what the last launches
 /// left; with no `waiting`, no tick of the instance has launched yet, and no compile job is a candidate.
 fn derive_listing(
@@ -695,13 +695,14 @@ fn derive_listing(
     })?;
     for entry in listed {
         let candidate = &entry.candidate;
+        let class = Class::of(candidate.bytes, None);
         ensure(
             candidate.party == entry.party
                 && candidate.bytes <= figures.serviceable
-                && Class::of(candidate.bytes, None) == Class::Ordinary,
-            || format!("tick {tick}: {} is listed but is no serviceable ordinary candidate", candidate.id),
+                && class != Class::Gpu,
+            || format!("tick {tick}: {} is listed but is no serviceable candidate", candidate.id),
         )?;
-        ensure(aged(candidate.eligible_at.0, record.sampled_at), || {
+        ensure(aged_for(class, candidate.eligible_at.0, record.sampled_at), || {
             format!("tick {tick}: {} is listed before it aged by the tick's sample at {}", candidate.id, record.sampled_at)
         })?;
         ensure(!figures.draining || matches!(candidate.id, RequestId::Claim(_)), || {
@@ -839,10 +840,14 @@ fn derive_admissions(
                 let id = RequestId::Claim(registration.clone());
                 let bytes = requests.bytes(&id)?;
                 let class = Class::of(bytes, None);
-                ensure(class == phase.class(), || {
-                    format!("tick {tick}: claim {claim} of class {class:?} granted in {phase:?}")
-                })?;
                 let at_once = at_once == Some(&registration);
+                ensure(
+                    match at_once {
+                        true => phase == Phase::Serve,
+                        false => class == phase.class(),
+                    },
+                    || format!("tick {tick}: claim {claim} of class {class:?} granted in {phase:?}"),
+                )?;
                 ensure(at_once || head.is_none_or(|head| head.id != id), || {
                     format!("tick {tick}: claim {claim}, the held head, is granted only at once")
                 })?;
@@ -885,10 +890,14 @@ fn derive_admissions(
                 let expected = requests.expected(&id)?;
                 ensure(expected <= bytes, || format!("tick {tick}: job {job} expects more than its cell"))?;
                 let class = Class::of(bytes, None);
-                ensure(class == phase.class(), || {
-                    format!("tick {tick}: job {job} of class {class:?} launched in {phase:?}")
-                })?;
                 let own = head.is_some_and(|head| head.id.is_job(job));
+                ensure(
+                    match own {
+                        true => phase == Phase::Launch,
+                        false => class == phase.class(),
+                    },
+                    || format!("tick {tick}: job {job} of class {class:?} launched in {phase:?}"),
+                )?;
                 ensure(!own || head.is_some_and(|head| head.id == id), || {
                     format!("tick {tick}: {job}, the held head, launched in another group than its own, {group}")
                 })?;
@@ -2647,5 +2656,154 @@ mod tests {
         assert!(completed(&record, None).unwrap_err().contains("omits aged"));
         let gap = serde_json::json!({"tick": 6, "aged": {}, "own_work": []});
         assert!(completed(&record, Some(&gap)).unwrap_err().contains("previous tick"));
+    }
+
+    #[test]
+    fn a_large_candidate_must_age_to_large_aged_secs_and_may_be_admitted_as_the_head() {
+        // A 12 GiB large claim head: fitting and granted at once in Serve once aged past LARGE_AGED_SECS (300 s).
+        let make_large_claim_head = |sampled_at: f64| -> Record {
+            let left = Budget::of(14 * GIB);
+            let rest = left.less(12 * GIB);
+            let candidate = Candidate {
+                id: claim("head"),
+                party: "p".into(),
+                eligible_at: At(0.0),
+                catalogue: Catalogue::Claim { order: order("head") },
+                bytes: 12 * GIB,
+                lacks: Lacks::Nothing,
+            };
+            let head = Head { id: claim("head"), party: "p".into(), bytes: 12 * GIB, fits: true, recorded: BTreeSet::new() };
+            let turn = Turn { party: "p".into(), held: true };
+            let mut admitted = vec![
+                Entry::Granted {
+                    phase: Persisting::Serve,
+                    claim: "head".into(),
+                    order: order("head"),
+                    party: "p".into(),
+                    class: Class::Large,
+                    bytes: 12 * GIB,
+                    budget: left,
+                    head: true,
+                },
+                Entry::Returned { bytes: 0, budget: rest },
+            ];
+            admitted.extend(completions(57.0, rest));
+            let record = Record {
+                tick: 7,
+                sampled_at,
+                available: 24 * GIB,
+                minimum_ram: 10 * GIB,
+                left,
+                serviceable: 14 * GIB,
+                aged: Choice {
+                    before: None,
+                    steps: vec![Step::Chosen {
+                        turn: None,
+                        listed: vec![Listed { party: "p".into(), candidate }],
+                        chosen: claim("head"),
+                        verdict: Verdict::Kept { fits: true },
+                    }],
+                    after: Some(turn),
+                    head: Some(head),
+                },
+                admitted,
+                left_after_launch: rest.floor(),
+                ..Record::default()
+            };
+            first(record, &[])
+        };
+        check(&[make_large_claim_head(300.0)]).unwrap();
+        rejected(&make_large_claim_head(299.0), "head is listed before it aged by the tick's sample at 299");
+        // A non-head large claim granted in Serve is still rejected.
+        let mut non_head = make_large_claim_head(300.0);
+        non_head.admitted.insert(
+            1,
+            Entry::Granted {
+                phase: Persisting::Serve,
+                claim: "L".into(),
+                order: order("L"),
+                party: "q".into(),
+                class: Class::Large,
+                bytes: 11 * GIB,
+                budget: Budget::of(2 * GIB),
+                head: false,
+            },
+        );
+        rejected(&non_head, "claim L of class Large granted in Serve");
+        // A 12 GiB large compile head: launched in Phase::Launch as head=true once aged past LARGE_AGED_SECS.
+        let left = Budget::of(14 * GIB);
+        let rest = left.less(12 * GIB);
+        let capacity = Capacity {
+            eligible: 3,
+            held: 0,
+            idle: 3,
+            running: Units::default(),
+            group: Units::default(),
+            group_limit: 2,
+            party: Units::default(),
+            core_cap: 2,
+        };
+        let id = compile_id("big");
+        let candidate = Candidate {
+            id: id.clone(),
+            party: "p".into(),
+            eligible_at: At(0.0),
+            catalogue: Catalogue::Compile { position: 0, index: 0 },
+            bytes: 12 * GIB,
+            lacks: Lacks::Capacity(capacity),
+        };
+        let head = Head { id: id.clone(), party: "p".into(), bytes: 12 * GIB, fits: true, recorded: BTreeSet::new() };
+        let turn = Turn { party: "p".into(), held: true };
+        let large_compile = first(
+            Record {
+                tick: 7,
+                sampled_at: 300.0,
+                available: 24 * GIB,
+                minimum_ram: 10 * GIB,
+                left,
+                serviceable: 14 * GIB,
+                aged: Choice {
+                    before: None,
+                    steps: vec![Step::Chosen {
+                        turn: None,
+                        listed: vec![Listed { party: "p".into(), candidate }],
+                        chosen: id,
+                        verdict: Verdict::Kept { fits: true },
+                    }],
+                    after: Some(turn),
+                    head: Some(head),
+                },
+                aged_reserved: 12 * GIB,
+                slots: 3,
+                admitted: vec![
+                    Entry::Reserved { request: compile_id("big"), bytes: 12 * GIB, budget: left },
+                    Entry::Returned { bytes: 0, budget: rest },
+                    Entry::Persisted { phase: Persisting::Serve, at: 57.0, budget: rest },
+                    Entry::Launched {
+                        phase: Launching::Launch,
+                        group: "g".into(),
+                        job: "big".into(),
+                        class: Class::Large,
+                        bytes: 12 * GIB,
+                        expected: 12 * GIB,
+                        lent: 0,
+                        budget: rest,
+                        reserved: 12 * GIB,
+                        head: true,
+                        ahead: None,
+                        admitted_at: 57.0,
+                        declared: Some(30),
+                        settled_at: 57.5,
+                        running: true,
+                    },
+                    Entry::Persisted { phase: Persisting::Close, at: 57.5, budget: rest },
+                    Entry::Persisted { phase: Persisting::LargeClose, at: 57.5, budget: rest },
+                ],
+                left_after_launch: rest.floor(),
+                ..Record::default()
+            },
+            &[],
+        );
+        check(&[large_compile]).unwrap();
     }
 }

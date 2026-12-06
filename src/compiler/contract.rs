@@ -14,7 +14,7 @@ pub fn queuing_warnings(bytes: u64) -> Vec<String> {
         .then(|| {
             format!(
                 "declares {bytes} bytes, more than 10 GB: memory admission gives requests this large very low \
-                 priority and may delay them indefinitely; verify the work needs that much and declare less if it can"
+                 priority and reserves memory for them only after a long wait; verify the work needs that much and declare less if it can"
             )
         })
         .into_iter()

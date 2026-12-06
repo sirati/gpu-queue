@@ -878,10 +878,11 @@ impl Engine {
         }
     }
 
-    /// Per group, the first pending ordinary job that waits for memory, is serviceable, aged and not giving way.
-    /// It waits for memory when its cell exceeds the smaller of this tick's `left` and what the last tick's launches
-    /// left; one that fits both waits for a slot, which the slot shares serve. No compile is a candidate while the
-    /// engine drains, nor before a tick has launched since a restart.
+    /// Per group, the first pending ordinary job and (if any) the first pending large job that wait for memory, are
+    /// serviceable, aged for their class and not giving way. A job waits for memory when its cell exceeds the smaller
+    /// of this tick's `left` and what the last tick's launches left; one that fits both waits for a slot, which the
+    /// slot shares serve. No compile is a candidate while the engine drains, nor before a tick has launched since a
+    /// restart.
     fn compile_candidates(&self, opened: Opened, now: f64) -> Vec<Candidate> {
         let Some(after) = self.left_after_launch.filter(|_| !self.draining) else {
             return Vec::new();
@@ -893,20 +894,39 @@ impl Engine {
             if waiting.fits(largest) || smallest > opened.serviceable {
                 continue;
             }
+            let want_ordinary = smallest <= contract::LARGE_REQUEST;
+            let want_large = largest > contract::LARGE_REQUEST && opened.serviceable > contract::LARGE_REQUEST;
+            if !want_ordinary && !want_large {
+                continue;
+            }
             let group = &self.groups[id];
-            let found = self.progress.pending(id).map(|index| (index, &group.jobs[index])).find(|(_, job)| {
+            let mut ordinary: Option<(usize, &Job)> = None;
+            let mut large: Option<(usize, &Job)> = None;
+            for index in self.progress.pending(id) {
+                let job = &group.jobs[index];
                 let cell = self.cell(job).limit;
-                Class::of(cell, None) == Class::Ordinary
-                    && !waiting.fits(cell)
+                let class = Class::of(cell, None);
+                let slot = match class {
+                    Class::Ordinary if want_ordinary && ordinary.is_none() => &mut ordinary,
+                    Class::Large if want_large && large.is_none() => &mut large,
+                    _ => continue,
+                };
+                if !waiting.fits(cell)
                     && cell <= opened.serviceable
                     && self.dependencies_met(job)
-                    && precedence::aged(self.eligible_at(id, job), now)
+                    && precedence::aged_for(class, self.eligible_at(id, job), now)
                     && !self.host_memory.gives_way(&RequestId::Compile {
                         group: id.clone(),
                         job: job.job_id.clone(),
                     })
-            });
-            if let Some((index, job)) = found {
+                {
+                    *slot = Some((index, job));
+                    if (!want_ordinary || ordinary.is_some()) && (!want_large || large.is_some()) {
+                        break;
+                    }
+                }
+            }
+            for (index, job) in ordinary.into_iter().chain(large) {
                 candidates.push(Candidate {
                     id: RequestId::Compile {
                         group: id.clone(),
@@ -1750,38 +1770,64 @@ impl Engine {
             .saturating_sub(used.len())
             .min(sample.idle)
     }
-    /// Compiler demand takes RAM turns with host claims by party share: a party
-    /// holds its running compilers' declared memory and, while a compiler slot
-    /// is free, asks for its next ready job.
-    /// The aged head's bytes are held once: a party's turn names its first ready ordinary job other than the head.
-    fn compiler_turns(&self, sample: &Snapshot) -> Shares<Turn> {
+    /// Compiler demand takes RAM turns with host claims by party share: a party holds its running compilers' declared
+    /// memory and, while compiler slots are free, asks for the ready ordinary jobs its slot and group limits allow
+    /// this tick. The aged head's bytes are held once, so the head is excluded.
+    fn compiler_turns(&self, sample: &Snapshot) -> (Shares<Turn>, usize) {
         let held = self.ram_held();
-        let mut next = BTreeMap::new();
-        if !self.draining && Self::free_slots(sample, &self.cores_held()) > 0 {
-            let head = self.host_memory.head().map(|head| &head.id);
-            let holdings = self.holdings();
-            let starts: Vec<(&Group, &Job)> = self
-                .order
-                .iter()
-                .filter_map(|id| {
-                    let group = &self.groups[id];
-                    self.first_ready(group, &holdings, |job| {
-                        self.class(job) == Class::Ordinary && !head.is_some_and(|head| head.is_job(&job.job_id))
-                    })
-                    .map(|job| (group, job))
-                })
-                .collect();
-            for (group, job) in starts {
-                let id = group.group_id.as_str();
-                next.entry(self.parties.of(id))
-                    .or_insert(Turn::Compiler(self.cell(job).limit, self.parties.priority(id)));
-            }
-        }
         let mut shares = Shares::new(held);
-        for (party, turn) in next {
-            shares.wait(party, turn);
+        let free_slots = if self.draining || self.clock.monotonic() < self.protection_hold {
+            0
+        } else {
+            Self::free_slots(sample, &self.cores_held())
+        };
+        if free_slots == 0 {
+            return (shares, 0);
         }
-        shares
+        let head = self.host_memory.head().map(|head| &head.id);
+        let holdings = self.holdings();
+        let core_cap = self.core_cap();
+        let mut party_room: BTreeMap<&str, usize> = BTreeMap::new();
+        for (position, id) in self.order.iter().enumerate() {
+            let group = &self.groups[id];
+            let party = self.parties.of(id);
+            let remaining = *party_room.entry(party).or_insert_with(|| {
+                let held = holdings.party.get(party).copied().unwrap_or(0);
+                core_cap.saturating_sub(held).min(free_slots)
+            });
+            if remaining == 0 {
+                continue;
+            }
+            let group_held = holdings.group.get(id.as_str()).copied().unwrap_or(0);
+            let group_room = self.group_limit(group).saturating_sub(group_held).min(remaining);
+            if group_room == 0 {
+                continue;
+            }
+            let priority = self.parties.priority(id);
+            let mut asked = 0usize;
+            for index in self.progress.pending(id) {
+                let job = &group.jobs[index];
+                if self.dependencies_met(job)
+                    && self.class(job) == Class::Ordinary
+                    && !head.is_some_and(|head| head.is_job(&job.job_id))
+                {
+                    shares.wait(
+                        party,
+                        Turn::Compiler {
+                            order: (position, index),
+                            bytes: self.cell(job).limit,
+                            priority,
+                        },
+                    );
+                    asked += 1;
+                    if asked == group_room {
+                        break;
+                    }
+                }
+            }
+            *party_room.get_mut(party).unwrap() -= asked;
+        }
+        (shares, free_slots)
     }
     /// Each party's RAM holding of running compilers: their ordinary reservations, what they hold of the budget.
     fn ram_held(&self) -> BTreeMap<String, u64> {
@@ -1830,8 +1876,11 @@ impl Engine {
         let standing = self.compile_standing();
         self.host_memory
             .choose(&sample, headroom, candidates, standing, self.draining, now, &mut record);
-        let turns = self.compiler_turns(&sample);
-        let budget = self.host_memory.serve(&sample, headroom, turns, &mut record).await?;
+        let (turns, compile_slots) = self.compiler_turns(&sample);
+        let budget = self
+            .host_memory
+            .serve(&sample, headroom, turns, compile_slots, &mut record)
+            .await?;
         self.retire(now).await?;
         record.persisted(Persisting::Serve, self.clock.monotonic(), budget);
         let mut slots = Slots::of(&sample, self.cores_held());
@@ -2000,7 +2049,9 @@ impl Engine {
                     })
             };
             let Some(selected) = self.by_slot_share(oldest, |job| {
-                self.class(job) == Class::Ordinary && purse.admits(self.cell(job), reserved_for(job)).is_some()
+                let own = head.as_ref().is_some_and(|(id, _)| id.is_job(&job.job_id));
+                (own || self.class(job) == Class::Ordinary)
+                    && purse.admits(self.cell(job), reserved_for(job)).is_some()
             }) else {
                 break;
             };
@@ -2024,10 +2075,13 @@ impl Engine {
         oldest: &BTreeMap<String, f64>,
         record: &mut Record,
     ) -> Result<(), String> {
+        let head = self.host_memory.head().map(|head| head.id.clone());
         while slots.left > 0 {
             let admitted_at = self.clock.monotonic();
             let Some(selected) = self.by_slot_share(oldest, |job| {
-                self.class(job) == Class::Large && purse.admits(self.cell(job), false).is_some()
+                self.class(job) == Class::Large
+                    && !head.as_ref().is_some_and(|id| id.is_job(&job.job_id))
+                    && purse.admits(self.cell(job), false).is_some()
             }) else {
                 break;
             };
@@ -4187,7 +4241,7 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const LARGE_WAIT: &str =
-        "declares more than 10 GB: served only from memory no smaller request needs; never reserves memory";
+        "declares more than 10 GB: served only from memory no smaller request needs; reserves memory only after aging";
 
     /// A process that owns a claim, in the unit it names: its own, or another claimant's.
     struct Claimant(std::process::Child, String);
@@ -4344,13 +4398,13 @@ mod tests {
         submit_party_group(&mut engine, "two-groups", "first", &[("first", 22 * GIB)], 0).await;
         submit_party_group(&mut engine, "two-groups", "second", &[("second", 2 * GIB)], 0).await;
         engine.sample = Some(sample.clone());
-        let mut turns = engine.compiler_turns(&sample);
+        let (mut turns, _) = engine.compiler_turns(&sample);
         let mut asked = BTreeMap::new();
         while let Some((party, turn)) = turns.next() {
             asked.insert(party, turn);
         }
-        assert!(asked["one-group"] == Turn::Compiler(2 * GIB, 0), "the large job asks no turn");
-        assert!(asked["two-groups"] == Turn::Compiler(2 * GIB, 0));
+        assert!(matches!(asked["one-group"], Turn::Compiler { bytes, priority: 0, .. } if bytes == 2 * GIB), "the large job asks no turn");
+        assert!(matches!(asked["two-groups"], Turn::Compiler { bytes, priority: 0, .. } if bytes == 2 * GIB));
         finish_fixture(engine, sample).await;
     }
 
@@ -4589,6 +4643,237 @@ mod tests {
         assert_eq!(claim_status(&engine, "x1")["state"], "pending", "no claim is granted from its bytes");
         replays(&engine);
         drop((first, claims));
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn a_large_compile_ages_into_the_head_and_launches_despite_a_stream_of_ordinary_claims() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 12);
+        // 40 GiB admissible above the 10 GiB minimum_ram floor, completely held by ten 4 GiB host-only claims
+        // across three parties, with fresh ordinary claims continuously arriving behind them.
+        sample.available = 50 * GIB;
+        let parties: Vec<Claimant> = (0..3).map(|_| Claimant::new()).collect();
+        let mut active: Vec<(usize, String, Claimant)> = Vec::new();
+        let mut seq = 0usize;
+        for i in 0..10 {
+            let p = i % parties.len();
+            let holder = Claimant::beside(&parties[p]);
+            let id = format!("h-{seq}");
+            seq += 1;
+            engine.requested(holder.host_only(&id, 4 * GIB)).await.unwrap();
+            active.push((p, id, holder));
+        }
+        engine.tick(sample.clone()).await.unwrap();
+        for (_, id, _) in &active {
+            assert_eq!(claim_status(&engine, id)["state"], "granted");
+        }
+        // Belief submits a 21 GiB large compile job (120 s old: below LARGE_AGED_SECS).
+        publish(&mut engine, "belief", "belief", &[("belief-large", 21 * GIB)], 120.0, 0).await;
+        let mut waiting: Vec<(usize, String, Claimant)> = Vec::new();
+        for p in 0..parties.len() {
+            let waiter = Claimant::beside(&parties[p]);
+            let id = format!("w-{seq}");
+            seq += 1;
+            engine.requested(waiter.host_only(&id, 4 * GIB)).await.unwrap();
+            engine.host_memory.backdate(&id, 60.0);
+            waiting.push((p, id, waiter));
+        }
+        // Before LARGE_AGED_SECS (300 s), ordinary claims refill every released 4 GiB and the 21 GiB job never holds
+        // the aged head.
+        for _ in 0..3 {
+            let (p, id, holder) = active.remove(0);
+            engine.requested(holder.release(&id)).await.unwrap();
+            drop(holder);
+            engine.tick(sample.clone()).await.unwrap();
+            let pos = waiting.iter().position(|(_, wid, _)| claim_status(&engine, wid)["state"] == "granted");
+            assert!(pos.is_some(), "an ordinary claim immediately refills the freed 4 GiB");
+            let granted = waiting.remove(pos.unwrap());
+            active.push(granted);
+            let replacement = Claimant::beside(&parties[p]);
+            let next_id = format!("w-{seq}");
+            seq += 1;
+            engine.requested(replacement.host_only(&next_id, 4 * GIB)).await.unwrap();
+            engine.host_memory.backdate(&next_id, 60.0);
+            waiting.push((p, next_id, replacement));
+            assert!(!engine.running.contains_key("belief-large"));
+            assert_eq!(reason(&engine, "belief", 0), LARGE_WAIT);
+            assert!(head(&engine).as_deref() != Some("belief-large"));
+        }
+        // Once the 21 GiB compile ages past LARGE_AGED_SECS, it enters the party rotation, takes the aged head,
+        // reserves 21 GiB against incoming ordinary claims while existing host-only claims drain, and launches.
+        *engine.submitted.get_mut("belief").unwrap() -= 200.0;
+        let mut saw_large_head = false;
+        let mut saw_holding_reason = false;
+        for _ in 0..16 {
+            engine.tick(sample.clone()).await.unwrap();
+            if head(&engine).as_deref() == Some("belief-large") {
+                saw_large_head = true;
+                if !engine.running.contains_key("belief-large") {
+                    assert!(
+                        reason(&engine, "belief", 0).contains("holding the aged compiler memory reservation"),
+                        "unexpected reason: {}",
+                        reason(&engine, "belief", 0)
+                    );
+                    saw_holding_reason = true;
+                }
+            }
+            if engine.running.contains_key("belief-large") {
+                break;
+            }
+            let (p, id, holder) = active.remove(0);
+            engine.requested(holder.release(&id)).await.unwrap();
+            drop(holder);
+            if !saw_large_head {
+                // Keep ordinary claims rotating until belief's turn arrives.
+                let replacement = Claimant::beside(&parties[p]);
+                let next_id = format!("w-{seq}");
+                seq += 1;
+                engine.requested(replacement.host_only(&next_id, 4 * GIB)).await.unwrap();
+                engine.host_memory.backdate(&next_id, 60.0);
+                waiting.push((p, next_id, replacement));
+            }
+        }
+        assert!(saw_large_head && saw_holding_reason, "the 21 GiB compile took and held the aged head after LARGE_AGED_SECS");
+        assert!(engine.running.contains_key("belief-large"), "the 21 GiB compile launched after draining claims");
+        let launch_record = engine
+            .journal
+            .history
+            .iter()
+            .rev()
+            .find_map(|(r, _)| {
+                r.admitted.iter().find(|e| {
+                    matches!(
+                        e,
+                        Entry::Launched { phase: Launching::Launch, job, class: Class::Large, head: true, .. }
+                        if job == "belief-large"
+                    )
+                })
+            });
+        assert!(launch_record.is_some(), "the large head launched in Phase::Launch as head=true");
+        // After launch (21 GiB held beside four remaining 4 GiB claims = 3 GiB left), releasing one more 4 GiB claim
+        // frees 7 GiB and the passed turn lets pending ordinary claims immediately resume.
+        let before_pending = waiting.iter().filter(|(_, id, _)| claim_status(&engine, id)["state"] == "pending").count();
+        assert!(before_pending > 0);
+        let (_, id, holder) = active.remove(0);
+        engine.requested(holder.release(&id)).await.unwrap();
+        drop(holder);
+        engine.tick(sample.clone()).await.unwrap();
+        let after_granted = waiting.iter().filter(|(_, id, _)| claim_status(&engine, id)["state"] == "granted").count();
+        assert!(after_granted > 0, "ordinary claims resume as soon as the large head launches");
+        replays(&engine);
+        drop((active, waiting, parties));
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn an_aged_large_claim_is_granted_at_once_and_gives_way_when_work_ends_in_vain() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        sample.available = 26 * GIB;
+        let small_party = Claimant::new();
+        let holders: Vec<Claimant> = (0..4).map(|_| Claimant::beside(&small_party)).collect();
+        let extra = Claimant::beside(&small_party);
+        let large_party = Claimant::new();
+        for (i, holder) in holders.iter().enumerate() {
+            engine.requested(holder.host_only(&format!("s{i}"), 4 * GIB)).await.unwrap();
+        }
+        engine.tick(sample.clone()).await.unwrap();
+        engine.requested(large_party.host_only("big", 12 * GIB)).await.unwrap();
+        engine.host_memory.backdate("big", 305.0);
+        engine.requested(extra.host_only("young", 4 * GIB)).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("big"), "past LARGE_AGED_SECS the large claim takes the head");
+        for i in 0..3 {
+            engine.requested(holders[i].release(&format!("s{i}"))).await.unwrap();
+            engine.tick(sample.clone()).await.unwrap();
+            assert_eq!(claim_status(&engine, "young")["state"], "pending", "no ordinary claim takes the large head's bytes");
+        }
+        assert_eq!(claim_status(&engine, "big")["state"], "granted", "the large claim head is granted at once");
+        assert!(
+            engine.journal.history.last().unwrap().0.admitted.iter().any(|e| matches!(
+                e,
+                Entry::Granted { phase: Persisting::Serve, claim, class: Class::Large, head: true, .. } if claim == "big"
+            )),
+            "the fitting large claim head is granted in Serve with head=true"
+        );
+        // Second part: a large claim head whose recorded work ends while external memory eats what it freed gives way.
+        engine.requested(large_party.release("big")).await.unwrap();
+        engine.requested(holders[3].release("s3")).await.unwrap();
+        engine.requested(extra.release("young")).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        let blocker = Claimant::beside(&small_party);
+        let vain = Claimant::beside(&large_party);
+        engine.requested(blocker.host_only("block", 12 * GIB)).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(claim_status(&engine, "block")["state"], "granted");
+        engine.requested(vain.host_only("vain", 12 * GIB)).await.unwrap();
+        engine.host_memory.backdate("vain", 305.0);
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("vain"));
+        // The blocker releases and a new compile starts (keeping S serviceable at 12 GiB), while external memory drops
+        // available RAM so vain still does not fit after all of its recorded work ended.
+        publish(&mut engine, "q", "later", &[("later", 8 * GIB)], 0.0, 0).await;
+        start(&mut engine, &mut sample, "later", 0).await;
+        engine.requested(blocker.release("block")).await.unwrap();
+        sample.available = 22 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(head(&engine).is_none());
+        let decision = engine.host_memory.decisions().remove(&Subject::from(&request_of(&engine, "vain")));
+        assert_eq!(decision, Some(Decisions::One(Decision::GivingWay)));
+        replays(&engine);
+        drop((holders, extra, blocker, vain, small_party, large_party));
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn compiler_turns_protect_a_partys_full_ram_share_across_free_slots_against_a_claim_flood() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 12);
+        // 32 GiB admissible above minimum_ram.
+        sample.available = 42 * GIB;
+        let claim_party = Claimant::new();
+        let held_owners: Vec<Claimant> = (0..6).map(|_| Claimant::beside(&claim_party)).collect();
+        for (i, owner) in held_owners.iter().enumerate() {
+            engine.requested(owner.host_only(&format!("held-{i}"), 2 * GIB)).await.unwrap();
+        }
+        engine.tick(sample.clone()).await.unwrap();
+        // Claiming party holds 12 GiB (leaving 20 GiB free) and floods 10 pending 2 GiB claims.
+        let flood: Vec<Claimant> = (0..10).map(|_| Claimant::beside(&claim_party)).collect();
+        for (i, owner) in flood.iter().enumerate() {
+            engine.requested(owner.host_only(&format!("flood-{i}"), 2 * GIB)).await.unwrap();
+        }
+        // Compiling party holds 0 GiB and submits 7 ready 2 GiB ordinary compiles (core_cap = 7 on 11 eligible cores).
+        let ids: Vec<String> = (0..7).map(|i| format!("c-{i}")).collect();
+        let jobs: Vec<(&str, u64)> = ids.iter().map(|id| (id.as_str(), 2 * GIB)).collect();
+        publish(&mut engine, "compiles", "batch", &jobs, 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.running.len(), 7, "all 7 compiles launch to reach RAM share parity instead of only 1");
+        let granted_flood = (0..10).filter(|i| claim_status(&engine, &format!("flood-{i}"))["state"] == "granted").count();
+        assert_eq!(granted_flood, 3, "the remaining 6 GiB go to 3 claims");
+        replays(&engine);
+        drop((flood, held_owners, claim_party));
+        finish_fixture(engine, sample).await;
+
+        // Total compiler turns kept in Serve never exceed the tick's free compile slots.
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 8);
+        sample.idle = 2;
+        sample.available = 18 * GIB;
+        publish(&mut engine, "a", "ga", &[("a0", 2 * GIB), ("a1", 2 * GIB)], 0.0, 0).await;
+        publish(&mut engine, "b", "gb", &[("b0", 2 * GIB), ("b1", 2 * GIB)], 0.0, 0).await;
+        let owner = Claimant::new();
+        engine.requested(owner.host_only("c4", 4 * GIB)).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        let record = &engine.journal.history.last().unwrap().0;
+        let turns = record.admitted.iter().filter(|e| matches!(e, Entry::Turn { .. })).count();
+        assert_eq!(turns, 2, "at most free_slots compiler turns are kept");
+        assert!(
+            record.admitted.iter().any(|e| matches!(e, Entry::Granted { phase: Persisting::Serve, claim, .. } if claim == "c4")),
+            "the 4 GiB claim is granted in Serve from what the 2 compile slots left"
+        );
+        assert_eq!(engine.running.len(), 2);
+        replays(&engine);
+        drop(owner);
         finish_fixture(engine, sample).await;
     }
 
@@ -4993,7 +5278,9 @@ mod tests {
     async fn a_job_that_loses_its_memory_within_each_tick_becomes_the_head_and_launches() {
         let (mut engine, mut sample) = admission_fixture().await;
         let owner = Claimant::new();
-        publish(&mut engine, &owner, "jobs", &[("five", 5 * GIB), ("three", 3 * GIB)], 31.0, 0).await;
+        // With max_running = 1, the group asks one compiler turn for "five", which does not fit 4 GiB, so the claim
+        // takes "three"'s memory on round 0 and "three" must become the aged head on round 1.
+        publish(&mut engine, &owner, "jobs", &[("five", 5 * GIB), ("three", 3 * GIB)], 31.0, 1).await;
         sample.available = 14 * GIB;
         let mut claimants = Vec::new();
         for round in 0..3 {
@@ -5962,7 +6249,7 @@ mod tests {
         for (record, _) in &engine.journal.history {
             for step in &record.aged.steps {
                 if let Step::Chosen { listed, .. } = step {
-                    assert!(listed.iter().all(|entry| precedence::aged(entry.candidate.eligible_at.0, record.sampled_at)));
+                    assert!(listed.iter().all(|entry| precedence::aged_for(Class::of(entry.candidate.bytes, None), entry.candidate.eligible_at.0, record.sampled_at)));
                 }
             }
         }

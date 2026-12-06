@@ -255,12 +255,81 @@ impl Observed {
         })
     }
 }
-/// RAM demand in party share order. A compiler party asks for its next job;
-/// on equal holdings, short compilations go before long-held claims.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+/// RAM demand in party share order. A compiler party asks for the ready ordinary jobs its slot and group limits
+/// allow; on equal holdings, short compilations go before long-held claims.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Turn {
-    Compiler(u64, i8),
+    Compiler { order: (usize, usize), bytes: u64, priority: i8 },
     Claim(u64, String),
+}
+/// Granted claim owners and every ancestor of theirs in the sample, indexed once per pass so overlap checks avoid
+/// scanning every claim per waiter.
+struct GrantedOwners {
+    owners: BTreeSet<u32>,
+    ancestors: BTreeSet<u32>,
+}
+impl GrantedOwners {
+    fn of(claims: &BTreeMap<String, Claim>, sample: &Snapshot) -> Self {
+        let mut index = Self {
+            owners: BTreeSet::new(),
+            ancestors: BTreeSet::new(),
+        };
+        for claim in claims.values().filter(|c| c.granted) {
+            index.add(claim.owner.pid, sample);
+        }
+        index
+    }
+    fn add(&mut self, pid: u32, sample: &Snapshot) {
+        self.owners.insert(pid);
+        let mut cur = pid;
+        while self.ancestors.insert(cur) {
+            let Some(&(parent, _)) = sample.processes.get(&cur) else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    fn overlaps(&self, owner: u32, sample: &Snapshot) -> bool {
+        if self.owners.is_empty() {
+            return false;
+        }
+        if self.ancestors.contains(&owner) {
+            return true;
+        }
+        let mut stack = [0u32; 32];
+        stack[0] = owner;
+        let mut depth = 1usize;
+        let mut overflow: Option<BTreeSet<u32>> = None;
+        let mut cur = owner;
+        while let Some(&(parent, _)) = sample.processes.get(&cur) {
+            if self.owners.contains(&parent) {
+                return true;
+            }
+            let novel = match &mut overflow {
+                Some(seen) => seen.insert(parent),
+                None if depth < stack.len() => {
+                    if stack[..depth].contains(&parent) {
+                        false
+                    } else {
+                        stack[depth] = parent;
+                        depth += 1;
+                        true
+                    }
+                }
+                None => {
+                    let mut seen: BTreeSet<u32> = stack.into_iter().collect();
+                    let novel = seen.insert(parent);
+                    overflow = Some(seen);
+                    novel
+                }
+            };
+            if !novel {
+                break;
+            }
+            cur = parent;
+        }
+        false
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Claims<P = String> {
@@ -454,7 +523,8 @@ impl HostMemory {
     fn waiting(&self, claim: &Claim, left: u64) -> String {
         let id = claim.request();
         let serviceable = self.opened.unwrap_or_default().serviceable;
-        let aged = precedence::aged(claim.requested_at, self.clock.wall());
+        let class = Class::of(claim.bytes, claim.purpose);
+        let aged = precedence::aged_for(class, claim.requested_at, self.clock.wall());
         let gpu = self.gpu.get(&claim.id).map(|decision| match decision {
             Gpu::Head { .. } => format!("first GPU-place claim: {} bytes reserved until the service's own work frees them", claim.bytes),
             Gpu::BehindGpuHead => "GPU-place claim: behind the GPU head".into(),
@@ -465,12 +535,12 @@ impl HostMemory {
         if let Some(gpu) = gpu {
             return gpu;
         }
-        match (self.precedence.head().filter(|head| head.id == id), Class::of(claim.bytes, claim.purpose).waiting()) {
+        match (self.precedence.head().filter(|head| head.id == id), class.waiting()) {
             (Some(head), _) => format!("aged head, party {}'s turn: {} bytes reserved", head.party, head.bytes),
-            (None, Some(large)) => large.into(),
-            (None, None) if aged && claim.bytes <= serviceable && !self.precedence.gives_way(&id) => {
+            (None, _) if aged && claim.bytes <= serviceable && !self.precedence.gives_way(&id) => {
                 "aged: waits for its party's turn".into()
             }
+            (None, Some(large)) => large.into(),
             (None, None) => format!(
                 "waiting for RAM: needs {} bytes, {left} bytes left for claims after headroom, granted claims' unused declarations and compilations",
                 claim.bytes
@@ -993,36 +1063,42 @@ impl HostMemory {
         let mut budget = record.budget();
         let mut head = false;
         self.gpu = BTreeMap::new();
-        for (_, _, id) in pending {
-            if let Some(refusal) = self.refusal(&id, sample, headroom) {
-                self.state.claims.get_mut(&id).unwrap().failure = Some(refusal.into());
-                decided.push(id);
-                continue;
-            }
-            let bytes = self.state.claims[&id].bytes;
-            let request = self.state.claims[&id].request();
-            let decision = self.precedence.gpu_turn(&request, bytes, budget, own, head, &self.live);
-            record.gpu.push(GpuTurn {
-                claim: id.clone(),
-                order: self.state.claims[&id].order,
-                bytes,
-                budget,
-                decision: decision.clone(),
-            });
-            match &decision {
-                Gpu::Granted => {
-                    budget = budget.less(bytes);
-                    self.grant(&id, sample);
-                    decided.push(id.clone());
+        if !pending.is_empty() {
+            let mut granted = GrantedOwners::of(&self.state.claims, sample);
+            let mut processes = None;
+            for (_, _, id) in pending {
+                if let Some(refusal) = self.refusal(&id, sample, headroom, &granted) {
+                    self.state.claims.get_mut(&id).unwrap().failure = Some(refusal.into());
+                    decided.push(id);
+                    continue;
                 }
-                Gpu::Head { .. } => {
-                    budget = budget.less(bytes);
-                    record.gpu_reserved = bytes;
-                    head = true;
+                let bytes = self.state.claims[&id].bytes;
+                let request = self.state.claims[&id].request();
+                let decision = self.precedence.gpu_turn(&request, bytes, budget, own, head, &self.live);
+                record.gpu.push(GpuTurn {
+                    claim: id.clone(),
+                    order: self.state.claims[&id].order,
+                    bytes,
+                    budget,
+                    decision: decision.clone(),
+                });
+                match &decision {
+                    Gpu::Granted => {
+                        budget = budget.less(bytes);
+                        let owner = self.state.claims[&id].owner.pid;
+                        self.grant(&id, sample, &mut processes);
+                        granted.add(owner, sample);
+                        decided.push(id.clone());
+                    }
+                    Gpu::Head { .. } => {
+                        budget = budget.less(bytes);
+                        record.gpu_reserved = bytes;
+                        head = true;
+                    }
+                    Gpu::EndedInVain { .. } | Gpu::GivingWay | Gpu::BehindGpuHead | Gpu::NotServiceable => {}
                 }
-                Gpu::EndedInVain { .. } | Gpu::GivingWay | Gpu::BehindGpuHead | Gpu::NotServiceable => {}
+                self.gpu.insert(id, decision);
             }
-            self.gpu.insert(id, decision);
         }
         if !head {
             self.precedence.no_gpu();
@@ -1045,7 +1121,7 @@ impl HostMemory {
         self.precedence.ran_ahead(work)
     }
     /// Asks precedence for the aged head among the engine's compile candidates and the claims that are
-    /// candidates: ordinary, pending, aged, at most S and not giving way. `compile` is how a compile head of an
+    /// candidates: pending, aged for their class, at most S and not giving way. `compile` is how a compile head of an
     /// earlier tick stands, as the engine reports it; a compile head it does not report is no longer pending.
     #[allow(clippy::too_many_arguments)]
     pub fn choose(
@@ -1060,10 +1136,22 @@ impl HostMemory {
     ) {
         let opened = self.opened.unwrap_or_default();
         let mut candidates = compiles;
-        let waits = |claim: &Claim, serviceable: u64| self.waits(claim, serviceable, sample, headroom);
-        candidates.extend(self.state.claims.values().filter(|claim| waits(claim, opened.serviceable)).filter_map(|claim| {
+        let granted = GrantedOwners::of(&self.state.claims, sample);
+        candidates.extend(self.state.claims.values().filter_map(|claim| {
+            let class = Class::of(claim.bytes, claim.purpose);
+            if claim.granted
+                || claim.failure.is_some()
+                || class == Class::Gpu
+                || claim.bytes > opened.serviceable
+                || !precedence::aged_for(class, claim.requested_at, now)
+            {
+                return None;
+            }
             let id = claim.request();
-            (precedence::aged(claim.requested_at, now) && !self.precedence.gives_way(&id)).then(|| Candidate {
+            if self.precedence.gives_way(&id) || self.refusal(&claim.id, sample, headroom, &granted).is_some() {
+                return None;
+            }
+            Some(Candidate {
                 id,
                 party: claim.party.clone(),
                 eligible_at: At(claim.requested_at),
@@ -1074,7 +1162,7 @@ impl HostMemory {
         }));
         let standing = self.precedence.head().map(|head| match &head.id {
             RequestId::Claim(_) => Standing::of(
-                self.registered(&head.id).is_some_and(|claim| waits(claim, u64::MAX)),
+                self.registered(&head.id).is_some_and(|claim| self.waits(claim, u64::MAX, sample, headroom, &granted)),
                 self.registered(&head.id).map_or(head.bytes, |claim| claim.bytes),
                 Lacks::Nothing,
             ),
@@ -1092,14 +1180,14 @@ impl HostMemory {
         record.draining = draining;
         record.aged = self.precedence.choose(figures, candidates, standing);
     }
-    /// Whether a claim is pending, ordinary, at most `serviceable` and would not be refused: what candidacy and
-    /// a claim head's standing require.
-    fn waits(&self, claim: &Claim, serviceable: u64, sample: &Snapshot, headroom: u64) -> bool {
+    /// Whether a claim is pending, non-GPU, at most `serviceable` and would not be refused: what a claim head's
+    /// standing requires.
+    fn waits(&self, claim: &Claim, serviceable: u64, sample: &Snapshot, headroom: u64, granted: &GrantedOwners) -> bool {
         !claim.granted
             && claim.failure.is_none()
-            && Class::of(claim.bytes, claim.purpose) == Class::Ordinary
+            && Class::of(claim.bytes, claim.purpose) != Class::Gpu
             && claim.bytes <= serviceable
-            && self.refusal(&claim.id, sample, headroom).is_none()
+            && self.refusal(&claim.id, sample, headroom, granted).is_none()
     }
     /// The tick's serving phase: a fitting claim head is granted at once, any other head reserves its bytes, and
     /// ordinary claims and compiler turns are served by party share from what is left. Returns the budget for
@@ -1109,11 +1197,13 @@ impl HostMemory {
         sample: &Snapshot,
         headroom: u64,
         turns: Shares<Turn>,
+        compile_slots: usize,
         record: &mut Record,
     ) -> Result<Budget, String> {
         let mut budget = self.opened.unwrap_or_default().left;
         let mut decided = Vec::new();
         let mut changed = false;
+        let mut processes = None;
         let head = self.precedence.head().map(|head| (head.id.clone(), head.bytes, head.fits));
         match head {
             Some((RequestId::Claim(Registration { claim, order }), bytes, true)) => {
@@ -1128,7 +1218,7 @@ impl HostMemory {
                     head: true,
                 });
                 budget = budget.less(bytes);
-                self.grant(&claim, sample);
+                self.grant(&claim, sample, &mut processes);
                 self.precedence.served();
                 changed = true;
                 decided.push(claim);
@@ -1142,7 +1232,17 @@ impl HostMemory {
         }
         let mut shares = turns;
         self.wait_by_share(&mut shares, Class::Ordinary);
-        let (served, kept) = self.share_pass(sample, headroom, shares, &mut budget, Persisting::Serve, record, &mut decided);
+        let (served, kept) = self.share_pass(
+            sample,
+            headroom,
+            shares,
+            compile_slots,
+            &mut budget,
+            Persisting::Serve,
+            &mut processes,
+            record,
+            &mut decided,
+        );
         record.admitted.push(Entry::Returned { bytes: kept, budget });
         budget = budget.plus(kept);
         self.settle(Operation::new("claims", "serve"), changed || served, Vec::new(), decided).await?;
@@ -1163,8 +1263,19 @@ impl HostMemory {
     ) -> Result<Budget, String> {
         let mut shares = Shares::new(held);
         let mut decided = Vec::new();
+        let mut processes = None;
         self.wait_by_share(&mut shares, Phase::from(phase).class());
-        let (changed, _) = self.share_pass(sample, headroom, shares, &mut budget, phase, record, &mut decided);
+        let (changed, _) = self.share_pass(
+            sample,
+            headroom,
+            shares,
+            0,
+            &mut budget,
+            phase,
+            &mut processes,
+            record,
+            &mut decided,
+        );
         self.admissible = Some(budget.floor());
         let operation = Operation::new("claims", format!("{phase:?}"));
         self.settle(operation, changed, Vec::new(), decided).await?;
@@ -1187,17 +1298,9 @@ impl HostMemory {
         }
     }
     /// Why a pending claim is refused: its process tree overlaps a granted claim's, or it exceeds the capacity.
-    fn refusal(&self, id: &str, sample: &Snapshot, headroom: u64) -> Option<&'static str> {
-        let owner = self.state.claims[id].owner.pid;
-        let overlaps = self.state.claims.values().any(|c| {
-            c.granted
-                && (Self::descends(owner, c.owner.pid, |p| {
-                    sample.processes.get(&p).map(|(parent, _)| *parent)
-                }) || Self::descends(c.owner.pid, owner, |p| {
-                    sample.processes.get(&p).map(|(parent, _)| *parent)
-                }))
-        });
+    fn refusal(&self, id: &str, sample: &Snapshot, headroom: u64, granted: &GrantedOwners) -> Option<&'static str> {
         let claim = &self.state.claims[id];
+        let overlaps = granted.overlaps(claim.owner.pid, sample);
         match (overlaps, claim.bytes > sample.capacity.saturating_sub(headroom) && sample.capacity > 0) {
             (true, _) => Some("overlapping process-tree host memory claims are forbidden; declare one aggregate claim"),
             (false, true) => Some("host memory requirement exceeds host/cgroup capacity after required headroom"),
@@ -1205,11 +1308,12 @@ impl HostMemory {
         }
     }
     /// Grants the pending claim `id`, its processes read exactly as the baseline its growth is charged from.
-    fn grant(&mut self, id: &str, sample: &Snapshot) {
+    fn grant<'a>(&mut self, id: &str, sample: &'a Snapshot, processes: &mut Option<ProcessTree<'a>>) {
         let now = self.clock.monotonic();
+        let tree = processes.get_or_insert_with(|| sample.process_tree());
         let claim = self.state.claims.get_mut(id).expect("a pending claim");
         let mut readings = Readings::default();
-        let baseline = Self::measure(&Self::tree(claim, &sample.process_tree()), sample, &mut readings, true, now)
+        let baseline = Self::measure(&Self::tree(claim, tree), sample, &mut readings, true, now)
             .map_or(0, |measured| measured.anonymous);
         claim.granted = true;
         claim.baseline_anonymous = baseline;
@@ -1219,34 +1323,38 @@ impl HostMemory {
     /// Serves the turns in party share order from `budget`. Returns whether any claim was decided, and the
     /// bytes the compiler turns kept.
     #[allow(clippy::too_many_arguments)]
-    fn share_pass(
+    fn share_pass<'a>(
         &mut self,
-        sample: &Snapshot,
+        sample: &'a Snapshot,
         headroom: u64,
         mut shares: Shares<Turn>,
+        mut compile_slots: usize,
         budget: &mut Budget,
         phase: Persisting,
+        processes: &mut Option<ProcessTree<'a>>,
         record: &mut Record,
         decided: &mut Vec<String>,
     ) -> (bool, u64) {
         let mut changed = false;
         let mut kept = 0u64;
+        let mut granted = GrantedOwners::of(&self.state.claims, sample);
         while let Some((party, turn)) = shares.next() {
             let id = match turn {
                 // Compiler admission follows this phase and finds the RAM its
                 // turn kept from claims.
-                Turn::Compiler(bytes, priority) => {
-                    if budget.fits(bytes) {
+                Turn::Compiler { bytes, priority, .. } => {
+                    if compile_slots > 0 && budget.fits(bytes) {
                         record.admitted.push(Entry::Turn { party: party.clone(), bytes, budget: *budget });
                         *budget = budget.less(bytes);
                         kept += bytes;
+                        compile_slots -= 1;
                         shares.grant(&party, fairness::charge(bytes, priority));
                     }
                     continue;
                 }
                 Turn::Claim(_, id) => id,
             };
-            if let Some(refusal) = self.refusal(&id, sample, headroom) {
+            if let Some(refusal) = self.refusal(&id, sample, headroom, &granted) {
                 self.state.claims.get_mut(&id).unwrap().failure = Some(refusal.into());
                 changed = true;
                 decided.push(id);
@@ -1260,7 +1368,7 @@ impl HostMemory {
                 // scan so admission makes progress without overcommitting RAM.
                 continue;
             }
-            let (bytes, priority) = (claim.bytes, claim.priority);
+            let (bytes, priority, owner) = (claim.bytes, claim.priority, claim.owner.pid);
             record.admitted.push(Entry::Granted {
                 phase,
                 claim: id.clone(),
@@ -1272,7 +1380,8 @@ impl HostMemory {
                 head: false,
             });
             *budget = budget.less(bytes);
-            self.grant(&id, sample);
+            self.grant(&id, sample, processes);
+            granted.add(owner, sample);
             shares.grant(&party, fairness::charge(bytes, priority));
             changed = true;
             decided.push(id);
@@ -1438,7 +1547,7 @@ mod tests {
         let charged = Compiles { reserved: compiler_reserved, lending: Lending::default() };
         m.open(s, u64::MAX, charged, headroom, Vec::new(), &mut record).await?;
         m.choose(s, headroom, Vec::new(), None, false, now, &mut record);
-        let mut budget = m.serve(s, headroom, turns, &mut record).await?;
+        let mut budget = m.serve(s, headroom, turns, usize::MAX, &mut record).await?;
         record.persisted(Persisting::Serve, 0.0, budget);
         let kept: Vec<(String, u64)> = record
             .admitted
@@ -1727,7 +1836,7 @@ mod tests {
             .await
             .unwrap();
         let mut compilers = none();
-        compilers.wait("compiles", Turn::Compiler(300, 0));
+        compilers.wait("compiles", Turn::Compiler { order: (0, 0), bytes: 300, priority: 0 });
         tick(&mut m, &mut journal, &s, 400, 0, compilers)
             .await
             .unwrap();
@@ -1739,7 +1848,7 @@ mod tests {
             "compiles".to_owned(),
             fairness::charge(300, 0),
         )]));
-        compilers.wait("compiles", Turn::Compiler(300, 0));
+        compilers.wait("compiles", Turn::Compiler { order: (0, 0), bytes: 300, priority: 0 });
         tick(&mut m, &mut journal, &s, 100, 0, compilers)
             .await
             .unwrap();
@@ -2845,5 +2954,91 @@ mod tests {
         assert_eq!(observed.report(1 << 30)["observed_high_water_bytes"], 65, "the report sums the ended and the live marks");
         let saved: Observed = serde_json::from_value(json!({"peak": null, "processes": []})).unwrap();
         assert_eq!(saved.ended, 0, "a claim saved before the sum restores with none");
+    }
+
+    #[tokio::test]
+    async fn a_large_pending_claim_backlog_stays_fast_and_still_refuses_overlaps() {
+        const GIB: u64 = 1 << 30;
+        let dir = directory();
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        let now = crate::protocol::now_unix();
+        let mut processes = BTreeMap::from([(1u32, (0u32, 0u64)), (100u32, (1u32, 0u64))]);
+        let make = |id: String, pid: u32, order: u64, granted: bool, party: String| Claim {
+            id,
+            owner: Identity { pid, birth: 1 },
+            bytes: 2 * GIB,
+            label: String::new(),
+            order,
+            granted,
+            baseline_anonymous: 0,
+            failure: None,
+            retiring: false,
+            workers: BTreeMap::new(),
+            priority: 0,
+            requested_at: now - 60.0,
+            observed: Observed::default(),
+            purpose: Some(Purpose::HostOnly),
+            previous_owner: None,
+            party,
+        };
+        let mut order = 0u64;
+        for i in 0..20u32 {
+            let parent = 9_000 + i;
+            let pid = 10_000 + i;
+            processes.insert(parent, (100, 0));
+            processes.insert(pid, (parent, 0));
+            order += 1;
+            let id = format!("granted-{i}");
+            m.live.insert(Work::Claim(Registration { claim: id.clone(), order }));
+            m.state.claims.insert(id.clone(), make(id, pid, order, true, format!("p{}", i % 4)));
+        }
+        for i in 0..3_000u32 {
+            let pid = 20_000 + i;
+            processes.insert(pid, (100, 0));
+            order += 1;
+            let id = format!("pending-{i}");
+            m.state.claims.insert(id.clone(), make(id, pid, order, false, format!("p{}", i % 4)));
+        }
+        // One pending claim descending from a granted owner and one ancestor of a granted owner must both be refused.
+        processes.insert(30_001, (10_005, 0));
+        order += 1;
+        m.state.claims.insert("child-overlap".into(), make("child-overlap".into(), 30_001, order, false, "p0".into()));
+        order += 1;
+        m.state.claims.insert("parent-overlap".into(), make("parent-overlap".into(), 9_010, order, false, "p1".into()));
+        let s = Snapshot {
+            available: 50 * GIB,
+            capacity: 90 * GIB,
+            processes,
+            ..Snapshot::default()
+        };
+        m.opened = Some(Opened { left: Budget::of(0), serviceable: 40 * GIB });
+        let mut record = Record::default();
+        // First tick refuses both overlapping claims and persists the refusals.
+        m.choose(&s, 10 * GIB, Vec::new(), None, false, now, &mut record);
+        let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
+        let budget = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
+        let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::LargeClose, budget, &mut record).await.unwrap();
+        assert!(
+            m.state.claims["child-overlap"].failure.as_deref().is_some_and(|e| e.contains("overlapping")),
+            "descendant of a granted claim must be refused"
+        );
+        assert!(
+            m.state.claims["parent-overlap"].failure.as_deref().is_some_and(|e| e.contains("overlapping")),
+            "ancestor of a granted claim must be refused"
+        );
+        assert!(m.state.claims["pending-0"].failure.is_none(), "sibling claim must not be refused");
+        // A steady-state tick scanning all 3,000 pending claims across choose/serve/close stays well within 50 ms.
+        let mut record = Record::default();
+        let started = std::time::Instant::now();
+        m.choose(&s, 10 * GIB, Vec::new(), None, false, now, &mut record);
+        let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
+        let budget = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
+        let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::LargeClose, budget, &mut record).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "3,000 pending claims across choose/serve/close took {elapsed:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

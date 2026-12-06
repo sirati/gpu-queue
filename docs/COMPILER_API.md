@@ -203,9 +203,10 @@ that group needs a specific resource bound.
 Every command declares `expected_runtime_secs`, the seconds it runs. There is no
 default: a group with an undeclared command is refused at submission. A command
 declaring more than 10 GB of memory is accepted with a warning, because admission
-serves requests that large last and may delay them indefinitely; verify the work
-needs that much and declare less where it can. `HostMemoryClaim` requests above
-10 GB receive the same warning when queued.
+serves requests that large last and reserves memory for them only after they have
+waited long enough to age for a turn (300 s, vs 30 s for ordinary requests);
+verify the work needs that much and declare less where it can. `HostMemoryClaim`
+requests above 10 GB receive the same warning when queued.
 
 `CompileJob` accepts `env`, `inherit_environment`, and string `metadata` as well
 as the arguments above. With `inherit_environment=False`, provide the complete

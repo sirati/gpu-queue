@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Claims above this are in the large class: admission may delay them indefinitely, and a GPU place waiting
-/// on one parks.
+/// Claims above this are in the large class: admission serves them after ordinary requests and reserves memory for
+/// them only after a long wait (`LARGE_AGED_SECS`), and a GPU place waiting on one parks.
 pub const LARGE_REQUEST: u64 = super::contract::LARGE_REQUEST;
 
 /// How long a claim's final cleanup may take in all: release, a failed acquisition's release and the abandon

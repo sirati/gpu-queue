@@ -1,8 +1,9 @@
 //! Precedence between pending RAM requests. A request's class decides the pass that serves it: large requests,
-//! above `LARGE_REQUEST`, only from what every smaller request of the tick left. Among ordinary requests the
-//! share passes keep passing over, one holds the aged head: its bytes are reserved against every later
-//! admission while the service's own work can free them. The turn to hold it rotates over the parties with a
-//! candidate, in cyclic name order. Everything here lives in memory and is decided afresh each tick.
+//! above `LARGE_REQUEST`, only from what every smaller request of the tick left until they age past
+//! `LARGE_AGED_SECS`. Among requests the share passes keep passing over, one holds the aged head: its bytes are
+//! reserved against every later admission while the service's own work can free them. The turn to hold it rotates
+//! over the parties with a candidate, in cyclic name order. Everything here lives in memory and is decided afresh
+//! each tick.
 use super::{
     budget::Budget,
     contract::LARGE_REQUEST,
@@ -14,12 +15,19 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How long a request waits, from its eligibility, before it may hold the aged head.
+/// How long an ordinary request waits, from its eligibility, before it may hold the aged head.
 pub const AGED_SECS: f64 = 30.0;
 
-/// Whether a request eligible since `eligible_at` has waited long enough to hold the head.
-pub fn aged(eligible_at: f64, now: f64) -> bool {
-    now - eligible_at >= AGED_SECS
+/// How long a large request waits, from its eligibility, before it may hold the aged head.
+pub const LARGE_AGED_SECS: f64 = 300.0;
+
+/// Whether a request of `class` eligible since `eligible_at` has waited long enough to hold the head.
+pub fn aged_for(class: Class, eligible_at: f64, now: f64) -> bool {
+    let threshold = match class {
+        Class::Gpu | Class::Ordinary => AGED_SECS,
+        Class::Large => LARGE_AGED_SECS,
+    };
+    now - eligible_at >= threshold
 }
 
 /// The pass that serves a RAM request: claims and compile jobs alike.
@@ -30,7 +38,7 @@ pub enum Class {
     /// class while nothing ties a claim to a told GPU place (`Class::of`).
     Gpu,
     Ordinary,
-    /// More than `LARGE_REQUEST`: served last, never reserved for.
+    /// More than `LARGE_REQUEST`: served after ordinary requests, and ages into the aged head after `LARGE_AGED_SECS`.
     Large,
 }
 
@@ -50,7 +58,7 @@ impl Class {
         match self {
             Self::Gpu | Self::Ordinary => None,
             Self::Large => Some(
-                "declares more than 10 GB: served only from memory no smaller request needs; never reserves memory",
+                "declares more than 10 GB: served only from memory no smaller request needs; reserves memory only after aging",
             ),
         }
     }
@@ -243,8 +251,8 @@ impl From<Lacks> for Option<Capacity> {
     }
 }
 
-/// An ordinary pending request that may hold the head: aged, serviceable and waiting for memory. Its party and bytes
-/// are its request's, which a record may name elsewhere too.
+/// A pending request that may hold the head: aged for its class, serviceable and waiting for memory. Its party and
+/// bytes are its request's, which a record may name elsewhere too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = "F::Lacks: Deserialize<'de>"))]
 pub struct Candidate<F: Form = Written> {
@@ -378,7 +386,7 @@ pub enum Verdict {
     Kept { fits: bool },
     /// Served, or ended unserved: the turn passes.
     Ended,
-    /// No longer serviceable, large, or a compile while the engine drains: its party keeps the turn.
+    /// No longer serviceable, or a compile while the engine drains: its party keeps the turn.
     Released,
     /// A fitting compile head lacking what no contracted compile holds: the turn passes.
     Passed,
@@ -405,10 +413,7 @@ pub fn judge(head: &Head, standing: &Standing, figures: Figures) -> Verdict {
         Standing::Ended { .. } => return Verdict::Ended,
         Standing::Pending { bytes, lacks } => (*bytes, lacks),
     };
-    if (figures.draining && compile)
-        || Class::of(bytes, None) != Class::Ordinary
-        || bytes > figures.serviceable
-    {
+    if (figures.draining && compile) || bytes > figures.serviceable {
         return Verdict::Released;
     }
     match figures.left.fits(bytes) {
@@ -549,24 +554,40 @@ impl Precedence {
         };
         let mut excluded = BTreeSet::new();
         choice.steps.extend(self.judge_kept(standing, figures, &mut excluded));
-        while self.head.is_none() {
-            let mut best: BTreeMap<&str, &Candidate> = BTreeMap::new();
-            for candidate in candidates.iter().filter(|c| !excluded.contains(&c.id)) {
-                best.entry(&candidate.party)
-                    .and_modify(|held| {
-                        if candidate.age() < held.age() {
-                            *held = candidate;
-                        }
-                    })
-                    .or_insert(candidate);
+        let mut by_party: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+        for candidate in candidates {
+            if !excluded.contains(&candidate.id) {
+                by_party.entry(candidate.party.clone()).or_default().push(candidate);
             }
-            let listed: Vec<Listed> = best
-                .into_iter()
-                .map(|(party, candidate)| Listed { party: party.to_owned(), candidate: candidate.clone() })
+        }
+        for list in by_party.values_mut() {
+            list.sort_by(|a, b| b.age().cmp(&a.age()));
+        }
+        while self.head.is_none() {
+            let listed: Vec<Listed> = by_party
+                .iter()
+                .filter_map(|(party, list)| {
+                    Some(Listed {
+                        party: party.clone(),
+                        candidate: list.last()?.clone(),
+                    })
+                })
                 .collect();
             let Some(step) = self.choose_from(listed, figures, &mut excluded) else {
                 break;
             };
+            let judged = step.judged();
+            let empty_party = by_party.iter_mut().find_map(|(party, list)| {
+                if list.last().is_some_and(|c| c.id == *judged) {
+                    list.pop();
+                    list.is_empty().then(|| party.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(party) = empty_party {
+                by_party.remove(&party);
+            }
             choice.steps.push(step);
         }
         choice.after = self.turn.clone();
@@ -929,7 +950,8 @@ mod tests {
         let draining = Figures { draining: true, ..figures(2 * GIB as i64, 2 * GIB, &live) };
         assert_eq!(judge(&head, &standing, draining), Verdict::Released);
         let large = Standing::of(true, LARGE_REQUEST + 1, Lacks::Capacity(party));
-        assert_eq!(judge(&head, &large, figures(i64::MAX, u64::MAX, &live)), Verdict::Released);
+        assert_eq!(judge(&head, &large, figures(i64::MAX, LARGE_REQUEST, &live)), Verdict::Released);
+        assert_eq!(judge(&head, &large, figures(i64::MAX, u64::MAX, &live)), Verdict::Passed);
     }
 
     #[test]
