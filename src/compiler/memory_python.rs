@@ -63,6 +63,17 @@ impl PythonMemory {
         py.detach(|| runtime.block_on(self.claim.track_worker(pid)))
             .map_err(|failure| raised(py, failure))
     }
+    /// Monotonically shrinks this granted claim's active reservation to its live allocated memory plus
+    /// `headroom_bytes` (default 512 MiB), freeing unused reservation immediately while keeping `memory_bytes`
+    /// unchanged.
+    #[pyo3(signature=(headroom_bytes=512 * 1024 * 1024))]
+    fn settle(&self, py: Python<'_>, headroom_bytes: u64) -> PyResult<Py<PyAny>> {
+        let runtime = runtime()?;
+        let answer = py
+            .detach(|| runtime.block_on(self.claim.settle(headroom_bytes)))
+            .map_err(|failure| raised(py, failure))?;
+        super::python::json_object(py, answer)
+    }
     /// Returns what admission observed of the claim, or None for a claim never registered.
     fn release(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let runtime = runtime()?;

@@ -164,7 +164,7 @@ impl Counted {
         }
     }
     /// A compile's declared finish; a claim declares none.
-    fn finish(&self) -> Option<f64> {
+    pub(crate) fn finish(&self) -> Option<f64> {
         match self {
             Self::Compile { finish, .. } => Some(*finish),
             Self::Claim { .. } => None,
@@ -505,7 +505,7 @@ fn derive(written: &Value, facts: &Record<Projected>, carried: &Carried) -> Resu
     let tick = facts.tick;
     let live = facts.live();
     ensure(live.len() == facts.own_work.len(), || format!("tick {tick}: D counts a piece of work twice"))?;
-    let deadline = derive_deadline(facts)?;
+    check_finishes(facts)?;
     let mut precedence = carried.precedence();
     precedence.settle(&live);
     let requests = Requests::read(facts, precedence.head())?;
@@ -520,6 +520,11 @@ fn derive(written: &Value, facts: &Record<Projected>, carried: &Carried) -> Resu
         draining: facts.draining,
     };
     let aged = derive_choice(facts, &requests, carried.waiting(left), &mut precedence, figures)?;
+    let deadline = aged
+        .head
+        .as_ref()
+        .filter(|head| !head.fits)
+        .and_then(|head| shadow_deadline(left, head.bytes, &facts.own_work));
     derive_completions(facts)?;
     let admissions = derive_admissions(facts, &requests, &mut precedence, aged.head.as_ref(), figures, deadline)?;
     let record = Record {
@@ -986,16 +991,40 @@ fn attempt(job: &str, running: bool, observed: Option<&Work>) -> Work {
     Work::compile(job, started.unwrap_or(0.0))
 }
 
-/// The run-ahead deadline the record supports: the latest declared finish among D's compiles alone, each finite.
-/// The tick's own launches cannot raise it: while the head does not fit, each runs ahead only with a finish by it.
-/// None while D counts no compile.
-fn derive_deadline(record: &Record<Projected>) -> Result<Option<f64>, String> {
+/// Every declared finish among D's compiles must be finite.
+fn check_finishes(record: &Record<Projected>) -> Result<(), String> {
     let tick = record.tick;
-    let finishes: Vec<f64> = record.own_work.iter().filter_map(Counted::finish).collect();
-    ensure(finishes.iter().all(|finish| finish.is_finite()), || {
-        format!("tick {tick}: a declared finish in D is not finite")
-    })?;
-    Ok(finishes.into_iter().reduce(f64::max))
+    for finish in record.own_work.iter().filter_map(Counted::finish) {
+        ensure(finish.is_finite(), || {
+            format!("tick {tick}: a declared finish in D is not finite")
+        })?;
+    }
+    Ok(())
+}
+
+/// The EASY-backfill shadow time for a waiting aged head needing `need` bytes when `left` is currently free:
+/// the earliest declared compile finish in `own_work` at which exiting contracted compiles raise `left` to at
+/// least `need`. Any compile backfilled with `finish <= shadow_deadline` subtracts its ordinary bytes from
+/// `left` and restores them on or before `shadow_deadline`, so it cannot raise `shadow_deadline` or delay the
+/// head. Returns `None` when contracted compiles alone do not cover the shortfall (e.g. a host-only claim of
+/// unknown exit time must finish first), so no compile may run ahead and risk delaying the head past that exit.
+pub(crate) fn shadow_deadline(left: Budget, need: u64, own_work: &[Counted]) -> Option<f64> {
+    let mut compiles: Vec<(f64, u64)> = own_work
+        .iter()
+        .filter_map(|work| match work {
+            Counted::Compile { bytes, finish, .. } => Some((*finish, *bytes)),
+            Counted::Claim { .. } => None,
+        })
+        .collect();
+    compiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut acc = left;
+    for (finish, bytes) in compiles {
+        acc = acc.plus(bytes);
+        if acc.fits(need) {
+            return Some(finish);
+        }
+    }
+    None
 }
 
 /// A fitting claim head is granted at once; every other head reserves.
@@ -2805,5 +2834,23 @@ mod tests {
             &[],
         );
         check(&[large_compile]).unwrap();
+    }
+
+    #[test]
+    fn shadow_deadline_uses_earliest_fit_and_refuses_backfill_when_compiles_alone_fall_short() {
+        let own = vec![
+            Counted::Compile { attempt: Attempt { job: "short".into(), started_at: At(0.0) }, bytes: 4 * GIB, finish: 61.0 },
+            Counted::Compile { attempt: Attempt { job: "long".into(), started_at: At(0.0) }, bytes: 5 * GIB, finish: 900.0 },
+        ];
+        // left=2 GiB, need=6 GiB: short (4 GiB at 61.0) already covers the shortfall; long (900.0) must NOT extend it.
+        assert_eq!(shadow_deadline(Budget::of(2 * GIB), 6 * GIB, &own), Some(61.0));
+        // left=2 GiB, need=8 GiB: both short (4) and long (5) are needed -> 900.0.
+        assert_eq!(shadow_deadline(Budget::of(2 * GIB), 8 * GIB, &own), Some(900.0));
+        // When running compiles alone fall short (a host-only claim of unknown duration must exit), no backfill is allowed.
+        let with_claim = vec![
+            Counted::Compile { attempt: Attempt { job: "short".into(), started_at: At(0.0) }, bytes: 2 * GIB, finish: 61.0 },
+            Counted::Claim { grant: grant("held"), bytes: 8 * GIB },
+        ];
+        assert_eq!(shadow_deadline(Budget::of(2 * GIB), 6 * GIB, &with_claim), None);
     }
 }

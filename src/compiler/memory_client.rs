@@ -295,6 +295,23 @@ impl HostMemoryClaim {
             .await?;
         Ok(())
     }
+    /// Monotonically shrinks this granted claim's active reservation to its live allocated memory plus
+    /// `headroom_bytes`, freeing unused reservation immediately for compiles and waiting claims while keeping
+    /// the original declaration intact for reporting.
+    pub async fn settle(&self, headroom_bytes: u64) -> Result<Value, Failure> {
+        self.check().map_err(Failure::Invalid)?;
+        if !self.granted {
+            return Err(Failure::Invalid(
+                "acquire host memory before settling its reservation".into(),
+            ));
+        }
+        self.client
+            .request(
+                json!({"op":"host_memory_settle","claim_id":self.id,"headroom_bytes":headroom_bytes}),
+                Deadline::snapshot(),
+            )
+            .await
+    }
     /// Releases the claim with this process's final high-water mark. The answer carries what admission
     /// observed of the claim; a claim never registered has none. The release begins the claim's final cleanup
     /// and spends its one cleanup deadline. No answer, granted or refused, clears or renews that deadline: a

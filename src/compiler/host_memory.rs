@@ -140,8 +140,15 @@ struct Claim<P = String> {
     previous_owner: Option<Identity>,
     /// The unit of the process that registered it, read once at its registration; never changed.
     party: P,
+    /// Monotonically shrunk reservation after the owner called `host_memory_settle`, if any.
+    #[serde(default)]
+    settled_bytes: Option<u64>,
 }
 impl<P> Claim<P> {
+    /// Active reservation charged by admission: the settled cap once settled, otherwise the upfront declaration.
+    fn effective_bytes(&self) -> u64 {
+        self.settled_bytes.unwrap_or(self.bytes)
+    }
     /// The claim with `party` as its party.
     fn with<Q>(self, party: Q) -> Claim<Q> {
         Claim {
@@ -161,6 +168,7 @@ impl<P> Claim<P> {
             purpose: self.purpose,
             previous_owner: self.previous_owner,
             party,
+            settled_bytes: self.settled_bytes,
         }
     }
 }
@@ -246,9 +254,10 @@ impl Observed {
             stays
         });
     }
-    fn report(&self, declared: u64) -> Value {
+    fn report(&self, declared: u64, settled: Option<u64>) -> Value {
         super::contract::claim_report(super::contract::Claim {
             declared,
+            settled,
             peak: self.peak,
             high_water: (!self.processes.is_empty() || self.ended > 0)
                 .then(|| self.processes.iter().fold(self.ended, |sum, p| sum.saturating_add(p.bytes))),
@@ -493,9 +502,10 @@ impl HostMemory {
     }
     fn status(claim: &Claim) -> Value {
         let mut status = json!({"claim_id":claim.id,"state":if claim.failure.is_some() {"failed"} else if claim.granted {"granted"} else {"pending"},
-            "error":claim.failure,"memory_bytes":claim.bytes,"owner_pid":claim.owner.pid,"label":claim.label,"priority":claim.priority,
+            "error":claim.failure,"memory_bytes":claim.bytes,"effective_memory_bytes":claim.effective_bytes(),"settled_bytes":claim.settled_bytes,
+            "owner_pid":claim.owner.pid,"label":claim.label,"priority":claim.priority,
             "purpose":claim.purpose,"worker_pids":claim.workers.keys().collect::<Vec<_>>()});
-        for (key, value) in claim.observed.report(claim.bytes).as_object().into_iter().flatten() {
+        for (key, value) in claim.observed.report(claim.bytes, claim.settled_bytes).as_object().into_iter().flatten() {
             status[key] = value.clone();
         }
         status
@@ -503,7 +513,7 @@ impl HostMemory {
     pub fn health(&self, sample: Option<&Snapshot>) -> Value {
         json!({"protocol":1,"granted":self.state.claims.values().filter(|c|c.granted).count(),
             "pending":self.state.claims.values().filter(|c|!c.granted && c.failure.is_none()).count(),
-            "claimed_bytes":self.state.claims.values().filter(|c|c.granted).fold(0u64,|n,c|n.saturating_add(c.bytes)),"parked_waits":self.watches.len(),
+            "claimed_bytes":self.state.claims.values().filter(|c|c.granted).fold(0u64,|n,c|n.saturating_add(c.effective_bytes())),"parked_waits":self.watches.len(),
             "unallocated_bytes":sample.map(|s|self.reserved(s)),
             "admissible_bytes":self.admissible,
             "protections":self.state.protections.values().map(Protection::status).collect::<Vec<_>>(),
@@ -566,7 +576,7 @@ impl HostMemory {
                     .copied()
                     .unwrap_or(0)
                     .saturating_sub(claim.baseline_anonymous);
-                sum.saturating_add(claim.bytes.saturating_sub(allocated))
+                sum.saturating_add(claim.effective_bytes().saturating_sub(allocated))
             })
     }
     /// The claim's live owner and workers, and their descendants in the sample.
@@ -587,10 +597,15 @@ impl HostMemory {
     /// Without a fork, PSS moves with RSS (private faults and frees) or rises beside it (copy-on-write breaks, a
     /// sharer's exit or exec), so the estimate is never above it; what a fork takes from the other processes' PSS,
     /// inside the tree or out, is less than its child's shared anonymous memory, which `sharing_fork` counts.
-    fn measure(tree: &BTreeSet<u32>, sample: &Snapshot, readings: &mut Readings, exact: bool, now: f64) -> Option<Measured> {
+    fn measure(tree: &BTreeSet<u32>, sample: Option<&Snapshot>, readings: &mut Readings, exact: bool, now: f64) -> Option<Measured> {
         let members = tree
             .iter()
-            .map(|&pid| sample.groups.get(&pid).map(|(_, birth)| *birth).or_else(|| crate::procs::started(pid)).map(|birth| (pid, birth)))
+            .map(|&pid| {
+                sample
+                    .and_then(|s| s.groups.get(&pid).map(|(_, birth)| *birth))
+                    .or_else(|| crate::procs::started(pid))
+                    .map(|birth| (pid, birth))
+            })
             .collect::<Option<Vec<_>>>()?;
         let all = exact || now - readings.at >= EXACT_EVERY;
         let mut measured = Measured { anonymous: 0, charged: 0, high_waters: Vec::with_capacity(members.len()) };
@@ -759,6 +774,7 @@ impl HostMemory {
                         purpose,
                         previous_owner: None,
                         party,
+                        settled_bytes: None,
                     };
                     let result = Self::status(&claim);
                     state.claims.insert(id.into(), claim);
@@ -785,6 +801,51 @@ impl HostMemory {
                 }
                 self.committed(format!("track {id}"), |state| {
                     state.claims.get_mut(id).unwrap().workers.insert(worker, identity);
+                    Ok(())
+                })
+                .await?;
+                Ok(Self::status(self.owned(id, &requester)?))
+            }
+            "host_memory_settle" => {
+                let (tree, baseline, current_effective) = {
+                    let claim = self.owned(id, &requester)?;
+                    if !claim.granted {
+                        return Err("host memory must be granted before settling its reservation".into());
+                    }
+                    let tree = match sample {
+                        Some(sample) => Self::tree(claim, &sample.process_tree()),
+                        None => {
+                            let mut direct = BTreeSet::new();
+                            if claim.owner.alive() {
+                                direct.insert(claim.owner.pid);
+                            }
+                            for worker in claim.workers.values() {
+                                if worker.alive() {
+                                    direct.insert(worker.pid);
+                                }
+                            }
+                            direct
+                        }
+                    };
+                    (tree, claim.baseline_anonymous, claim.effective_bytes())
+                };
+                let headroom_bytes = request["headroom_bytes"]
+                    .as_u64()
+                    .ok_or("invalid host memory headroom_bytes")?;
+                let now = self.clock.monotonic();
+                let mut readings = self.readings.remove(id).unwrap_or_default();
+                let measured = Self::measure(&tree, sample, &mut readings, true, now);
+                self.readings.insert(id.to_owned(), readings);
+                let Some(measured) = measured else {
+                    return Err("host memory usage cannot be measured to settle reservation".into());
+                };
+                let allocated = measured.charged.saturating_sub(baseline);
+                let next = current_effective.min(allocated.saturating_add(headroom_bytes));
+                self.allocated.insert(id.to_owned(), measured.charged);
+                self.committed(format!("settle {id}"), |state| {
+                    let claim = state.claims.get_mut(id).unwrap();
+                    claim.observe(measured.anonymous, &measured.high_waters);
+                    claim.settled_bytes = Some(next);
                     Ok(())
                 })
                 .await?;
@@ -825,9 +886,11 @@ impl HostMemory {
                 }
                 self.watches
                     .resolve(id, Err("host memory claim was released".into()));
-                let mut answer = claim.observed.report(claim.bytes);
+                let mut answer = claim.observed.report(claim.bytes, claim.settled_bytes);
                 answer["released"] = json!(true);
                 answer["claim_id"] = json!(claim.id);
+                answer["settled_bytes"] = json!(claim.settled_bytes);
+                answer["effective_memory_bytes"] = json!(claim.effective_bytes());
                 Ok(answer)
             }
             _ => Err("unknown host memory operation".into()),
@@ -1000,7 +1063,7 @@ impl HostMemory {
         self.allocated = BTreeMap::new();
         for (id, tree) in &trees {
             let readings = self.readings.entry(id.clone()).or_default();
-            let charged = match Self::measure(tree, sample, readings, forked, now) {
+            let charged = match Self::measure(tree, Some(sample), readings, forked, now) {
                 Some(measured) => {
                     self.state.claims.get_mut(id).expect("a granted claim").observe(measured.anonymous, &measured.high_waters);
                     measured.charged
@@ -1022,7 +1085,7 @@ impl HostMemory {
                     claim: claim.id.clone(),
                     order: claim.order,
                 },
-                bytes: claim.bytes,
+                bytes: claim.effective_bytes(),
             },
         ));
         self.live = record.live();
@@ -1289,7 +1352,7 @@ impl HostMemory {
             let party = &claim.party;
             let is_head = head == Some(&claim.request());
             match (claim.granted, &claim.failure) {
-                (true, _) => shares.grant(party, fairness::charge(claim.bytes, claim.priority)),
+                (true, _) => shares.grant(party, fairness::charge(claim.effective_bytes(), claim.priority)),
                 (false, None) if Class::of(claim.bytes, claim.purpose) == class && !is_head => {
                     shares.wait(party, Turn::Claim(claim.order, claim.id.clone()))
                 }
@@ -1313,7 +1376,7 @@ impl HostMemory {
         let tree = processes.get_or_insert_with(|| sample.process_tree());
         let claim = self.state.claims.get_mut(id).expect("a pending claim");
         let mut readings = Readings::default();
-        let baseline = Self::measure(&Self::tree(claim, tree), sample, &mut readings, true, now)
+        let baseline = Self::measure(&Self::tree(claim, tree), Some(sample), &mut readings, true, now)
             .map_or(0, |measured| measured.anonymous);
         claim.granted = true;
         claim.baseline_anonymous = baseline;
@@ -2951,7 +3014,7 @@ mod tests {
         assert_eq!((observed.processes.len(), observed.ended), (1, 40), "the ended marks are one sum");
         observed.high_water(2, 7, 25);
         observed.retire(&vec![(2, 7, 25)]);
-        assert_eq!(observed.report(1 << 30)["observed_high_water_bytes"], 65, "the report sums the ended and the live marks");
+        assert_eq!(observed.report(1 << 30, None)["observed_high_water_bytes"], 65, "the report sums the ended and the live marks");
         let saved: Observed = serde_json::from_value(json!({"peak": null, "processes": []})).unwrap();
         assert_eq!(saved.ended, 0, "a claim saved before the sum restores with none");
     }
@@ -2980,6 +3043,7 @@ mod tests {
             purpose: Some(Purpose::HostOnly),
             previous_owner: None,
             party,
+            settled_bytes: None,
         };
         let mut order = 0u64;
         for i in 0..20u32 {
@@ -3039,6 +3103,85 @@ mod tests {
             elapsed < std::time::Duration::from_millis(50),
             "3,000 pending claims across choose/serve/close took {elapsed:?}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settling_a_granted_claim_frees_unused_reservation_and_persists() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let dir = directory();
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        let a = Owner::new();
+        let b = Owner::new();
+        let mut processes = BTreeMap::new();
+        for pid in [a.pid(), b.pid()] {
+            processes.insert(pid, (std::process::id(), crate::procs::started(pid).unwrap()));
+        }
+        let s = Snapshot {
+            available: 20 * GIB,
+            capacity: 64 * GIB,
+            processes,
+            ..Snapshot::default()
+        };
+        // Claim A declares 9 GiB (actually uses ~0 MiB above its baseline) and is granted when 10 GiB is free.
+        let mut req_a = acquire(a.pid(), "a", 9 * GIB);
+        req_a.0["purpose"] = json!("host_only");
+        m.asked(&req_a, Some(&s), 10 * GIB).await.unwrap();
+        let mut record = Record::default();
+        let opened = m.open(&s, 20 * GIB, Compiles::default(), 10 * GIB, Vec::new(), &mut record).await.unwrap();
+        assert_eq!(opened.left, Budget::of(10 * GIB));
+        m.choose(&s, 10 * GIB, Vec::new(), None, false, 100.0, &mut record);
+        let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
+        let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
+        assert_eq!(m.asked(&operation(a.pid(), "a", "host_memory_status"), Some(&s), 10 * GIB).await.unwrap()["state"], "granted");
+
+        // Claim B asks for 4 GiB: cannot fit while A holds 9 GiB unused (only ~1 GiB left).
+        let mut req_b = acquire(b.pid(), "b", 4 * GIB);
+        req_b.0["purpose"] = json!("host_only");
+        m.asked(&req_b, Some(&s), 10 * GIB).await.unwrap();
+        let mut record = Record::default();
+        m.open(&s, 20 * GIB, Compiles::default(), 10 * GIB, Vec::new(), &mut record).await.unwrap();
+        assert!(record.claims_unused >= 8 * GIB, "before settle, A locks ~9 GiB unused: {}", record.claims_unused);
+        m.choose(&s, 10 * GIB, Vec::new(), None, false, 101.0, &mut record);
+        let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
+        let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
+        assert_eq!(m.asked(&operation(b.pid(), "b", "host_memory_status"), Some(&s), 10 * GIB).await.unwrap()["state"], "pending");
+
+        // Ungranted B cannot settle.
+        let mut bad = operation(b.pid(), "b", "host_memory_settle");
+        bad.0["headroom_bytes"] = json!(512 * MIB);
+        assert!(m.asked(&bad, Some(&s), 10 * GIB).await.is_err());
+
+        // Granted A settles with 512 MiB headroom: unused reservation drops from ~9 GiB to <= 512 MiB while
+        // memory_bytes stays 9 GiB (original declaration preserved).
+        let mut settle = operation(a.pid(), "a", "host_memory_settle");
+        settle.0["headroom_bytes"] = json!(512 * MIB);
+        let settled = m.asked(&settle, Some(&s), 10 * GIB).await.unwrap();
+        assert_eq!(settled["memory_bytes"], 9 * GIB);
+        let eff = settled["effective_memory_bytes"].as_u64().unwrap();
+        assert!(eff <= 600 * MIB, "settled effective reservation should be near 512 MiB, got {eff}");
+        assert_eq!(settled["settled_bytes"], eff);
+
+        // Monotonic: settling again with a larger headroom never raises effective_memory_bytes.
+        let mut wider = operation(a.pid(), "a", "host_memory_settle");
+        wider.0["headroom_bytes"] = json!(2 * GIB);
+        let again = m.asked(&wider, Some(&s), 10 * GIB).await.unwrap();
+        assert_eq!(again["effective_memory_bytes"], eff);
+
+        // Next tick sees the freed RAM immediately and grants pending B (4 GiB)!
+        let mut record = Record::default();
+        m.open(&s, 20 * GIB, Compiles::default(), 10 * GIB, Vec::new(), &mut record).await.unwrap();
+        assert!(record.claims_unused <= 512 * MIB, "after settle, claims_unused drops to <= headroom: {}", record.claims_unused);
+        m.choose(&s, 10 * GIB, Vec::new(), None, false, 102.0, &mut record);
+        let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
+        let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
+        assert_eq!(m.asked(&operation(b.pid(), "b", "host_memory_status"), Some(&s), 10 * GIB).await.unwrap()["state"], "granted");
+
+        // Persists across daemon restore.
+        let restored = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        assert_eq!(restored.state.claims["a"].settled_bytes, Some(eff));
+        assert_eq!(restored.state.claims["a"].bytes, 9 * GIB);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

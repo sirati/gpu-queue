@@ -45,6 +45,7 @@ const CAPABILITIES: &[&str] = &[
     "oom_protection",
     exclusivity::CAPABILITY,
     EXPECTED_MEMORY,
+    "claim_settle",
 ];
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
@@ -1016,11 +1017,12 @@ impl Engine {
         decisions
     }
 
-    /// The run-ahead deadline: the latest declared finish among the contracted running compiles, on the contract
-    /// clock. A job declared to finish by it ends before the head's bytes could be freed anyway. None while no
-    /// contracted compile runs: then nothing runs ahead.
-    fn deadline(&self) -> Option<f64> {
-        self.running.values().filter_map(|running| running.finish(&self.instance.boot_id)).reduce(f64::max)
+    /// The EASY-backfill shadow time for a waiting aged head: the earliest declared compile finish at which
+    /// exiting contracted compiles raise `left` to at least `head.bytes`. None when no head waits or when
+    /// contracted compiles alone cannot cover the shortfall (so an unknown-duration claim must exit first).
+    fn shadow_deadline(&self, left: Budget, head: Option<&Head>, own_work: &[Counted]) -> Option<f64> {
+        head.filter(|head| !head.fits)
+            .and_then(|head| super::decision::shadow_deadline(left, head.bytes, own_work))
     }
 
     /// Each running compile's usage is sampled; one past twice its declared
@@ -1055,8 +1057,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The cores running compiles hold, and what the budget admits now from the sample's available memory.
-    fn admissible(&self, sample: &Snapshot) -> (BTreeSet<usize>, u64) {
+    /// The cores running compiles hold, and the signed budget from the sample's available memory.
+    fn admissible_budget(&self, sample: &Snapshot) -> (BTreeSet<usize>, Budget) {
         let (used, compiler_reserved) = self.compiler_reserved(sample);
         let terms = Terms {
             available: sample.available,
@@ -1065,21 +1067,23 @@ impl Engine {
             claims_unused: self.host_memory.reserved(sample),
             lending: self.lending(),
         };
-        (used, terms.budget().floor())
+        (used, terms.budget())
     }
 
     // The reservation scans every remembered job; evaluate it once per request,
     // never once per queued job.
     fn admission(&self) -> Option<Admission<'_>> {
         let sample = self.sample.as_ref()?;
-        let (used, memory) = self.admissible(sample);
+        let (used, budget) = self.admissible_budget(sample);
+        let head = self.host_memory.head();
+        let own = self.own_work();
         Some(Admission {
             sample,
             used,
-            memory,
-            head: self.host_memory.head(),
+            memory: budget.floor(),
+            head,
             now: self.clock.monotonic(),
-            deadline: self.deadline(),
+            deadline: self.shadow_deadline(budget, head, &own),
             lendable: self.lending().lendable(),
         })
     }
@@ -1112,11 +1116,19 @@ impl Engine {
                     .deadline
                     .is_some_and(|deadline| contract::finishes_by(admission.now, job.expected_runtime_secs, deadline));
             if !holds && !runs_ahead {
-                let left = admission.deadline.map_or(0.0, |deadline| (deadline - admission.now).max(0.0));
-                return format!(
-                    "waiting for aged compiler memory reservation: {}; a job runs ahead only if its memory fits and it declares at most the {:.0} s the longest running compile has left",
-                    head.id, left
-                );
+                return match admission.deadline {
+                    Some(deadline) => {
+                        let left = (deadline - admission.now).max(0.0);
+                        format!(
+                            "waiting for aged compiler memory reservation: {}; a job runs ahead only if its memory fits and it declares at most the {:.0} s until the reservation is projected to fit",
+                            head.id, left
+                        )
+                    }
+                    None => format!(
+                        "waiting for aged compiler memory reservation: {}; running compiles alone do not cover the reservation, so no job runs ahead",
+                        head.id
+                    ),
+                };
             }
         }
         if self.cell(job).limit > admission.memory {
@@ -2038,8 +2050,7 @@ impl Engine {
         record: &mut Record,
     ) -> Result<(), String> {
         let head = self.host_memory.head().map(|head| (head.id.clone(), head.fits));
-        let waits = head.as_ref().is_some_and(|(_, fits)| !fits);
-        let deadline = self.deadline().filter(|_| waits);
+        let deadline = self.shadow_deadline(record.left, self.host_memory.head(), &record.own_work);
         while slots.left > 0 {
             let admitted_at = self.clock.monotonic();
             let reserved_for = |job: &Job| {
@@ -3213,7 +3224,7 @@ mod tests {
         let admission = engine.admission();
         let long = &engine.groups["long"];
         let reason = engine.waiting_reason(admission.as_ref(), long, &long.jobs[0]);
-        assert!(reason.contains("s the longest running compile has left"), "{reason}");
+        assert!(reason.contains("s until the reservation is projected to fit"), "{reason}");
         let horizon = admission.as_ref().map(|admission| admission.deadline.unwrap() - admission.now).unwrap();
         assert!(horizon > 30.0 && horizon <= 60.0, "{horizon}");
         finish_fixture(engine, sample).await;
@@ -4153,7 +4164,7 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle"])
         );
         finish_fixture(engine, sample).await;
     }
@@ -6310,12 +6321,25 @@ mod tests {
             let (admitted_at, _, deadline, _) = launch_of(&record, job).unwrap();
             assert!(deadline.is_some_and(|deadline| admitted_at + 4.0 <= deadline && close_to(deadline, t + 5.0)), "{job}");
         }
-        assert!(engine.deadline().is_some_and(|deadline| close_to(deadline, t + 5.0)));
+        assert!(engine
+            .own_work()
+            .iter()
+            .filter_map(Counted::finish)
+            .reduce(f64::max)
+            .is_some_and(|deadline| close_to(deadline, t + 5.0)));
         replays(&engine);
         // The next tick's reap removes r from the deadline and from D together.
         engine.tick(sample.clone()).await.unwrap();
         assert!(!engine.running.contains_key("r"));
-        assert!(engine.deadline().is_some_and(|deadline| close_to(deadline, t + 4.0)), "a's and b's finishes are left");
+        assert!(
+            engine
+                .own_work()
+                .iter()
+                .filter_map(Counted::finish)
+                .reduce(f64::max)
+                .is_some_and(|deadline| close_to(deadline, t + 4.0)),
+            "a's and b's finishes are left"
+        );
         let counted = last_record(&engine).live();
         assert!(!counted.iter().any(|work| matches!(work, Work::Compile(Attempt { job, .. }) if job == "r")), "{counted:?}");
         // Once its named work has ended and the memory it held is free, h fits and launches at its party's slot.
@@ -8629,5 +8653,33 @@ mod tests {
         assert!(neither_count(result), "(d) {result}");
         replays(&e2);
         finish_fixture(e2, sample).await;
+    }
+
+    #[tokio::test]
+    async fn long_unrelated_compile_does_not_extend_aged_head_run_ahead_deadline() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 6);
+        sample.idle = 4;
+        // Two running compiles: short (4 GiB, finishes in 10 s) and long (4 GiB, finishes in 900 s).
+        publish_timed(&mut engine, "q1", "g1", &[("short_run", 4 * GIB, 10)], 0.0, 0).await;
+        publish_timed(&mut engine, "q2", "g2", &[("long_run", 4 * GIB, 900)], 0.0, 0).await;
+        start(&mut engine, &mut sample, "short_run", 0).await;
+        start(&mut engine, &mut sample, "long_run", 1).await;
+        // Available 20 GiB - 10 GiB headroom - 8 GiB running = 2 GiB left.
+        // Aged head needs 6 GiB -> shortfall is 4 GiB, covered by short_run alone at t+10 s (NOT long_run at t+900 s).
+        sample.available = 20 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        publish_timed(&mut engine, "p", "head", &[("h", 6 * GIB, 60)], 120.0, 0).await;
+        publish_timed(&mut engine, "s1", "fast", &[("fast", GIB, 5)], 0.0, 0).await;
+        publish_timed(&mut engine, "s2", "med", &[("med", GIB, 120)], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("h"));
+        assert!(engine.running.contains_key("fast"), "5 s fits within short_run's 10 s shadow time");
+        assert!(
+            !engine.running.contains_key("med"),
+            "120 s exceeds 10 s shadow time and must NOT backfill behind long_run's 900 s horizon"
+        );
+        replays(&engine);
+        finish_fixture(engine, sample).await;
     }
 }

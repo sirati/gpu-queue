@@ -25,20 +25,26 @@ pub fn queuing_warnings(bytes: u64) -> Vec<String> {
 /// process that peaks and exits between samples can be missed.
 pub struct Claim {
     pub declared: u64,
+    /// Monotonically shrunk active reservation set by `host_memory_settle`, if any.
+    pub settled: Option<u64>,
     /// The largest growth over the claim's grant-time baseline that admission charged.
     pub peak: Option<u64>,
     /// The sum of each observed process's largest resident set.
     pub high_water: Option<u64>,
 }
 
-/// The observed figures and every warning a claim's declaration earns: its size, a use beyond it, and an
-/// observed high-water well below it.
+/// The observed figures and every warning a claim's declaration earns: its size, a use beyond it (or beyond a
+/// settled reservation), and an observed high-water well below it.
 pub fn claim_report(claim: Claim) -> Value {
     let mut warnings = queuing_warnings(claim.declared);
     if let Some(peak) = claim.peak.filter(|&peak| peak > claim.declared) {
         warnings.push(format!(
             "used more than its declared {} bytes: observed peak {peak} bytes",
             claim.declared
+        ));
+    } else if let Some((settled, peak)) = claim.settled.zip(claim.peak).filter(|&(settled, peak)| peak > settled) {
+        warnings.push(format!(
+            "used more than its settled reservation of {settled} bytes: observed peak {peak} bytes"
         ));
     }
     if let Some(high_water) = claim
@@ -209,6 +215,7 @@ mod tests {
         let report = |peak, high_water| {
             claim_report(Claim {
                 declared: 1000,
+                settled: None,
                 peak,
                 high_water,
             })
@@ -228,9 +235,23 @@ mod tests {
         );
         let large = claim_report(Claim {
             declared: LARGE_REQUEST + 1,
+            settled: None,
             peak: None,
             high_water: None,
         });
         assert!(large["warnings"][0].as_str().unwrap().contains("very low priority"));
+        let overshot_settled = claim_report(Claim {
+            declared: 1000,
+            settled: Some(600),
+            peak: Some(750),
+            high_water: Some(750),
+        });
+        assert!(
+            overshot_settled["warnings"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("used more than its settled reservation of 600 bytes"),
+            "{overshot_settled}"
+        );
     }
 }

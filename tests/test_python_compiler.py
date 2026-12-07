@@ -946,6 +946,7 @@ child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
 print('ready', flush=True)
 sys.stdin.readline()
 calls = {'transfer': lambda: claim.transfer(child.pid), 'track_worker': lambda: claim.track_worker(child.pid),
+         'settle': lambda: claim.settle(512 << 20),
          'release': claim.release, 'exit': lambda: claim.__exit__(None, None, None)}
 try:
     calls[sys.argv[3]]()
@@ -954,8 +955,8 @@ except AuthorityUnavailable as error:
     print(json.dumps([type(error).__name__, isinstance(error, RuntimeError), error.source, error.operation]), flush=True)
 child.communicate()
 """
-        delegated = {'transfer': 'health', 'track_worker': 'host_memory_track', 'release': 'host_memory_release',
-                     'exit': 'host_memory_release'}
+        delegated = {'transfer': 'health', 'track_worker': 'host_memory_track', 'settle': 'host_memory_settle',
+                     'release': 'host_memory_release', 'exit': 'host_memory_release'}
         owners = {method: self.owner(granted, method) for method in delegated}
         for owner in owners.values():
             self.assertEqual(owner.stdout.readline().strip(), 'ready')
@@ -1176,6 +1177,21 @@ sys.exit(3)
         self.assertTrue(any(entry['event'] == 'granted' and entry['claim'] == claim_id and entry['order'] == registration['claim']['order']
                             and entry['head'] and entry['class'] == 'ordinary' and entry['party'] == party
                             for record in parsed[listed_at + 1:] for entry in record['admitted']), 'the head grant names its party')
+
+    def test_host_memory_settle_frees_unused_reservation_for_waiting_claim(self):
+        self.assertIn('claim_settle', self.queue.health()['capabilities'])
+        big = 256 << 20
+        with self.api.HostMemoryClaim(memory_bytes=big, state_dir=str(self.state), label='big-settled') as claim:
+            before = self.queue.health()['host_memory']
+            self.assertEqual(before['claimed_bytes'], big)
+            settled = claim.settle(16 << 20)
+            self.assertEqual(settled['memory_bytes'], big)
+            self.assertIsNotNone(settled['settled_bytes'])
+            self.assertLess(settled['effective_memory_bytes'], big)
+            # Monotonic: a larger headroom never raises the settled reservation.
+            wider = claim.settle(64 << 20)
+            self.assertEqual(wider['effective_memory_bytes'], settled['effective_memory_bytes'])
+            self.eventually(lambda: self.queue.health()['host_memory']['claimed_bytes'] == settled['effective_memory_bytes'])
 
     @unittest.skipUnless(LEGACY_EXTENSION, 'requires a generation-16 client extension')
     def test_a_generation_16_client_acquires_and_releases_against_generation_17(self):

@@ -87,9 +87,13 @@ rotates over the parties with such a request in name order, and a party's oldest
 goes first. The head's bytes are reserved against every younger admission; a claim head
 that fits is granted at once, and a command head launches by the slot shares like any
 command, with its reservation. While the head does not fit, a younger command runs ahead
-into its bytes only if, from its own admission, it is declared to finish by the latest
-declared finish of the running commands with a runtime contract, and the head then waits
-for it too. A head waits only for work the service admitted and that
+into its bytes only if contracted running compiles alone cover the head's shortfall and,
+from its own admission, the younger command is declared to finish by the EASY-backfill
+shadow time (the earliest declared compile finish at which exiting contracted compiles
+raise `left` to at least the head's bytes), and the head then waits for it too. Because
+each run-ahead subtracts its ordinary bytes from `left` and restores them by that shadow
+time, backfilling cannot extend the shadow time or stall the aged head behind a longer
+unrelated compile. A head waits only for work the service admitted and that
 ends: once that work has ended and the head still does not fit, it is released and gives
 way until the work then running has ended; a fitting command head is released when what it
 lacks (a slot, its group's or party's limit) is held by nothing that ends. Nothing of this
@@ -464,9 +468,18 @@ lives less than one, can be missed. Only a memory cgroup per claim would give a
 complete lifetime peak, and claims run in their campaign's own unit.
 
 The claim's `warnings` name a use beyond the declaration ("used more than its
-declared X bytes", definite, since a sample never exceeds the truth) and, as
-information, an observed high-water whose 1.25x is below 0.75x the
-declaration. The declaration stays its owner's to change.
+declared X bytes", definite, since a sample never exceeds the truth), a use beyond a
+settled reservation ("used more than its settled reservation of X bytes"), and, as
+information, an observed high-water whose 1.25x is below 0.75x the declaration. The
+declaration stays its owner's to change.
+
+A granted claim's authenticated owner may call `claim.settle(headroom_bytes=512 << 20)`
+(`host_memory_settle`, capability `claim_settle`, generation 29) once its bulk host
+allocations are in place. The service takes an exact `Pss_Anon` reading of the claim's
+live process tree and monotonically lowers its active reservation (`effective_memory_bytes`
+/ `settled_bytes`) to `min(effective_memory_bytes, allocated + headroom_bytes)`, leaving
+`memory_bytes` (the upfront declaration) unchanged for reporting while immediately freeing
+unused reservation from `claims_unused`, `own_work`, and party RAM shares.
 
 Health lists `capabilities` a client may rely on beyond protocol 1, which
 gen-16 clients require exactly: `peaks` reports these figures. Capabilities
