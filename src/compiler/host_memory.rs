@@ -3172,7 +3172,11 @@ mod tests {
         // Next tick sees the freed RAM immediately and grants pending B (4 GiB)!
         let mut record = Record::default();
         m.open(&s, 20 * GIB, Compiles::default(), 10 * GIB, Vec::new(), &mut record).await.unwrap();
-        assert!(record.claims_unused <= 512 * MIB, "after settle, claims_unused drops to <= headroom: {}", record.claims_unused);
+        assert!(
+            record.claims_unused <= eff,
+            "after settle, claims_unused drops to <= settled effective reservation ({eff}): {}",
+            record.claims_unused
+        );
         m.choose(&s, 10 * GIB, Vec::new(), None, false, 102.0, &mut record);
         let budget = m.serve(&s, 10 * GIB, Shares::new(BTreeMap::new()), 0, &mut record).await.unwrap();
         let _ = m.close(&s, 10 * GIB, BTreeMap::new(), Persisting::Close, budget, &mut record).await.unwrap();
