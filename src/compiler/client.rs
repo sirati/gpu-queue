@@ -427,6 +427,18 @@ impl Client {
         }
         self.request(json!({"op":"cancel","group_id":group,"job_id":job,"reason":reason,"include_running":include_running}), deadline).await
     }
+    /// Adjusts pending host-memory claims in place (`host_memory_resize`), requiring `live_resize`.
+    pub async fn resize_host_claims(&self, mut request: Value, deadline: Deadline) -> Result<Value, Failure> {
+        self.require(&[super::model::LIVE_RESIZE], deadline).await?;
+        request["op"] = json!("host_memory_resize");
+        self.request(request, deadline).await
+    }
+    /// Adjusts pending compile/host/remote_wait jobs in `groups/` in place (`compile_resize`), requiring `live_resize`.
+    pub async fn resize_compile_jobs(&self, mut request: Value, deadline: Deadline) -> Result<Value, Failure> {
+        self.require(&[super::model::LIVE_RESIZE], deadline).await?;
+        request["op"] = json!("compile_resize");
+        self.request(request, deadline).await
+    }
 }
 
 /// The synchronous facade: runs `work` on a native thread of its own, with a runtime of its own, and returns

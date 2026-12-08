@@ -188,6 +188,11 @@ struct Claim<P = String> {
     /// Monotonically shrunk reservation after the owner called `host_memory_settle`, if any.
     #[serde(default)]
     settled_bytes: Option<u64>,
+    /// Live-adjusted reservation applied while pending via `host_memory_resize`, if any.
+    /// Kept separate from `bytes` so re-sent client acquisitions and handover checks still match
+    /// the original declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resized_bytes: Option<u64>,
     /// Verified told GPU-place handle tying a `gpu_place` claim to `Class::Gpu`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gpu_place_handle: Option<String>,
@@ -202,9 +207,12 @@ struct Claim<P = String> {
     mux_id: Option<u64>,
 }
 impl<P> Claim<P> {
-    /// Active reservation charged by admission: the settled cap once settled, otherwise the upfront declaration.
+    /// Active reservation charged by admission: the settled cap once settled, else any live pending
+    /// resize, otherwise the upfront declaration.
     fn effective_bytes(&self) -> u64 {
-        self.settled_bytes.unwrap_or(self.bytes)
+        self.settled_bytes
+            .or(self.resized_bytes)
+            .unwrap_or(self.bytes)
     }
     fn has_told_place(&self) -> bool {
         self.gpu_place_handle
@@ -212,7 +220,7 @@ impl<P> Claim<P> {
             .is_some_and(|handle| !handle.trim().is_empty())
     }
     fn class(&self) -> Class {
-        Class::of_claim(self.bytes, self.purpose, self.has_told_place())
+        Class::of_claim(self.effective_bytes(), self.purpose, self.has_told_place())
     }
     /// The claim with `party` as its party.
     fn with<Q>(self, party: Q) -> Claim<Q> {
@@ -234,6 +242,7 @@ impl<P> Claim<P> {
             previous_owner: self.previous_owner,
             party,
             settled_bytes: self.settled_bytes,
+            resized_bytes: self.resized_bytes,
             gpu_place_handle: self.gpu_place_handle,
             handoff: self.handoff,
             handoff_deadline: self.handoff_deadline,
@@ -577,6 +586,9 @@ impl HostMemory {
             "error":claim.failure,"memory_bytes":claim.bytes,"effective_memory_bytes":claim.effective_bytes(),"settled_bytes":claim.settled_bytes,
             "owner_pid":claim.owner.pid,"label":claim.label,"priority":claim.priority,
             "purpose":claim.purpose,"worker_pids":claim.workers.keys().collect::<Vec<_>>()});
+        if let Some(resized) = claim.resized_bytes {
+            status["resized_bytes"] = json!(resized);
+        }
         if let Some(handle) = &claim.gpu_place_handle {
             status["gpu_place_handle"] = json!(handle);
         }
@@ -584,7 +596,13 @@ impl HostMemory {
             status["handoff"] = json!(true);
             status["handoff_deadline"] = json!(claim.handoff_deadline);
         }
-        for (key, value) in claim.observed.report(claim.bytes, claim.settled_bytes).as_object().into_iter().flatten() {
+        for (key, value) in claim
+            .observed
+            .report(claim.bytes, claim.settled_bytes.or(claim.resized_bytes))
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
             status[key] = value.clone();
         }
         status
@@ -614,8 +632,9 @@ impl HostMemory {
         let serviceable = self.opened.unwrap_or_default().serviceable;
         let class = claim.class();
         let aged = precedence::aged_for(class, claim.requested_at, self.clock.wall());
+        let bytes = claim.effective_bytes();
         let gpu = self.gpu.get(&claim.id).map(|decision| match decision {
-            Gpu::Head { .. } => format!("first GPU-place claim: {} bytes reserved until the service's own work frees them", claim.bytes),
+            Gpu::Head { .. } => format!("first GPU-place claim: {bytes} bytes reserved until the service's own work frees them"),
             Gpu::BehindGpuHead => "GPU-place claim: behind the GPU head".into(),
             Gpu::Granted | Gpu::EndedInVain { .. } | Gpu::GivingWay | Gpu::NotServiceable => {
                 "GPU-place claim: memory held outside the service's work keeps it waiting; nothing reserved".into()
@@ -626,13 +645,12 @@ impl HostMemory {
         }
         match (self.precedence.head().filter(|head| head.id == id), class.waiting()) {
             (Some(head), _) => format!("aged head, party {}'s turn: {} bytes reserved", head.party, head.bytes),
-            (None, _) if aged && claim.bytes <= serviceable && !self.precedence.gives_way(&id) => {
+            (None, _) if aged && bytes <= serviceable && !self.precedence.gives_way(&id) => {
                 "aged: waits for its party's turn".into()
             }
             (None, Some(large)) => large.into(),
             (None, None) => format!(
-                "waiting for RAM: needs {} bytes, {left} bytes left for claims after headroom, granted claims' unused declarations and compilations",
-                claim.bytes
+                "waiting for RAM: needs {bytes} bytes, {left} bytes left for claims after headroom, granted claims' unused declarations and compilations"
             ),
         }
     }
@@ -776,6 +794,9 @@ impl HostMemory {
         match request["op"].as_str() {
             Some("host_memory_protect") => return self.protect(request, &requester, attribution).await,
             Some("host_memory_unprotect") => return self.unprotect(request, &requester).await,
+            Some("host_memory_resize") => {
+                return self.resize_pending(request, sample, headroom).await.map(|(answer, _)| answer);
+            }
             _ => {}
         }
         let id = parse_claim_id(request)?;
@@ -894,10 +915,15 @@ impl HostMemory {
                 }
                 self.watches
                     .resolve(id, Err("host memory claim was released".into()));
-                let mut answer = claim.observed.report(claim.bytes, claim.settled_bytes);
+                let mut answer = claim
+                    .observed
+                    .report(claim.bytes, claim.settled_bytes.or(claim.resized_bytes));
                 answer["released"] = json!(true);
                 answer["claim_id"] = json!(claim.id);
                 answer["settled_bytes"] = json!(claim.settled_bytes);
+                if let Some(resized) = claim.resized_bytes {
+                    answer["resized_bytes"] = json!(resized);
+                }
                 answer["effective_memory_bytes"] = json!(claim.effective_bytes());
                 Ok(answer)
             }
@@ -989,6 +1015,7 @@ impl HostMemory {
                 previous_owner: None,
                 party,
                 settled_bytes: None,
+                resized_bytes: None,
                 gpu_place_handle,
                 handoff,
                 handoff_deadline: None,
@@ -1131,6 +1158,7 @@ impl HostMemory {
                 previous_owner: None,
                 party,
                 settled_bytes: None,
+                resized_bytes: None,
                 gpu_place_handle: None,
                 handoff: true,
                 handoff_deadline: None,
@@ -1148,7 +1176,9 @@ impl HostMemory {
             Some(claim) if claim.failure.is_some() => {
                 InternalClaimState::Failed(claim.failure.clone().unwrap_or_default())
             }
-            Some(claim) if claim.granted => InternalClaimState::Granted { bytes: claim.bytes },
+            Some(claim) if claim.granted => InternalClaimState::Granted {
+                bytes: claim.effective_bytes(),
+            },
             Some(_) => InternalClaimState::Pending,
         }
     }
@@ -1202,7 +1232,10 @@ impl HostMemory {
         self.readings.remove(id);
         self.watches
             .resolve(id, Err("host task claim withdrawn".into()));
-        Ok(claim.map(|c| c.observed.report(c.bytes, c.settled_bytes)))
+        Ok(claim.map(|c| {
+            c.observed
+                .report(c.bytes, c.settled_bytes.or(c.resized_bytes))
+        }))
     }
     /// Synchronously removes staged un-spawned internal host-task claims (used during `drain`).
     pub fn withdraw_internal_sync(&mut self, ids: &[String]) -> bool {
@@ -1217,6 +1250,202 @@ impl HostMemory {
             }
         }
         removed
+    }
+    /// Adjusts the pending effective reservation of matching waiting claims in place without cancelling
+    /// them, preserving `bytes` (original declaration for client replay/handover compatibility), `order`,
+    /// `requested_at`, `owner`, `party`, and `priority`. Returns `(response, should_tick)`.
+    pub async fn resize_pending(
+        &mut self,
+        request: &Value,
+        sample: Option<&Snapshot>,
+        headroom: u64,
+    ) -> Result<(Value, bool), String> {
+        let memory_bytes = request["memory_bytes"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("host_memory_resize requires positive memory_bytes")?;
+        if sample.is_some_and(|s| s.capacity > 0 && memory_bytes > s.capacity.saturating_sub(headroom)) {
+            return Err(
+                "host memory requirement exceeds host/cgroup capacity after required headroom".into(),
+            );
+        }
+        let opt_str = |key: &str| -> Result<Option<String>, String> {
+            match &request[key] {
+                Value::Null => Ok(None),
+                Value::String(s) => Ok(Some(s.clone())),
+                _ => Err(format!("host_memory_resize {key} must be a string")),
+            }
+        };
+        let opt_bool = |key: &str, default: bool| -> Result<bool, String> {
+            match &request[key] {
+                Value::Null => Ok(default),
+                Value::Bool(b) => Ok(*b),
+                _ => Err(format!("host_memory_resize {key} must be a boolean")),
+            }
+        };
+        let claim_id = opt_str("claim_id")?;
+        if claim_id.as_deref() == Some("") {
+            return Err("host_memory_resize claim_id must not be empty".into());
+        }
+        let claim_ids: Option<BTreeSet<String>> = match &request["claim_ids"] {
+            Value::Null => None,
+            Value::Array(items) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("host_memory_resize claim_ids must be non-empty strings")?;
+                    set.insert(s.to_owned());
+                }
+                if set.is_empty() {
+                    return Err("host_memory_resize claim_ids must not be empty".into());
+                }
+                Some(set)
+            }
+            _ => return Err("host_memory_resize claim_ids must be an array of strings".into()),
+        };
+        let label_prefix = opt_str("label_prefix")?;
+        let label_contains = opt_str("label_contains")?;
+        let party = opt_str("party")?;
+        let all = opt_bool("all", false)?;
+        let only_shrink = opt_bool("only_shrink", false)?;
+        let dry_run = opt_bool("dry_run", false)?;
+        let include_items = opt_bool("include_items", true)?;
+        if claim_id.is_none()
+            && claim_ids.is_none()
+            && label_prefix.is_none()
+            && label_contains.is_none()
+            && party.is_none()
+            && !all
+        {
+            return Err(
+                "host_memory_resize requires at least one selector (claim_id, claim_ids, label_prefix, label_contains, party, or all=true)"
+                    .into(),
+            );
+        }
+        if let Some(exact) = claim_id.as_deref() {
+            match self.state.claims.get(exact) {
+                None => return Err("unknown or released host memory claim".into()),
+                Some(c) if c.granted => {
+                    return Err(
+                        "host memory claim is already granted; use host_memory_settle to shrink a granted claim"
+                            .into(),
+                    );
+                }
+                Some(c) if c.failure.is_some() => {
+                    return Err("host memory claim has already failed".into());
+                }
+                Some(_) => {}
+            }
+        }
+        let matches = |claim: &Claim| -> bool {
+            claim_id.as_deref().is_none_or(|id| claim.id == id)
+                && claim_ids.as_ref().is_none_or(|ids| ids.contains(&claim.id))
+                && label_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| claim.label.starts_with(prefix))
+                && label_contains
+                    .as_deref()
+                    .is_none_or(|substr| claim.label.contains(substr))
+                && party.as_deref().is_none_or(|p| claim.party == p)
+        };
+        let mut skipped_granted = 0usize;
+        let mut selected: Vec<(u64, String)> = Vec::new();
+        for claim in self.state.claims.values() {
+            if !matches(claim) {
+                continue;
+            }
+            if claim.granted {
+                skipped_granted += 1;
+                continue;
+            }
+            if claim.failure.is_some() {
+                continue;
+            }
+            selected.push((claim.order, claim.id.clone()));
+        }
+        selected.sort();
+        let mut updates: Vec<(String, u64)> = Vec::new();
+        let mut items: Vec<Value> = Vec::new();
+        let mut before_total = 0u64;
+        let mut after_total = 0u64;
+        let mut resized = 0usize;
+        let mut unchanged = 0usize;
+        for (_, id) in &selected {
+            let claim = &self.state.claims[id];
+            let before = claim.effective_bytes();
+            let after = if only_shrink && memory_bytes >= before {
+                before
+            } else {
+                memory_bytes
+            };
+            let changed = after != before;
+            before_total = before_total.saturating_add(before);
+            after_total = after_total.saturating_add(after);
+            if changed {
+                resized += 1;
+                updates.push((id.clone(), after));
+            } else {
+                unchanged += 1;
+            }
+            if include_items {
+                items.push(json!({
+                    "claim_id": claim.id,
+                    "label": claim.label,
+                    "party": claim.party,
+                    "order": claim.order,
+                    "declared_bytes": claim.bytes,
+                    "before_bytes": before,
+                    "after_bytes": after,
+                    "changed": changed,
+                }));
+            }
+        }
+        if !dry_run && !updates.is_empty() {
+            let count = updates.len();
+            self.committed(format!("resize {count} pending claims"), |state| {
+                for (id, after) in updates {
+                    if let Some(claim) = state.claims.get_mut(&id) {
+                        claim.resized_bytes = (after != claim.bytes).then_some(after);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        let mut answer = json!({
+            "dry_run": dry_run,
+            "matched": selected.len(),
+            "resized": resized,
+            "unchanged": unchanged,
+            "skipped_granted": skipped_granted,
+            "before_effective_bytes": before_total,
+            "after_effective_bytes": after_total,
+            "saved_bytes": before_total.saturating_sub(after_total),
+            "ticked": false,
+        });
+        if include_items {
+            answer["claims"] = Value::Array(items);
+        }
+        Ok((answer, !dry_run && resized > 0))
+    }
+    /// Adjusts a staged pending engine-internal `ExecutionClass::Host` claim in place.
+    pub async fn resize_internal(&mut self, id: &str, new_bytes: u64) -> Result<bool, String> {
+        let Some(claim) = self.state.claims.get(id) else {
+            return Ok(false);
+        };
+        if claim.granted || claim.failure.is_some() || claim.effective_bytes() == new_bytes {
+            return Ok(false);
+        }
+        self.committed(format!("resize internal host task {id}"), |state| {
+            if let Some(claim) = state.claims.get_mut(id) {
+                claim.resized_bytes = (new_bytes != claim.bytes).then_some(new_bytes);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(true)
     }
     /// Returns the waiting reason for a staged pending internal claim, if known.
     pub fn claim_waiting_reason(&self, id: &str) -> Option<String> {
@@ -1523,7 +1752,7 @@ impl HostMemory {
                     decided.push(id);
                     continue;
                 }
-                let bytes = self.state.claims[&id].bytes;
+                let bytes = self.state.claims[&id].effective_bytes();
                 let request = self.state.claims[&id].request();
                 let decision = self.precedence.gpu_turn(&request, bytes, budget, own, head, &self.live);
                 record.gpu.push(GpuTurn {
@@ -1593,10 +1822,11 @@ impl HostMemory {
         let granted = GrantedOwners::of(&self.state.claims, sample);
         candidates.extend(self.state.claims.values().filter_map(|claim| {
             let class = claim.class();
+            let bytes = claim.effective_bytes();
             if claim.granted
                 || claim.failure.is_some()
                 || class == Class::Gpu
-                || claim.bytes > opened.serviceable
+                || bytes > opened.serviceable
                 || !precedence::aged_for(class, claim.requested_at, now)
             {
                 return None;
@@ -1610,14 +1840,14 @@ impl HostMemory {
                 party: claim.party.clone(),
                 eligible_at: At(claim.requested_at),
                 catalogue: Catalogue::Claim { order: claim.order },
-                bytes: claim.bytes,
+                bytes,
                 lacks: Lacks::Nothing,
             })
         }));
         let standing = self.precedence.head().map(|head| match &head.id {
             RequestId::Claim(_) => Standing::of(
                 self.registered(&head.id).is_some_and(|claim| self.waits(claim, u64::MAX, sample, headroom, &granted)),
-                self.registered(&head.id).map_or(head.bytes, |claim| claim.bytes),
+                self.registered(&head.id).map_or(head.bytes, Claim::effective_bytes),
                 Lacks::Nothing,
             ),
             RequestId::Compile { .. } => compile.clone().unwrap_or(Standing::Ended {
@@ -1640,7 +1870,7 @@ impl HostMemory {
         !claim.granted
             && claim.failure.is_none()
             && claim.class() != Class::Gpu
-            && claim.bytes <= serviceable
+            && claim.effective_bytes() <= serviceable
             && self.refusal(&claim.id, sample, headroom, granted).is_none()
     }
     /// The tick's serving phase: a fitting claim head is granted at once, any other head reserves its bytes, and
@@ -1755,7 +1985,10 @@ impl HostMemory {
     fn refusal(&self, id: &str, sample: &Snapshot, headroom: u64, granted: &GrantedOwners) -> Option<&'static str> {
         let claim = &self.state.claims[id];
         let overlaps = !claim.handoff && granted.overlaps(claim.owner.pid, sample);
-        match (overlaps, claim.bytes > sample.capacity.saturating_sub(headroom) && sample.capacity > 0) {
+        match (
+            overlaps,
+            claim.effective_bytes() > sample.capacity.saturating_sub(headroom) && sample.capacity > 0,
+        ) {
             (true, _) => Some("overlapping process-tree host memory claims are forbidden; declare one aggregate claim"),
             (false, true) => Some("host memory requirement exceeds host/cgroup capacity after required headroom"),
             (false, false) => None,
@@ -1825,14 +2058,15 @@ impl HostMemory {
                 continue;
             }
             let claim = &self.state.claims[&id];
-            if !budget.fits(claim.bytes) {
+            let bytes = claim.effective_bytes();
+            if !budget.fits(bytes) {
                 // A large claim next in turn must not block smaller claims
                 // that can fit in the currently available RAM.  Keep the
                 // pending claim ordered for a later tick, while continuing the
                 // scan so admission makes progress without overcommitting RAM.
                 continue;
             }
-            let (bytes, priority, owner, handoff) = (claim.bytes, claim.priority, claim.owner.pid, claim.handoff);
+            let (priority, owner, handoff) = (claim.priority, claim.owner.pid, claim.handoff);
             record.admitted.push(Entry::Granted {
                 phase,
                 claim: id.clone(),
@@ -1869,7 +2103,7 @@ impl HostMemory {
                     (None, Some(gpu)) => Decision::gpu(gpu),
                     (None, None) => Decision::waiting(
                         claim.class(),
-                        claim.bytes,
+                        claim.effective_bytes(),
                         serviceable,
                         self.precedence.gives_way(&id),
                     ),
@@ -1885,7 +2119,7 @@ impl HostMemory {
         });
         let gpu = self.precedence.gpu_head().and_then(|id| {
             let claim = self.registered(id)?;
-            Some(json!({"request":id,"party":claim.party,"bytes":claim.bytes,"reserves":true}))
+            Some(json!({"request":id,"party":claim.party,"bytes":claim.effective_bytes(),"reserves":true}))
         });
         json!({"gpu":gpu,"aged":aged,"turn":self.precedence.turn()})
     }
@@ -3472,6 +3706,7 @@ mod tests {
             previous_owner: None,
             party,
             settled_bytes: None,
+            resized_bytes: None,
             gpu_place_handle: None,
             handoff: false,
             handoff_deadline: None,
@@ -3759,6 +3994,142 @@ mod tests {
         assert!(m.state.claims.contains_key("h1"), "already-transferred h1 untouched by withdraw_mux");
         assert!(!m.state.claims.contains_key("h3") && !m.state.claims.contains_key("h4"));
         drop(child2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_claims_can_be_resized_in_place_without_breaking_replay_or_order() {
+        const GIB: u64 = 1 << 30;
+        let a = Owner::new();
+        let b = Owner::new();
+        let c = Owner::new();
+        let dir = directory();
+        let s = Snapshot {
+            available: 4 * GIB,
+            capacity: 32 * GIB,
+            processes: BTreeMap::from([
+                (a.pid(), (std::process::id(), 0)),
+                (b.pid(), (std::process::id(), 0)),
+                (c.pid(), (std::process::id(), 0)),
+            ]),
+            ..Snapshot::default()
+        };
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution())
+            .await
+            .unwrap();
+        let mut journal = Journal::new(Instance::default());
+
+        let mut req_a = acquire(a.pid(), "prep-a", 12 * GIB);
+        req_a.0["label"] = json!("candidate-prepare:moe");
+        req_a.0["purpose"] = json!("host_only");
+        let mut req_b = acquire(b.pid(), "prep-b", 6 * GIB);
+        req_b.0["label"] = json!("candidate-prepare:gdn2");
+        req_b.0["purpose"] = json!("host_only");
+        let mut req_c = acquire(c.pid(), "trace-c", 2 * GIB);
+        req_c.0["label"] = json!("trace:small");
+        req_c.0["purpose"] = json!("host_only");
+
+        m.asked(&req_a, Some(&s), 0).await.unwrap();
+        m.asked(&req_b, Some(&s), 0).await.unwrap();
+        m.asked(&req_c, Some(&s), 0).await.unwrap();
+
+        let order_a = m.state.claims["prep-a"].order;
+        let requested_a = m.state.claims["prep-a"].requested_at;
+        let party_a = m.state.claims["prep-a"].party.clone();
+        assert_eq!(m.state.claims["prep-a"].class(), Class::Large);
+
+        // First tick grants only trace-c (2 GiB <= 4 GiB); prep-a (12 GiB) and prep-b (6 GiB) stay pending.
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(!m.state.claims["prep-a"].granted);
+        assert!(!m.state.claims["prep-b"].granted);
+        assert!(m.state.claims["trace-c"].granted);
+
+        // Refuses empty selector and refuses explicit granted claim_id.
+        assert!(m
+            .resize_pending(&json!({"op": "host_memory_resize", "memory_bytes": GIB}), Some(&s), 0)
+            .await
+            .is_err());
+        assert!(m
+            .resize_pending(
+                &json!({"op": "host_memory_resize", "claim_id": "trace-c", "memory_bytes": GIB}),
+                Some(&s),
+                0
+            )
+            .await
+            .unwrap_err()
+            .contains("already granted"));
+
+        // Dry-run matches both candidate-prepare claims without mutating state.
+        let (dry, should_tick) = m
+            .resize_pending(
+                &json!({
+                    "op": "host_memory_resize",
+                    "label_prefix": "candidate-prepare:",
+                    "memory_bytes": GIB,
+                    "only_shrink": true,
+                    "dry_run": true
+                }),
+                Some(&s),
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(!should_tick);
+        assert_eq!(dry["matched"], 2);
+        assert_eq!(dry["resized"], 2);
+        assert_eq!(dry["saved_bytes"], 16 * GIB);
+        assert_eq!(m.state.claims["prep-a"].effective_bytes(), 12 * GIB);
+
+        // Live resize lowers both to 1 GiB, preserving order, requested_at, party, and original bytes.
+        let (live, should_tick) = m
+            .resize_pending(
+                &json!({
+                    "op": "host_memory_resize",
+                    "label_prefix": "candidate-prepare:",
+                    "memory_bytes": GIB,
+                    "only_shrink": true
+                }),
+                Some(&s),
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(should_tick);
+        assert_eq!(live["resized"], 2);
+        assert_eq!(m.state.claims["prep-a"].order, order_a);
+        assert_eq!(m.state.claims["prep-a"].requested_at, requested_a);
+        assert_eq!(m.state.claims["prep-a"].party, party_a);
+        assert_eq!(m.state.claims["prep-a"].bytes, 12 * GIB);
+        assert_eq!(m.state.claims["prep-a"].effective_bytes(), GIB);
+        assert_eq!(
+            m.state.claims["prep-a"].class(),
+            Class::Ordinary,
+            "resizing below LARGE_REQUEST promotes from Class::Large to Class::Ordinary"
+        );
+
+        // Re-sending host_memory_acquire with the original 12 GiB declaration still succeeds!
+        let replayed = m.asked(&req_a, Some(&s), 0).await.unwrap();
+        assert_eq!(replayed["memory_bytes"], 12 * GIB);
+        assert_eq!(replayed["effective_memory_bytes"], GIB);
+        assert_eq!(replayed["resized_bytes"], GIB);
+
+        // Survives restore before admission.
+        drop(m);
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution())
+            .await
+            .unwrap();
+        assert_eq!(m.state.claims["prep-a"].effective_bytes(), GIB);
+
+        // Next tick immediately grants both prep-a and prep-b inside the remaining 2 GiB!
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(m.state.claims["prep-a"].granted);
+        assert!(m.state.claims["prep-b"].granted);
+        assert_eq!(m.health(Some(&s))["claimed_bytes"], 4 * GIB);
+        assert!(m.reserved(&s) <= 4 * GIB && m.reserved(&s) >= 4 * GIB - (16 << 20));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

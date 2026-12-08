@@ -702,3 +702,26 @@ Generation 31 adds `compile-queue` capabilities
 and `cancel_file`), `gpu-switch` protocols `place_lead_time_protocol: 1` and
 `place_mux_protocol: 1` (`PlaceWaiter`, `PlaceHandover` with `fd = -1`, and lead-time gated
 preparation), and the standalone `gpu-queue-mux` binary.
+
+### Live resize of pending claims and compile jobs (generation 32, capability `live_resize`)
+
+Operators can right-size overclaimed **pending** host-memory claims and **pending** jobs in
+`groups/` without cancelling waiting tasks or losing queue order:
+
+- **Host-memory claims** (`op: "host_memory_resize"`, Python `CompilerQueue.resize_host_claims(...)`,
+  CLI `compile-queue resize-claims --bytes SIZE ...`): updates `resized_bytes` (so
+  `effective_memory_bytes` changes immediately for admission and class classification) while keeping
+  the original declared `memory_bytes`, `order`, `requested_at`, `owner`, `party`, and `priority`
+  intact so existing waiting `host-claim` and `HostMemoryClaim` clients never fail on replayed
+  acquisitions or `HOST_MEMORY_CLAIM` handover checks. Selectors: `claim_id`, `claim_ids`,
+  `label_prefix`, `label_contains`, `party`, or `all=True`; options: `only_shrink`, `dry_run`,
+  `include_items`. Already-granted claims are untouched (use `host_memory_settle` for those).
+- **Pending jobs** (`op: "compile_resize"`, Python `CompilerQueue.resize_compile_jobs(...)`,
+  CLI `compile-queue resize-jobs [--bytes SIZE] [--expected-bytes SIZE] ...`): updates
+  `memory_bytes` and/or `expected_memory_bytes` on pending jobs in `groups/`, clears prior OOM
+  `growth` when `memory_bytes` changes, preserves group submission order (`mtime` and FIFO queue),
+  and atomically persists modified group descriptors. Selectors: `group_id`, `group_prefix`,
+  `job_id`, `job_ids`, `job_prefix`, `party`, `execution_class`, or `all=True`; options:
+  `only_shrink`, `dry_run`, `include_items`. Running and terminal jobs are untouched.
+- Both operations trigger an immediate admission tick on the daemon when any pending item changes
+  (and `dry_run` is false).

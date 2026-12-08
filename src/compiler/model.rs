@@ -102,6 +102,8 @@ pub const CLAIM_HANDOFF: &str = "claim_handoff";
 pub const HOST_TASKS: &str = "host_tasks";
 /// The capability a service names when it schedules `ExecutionClass::RemoteWait` jobs with 0 local CPU slots.
 pub const REMOTE_COMPILE_SLOTS: &str = "remote_compile_slots";
+/// The capability a service names when it supports live in-place resizing of pending claims and compile jobs.
+pub const LIVE_RESIZE: &str = "live_resize";
 
 /// What a host memory claim holds its bytes for. GPU-place claims are ordinary (`Class::of`); host-only claims count
 /// as work that ends in what the service's own work can free.

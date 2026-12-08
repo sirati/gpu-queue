@@ -1714,6 +1714,161 @@ os.execv(mux_bin, [mux_bin, 'serve', '--state-dir', state_dir, '--gpu-socket', g
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
 
+    def test_live_resize_pending_claims_and_compile_jobs_via_python_and_cli(self):
+        self.assertIn('live_resize', self.queue.health()['capabilities'])
+        self.eventually(lambda: self.queue.health().get('resources') is not None)
+        mem_avail = int(self.queue.health()['resources']['available_memory_bytes'])
+        # Leave ~3 GiB admissible above minimum_ram so 8 GiB requests wait even under host RAM jitter,
+        # while 128-256 MiB resized requests fit immediately.
+        tight_min = max(1 << 20, mem_avail - (3 << 30))
+        compile_queue_bin = str(BINS / 'compile-queue')
+        host_claim_bin = str(BINS / 'host-claim')
+        with tempfile.TemporaryDirectory(prefix='gpu-queue-resize-') as tmp:
+            tight_state = Path(tmp) / 'state'
+            tight_state.mkdir()
+            tight_log_path = Path(tmp) / 'tight.log'
+            tight_log = tight_log_path.open('wb')
+            tight_daemon = subprocess.Popen(
+                [compile_queue_bin, '--state-dir', str(tight_state), '--minimum-ram', str(tight_min)],
+                stdout=tight_log,
+                stderr=tight_log,
+                start_new_session=True,
+            )
+            host_claim_proc = None
+            try:
+                probe = self.api.CompilerQueue(state_dir=str(tight_state), request_timeout=2)
+                deadline = time.monotonic() + 10.0
+                while True:
+                    try:
+                        if probe.health().get('resources') is not None:
+                            break
+                    except RuntimeError:
+                        if tight_daemon.poll() is not None or time.monotonic() > deadline:
+                            self.fail(f'tight daemon failed to start: {tight_log_path.read_text(errors="replace")}')
+                    if time.monotonic() > deadline:
+                        self.fail(f'tight daemon never reported resources: {tight_log_path.read_text(errors="replace")}')
+                    time.sleep(0.05)
+                tight_queue = self.api.CompilerQueue(state_dir=str(tight_state))
+
+                # Launch a real host-claim front-end requesting 8 GiB (> ~3 GiB admissible).
+                # Once resized down to 128 MiB, it must grant without failing on replay,
+                # exec python, and adopt HostMemoryClaim.inherited() cleanly.
+                adopted_out = Path(tmp) / 'adopted.json'
+                child_script = (
+                    'import json, pathlib, gpu_queue\n'
+                    'claim = gpu_queue.HostMemoryClaim.inherited()\n'
+                    'report = claim.release()\n'
+                    f'pathlib.Path({str(adopted_out)!r}).write_text('
+                    'json.dumps({"claim_id": claim.claim_id, "memory_bytes": claim.memory_bytes, '
+                    '"effective": report["effective_memory_bytes"], "resized": report.get("resized_bytes")}))\n'
+                )
+                host_claim_proc = subprocess.Popen(
+                    [
+                        host_claim_bin,
+                        '--bytes', str(8 << 30),
+                        '--host-only',
+                        '--label', 'candidate-prepare:moe',
+                        '--state-dir', str(tight_state),
+                        '--',
+                        sys.executable,
+                        '-c',
+                        BOOTSTRAP + child_script,
+                        str(tight_state),
+                        str(EXTENSION),
+                    ],
+                    env=self.python_environment(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.eventually(
+                    lambda: any(
+                        c['label'] == 'candidate-prepare:moe' and c['state'] == 'pending'
+                        for c in tight_queue.health()['host_memory']['claims']
+                    )
+                )
+
+                # Submit an overclaimed 8 GiB compile job that also stays queued.
+                marker = Path(tmp) / 'job.ok'
+                job = self.api.CompileJob(
+                    'ce-nvfp4-resize-1',
+                    [sys.executable, '-c', f'import pathlib; pathlib.Path({str(marker)!r}).write_text("ok")'],
+                    tmp,
+                    expected_runtime_secs=30,
+                    memory_bytes=8 << 30,
+                )
+                tight_queue.submit(self.api.CompileGroup('resize-group-1', [job]))
+                time.sleep(0.4)
+                self.assertEqual(tight_queue.status('resize-group-1').jobs[0].outcome, 'queued')
+
+                # Dry-run via CLI resize-claims.
+                dry = subprocess.run(
+                    [
+                        compile_queue_bin, 'resize-claims',
+                        '--state-dir', str(tight_state),
+                        '--label-prefix', 'candidate-prepare:',
+                        '--bytes', '128MiB',
+                        '--only-shrink',
+                        '--dry-run',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                dry_json = json.loads(dry.stdout)
+                self.assertTrue(dry_json['dry_run'])
+                self.assertEqual(dry_json['resized'], 1)
+                self.assertFalse(dry_json['ticked'])
+
+                # Live resize via Python CompilerQueue.resize_host_claims unblocks host-claim immediately!
+                live = tight_queue.resize_host_claims(
+                    128 << 20,
+                    label_prefix='candidate-prepare:',
+                    only_shrink=True,
+                )
+                self.assertEqual(live['resized'], 1)
+                self.assertTrue(live['ticked'])
+                stdout, stderr = host_claim_proc.communicate(timeout=15)
+                self.assertEqual(host_claim_proc.returncode, 0, f'stdout={stdout!r} stderr={stderr!r}')
+                adopted = json.loads(adopted_out.read_text())
+                self.assertEqual(adopted['memory_bytes'], 8 << 30)
+                self.assertEqual(adopted['effective'], 128 << 20)
+                self.assertEqual(adopted['resized'], 128 << 20)
+
+                # Resize the queued compile job via CLI resize-jobs so it runs and finishes immediately!
+                resized_jobs = subprocess.run(
+                    [
+                        compile_queue_bin, 'resize-jobs',
+                        '--state-dir', str(tight_state),
+                        '--job-prefix', 'ce-nvfp4-',
+                        '--bytes', '256MiB',
+                        '--expected-bytes', '128MiB',
+                        '--only-shrink',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rj = json.loads(resized_jobs.stdout)
+                self.assertEqual(rj['resized'], 1)
+                self.assertEqual(rj['groups_updated'], 1)
+                self.assertTrue(rj['ticked'])
+                status = tight_queue.wait('resize-group-1', self.api.CancelToken())
+                self.assertTrue(status.successful)
+                self.assertEqual(marker.read_text(), 'ok')
+                self.assertEqual(status.jobs[0].expected_memory_bytes, 128 << 20)
+            finally:
+                if host_claim_proc is not None and host_claim_proc.poll() is None:
+                    host_claim_proc.kill()
+                    host_claim_proc.wait(timeout=5)
+                tight_daemon.terminate()
+                try:
+                    tight_daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    tight_daemon.kill()
+                    tight_daemon.wait(timeout=5)
+                tight_log.close()
+
 
 if __name__ == '__main__':
     unittest.main()

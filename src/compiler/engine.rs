@@ -12,7 +12,7 @@ use super::{
     host_memory::{Compiles, InternalClaimState, Opened, Turn},
     memory_client::{Handover, HANDOVER},
     memory_growth::Growth,
-    model::{Cell, ExecutionClass, Group, Job, CLAIM_HANDOFF, EXPECTED_MEMORY, HOST_TASKS, REMOTE_COMPILE_SLOTS},
+    model::{Cell, ExecutionClass, Group, Job, CLAIM_HANDOFF, EXPECTED_MEMORY, HOST_TASKS, LIVE_RESIZE, REMOTE_COMPILE_SLOTS},
     protection,
     party::{self, Attribution, Parties},
     precedence::{self, At, Attempt, Candidate, Capacity, Catalogue, Class, Head, Lacks, RequestId, Standing, Units, Work},
@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     CLAIM_HANDOFF,
     HOST_TASKS,
     REMOTE_COMPILE_SLOTS,
+    LIVE_RESIZE,
 ];
 /// Maximum concurrent remote-offloaded compiles so local + remote broker slots stay saturated
 /// without piling up unbounded sleeping Python processes.
@@ -330,6 +331,30 @@ fn signal(pid: u32, birth: u64, signal: i32) {
         }
     }
 }
+fn preserve_mtime(path: &std::path::Path, unix_secs: f64) {
+    if !unix_secs.is_finite() || unix_secs <= 0.0 {
+        return;
+    }
+    let Ok(cpath) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else {
+        return;
+    };
+    let secs = unix_secs.trunc() as libc::time_t;
+    let nanos = (unix_secs.fract().clamp(0.0, 0.999_999_999) * 1e9) as libc::c_long;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: nanos,
+        },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
 /// An engine restored from its state that may not serve yet: it has no `serve`, `tick` or `request`.
 pub struct Restored {
     engine: Engine,
@@ -1831,6 +1856,9 @@ impl Engine {
         if operation == "host_exclusive_release" {
             return self.release_exclusivity_request(&request, peer);
         }
+        if operation == "host_memory_resize" {
+            return self.resize_host_claims(&request).await;
+        }
         if operation.starts_with("host_memory_") {
             return self
                 .host_memory
@@ -1910,6 +1938,7 @@ impl Engine {
             "group_status" => self.status(request["group_id"].as_str().ok_or("missing group ID")?),
             "cancel" => self.cancel(&request).await,
             "compile_offload" => self.compile_offload(&request, peer).await,
+            "compile_resize" => self.compile_resize(&request).await,
             _ => Err("unknown compiler operation".into()),
         }
     }
@@ -2033,6 +2062,358 @@ impl Engine {
                 "declared_bytes": declared,
             }))
         }
+    }
+    /// Adjusts pending host-memory claims in place and triggers an immediate admission tick when changed.
+    async fn resize_host_claims(&mut self, request: &Value) -> Result<Value, String> {
+        let (mut answer, should_tick) = self
+            .host_memory
+            .resize_pending(request, self.sample.as_ref(), self.config.minimum_ram)
+            .await?;
+        if should_tick && !self.exclusivity.active() {
+            if let Some(sample) = self.sample.clone() {
+                self.tick(sample).await?;
+                answer["ticked"] = json!(true);
+            }
+        }
+        Ok(answer)
+    }
+    /// Adjusts `memory_bytes` and/or `expected_memory_bytes` on pending jobs in `groups/` in place,
+    /// preserving submission order, party, priority, and dependencies, persisting modified descriptors,
+    /// and triggering an immediate admission tick when changed.
+    async fn compile_resize(&mut self, request: &Value) -> Result<Value, String> {
+        let opt_u64 = |key: &str| -> Result<Option<u64>, String> {
+            match &request[key] {
+                Value::Null => Ok(None),
+                other => other
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(Some)
+                    .ok_or_else(|| format!("compile_resize {key} must be positive bytes")),
+            }
+        };
+        let opt_str = |key: &str| -> Result<Option<String>, String> {
+            match &request[key] {
+                Value::Null => Ok(None),
+                Value::String(s) => Ok(Some(s.clone())),
+                _ => Err(format!("compile_resize {key} must be a string")),
+            }
+        };
+        let opt_bool = |key: &str, default: bool| -> Result<bool, String> {
+            match &request[key] {
+                Value::Null => Ok(default),
+                Value::Bool(b) => Ok(*b),
+                _ => Err(format!("compile_resize {key} must be a boolean")),
+            }
+        };
+        let target_memory = opt_u64("memory_bytes")?;
+        let target_expected = opt_u64("expected_memory_bytes")?;
+        if target_memory.is_none() && target_expected.is_none() {
+            return Err(
+                "compile_resize requires memory_bytes, expected_memory_bytes, or both".into(),
+            );
+        }
+        if let (Some(mem), Some(exp)) = (target_memory, target_expected) {
+            if exp > mem {
+                return Err("compile_resize expected_memory_bytes cannot exceed memory_bytes".into());
+            }
+        }
+        let group_id = opt_str("group_id")?;
+        if group_id.as_deref() == Some("") {
+            return Err("compile_resize group_id must not be empty".into());
+        }
+        let group_prefix = opt_str("group_prefix")?;
+        let job_id = opt_str("job_id")?;
+        if job_id.as_deref() == Some("") {
+            return Err("compile_resize job_id must not be empty".into());
+        }
+        let job_ids: Option<BTreeSet<String>> = match &request["job_ids"] {
+            Value::Null => None,
+            Value::Array(items) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("compile_resize job_ids must be non-empty strings")?;
+                    set.insert(s.to_owned());
+                }
+                if set.is_empty() {
+                    return Err("compile_resize job_ids must not be empty".into());
+                }
+                Some(set)
+            }
+            _ => return Err("compile_resize job_ids must be an array of strings".into()),
+        };
+        let job_prefix = opt_str("job_prefix")?;
+        let party_filter = opt_str("party")?;
+        let execution_class = opt_str("execution_class")?
+            .map(|s| ExecutionClass::parse(&s))
+            .transpose()?;
+        let all = opt_bool("all", false)?;
+        let only_shrink = opt_bool("only_shrink", false)?;
+        let dry_run = opt_bool("dry_run", false)?;
+        let include_items = opt_bool("include_items", true)?;
+        if group_id.is_none()
+            && group_prefix.is_none()
+            && job_id.is_none()
+            && job_ids.is_none()
+            && job_prefix.is_none()
+            && party_filter.is_none()
+            && execution_class.is_none()
+            && !all
+        {
+            return Err(
+                "compile_resize requires at least one selector (group_id, group_prefix, job_id, job_ids, job_prefix, party, execution_class, or all=true)"
+                    .into(),
+            );
+        }
+        if let Some(exact_group) = group_id.as_deref() {
+            if !self.groups.contains_key(exact_group) {
+                return Err("unknown compiler group".into());
+            }
+        }
+        if let Some(exact_job) = job_id.as_deref() {
+            if self.progress.owner(exact_job).is_none() {
+                return Err("unknown compiler job".into());
+            }
+            if self.results.contains_key(exact_job) {
+                return Err("compiler job is already terminal".into());
+            }
+            if self.running.contains_key(exact_job) {
+                return Err("compiler job is already running".into());
+            }
+        }
+
+        let effective_cell = |job: &Job, use_growth: bool| -> Cell {
+            match job.execution_class {
+                ExecutionClass::Compile => {
+                    let declared = job.cell(self.config.average_ram);
+                    if use_growth {
+                        self.growth.cell(&job.job_id, declared)
+                    } else {
+                        declared
+                    }
+                }
+                ExecutionClass::Host => {
+                    let limit = Self::host_memory_need(job);
+                    Cell {
+                        limit,
+                        expected: job.expected_memory_bytes.unwrap_or(limit).min(limit),
+                    }
+                }
+                ExecutionClass::RemoteWait => {
+                    let limit = Self::remote_wait_memory_need(job);
+                    Cell {
+                        limit,
+                        expected: job.expected_memory_bytes.unwrap_or(limit).min(limit),
+                    }
+                }
+            }
+        };
+
+        let mut matched = 0usize;
+        let mut resized = 0usize;
+        let mut unchanged = 0usize;
+        let mut skipped_running = 0usize;
+        let mut skipped_terminal = 0usize;
+        let mut before_limit_total = 0u64;
+        let mut after_limit_total = 0u64;
+        let mut before_expected_total = 0u64;
+        let mut after_expected_total = 0u64;
+        let mut items: Vec<Value> = Vec::new();
+        let mut updated_groups: Vec<(String, Group)> = Vec::new();
+        let mut cleared_growth: Vec<String> = Vec::new();
+        let mut staged_host_updates: Vec<(String, u64)> = Vec::new();
+
+        for gid in &self.order {
+            if group_id.as_deref().is_some_and(|g| g != gid) {
+                continue;
+            }
+            if group_prefix.as_deref().is_some_and(|p| !gid.starts_with(p)) {
+                continue;
+            }
+            let group_party = self.parties.of(gid);
+            if party_filter.as_deref().is_some_and(|p| p != group_party) {
+                continue;
+            }
+            let Some(group) = self.groups.get(gid) else {
+                continue;
+            };
+            let mut candidate_group: Option<Group> = None;
+            let mut group_changed = false;
+            for (index, job) in group.jobs.iter().enumerate() {
+                if job_id.as_deref().is_some_and(|id| id != job.job_id) {
+                    continue;
+                }
+                if job_ids.as_ref().is_some_and(|ids| !ids.contains(&job.job_id)) {
+                    continue;
+                }
+                if job_prefix
+                    .as_deref()
+                    .is_some_and(|p| !job.job_id.starts_with(p))
+                {
+                    continue;
+                }
+                if execution_class.is_some_and(|ec| ec != job.execution_class) {
+                    continue;
+                }
+                if self.results.contains_key(&job.job_id) {
+                    skipped_terminal += 1;
+                    continue;
+                }
+                if self.running.contains_key(&job.job_id) {
+                    skipped_running += 1;
+                    continue;
+                }
+                matched += 1;
+                let before = effective_cell(job, true);
+                let mut next = job.clone();
+                let mut clear_growth = false;
+                if let Some(target_mem) = target_memory {
+                    if !only_shrink || target_mem < before.limit {
+                        next.memory_bytes = target_mem;
+                        clear_growth = true;
+                        if next.expected_memory_bytes.is_some_and(|e| e > target_mem) {
+                            next.expected_memory_bytes = Some(target_mem);
+                        }
+                        if next.error_memory_bytes.is_some_and(|e| e < target_mem) {
+                            next.error_memory_bytes = Some(target_mem);
+                        }
+                    }
+                }
+                if let Some(target_exp) = target_expected {
+                    let apply_exp = !only_shrink || target_exp < before.expected;
+                    if apply_exp {
+                        if next.memory_bytes == 0 {
+                            return Err(format!(
+                                "compiler job {} declares no memory_bytes; supply memory_bytes alongside expected_memory_bytes",
+                                job.job_id
+                            ));
+                        }
+                        if target_exp > next.memory_bytes {
+                            return Err(format!(
+                                "compile_resize expected_memory_bytes ({target_exp}) exceeds memory_bytes ({}) for job {}",
+                                next.memory_bytes, job.job_id
+                            ));
+                        }
+                        next.expected_memory_bytes = Some(target_exp);
+                    }
+                }
+                let after = effective_cell(&next, !clear_growth);
+                let changed = next != *job || (clear_growth && after != before);
+                before_limit_total = before_limit_total.saturating_add(before.limit);
+                after_limit_total = after_limit_total.saturating_add(after.limit);
+                before_expected_total = before_expected_total.saturating_add(before.expected);
+                after_expected_total = after_expected_total.saturating_add(after.expected);
+                if changed {
+                    next.validate()?;
+                    resized += 1;
+                    group_changed = true;
+                    if clear_growth {
+                        cleared_growth.push(job.job_id.clone());
+                    }
+                    if next.execution_class == ExecutionClass::Host {
+                        if let Some(claim_id) = self.host_claims.get(&job.job_id) {
+                            staged_host_updates.push((claim_id.clone(), Self::host_memory_need(&next)));
+                        }
+                    }
+                    candidate_group.get_or_insert_with(|| group.clone()).jobs[index] = next;
+                } else {
+                    unchanged += 1;
+                }
+                if include_items {
+                    items.push(json!({
+                        "group_id": gid,
+                        "job_id": job.job_id,
+                        "party": group_party,
+                        "execution_class": job.execution_class.as_str(),
+                        "before_limit_bytes": before.limit,
+                        "after_limit_bytes": after.limit,
+                        "before_expected_bytes": before.expected,
+                        "after_expected_bytes": after.expected,
+                        "changed": changed,
+                    }));
+                }
+            }
+            if group_changed {
+                let updated = candidate_group.expect("group changed");
+                updated.validate()?;
+                updated_groups.push((gid.clone(), updated));
+            }
+        }
+
+        let groups_updated = updated_groups.len();
+        if !dry_run && !updated_groups.is_empty() {
+            let mut paths: Vec<std::path::PathBuf> = Vec::with_capacity(updated_groups.len());
+            let mut records: Vec<Value> = Vec::with_capacity(updated_groups.len());
+            for (gid, updated) in &updated_groups {
+                let descriptor = Descriptor {
+                    group: updated.clone(),
+                    party: self.parties.of(gid).to_owned(),
+                    priority: self.parties.priority(gid),
+                };
+                records.push(serde_json::to_value(&descriptor).map_err(|e| e.to_string())?);
+                paths.push(self.config.state.join("groups").join(format!("{gid}.json")));
+            }
+            let entries: Vec<(&std::path::Path, &Value)> = paths
+                .iter()
+                .map(std::path::PathBuf::as_path)
+                .zip(records.iter())
+                .collect();
+            self.store
+                .write_all(Operation::new("resize groups", groups_updated), &entries)
+                .await?;
+            for (path, (gid, _)) in paths.iter().zip(updated_groups.iter()) {
+                if let Some(&submitted) = self.submitted.get(gid) {
+                    preserve_mtime(path, submitted);
+                }
+            }
+            if !cleared_growth.is_empty() {
+                self.growth.forget(cleared_growth.iter().map(String::as_str));
+                self.store
+                    .write(
+                        Operation::new("growth", "resize"),
+                        &self.config.state.join("growth.json"),
+                        &serde_json::to_value(&self.growth).map_err(|e| e.to_string())?,
+                    )
+                    .await?;
+            }
+            for (gid, updated) in updated_groups {
+                self.bounds.insert(gid.clone(), self.cells(&updated));
+                self.unchecked_capacity.insert(gid.clone());
+                self.groups.insert(gid, updated);
+            }
+            for (claim_id, new_bytes) in staged_host_updates {
+                let _ = self.host_memory.resize_internal(&claim_id, new_bytes).await?;
+            }
+        }
+
+        let mut answer = json!({
+            "dry_run": dry_run,
+            "matched": matched,
+            "resized": resized,
+            "unchanged": unchanged,
+            "skipped_running": skipped_running,
+            "skipped_terminal": skipped_terminal,
+            "groups_updated": groups_updated,
+            "before_limit_bytes": before_limit_total,
+            "after_limit_bytes": after_limit_total,
+            "saved_limit_bytes": before_limit_total.saturating_sub(after_limit_total),
+            "before_expected_bytes": before_expected_total,
+            "after_expected_bytes": after_expected_total,
+            "saved_expected_bytes": before_expected_total.saturating_sub(after_expected_total),
+            "ticked": false,
+        });
+        if include_items {
+            answer["jobs"] = Value::Array(items);
+        }
+        if !dry_run && resized > 0 && !self.exclusivity.active() {
+            if let Some(sample) = self.sample.clone() {
+                self.tick(sample).await?;
+                answer["ticked"] = json!(true);
+            }
+        }
+        Ok(answer)
     }
     async fn cancel(&mut self, request: &Value) -> Result<Value, String> {
         let group_id = request["group_id"]
@@ -5110,7 +5491,7 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload", "claim_handoff", "host_tasks", "remote_compile_slots"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload", "claim_handoff", "host_tasks", "remote_compile_slots", "live_resize"])
         );
         finish_fixture(engine, sample).await;
     }
@@ -5149,6 +5530,61 @@ mod tests {
         assert_eq!(engine.memory_reserved(&sample), 8 * GIB);
         engine.tick(sample.clone()).await.unwrap();
         replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn live_resize_unblocks_waiting_claims_and_pending_compile_jobs_immediately() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        // 13 GiB available - 10 GiB minimum_ram = 3 GiB admissible.
+        sample.available = 13 * GIB;
+        let claimant = Claimant::new();
+        let mut req = claimant.claim("overclaimed", 8 * GIB);
+        req.0["label"] = json!("candidate-prepare:moe");
+        req.0["purpose"] = json!("host_only");
+        engine.requested(req).await.unwrap();
+        admit_group(&mut engine, "ce-nvfp4-job", 6 * GIB, 0.0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(claim_status(&engine, "overclaimed")["state"], "pending");
+        assert!(!engine.running.contains_key("ce-nvfp4-job"));
+
+        // Resize the pending claim from 8 GiB -> 1 GiB: triggers immediate admission tick and grants it!
+        let claim_reply = engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "host_memory_resize",
+                "label_prefix": "candidate-prepare:",
+                "memory_bytes": GIB,
+                "only_shrink": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(claim_reply["resized"], 1);
+        assert_eq!(claim_reply["ticked"], true);
+        assert_eq!(claim_status(&engine, "overclaimed")["state"], "granted");
+        assert_eq!(claim_status(&engine, "overclaimed")["memory_bytes"], 8 * GIB);
+        assert_eq!(claim_status(&engine, "overclaimed")["effective_memory_bytes"], GIB);
+        replays(&engine);
+
+        // Now 2 GiB remain; resize pending compile job from 6 GiB -> 1 GiB: triggers immediate launch!
+        let job_reply = engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "compile_resize",
+                "job_prefix": "ce-nvfp4-",
+                "memory_bytes": GIB,
+                "only_shrink": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(job_reply["resized"], 1);
+        assert_eq!(job_reply["groups_updated"], 1);
+        assert_eq!(job_reply["ticked"], true);
+        assert!(engine.running.contains_key("ce-nvfp4-job"));
+        assert_eq!(engine.groups["ce-nvfp4-job"].jobs[0].memory_bytes, GIB);
+        replays(&engine);
+
+        drop(claimant);
         finish_fixture(engine, sample).await;
     }
 

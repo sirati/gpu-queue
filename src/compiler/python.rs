@@ -701,6 +701,130 @@ impl PythonQueue {
         })?;
         json_object(py, value)
     }
+    /// Adjusts pending host-memory claims in place without cancelling them, preserving order,
+    /// owner, party, and original declaration, and triggers an immediate admission tick.
+    #[pyo3(signature=(
+        memory_bytes,
+        *,
+        claim_id=None,
+        claim_ids=None,
+        label_prefix=None,
+        label_contains=None,
+        party=None,
+        all=false,
+        only_shrink=false,
+        dry_run=false,
+        include_items=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn resize_host_claims(
+        &self,
+        py: Python<'_>,
+        memory_bytes: u64,
+        claim_id: Option<&str>,
+        claim_ids: Option<Vec<String>>,
+        label_prefix: Option<&str>,
+        label_contains: Option<&str>,
+        party: Option<&str>,
+        all: bool,
+        only_shrink: bool,
+        dry_run: bool,
+        include_items: bool,
+    ) -> PyResult<Py<PyAny>> {
+        if memory_bytes == 0 {
+            return Err(PyValueError::new_err(
+                "memory_bytes must be positive bytes",
+            ));
+        }
+        let request = json!({
+            "memory_bytes": memory_bytes,
+            "claim_id": claim_id,
+            "claim_ids": claim_ids,
+            "label_prefix": label_prefix,
+            "label_contains": label_contains,
+            "party": party,
+            "all": all,
+            "only_shrink": only_shrink,
+            "dry_run": dry_run,
+            "include_items": include_items,
+        });
+        let rt = runtime()?;
+        let value = py.detach(|| {
+            rt.block_on(answered(
+                self.client.resize_host_claims(request, self.deadline()),
+            ))
+        })?;
+        json_object(py, value)
+    }
+    /// Adjusts `memory_bytes` and/or `expected_memory_bytes` on pending jobs in `groups/` in place,
+    /// persisting modified descriptors and triggering an immediate admission tick.
+    #[pyo3(signature=(
+        *,
+        memory_bytes=None,
+        expected_memory_bytes=None,
+        group_id=None,
+        group_prefix=None,
+        job_id=None,
+        job_ids=None,
+        job_prefix=None,
+        party=None,
+        execution_class=None,
+        all=false,
+        only_shrink=false,
+        dry_run=false,
+        include_items=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn resize_compile_jobs(
+        &self,
+        py: Python<'_>,
+        memory_bytes: Option<u64>,
+        expected_memory_bytes: Option<u64>,
+        group_id: Option<&str>,
+        group_prefix: Option<&str>,
+        job_id: Option<&str>,
+        job_ids: Option<Vec<String>>,
+        job_prefix: Option<&str>,
+        party: Option<&str>,
+        execution_class: Option<&str>,
+        all: bool,
+        only_shrink: bool,
+        dry_run: bool,
+        include_items: bool,
+    ) -> PyResult<Py<PyAny>> {
+        if memory_bytes.is_none() && expected_memory_bytes.is_none() {
+            return Err(PyValueError::new_err(
+                "specify memory_bytes, expected_memory_bytes, or both",
+            ));
+        }
+        if memory_bytes == Some(0) || expected_memory_bytes == Some(0) {
+            return Err(PyValueError::new_err(
+                "memory_bytes and expected_memory_bytes must be positive bytes",
+            ));
+        }
+        let request = json!({
+            "memory_bytes": memory_bytes,
+            "expected_memory_bytes": expected_memory_bytes,
+            "group_id": group_id,
+            "group_prefix": group_prefix,
+            "job_id": job_id,
+            "job_ids": job_ids,
+            "job_prefix": job_prefix,
+            "party": party,
+            "execution_class": execution_class,
+            "all": all,
+            "only_shrink": only_shrink,
+            "dry_run": dry_run,
+            "include_items": include_items,
+        });
+        let rt = runtime()?;
+        let value = py.detach(|| {
+            rt.block_on(answered(
+                self.client.resize_compile_jobs(request, self.deadline()),
+            ))
+        })?;
+        json_object(py, value)
+    }
 }
 pub fn register(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonJob>()?;
