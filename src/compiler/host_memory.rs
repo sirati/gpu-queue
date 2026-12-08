@@ -36,6 +36,51 @@ fn unread_owner(unread: Unread) -> String {
 const ACQUIRE_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long, in seconds, a granted claim's estimate stands before its processes are read exactly again.
 const EXACT_EVERY: f64 = 60.0;
+/// How long a granted `handoff: true` claim may wait for transfer before automatic withdrawal.
+pub const HANDOFF_TTL_SECS: f64 = 15.0;
+
+/// An asynchronous event to push to a persistent `host_memory_mux` connection.
+#[derive(Clone, Debug)]
+pub struct MuxEvent {
+    pub mux_id: u64,
+    pub payload: Value,
+}
+
+/// Current state of an engine-internal `ExecutionClass::Host` claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InternalClaimState {
+    Pending,
+    Granted { bytes: u64 },
+    Failed(String),
+    Missing,
+}
+
+fn parse_claim_id(request: &Value) -> Result<&str, String> {
+    request["claim_id"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        .ok_or_else(|| "invalid host memory claim identity".into())
+}
+
+fn parse_gpu_place_handle(value: &Value) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let handle = value.as_str().ok_or("invalid gpu_place_handle")?;
+    if handle.is_empty()
+        || handle.len() > 64
+        || !handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("invalid gpu_place_handle".into());
+    }
+    Ok(Some(handle.to_owned()))
+}
 /// A protection request's id: the shape a claim's id takes.
 fn protection_id(request: &Value) -> Result<&str, String> {
     request["protection_id"]
@@ -143,11 +188,31 @@ struct Claim<P = String> {
     /// Monotonically shrunk reservation after the owner called `host_memory_settle`, if any.
     #[serde(default)]
     settled_bytes: Option<u64>,
+    /// Verified told GPU-place handle tying a `gpu_place` claim to `Class::Gpu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_place_handle: Option<String>,
+    /// True while held by an orchestrator (or internal host task) solely for handoff to a child worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    handoff: bool,
+    /// Wall-clock deadline by which a granted handoff claim must be transferred before withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_deadline: Option<f64>,
+    /// Persistent `host_memory_mux` connection that registered this claim; cleared once transferred.
+    #[serde(skip)]
+    mux_id: Option<u64>,
 }
 impl<P> Claim<P> {
     /// Active reservation charged by admission: the settled cap once settled, otherwise the upfront declaration.
     fn effective_bytes(&self) -> u64 {
         self.settled_bytes.unwrap_or(self.bytes)
+    }
+    fn has_told_place(&self) -> bool {
+        self.gpu_place_handle
+            .as_deref()
+            .is_some_and(|handle| !handle.trim().is_empty())
+    }
+    fn class(&self) -> Class {
+        Class::of_claim(self.bytes, self.purpose, self.has_told_place())
     }
     /// The claim with `party` as its party.
     fn with<Q>(self, party: Q) -> Claim<Q> {
@@ -169,6 +234,10 @@ impl<P> Claim<P> {
             previous_owner: self.previous_owner,
             party,
             settled_bytes: self.settled_bytes,
+            gpu_place_handle: self.gpu_place_handle,
+            handoff: self.handoff,
+            handoff_deadline: self.handoff_deadline,
+            mux_id: self.mux_id,
         }
     }
 }
@@ -283,7 +352,7 @@ impl GrantedOwners {
             owners: BTreeSet::new(),
             ancestors: BTreeSet::new(),
         };
-        for claim in claims.values().filter(|c| c.granted) {
+        for claim in claims.values().filter(|c| c.granted && !c.handoff) {
             index.add(claim.owner.pid, sample);
         }
         index
@@ -371,6 +440,8 @@ pub struct HostMemory {
     live: BTreeSet<Work>,
     /// What this tick's GPU pass decided for each pending GPU-place claim.
     gpu: BTreeMap<String, Gpu>,
+    /// Newly settled events waiting to be pushed to active `host_memory_mux` connections.
+    mux_events: Vec<MuxEvent>,
     precedence: Precedence,
     clock: Clock,
     store: Store,
@@ -440,6 +511,7 @@ impl HostMemory {
             opened: None,
             live: BTreeSet::new(),
             gpu: BTreeMap::new(),
+            mux_events: Vec::new(),
             precedence: Precedence::default(),
             clock,
             store,
@@ -505,6 +577,13 @@ impl HostMemory {
             "error":claim.failure,"memory_bytes":claim.bytes,"effective_memory_bytes":claim.effective_bytes(),"settled_bytes":claim.settled_bytes,
             "owner_pid":claim.owner.pid,"label":claim.label,"priority":claim.priority,
             "purpose":claim.purpose,"worker_pids":claim.workers.keys().collect::<Vec<_>>()});
+        if let Some(handle) = &claim.gpu_place_handle {
+            status["gpu_place_handle"] = json!(handle);
+        }
+        if claim.handoff {
+            status["handoff"] = json!(true);
+            status["handoff_deadline"] = json!(claim.handoff_deadline);
+        }
         for (key, value) in claim.observed.report(claim.bytes, claim.settled_bytes).as_object().into_iter().flatten() {
             status[key] = value.clone();
         }
@@ -533,7 +612,7 @@ impl HostMemory {
     fn waiting(&self, claim: &Claim, left: u64) -> String {
         let id = claim.request();
         let serviceable = self.opened.unwrap_or_default().serviceable;
-        let class = Class::of(claim.bytes, claim.purpose);
+        let class = claim.class();
         let aged = precedence::aged_for(class, claim.requested_at, self.clock.wall());
         let gpu = self.gpu.get(&claim.id).map(|decision| match decision {
             Gpu::Head { .. } => format!("first GPU-place claim: {} bytes reserved until the service's own work frees them", claim.bytes),
@@ -699,93 +778,19 @@ impl HostMemory {
             Some("host_memory_unprotect") => return self.unprotect(request, &requester).await,
             _ => {}
         }
-        let id = request["claim_id"]
-            .as_str()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 128
-                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            .ok_or("invalid host memory claim identity")?;
+        let id = parse_claim_id(request)?;
         match request["op"].as_str().unwrap_or("") {
             "host_memory_acquire" | "host_memory_wait" | "host_memory_register" => {
-                let bytes = request["memory_bytes"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or("host memory claim must be positive bytes")?;
-                let label = request["label"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(200)
-                    .collect::<String>();
-                let priority = party::priority(request)?;
-                let purpose: Option<Purpose> = serde_json::from_value(request["purpose"].clone())
-                    .map_err(|_| "a host memory claim's purpose is gpu_place or host_only")?;
-                if let Some(claim) = self.state.claims.get(id) {
-                    self.owned(id, &requester)?;
-                    if claim.bytes != bytes
-                        || claim.label != label
-                        || claim.priority != priority
-                        || claim.purpose != purpose
-                    {
-                        return Err("conflicting host memory claim".into());
-                    }
-                    return Ok(Self::status(claim));
-                }
-                if self
-                    .state
-                    .claims
-                    .values()
-                    .any(|c| c.owner == requester && c.owner.alive())
-                {
-                    return Err("one aggregate host memory claim per process; release it before requesting another".into());
-                }
-                if sample
-                    .is_some_and(|s| s.capacity > 0 && bytes > s.capacity.saturating_sub(headroom))
-                {
-                    return Err("host memory requirement exceeds host/cgroup capacity after required headroom".into());
-                }
-                let party = attribution.party(requester.pid, requester.birth).map_err(|unread| match unread {
-                    Unread::Gone => OWNER_GONE.to_owned(),
-                    Unread::Failed(error) => format!("host memory owner's cgroup cannot be read: {error}"),
-                })?;
-                let owner = requester.clone();
-                let requested_at = self.clock.wall();
-                self.committed(format!("register {id}"), |state| {
-                    state.sequence = state
-                        .sequence
-                        .checked_add(1)
-                        .ok_or("host memory sequence exhausted")?;
-                    let claim = Claim {
-                        id: id.into(),
-                        owner,
-                        bytes,
-                        label,
-                        priority,
-                        order: state.sequence,
-                        granted: false,
-                        baseline_anonymous: 0,
-                        failure: None,
-                        retiring: false,
-                        workers: BTreeMap::new(),
-                        requested_at,
-                        observed: Observed::default(),
-                        purpose,
-                        previous_owner: None,
-                        party,
-                        settled_bytes: None,
-                    };
-                    let result = Self::status(&claim);
-                    state.claims.insert(id.into(), claim);
-                    Ok(result)
-                })
-                .await
+                self.register_claim(request, &requester, sample, headroom, attribution, false, None)
+                    .await
             }
             "host_memory_status" => Ok(Self::status(self.owned(id, &requester)?)),
-            "host_memory_transfer" => self.transfer(id, &requester, Identity::named(&request["to"])?).await,
+            "host_memory_transfer" => self.transfer(id, &requester, Identity::named(&request["to"])?, sample).await,
             "host_memory_track" => {
                 let claim = self.owned(id, &requester)?;
+                if claim.handoff {
+                    return Err("handoff host memory claim must be transferred before registering workers".into());
+                }
                 if !claim.granted {
                     return Err("host memory must be granted before registering workers".into());
                 }
@@ -809,6 +814,9 @@ impl HostMemory {
             "host_memory_settle" => {
                 let (tree, baseline, current_effective) = {
                     let claim = self.owned(id, &requester)?;
+                    if claim.handoff {
+                        return Err("handoff host memory claim must be transferred before settling its reservation".into());
+                    }
                     if !claim.granted {
                         return Err("host memory must be granted before settling its reservation".into());
                     }
@@ -896,6 +904,328 @@ impl HostMemory {
             _ => Err("unknown host memory operation".into()),
         }
     }
+    /// Shared registration implementation for normal claims, `handoff: true` claims, and `host_memory_mux`.
+    #[allow(clippy::too_many_arguments)]
+    async fn register_claim(
+        &mut self,
+        request: &Value,
+        requester: &Identity,
+        sample: Option<&Snapshot>,
+        headroom: u64,
+        attribution: &Attribution,
+        force_handoff: bool,
+        mux_id: Option<u64>,
+    ) -> Result<Value, String> {
+        let id = parse_claim_id(request)?;
+        let bytes = request["memory_bytes"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("host memory claim must be positive bytes")?;
+        let label = request["label"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let priority = party::priority(request)?;
+        let purpose: Option<Purpose> = serde_json::from_value(request["purpose"].clone())
+            .map_err(|_| "a host memory claim's purpose is gpu_place or host_only")?;
+        let gpu_place_handle = parse_gpu_place_handle(&request["gpu_place_handle"])?;
+        let handoff = force_handoff || request["handoff"].as_bool().unwrap_or(false);
+        if let Some(claim) = self.state.claims.get(id) {
+            self.owned(id, requester)?;
+            if claim.bytes != bytes
+                || claim.label != label
+                || claim.priority != priority
+                || claim.purpose != purpose
+                || claim.gpu_place_handle != gpu_place_handle
+                || claim.handoff != handoff
+                || (mux_id.is_some() && claim.mux_id != mux_id)
+            {
+                return Err("conflicting host memory claim".into());
+            }
+            return Ok(Self::status(claim));
+        }
+        if !handoff
+            && self
+                .state
+                .claims
+                .values()
+                .any(|c| !c.handoff && c.owner == *requester && c.owner.alive())
+        {
+            return Err("one aggregate host memory claim per process; release it before requesting another".into());
+        }
+        if sample
+            .is_some_and(|s| s.capacity > 0 && bytes > s.capacity.saturating_sub(headroom))
+        {
+            return Err("host memory requirement exceeds host/cgroup capacity after required headroom".into());
+        }
+        let party = attribution.party(requester.pid, requester.birth).map_err(|unread| match unread {
+            Unread::Gone => OWNER_GONE.to_owned(),
+            Unread::Failed(error) => format!("host memory owner's cgroup cannot be read: {error}"),
+        })?;
+        let owner = requester.clone();
+        let requested_at = self.clock.wall();
+        self.committed(format!("register {id}"), |state| {
+            state.sequence = state
+                .sequence
+                .checked_add(1)
+                .ok_or("host memory sequence exhausted")?;
+            let claim = Claim {
+                id: id.into(),
+                owner,
+                bytes,
+                label,
+                priority,
+                order: state.sequence,
+                granted: false,
+                baseline_anonymous: 0,
+                failure: None,
+                retiring: false,
+                workers: BTreeMap::new(),
+                requested_at,
+                observed: Observed::default(),
+                purpose,
+                previous_owner: None,
+                party,
+                settled_bytes: None,
+                gpu_place_handle,
+                handoff,
+                handoff_deadline: None,
+                mux_id,
+            };
+            let result = Self::status(&claim);
+            state.claims.insert(id.into(), claim);
+            Ok(result)
+        })
+        .await
+    }
+    /// Drains newly settled mux events produced by `open` / `serve` / `close`.
+    pub fn drain_mux_events(&mut self) -> Vec<MuxEvent> {
+        std::mem::take(&mut self.mux_events)
+    }
+    /// Persists the current claims catalogue immediately.
+    pub async fn persist(&self, operation: Operation) -> Result<(), String> {
+        self.save(operation).await
+    }
+    /// Registers a `handoff: true` claim owned by persistent `host_memory_mux` connection `mux_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_mux(
+        &mut self,
+        mux_id: u64,
+        request: &Value,
+        peer: &Peer,
+        sample: Option<&Snapshot>,
+        headroom: u64,
+        attribution: &Attribution,
+    ) -> Result<Value, String> {
+        let requester = Identity::from(peer.process().map_err(unread_owner)?);
+        self.register_claim(request, &requester, sample, headroom, attribution, true, Some(mux_id))
+            .await
+    }
+    /// Cancels a pending or un-transferred handoff claim owned by `mux_id`.
+    pub async fn cancel_mux(&mut self, mux_id: u64, id: &str, peer: &Peer) -> Result<(), String> {
+        let requester = Identity::from(peer.process().map_err(unread_owner)?);
+        let Some(claim) = self.state.claims.get(id) else {
+            return Ok(());
+        };
+        if claim.mux_id != Some(mux_id) || (!claim.handoff && claim.granted) {
+            return Err("host memory claim does not belong to this mux session or was already transferred".into());
+        }
+        self.owned(id, &requester)?;
+        self.committed(format!("cancel mux {id}"), |state| {
+            state.claims.remove(id);
+            Ok(())
+        })
+        .await?;
+        self.allocated.remove(id);
+        self.readings.remove(id);
+        self.watches
+            .resolve(id, Err("host memory claim was cancelled".into()));
+        Ok(())
+    }
+    /// Transfers a granted handoff claim belonging to `mux_id` to `(target_pid, target_birth)`.
+    pub async fn transfer_mux(
+        &mut self,
+        mux_id: u64,
+        id: &str,
+        peer: &Peer,
+        target_pid: u32,
+        target_birth: u64,
+        sample: Option<&Snapshot>,
+    ) -> Result<Value, String> {
+        let requester = Identity::from(peer.process().map_err(unread_owner)?);
+        let to = Identity {
+            pid: target_pid,
+            birth: target_birth,
+        };
+        let claim = self
+            .state
+            .claims
+            .get(id)
+            .ok_or("unknown or released host memory claim")?;
+        if claim.previous_owner.as_ref() == Some(&requester) && claim.owner == to {
+            return Ok(Self::status(claim));
+        }
+        if claim.mux_id != Some(mux_id) {
+            return Err("host memory claim does not belong to this mux session".into());
+        }
+        self.transfer(id, &requester, to, sample).await
+    }
+    /// Withdraws all claims (pending OR still `handoff == true`) belonging to `mux_id` when a mux socket closes.
+    /// Already-transferred claims have `mux_id == None` and remain untouched.
+    pub fn withdraw_mux(&mut self, mux_id: u64, _now: f64) -> Vec<String> {
+        let ids: Vec<String> = self
+            .state
+            .claims
+            .iter()
+            .filter(|(_, claim)| claim.mux_id == Some(mux_id) && (!claim.granted || claim.handoff))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.state.claims.remove(id);
+            self.allocated.remove(id);
+            self.readings.remove(id);
+            self.watches
+                .resolve(id, Err("host memory mux session closed".into()));
+        }
+        ids
+    }
+    /// Registers an engine-internal `handoff: true` `HostOnly` claim for a ready `ExecutionClass::Host` job.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_internal_host_task(
+        &mut self,
+        id: String,
+        owner_pid: u32,
+        owner_birth: u64,
+        bytes: u64,
+        label: String,
+        party: String,
+        priority: i8,
+    ) -> Result<(), String> {
+        let requested_at = self.clock.wall();
+        let owner = Identity {
+            pid: owner_pid,
+            birth: owner_birth,
+        };
+        self.committed(format!("register host task {id}"), |state| {
+            state.sequence = state
+                .sequence
+                .checked_add(1)
+                .ok_or("host memory sequence exhausted")?;
+            let claim = Claim {
+                id: id.clone(),
+                owner,
+                bytes,
+                label: label.chars().take(200).collect(),
+                priority,
+                order: state.sequence,
+                granted: false,
+                baseline_anonymous: 0,
+                failure: None,
+                retiring: false,
+                workers: BTreeMap::new(),
+                requested_at,
+                observed: Observed::default(),
+                purpose: Some(Purpose::HostOnly),
+                previous_owner: None,
+                party,
+                settled_bytes: None,
+                gpu_place_handle: None,
+                handoff: true,
+                handoff_deadline: None,
+                mux_id: None,
+            };
+            state.claims.insert(id, claim);
+            Ok(())
+        })
+        .await
+    }
+    /// Inspects the current state of an engine-internal host-task claim.
+    pub fn internal_claim_state(&self, id: &str) -> InternalClaimState {
+        match self.state.claims.get(id) {
+            None => InternalClaimState::Missing,
+            Some(claim) if claim.failure.is_some() => {
+                InternalClaimState::Failed(claim.failure.clone().unwrap_or_default())
+            }
+            Some(claim) if claim.granted => InternalClaimState::Granted { bytes: claim.bytes },
+            Some(_) => InternalClaimState::Pending,
+        }
+    }
+    /// Attaches a freshly spawned `ExecutionClass::Host` child process as the owner of its granted internal claim.
+    pub async fn attach_internal_owner(
+        &mut self,
+        id: &str,
+        pid: u32,
+        birth: u64,
+        sample: Option<&Snapshot>,
+    ) -> Result<(), String> {
+        let to = Identity { pid, birth };
+        let now = self.clock.monotonic();
+        let tree = match sample {
+            Some(s) => s.process_tree().descendants([pid]),
+            None => BTreeSet::from([pid]),
+        };
+        let mut readings = Readings::default();
+        let baseline = Self::measure(&tree, sample, &mut readings, true, now)
+            .map_or(0, |measured| measured.anonymous);
+        self.committed(format!("attach host task {id}"), |state| {
+            let claim = state
+                .claims
+                .get_mut(id)
+                .ok_or("internal host task claim missing")?;
+            claim.previous_owner = Some(std::mem::replace(&mut claim.owner, to));
+            claim.handoff = false;
+            claim.handoff_deadline = None;
+            claim.mux_id = None;
+            claim.baseline_anonymous = baseline;
+            Ok(())
+        })
+        .await?;
+        self.allocated.insert(id.to_owned(), baseline);
+        self.readings.insert(id.to_owned(), readings);
+        Ok(())
+    }
+    /// Removes an engine-internal host-task claim (staged or completed), returning its observed report if present.
+    pub async fn withdraw_internal(&mut self, id: &str) -> Result<Option<Value>, String> {
+        if !self.state.claims.contains_key(id) {
+            self.allocated.remove(id);
+            self.readings.remove(id);
+            return Ok(None);
+        }
+        let claim = self
+            .committed(format!("withdraw host task {id}"), |state| {
+                Ok(state.claims.remove(id))
+            })
+            .await?;
+        self.allocated.remove(id);
+        self.readings.remove(id);
+        self.watches
+            .resolve(id, Err("host task claim withdrawn".into()));
+        Ok(claim.map(|c| c.observed.report(c.bytes, c.settled_bytes)))
+    }
+    /// Synchronously removes staged un-spawned internal host-task claims (used during `drain`).
+    pub fn withdraw_internal_sync(&mut self, ids: &[String]) -> bool {
+        let mut removed = false;
+        for id in ids {
+            if self.state.claims.remove(id).is_some() {
+                self.allocated.remove(id);
+                self.readings.remove(id);
+                self.watches
+                    .resolve(id, Err("host task claim withdrawn".into()));
+                removed = true;
+            }
+        }
+        removed
+    }
+    /// Returns the waiting reason for a staged pending internal claim, if known.
+    pub fn claim_waiting_reason(&self, id: &str) -> Option<String> {
+        let claim = self.state.claims.get(id)?;
+        if claim.granted || claim.failure.is_some() {
+            return None;
+        }
+        self.admissible.map(|left| self.waiting(claim, left))
+    }
     /// Registers the requester for protection from the host running out of memory (`super::protection`): it
     /// reserves nothing and is answered at once. Re-registering the same id from its owner answers it again.
     async fn protect(&mut self, request: &Value, requester: &Identity, attribution: &Attribution) -> Result<Value, String> {
@@ -945,12 +1275,12 @@ impl HostMemory {
     pub fn protecting(&self) -> bool {
         !self.state.protections.is_empty()
     }
-    /// Root PIDs (owner and registered workers) for each currently granted host-memory claim.
+    /// Root PIDs (owner and registered workers) for each currently granted non-handoff host-memory claim.
     pub fn granted_claim_roots(&self) -> Vec<Vec<u32>> {
         self.state
             .claims
             .values()
-            .filter(|claim| claim.granted)
+            .filter(|claim| claim.granted && !claim.handoff)
             .map(|claim| {
                 let mut roots = Vec::with_capacity(1 + claim.workers.len());
                 roots.push(claim.owner.pid);
@@ -961,7 +1291,13 @@ impl HostMemory {
     }
     /// The owner gives its claim to `to`, a live descendant that owns no claim. The transfer is durable before
     /// it is answered. A resent transfer from the previous owner naming the current one is answered again.
-    async fn transfer(&mut self, id: &str, requester: &Identity, to: Identity) -> Result<Value, String> {
+    async fn transfer(
+        &mut self,
+        id: &str,
+        requester: &Identity,
+        to: Identity,
+        sample: Option<&Snapshot>,
+    ) -> Result<Value, String> {
         let claim = self
             .state
             .claims
@@ -970,7 +1306,16 @@ impl HostMemory {
         if claim.previous_owner.as_ref() == Some(requester) && claim.owner == to {
             return Ok(Self::status(claim));
         }
+        let was_handoff = claim.handoff;
+        let granted = claim.granted;
+        let deadline = claim.handoff_deadline;
         self.owned(id, requester)?;
+        if was_handoff && !granted {
+            return Err("handoff host memory claim must be granted before transfer".into());
+        }
+        if was_handoff && deadline.is_some_and(|d| self.clock.wall() >= d) {
+            return Err("handoff claim expired before transfer".into());
+        }
         if to.pid == requester.pid || !to.alive() || !Self::descends(to.pid, requester.pid, crate::procs::parent) {
             return Err(
                 "a host memory claim is transferred only to a live descendant of its owner".into(),
@@ -980,16 +1325,42 @@ impl HostMemory {
             .state
             .claims
             .values()
-            .any(|c| c.owner.pid == to.pid && c.owner.alive())
+            .any(|c| !c.handoff && c.owner.pid == to.pid && c.owner.alive())
         {
             return Err("the transfer's target already owns a host memory claim".into());
         }
-        self.committed(format!("transfer {id}"), |state| {
-            let claim = state.claims.get_mut(id).expect("owned claim");
-            claim.previous_owner = Some(std::mem::replace(&mut claim.owner, to));
-            Ok(Self::status(claim))
-        })
-        .await
+        let mut baseline = None;
+        let mut fresh_readings = None;
+        if was_handoff {
+            let now = self.clock.monotonic();
+            let tree = match sample {
+                Some(s) => s.process_tree().descendants([to.pid]),
+                None => BTreeSet::from([to.pid]),
+            };
+            let mut readings = Readings::default();
+            let measured = Self::measure(&tree, sample, &mut readings, true, now)
+                .map_or(0, |m| m.anonymous);
+            baseline = Some(measured);
+            fresh_readings = Some(readings);
+        }
+        let status = self
+            .committed(format!("transfer {id}"), |state| {
+                let claim = state.claims.get_mut(id).expect("owned claim");
+                claim.previous_owner = Some(std::mem::replace(&mut claim.owner, to));
+                if claim.handoff {
+                    claim.handoff = false;
+                    claim.handoff_deadline = None;
+                    claim.mux_id = None;
+                    claim.baseline_anonymous = baseline.unwrap_or(0);
+                }
+                Ok(Self::status(claim))
+            })
+            .await?;
+        if let (Some(baseline), Some(readings)) = (baseline, fresh_readings) {
+            self.allocated.insert(id.to_owned(), baseline);
+            self.readings.insert(id.to_owned(), readings);
+        }
+        Ok(status)
     }
     /// Registers the claim and answers once it is decided. Clients re-send
     /// host_memory_acquire until granted under a 30 s request deadline, so a
@@ -1035,26 +1406,43 @@ impl HostMemory {
         record: &mut Record,
     ) -> Result<Opened, String> {
         let mut changed = false;
-        let mut ended = Vec::new();
+        let mut ended: Vec<(String, &'static str)> = Vec::new();
+        let mut ended_mux: Vec<(u64, String, &'static str)> = Vec::new();
         let protections = self.state.protections.len();
         self.state.protections.retain(|_, protection| protection.alive());
         changed |= self.state.protections.len() != protections;
+        let wall = self.clock.wall();
         self.state.claims.retain(|id, claim| {
+            let expired = claim.granted
+                && claim.handoff
+                && claim.handoff_deadline.is_some_and(|deadline| wall >= deadline);
+            if expired {
+                if let Some(mux_id) = claim.mux_id {
+                    ended_mux.push((mux_id, id.clone(), "handoff claim expired before transfer"));
+                }
+                ended.push((id.clone(), "handoff claim expired before transfer"));
+                changed = true;
+                return false;
+            }
             let keep = (claim.owner.alive() && !claim.retiring)
                 || (claim.granted && claim.workers.values().any(Identity::alive));
             if !keep {
-                ended.push(id.clone());
+                if let Some(mux_id) = claim.mux_id {
+                    ended_mux.push((mux_id, id.clone(), "host memory claim ended before admission"));
+                }
+                ended.push((id.clone(), "host memory claim ended before admission"));
             }
             changed |= !keep;
             keep
         });
-        // Only granted claims are measured: a pending claim's figure is read once, as its grant's baseline.
+        // Only granted non-handoff claims are measured: a pending claim's figure is read once, as its grant's baseline,
+        // and a granted handoff claim reserves its full declaration without measuring its orchestrator's RSS.
         let processes = sample.process_tree();
         let trees: BTreeMap<String, BTreeSet<u32>> = self
             .state
             .claims
             .iter()
-            .filter(|(_, claim)| claim.granted)
+            .filter(|(_, claim)| claim.granted && !claim.handoff)
             .map(|(id, claim)| (id.clone(), Self::tree(claim, &processes)))
             .collect();
         let forked = self.sharing_fork(sample);
@@ -1100,7 +1488,7 @@ impl HostMemory {
         record.left = opened.left;
         record.serviceable = opened.serviceable;
         self.opened = Some(opened);
-        self.settle(Operation::new("claims", "open"), changed || !decided.is_empty(), ended, decided).await?;
+        self.settle(Operation::new("claims", "open"), changed || !decided.is_empty(), ended, ended_mux, decided).await?;
         Ok(opened)
     }
     /// The GPU pass, before every other admission: pending GPU-place claims in request order, each granted if it
@@ -1119,7 +1507,7 @@ impl HostMemory {
             .state
             .claims
             .values()
-            .filter(|c| !c.granted && c.failure.is_none() && Class::of(c.bytes, c.purpose) == Class::Gpu)
+            .filter(|c| !c.granted && c.failure.is_none() && c.class() == Class::Gpu)
             .map(|c| (At(c.requested_at), c.order, c.id.clone()))
             .collect();
         pending.sort();
@@ -1149,8 +1537,11 @@ impl HostMemory {
                     Gpu::Granted => {
                         budget = budget.less(bytes);
                         let owner = self.state.claims[&id].owner.pid;
+                        let handoff = self.state.claims[&id].handoff;
                         self.grant(&id, sample, &mut processes);
-                        granted.add(owner, sample);
+                        if !handoff {
+                            granted.add(owner, sample);
+                        }
                         decided.push(id.clone());
                     }
                     Gpu::Head { .. } => {
@@ -1201,7 +1592,7 @@ impl HostMemory {
         let mut candidates = compiles;
         let granted = GrantedOwners::of(&self.state.claims, sample);
         candidates.extend(self.state.claims.values().filter_map(|claim| {
-            let class = Class::of(claim.bytes, claim.purpose);
+            let class = claim.class();
             if claim.granted
                 || claim.failure.is_some()
                 || class == Class::Gpu
@@ -1248,7 +1639,7 @@ impl HostMemory {
     fn waits(&self, claim: &Claim, serviceable: u64, sample: &Snapshot, headroom: u64, granted: &GrantedOwners) -> bool {
         !claim.granted
             && claim.failure.is_none()
-            && Class::of(claim.bytes, claim.purpose) != Class::Gpu
+            && claim.class() != Class::Gpu
             && claim.bytes <= serviceable
             && self.refusal(&claim.id, sample, headroom, granted).is_none()
     }
@@ -1308,7 +1699,7 @@ impl HostMemory {
         );
         record.admitted.push(Entry::Returned { bytes: kept, budget });
         budget = budget.plus(kept);
-        self.settle(Operation::new("claims", "serve"), changed || served, Vec::new(), decided).await?;
+        self.settle(Operation::new("claims", "serve"), changed || served, Vec::new(), Vec::new(), decided).await?;
         Ok(budget)
     }
     /// After the tick's ordinary launches, claims of the class `phase` admits still pending are offered what is
@@ -1341,7 +1732,7 @@ impl HostMemory {
         );
         self.admissible = Some(budget.floor());
         let operation = Operation::new("claims", format!("{phase:?}"));
-        self.settle(operation, changed, Vec::new(), decided).await?;
+        self.settle(operation, changed, Vec::new(), Vec::new(), decided).await?;
         Ok(budget)
     }
     /// Granted claims count towards their party's holding; pending claims of `class` other than the aged head
@@ -1353,7 +1744,7 @@ impl HostMemory {
             let is_head = head == Some(&claim.request());
             match (claim.granted, &claim.failure) {
                 (true, _) => shares.grant(party, fairness::charge(claim.effective_bytes(), claim.priority)),
-                (false, None) if Class::of(claim.bytes, claim.purpose) == class && !is_head => {
+                (false, None) if claim.class() == class && !is_head => {
                     shares.wait(party, Turn::Claim(claim.order, claim.id.clone()))
                 }
                 (false, _) => {}
@@ -1363,7 +1754,7 @@ impl HostMemory {
     /// Why a pending claim is refused: its process tree overlaps a granted claim's, or it exceeds the capacity.
     fn refusal(&self, id: &str, sample: &Snapshot, headroom: u64, granted: &GrantedOwners) -> Option<&'static str> {
         let claim = &self.state.claims[id];
-        let overlaps = granted.overlaps(claim.owner.pid, sample);
+        let overlaps = !claim.handoff && granted.overlaps(claim.owner.pid, sample);
         match (overlaps, claim.bytes > sample.capacity.saturating_sub(headroom) && sample.capacity > 0) {
             (true, _) => Some("overlapping process-tree host memory claims are forbidden; declare one aggregate claim"),
             (false, true) => Some("host memory requirement exceeds host/cgroup capacity after required headroom"),
@@ -1371,14 +1762,24 @@ impl HostMemory {
         }
     }
     /// Grants the pending claim `id`, its processes read exactly as the baseline its growth is charged from.
+    /// A `handoff: true` claim reserves its full declaration without measuring its orchestrator's RSS and sets
+    /// its transfer deadline.
     fn grant<'a>(&mut self, id: &str, sample: &'a Snapshot, processes: &mut Option<ProcessTree<'a>>) {
         let now = self.clock.monotonic();
-        let tree = processes.get_or_insert_with(|| sample.process_tree());
+        let wall = self.clock.wall();
         let claim = self.state.claims.get_mut(id).expect("a pending claim");
+        claim.granted = true;
+        if claim.handoff {
+            claim.baseline_anonymous = 0;
+            claim.handoff_deadline = Some(wall + HANDOFF_TTL_SECS);
+            self.allocated.remove(id);
+            self.readings.remove(id);
+            return;
+        }
+        let tree = processes.get_or_insert_with(|| sample.process_tree());
         let mut readings = Readings::default();
         let baseline = Self::measure(&Self::tree(claim, tree), Some(sample), &mut readings, true, now)
             .map_or(0, |measured| measured.anonymous);
-        claim.granted = true;
         claim.baseline_anonymous = baseline;
         self.allocated.insert(id.to_owned(), baseline);
         self.readings.insert(id.to_owned(), readings);
@@ -1431,7 +1832,7 @@ impl HostMemory {
                 // scan so admission makes progress without overcommitting RAM.
                 continue;
             }
-            let (bytes, priority, owner) = (claim.bytes, claim.priority, claim.owner.pid);
+            let (bytes, priority, owner, handoff) = (claim.bytes, claim.priority, claim.owner.pid, claim.handoff);
             record.admitted.push(Entry::Granted {
                 phase,
                 claim: id.clone(),
@@ -1444,7 +1845,9 @@ impl HostMemory {
             });
             *budget = budget.less(bytes);
             self.grant(&id, sample, processes);
-            granted.add(owner, sample);
+            if !handoff {
+                granted.add(owner, sample);
+            }
             shares.grant(&party, fairness::charge(bytes, priority));
             changed = true;
             decided.push(id);
@@ -1465,7 +1868,7 @@ impl HostMemory {
                     (Some(head), _) => Decision::head(head.fits),
                     (None, Some(gpu)) => Decision::gpu(gpu),
                     (None, None) => Decision::waiting(
-                        Class::of(claim.bytes, claim.purpose),
+                        claim.class(),
                         claim.bytes,
                         serviceable,
                         self.precedence.gives_way(&id),
@@ -1491,20 +1894,45 @@ impl HostMemory {
         &mut self,
         operation: Operation,
         changed: bool,
-        ended: Vec<String>,
+        ended: Vec<(String, &'static str)>,
+        ended_mux: Vec<(u64, String, &'static str)>,
         decided: Vec<String>,
     ) -> Result<(), String> {
         if changed {
             self.save(operation).await?;
         }
         // Waiters learn an outcome only once it is durable.
-        for id in ended {
-            self.watches
-                .resolve(&id, Err("host memory claim ended before admission".into()));
+        for (id, reason) in ended {
+            self.watches.resolve(&id, Err(reason.into()));
+        }
+        for (mux_id, id, reason) in ended_mux {
+            self.mux_events.push(MuxEvent {
+                mux_id,
+                payload: json!({"event": "failed", "claim_id": id, "error": reason}),
+            });
         }
         for id in decided {
-            let status = Self::status(&self.state.claims[&id]);
+            let claim = &self.state.claims[&id];
+            let status = Self::status(claim);
             self.watches.resolve(&id, Ok(status));
+            if let Some(mux_id) = claim.mux_id {
+                let payload = if claim.granted {
+                    json!({
+                        "event": "granted",
+                        "claim_id": claim.id,
+                        "handoff_deadline": claim.handoff_deadline,
+                    })
+                } else if let Some(error) = &claim.failure {
+                    json!({
+                        "event": "failed",
+                        "claim_id": claim.id,
+                        "error": error,
+                    })
+                } else {
+                    continue;
+                };
+                self.mux_events.push(MuxEvent { mux_id, payload });
+            }
         }
         self.answer_expired(std::time::Instant::now());
         self.watches.prune();
@@ -3044,6 +3472,10 @@ mod tests {
             previous_owner: None,
             party,
             settled_bytes: None,
+            gpu_place_handle: None,
+            handoff: false,
+            handoff_deadline: None,
+            mux_id: None,
         };
         let mut order = 0u64;
         for i in 0..20u32 {
@@ -3186,6 +3618,147 @@ mod tests {
         let restored = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
         assert_eq!(restored.state.claims["a"].settled_bytes, Some(eff));
         assert_eq!(restored.state.claims["a"].bytes, 9 * GIB);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_gpu_place_handle_activates_gpu_pass_fast_lane_and_replays() {
+        const GIB: u64 = 1 << 30;
+        let dir = directory();
+        let ordinary_owner = Owner::new();
+        let gpu_owner = Owner::new();
+        let large_owner = Owner::new();
+        let s = Snapshot {
+            available: 5 * GIB,
+            capacity: 64 * GIB,
+            processes: [ordinary_owner.pid(), gpu_owner.pid(), large_owner.pid()]
+                .into_iter()
+                .map(|p| (p, (std::process::id(), 0)))
+                .collect(),
+            ..Snapshot::default()
+        };
+        let mut m = HostMemory::restore(&dir, "boot", Clock::system(), Store::default(), &attribution()).await.unwrap();
+        let mut journal = Journal::new(Instance::default());
+
+        // Plain gpu_place without gpu_place_handle stays Class::Ordinary.
+        let mut plain = acquire(ordinary_owner.pid(), "plain-gpu", 4 * GIB);
+        plain.0["purpose"] = json!("gpu_place");
+        m.asked(&plain, Some(&s), 0).await.unwrap();
+        assert_eq!(m.state.claims["plain-gpu"].class(), Class::Ordinary);
+
+        // Verified gpu_place with gpu_place_handle and <= LARGE_REQUEST becomes Class::Gpu (served first in gpu_pass).
+        let mut verified = acquire(gpu_owner.pid(), "told-gpu", 4 * GIB);
+        verified.0["purpose"] = json!("gpu_place");
+        verified.0["gpu_place_handle"] = json!("s1");
+        m.asked(&verified, Some(&s), 0).await.unwrap();
+        assert_eq!(m.state.claims["told-gpu"].class(), Class::Gpu);
+
+        // Verified gpu_place > LARGE_REQUEST stays Class::Large.
+        let mut large = acquire(large_owner.pid(), "large-gpu", 12 * GIB);
+        large.0["purpose"] = json!("gpu_place");
+        large.0["gpu_place_handle"] = json!("s2");
+        m.asked(&large, Some(&s), 0).await.unwrap();
+        assert_eq!(m.state.claims["large-gpu"].class(), Class::Large);
+
+        // Tick has 5 GiB available: told-gpu (4 GiB) is granted in gpu_pass ahead of earlier plain-gpu (4 GiB).
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(m.state.claims["told-gpu"].granted, "verified gpu_place claim is granted first in gpu_pass");
+        assert!(!m.state.claims["plain-gpu"].granted, "unverified gpu_place stays ordinary behind it");
+        assert!(!m.state.claims["large-gpu"].granted, "large gpu_place stays Class::Large");
+        assert_eq!(journal.history.last().unwrap().0.gpu.len(), 1);
+        assert_eq!(journal.history.last().unwrap().0.gpu[0].claim, "told-gpu");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_claims_support_multi_claim_pid_exclude_rss_transfer_expire_and_withdraw_mux() {
+        const GIB: u64 = 1 << 30;
+        let dir = directory();
+        let (manual, clock) = super::super::clock::Manual::new();
+        let own = std::process::id();
+        let child1 = Owner::new();
+        let child2 = Owner::new();
+        let s = Snapshot {
+            available: 10 * GIB,
+            capacity: 64 * GIB,
+            processes: BTreeMap::from([
+                (own, (1, 0)),
+                (child1.pid(), (own, 0)),
+                (child2.pid(), (own, 0)),
+            ]),
+            ..Snapshot::default()
+        };
+        let mut m = HostMemory::restore(&dir, "boot", clock, Store::default(), &attribution()).await.unwrap();
+        let mut journal = Journal::new(Instance::default());
+        let peer = Peer::opened(own);
+
+        // Same PID registers 3 handoff claims simultaneously via mux 1.
+        for (id, bytes) in [("h1", 4 * GIB), ("h2", 4 * GIB), ("h3", 4 * GIB)] {
+            let req = json!({
+                "op": "register",
+                "claim_id": id,
+                "memory_bytes": bytes,
+                "label": id,
+                "purpose": "host_only",
+            });
+            m.register_mux(1, &req, &peer, Some(&s), 0, &attribution())
+                .await
+                .unwrap();
+        }
+        // Tick grants h1 and h2 (8 GiB <= 10 GiB); h3 stays pending.
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(m.state.claims["h1"].granted && m.state.claims["h1"].handoff);
+        assert!(m.state.claims["h2"].granted && m.state.claims["h2"].handoff);
+        assert!(!m.state.claims["h3"].granted);
+        let events = m.drain_mux_events();
+        assert_eq!(events.len(), 2, "two granted mux events pushed: {events:?}");
+        assert!(events.iter().all(|e| e.mux_id == 1 && e.payload["event"] == "granted"));
+
+        // Granted handoff claims are excluded from GrantedOwners and RSS measurement, reserving full memory_bytes.
+        let owners = GrantedOwners::of(&m.state.claims, &s);
+        assert!(owners.owners.is_empty(), "handoff claims excluded from GrantedOwners");
+        assert!(!m.allocated.contains_key("h1") && !m.readings.contains_key("h1"));
+        assert_eq!(m.reserved(&s), 8 * GIB);
+
+        // Transfer h1 to child1: clears handoff, mux_id, handoff_deadline and sets child1 as owner.
+        let moved = m
+            .transfer_mux(1, "h1", &peer, child1.pid(), child1.birth(), Some(&s))
+            .await
+            .unwrap();
+        assert_eq!(moved["owner_pid"], child1.pid());
+        assert!(!m.state.claims["h1"].handoff);
+        assert_eq!(m.state.claims["h1"].handoff_deadline, None);
+        assert_eq!(m.state.claims["h1"].mux_id, None);
+        assert!(GrantedOwners::of(&m.state.claims, &s).owners.contains(&child1.pid()));
+
+        // Advance past HANDOFF_TTL_SECS: un-transferred granted h2 expires and emits a failed mux event!
+        manual.advance(HANDOFF_TTL_SECS + 1.0);
+        tick(&mut m, &mut journal, &s, 0, 0, Shares::new(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(!m.state.claims.contains_key("h2"), "un-transferred handoff claim expired");
+        assert!(m.state.claims.contains_key("h1"), "transferred claim stays alive");
+        assert!(m.state.claims["h3"].granted, "freed RAM grants h3");
+        let events = m.drain_mux_events();
+        assert!(events.iter().any(|e| e.payload["claim_id"] == "h2" && e.payload["event"] == "failed" && e.payload["error"].as_str().is_some_and(|s| s.contains("expired"))));
+        assert!(events.iter().any(|e| e.payload["claim_id"] == "h3" && e.payload["event"] == "granted"));
+
+        // Register a pending h4 on mux 1, then close mux 1: withdraws granted-handoff h3 and pending h4,
+        // while keeping already-transferred h1 intact!
+        let req4 = json!({"op": "register", "claim_id": "h4", "memory_bytes": 4 * GIB, "label": "h4", "purpose": "host_only"});
+        m.register_mux(1, &req4, &peer, Some(&s), 0, &attribution())
+            .await
+            .unwrap();
+        let withdrawn = m.withdraw_mux(1, m.clock.wall());
+        assert_eq!(withdrawn.len(), 2);
+        assert!(withdrawn.contains(&"h3".to_owned()) && withdrawn.contains(&"h4".to_owned()));
+        assert!(m.state.claims.contains_key("h1"), "already-transferred h1 untouched by withdraw_mux");
+        assert!(!m.state.claims.contains_key("h3") && !m.state.claims.contains_key("h4"));
+        drop(child2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

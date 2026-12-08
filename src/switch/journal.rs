@@ -53,6 +53,10 @@ impl Journal {
         value["counted_share_ahead"] = json!(telling.counted_share_ahead);
         value["preparation_places"] = json!(telling.places);
         value["preparation_places_per_share"] = json!(telling.per_share);
+        if let Some(wait) = telling.shadow_wait_secs {
+            value["shadow_wait_secs"] = json!(wait);
+        }
+        value["prepare_lead_secs"] = json!(telling.prepare_lead_secs);
         value
     }
     fn entry(event: &str, job: &Job) -> serde_json::Value {

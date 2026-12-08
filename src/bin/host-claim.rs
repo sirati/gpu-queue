@@ -254,6 +254,10 @@ async fn claim(
     place: &mut Option<Told>,
 ) -> Result<HostMemoryClaim, Ended> {
     let client = Client::new(&arguments.state)?;
+    let gpu_place_handle = (purpose == Purpose::GpuPlace)
+        .then(|| place.as_ref().map(|told| told.job().handle.clone()))
+        .flatten()
+        .filter(|h| !h.trim().is_empty());
     let mut claim = HostMemoryClaim::new(
         client,
         bytes,
@@ -261,7 +265,8 @@ async fn claim(
         arguments.priority,
         Some(purpose),
     )
-    .map_err(Ended::Refused)?;
+    .map_err(Ended::Refused)?
+    .with_gpu_place_handle(gpu_place_handle);
     tokio::select! {
         registered = register(&mut claim) => registered?,
         () = arguments.cancel.wait() => return Err(Ended::Cancelled),

@@ -3,10 +3,11 @@
 //! acknowledgement API. All enforcement remains in the existing daemon engine.
 use crate::notices::{Capability, Notice, Notices};
 use crate::protocol::{
-    ClientMsg, DeviceLossReport, LeaseJob, LeaseRequest, ProcessIdentity, ReadyFigures, Request, ShutdownRequest,
+    ClientMsg, DeviceLossReport, LeaseJob, LeaseRequest, PlaceMuxCmd, PlaceMuxEvent,
+    ProcessIdentity, ReadyFigures, Request, ShutdownRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -708,23 +709,59 @@ impl Placed {
 }
 
 impl Told {
-    /// The place gpu-switch handed this process (`PLACE_HANDOVER`), as one of its processes left it.
-    pub fn inherited(handover: PlaceHandover) -> Result<Told, String> {
+    /// The place gpu-switch handed this process (`PLACE_HANDOVER`), as one of its processes left it,
+    /// returning typed [`PlaceError`] on failure. When `handover.fd < 0`, reconnects and resumes the
+    /// transferred place by its resume token instead of adopting an inherited socket descriptor.
+    pub fn inherited_place_checked(
+        mut handover: PlaceHandover,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<Told, PlaceError> {
+        if handover.fd < 0 {
+            handover.request.resume = Some(handover.job.resume.clone());
+            let (stream, reader, job, reply) =
+                reconnect(&handover.socket, &handover.request, check)?;
+            if reply["reregistered"] == true {
+                return Err(PlaceError::Lost);
+            }
+            handover.request.resume = Some(job.resume.clone());
+            let notices = Notices::of(job.device_loss_protocol);
+            return Ok(Told(Session {
+                socket: handover.socket,
+                request: handover.request,
+                stream,
+                reader,
+                notices,
+                job,
+                kept: VecDeque::new(),
+                told: true,
+                failure: None,
+                waiting: None,
+                ready: None,
+                revoked: None,
+            }));
+        }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(handover.fd, &mut stat) } != 0 || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
-            return Err(format!("the handed-over place descriptor {} is not a socket", handover.fd));
+        if unsafe { libc::fstat(handover.fd, &mut stat) } != 0
+            || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        {
+            return Err(PlaceError::Refused(format!(
+                "the handed-over place descriptor {} is not a socket",
+                handover.fd
+            )));
         }
         // SAFETY: the descriptor is this process's, handed over open for exactly this session.
         let stream = unsafe { UnixStream::from_raw_fd(handover.fd) };
         if unsafe { libc::fcntl(handover.fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(PlaceError::Refused(
+                std::io::Error::last_os_error().to_string(),
+            ));
         }
         stream
             .set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaceError::Refused(e.to_string()))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(1)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaceError::Refused(e.to_string()))?;
         let stream = Arc::new(stream);
         let reader = BufReader::new(ReadStream {
             stream: stream.clone(),
@@ -744,6 +781,17 @@ impl Told {
             ready: None,
             revoked: None,
         }))
+    }
+
+    /// The place gpu-switch handed this process (`PLACE_HANDOVER`), as one of its processes left it,
+    /// returning typed [`PlaceError`] on failure.
+    pub fn inherited_place(handover: PlaceHandover) -> Result<Told, PlaceError> {
+        Self::inherited_place_checked(handover, &|| Ok(()))
+    }
+
+    /// The place gpu-switch handed this process (`PLACE_HANDOVER`), as one of its processes left it.
+    pub fn inherited(handover: PlaceHandover) -> Result<Told, String> {
+        Self::inherited_place(handover).map_err(|error| error.reason())
     }
 
     /// The place for another process: its descriptor stays open and is no longer closed on exec, with every
@@ -1204,6 +1252,628 @@ impl Drop for Lease {
     }
 }
 
+/// Summary of one place registered in a [`PlaceMux`] session.
+#[derive(Debug, Clone)]
+pub struct PlaceMuxAdded {
+    pub client_id: String,
+    pub job: LeaseJob,
+    pub told: bool,
+}
+
+#[derive(Clone)]
+struct TrackedPlace {
+    request: LeaseRequest,
+    told: bool,
+}
+
+enum MuxOpenError {
+    Retry(String),
+    Unavailable(String),
+    Refused(String),
+    Interrupted(String),
+}
+
+impl From<MuxOpenError> for PlaceError {
+    fn from(error: MuxOpenError) -> Self {
+        match error {
+            MuxOpenError::Retry(reason) | MuxOpenError::Unavailable(reason) => {
+                PlaceError::Unavailable(reason)
+            }
+            MuxOpenError::Refused(reason) => PlaceError::Refused(reason),
+            MuxOpenError::Interrupted(reason) => PlaceError::Interrupted(reason),
+        }
+    }
+}
+
+fn send_mux(mut stream: &UnixStream, cmd: &PlaceMuxCmd) -> Result<(), String> {
+    let mut line = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| e.to_string())
+}
+
+fn open_mux(
+    socket: &Path,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(Arc<UnixStream>, BufReader<ReadStream>), MuxOpenError> {
+    check().map_err(MuxOpenError::Interrupted)?;
+    let io = |error: std::io::Error| MuxOpenError::Retry(error.to_string());
+    let stream = Arc::new(UnixStream::connect(socket).map_err(io)?);
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(io)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(io)?;
+    send(&stream, &Request::PlaceMux).map_err(MuxOpenError::Retry)?;
+    let mut reader = BufReader::new(ReadStream {
+        stream: stream.clone(),
+        prefix: Cursor::new(Vec::new()),
+    });
+    let mut line = String::new();
+    let read = read_checked(&mut reader, &mut line, check).map_err(|err| match err {
+        SessionError::Retry(r) => MuxOpenError::Retry(r),
+        SessionError::Interrupted(r) => MuxOpenError::Interrupted(r),
+        other => MuxOpenError::Refused(other.reason()),
+    })?;
+    if read == 0 {
+        return Err(MuxOpenError::Retry(
+            "daemon disconnected before place_mux reply".into(),
+        ));
+    }
+    let reply: serde_json::Value = serde_json::from_str(&line)
+        .map_err(|error| MuxOpenError::Refused(format!("invalid place_mux reply: {error}")))?;
+    if reply["ok"] != true || reply["place_mux_protocol"] != 1 {
+        if reply["ok"] == false
+            && reply["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("CAP_KILL"))
+        {
+            return Err(MuxOpenError::Refused(
+                reply["error"]
+                    .as_str()
+                    .unwrap_or("place_mux refused")
+                    .into(),
+            ));
+        }
+        return Err(MuxOpenError::Unavailable(
+            "gpu-switch does not support multiplexed places (place_mux_protocol); upgrade the service"
+                .into(),
+        ));
+    }
+    Ok((stream, reader))
+}
+
+fn mux_event_client_id(event: &PlaceMuxEvent) -> &str {
+    match event {
+        PlaceMuxEvent::Added { client_id, .. }
+        | PlaceMuxEvent::Cancelled { client_id }
+        | PlaceMuxEvent::Transferred { client_id, .. }
+        | PlaceMuxEvent::Error { client_id, .. }
+        | PlaceMuxEvent::Prepare { client_id, .. }
+        | PlaceMuxEvent::Revoked { client_id, .. }
+        | PlaceMuxEvent::Waiting { client_id, .. }
+        | PlaceMuxEvent::Closed { client_id, .. } => client_id,
+    }
+}
+
+/// Client for gpu-switch's multiplexed place session (`Request::PlaceMux`): holds many queued
+/// places on one Unix socket connection, reattaches across daemon restarts, and transfers told
+/// places to live child processes via `fd = -1` resume handovers.
+pub struct PlaceMux {
+    socket: PathBuf,
+    stream: Arc<UnixStream>,
+    reader: BufReader<ReadStream>,
+    tracked: HashMap<String, TrackedPlace>,
+    pending_events: VecDeque<PlaceMuxEvent>,
+}
+
+impl PlaceMux {
+    pub fn connect(socket: &Path) -> Result<Self, PlaceError> {
+        let (stream, reader) = open_mux(socket, &|| Ok(()))?;
+        Ok(Self {
+            socket: socket.to_owned(),
+            stream,
+            reader,
+            tracked: HashMap::new(),
+            pending_events: VecDeque::new(),
+        })
+    }
+
+    fn has_buffered(&self) -> bool {
+        !self.reader.buffer().is_empty()
+            || (self.reader.get_ref().prefix.position() as usize)
+                < self.reader.get_ref().prefix.get_ref().len()
+    }
+
+    fn note_event(&mut self, event: &PlaceMuxEvent) {
+        match event {
+            PlaceMuxEvent::Prepare { client_id, .. } => {
+                if let Some(entry) = self.tracked.get_mut(client_id) {
+                    entry.told = true;
+                }
+            }
+            PlaceMuxEvent::Revoked { client_id, .. } | PlaceMuxEvent::Closed { client_id, .. } => {
+                self.tracked.remove(client_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_and_buffer(&mut self, event: PlaceMuxEvent) {
+        if let PlaceMuxEvent::Prepare { client_id, .. } = &event {
+            if self.tracked.get(client_id).is_some_and(|e| e.told) {
+                return;
+            }
+        }
+        self.note_event(&event);
+        self.pending_events.push_back(event);
+    }
+
+    fn read_event(
+        &mut self,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<PlaceMuxEvent, SessionError> {
+        let mut line = String::new();
+        if read_checked(&mut self.reader, &mut line, check)? == 0 {
+            return Err(SessionError::Retry(
+                "daemon disconnected from place_mux session".into(),
+            ));
+        }
+        serde_json::from_str(&line)
+            .map_err(|error| SessionError::Refused(format!("invalid place_mux event: {error}")))
+    }
+
+    fn reconnect_all(&mut self, check: &impl Fn() -> Result<(), String>) -> Result<(), PlaceError> {
+        let deadline = Instant::now() + RESUME_PATIENCE;
+        let mut wait = Duration::from_millis(50);
+        'outer: loop {
+            check().map_err(PlaceError::Interrupted)?;
+            let bounded = || {
+                check()?;
+                if Instant::now() >= deadline {
+                    Err("place_mux reattachment timed out".into())
+                } else {
+                    Ok(())
+                }
+            };
+            let (next, next_reader) = match open_mux(&self.socket, &bounded) {
+                Ok(opened) => opened,
+                Err(MuxOpenError::Retry(error)) => {
+                    if Instant::now() >= deadline {
+                        return Err(PlaceError::Unavailable(error));
+                    }
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_millis(100));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            replace(&self.stream, &mut self.reader, next, next_reader)
+                .map_err(PlaceError::Unavailable)?;
+
+            let mut entries: Vec<(String, TrackedPlace)> = self.tracked.drain().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut restored: HashMap<String, TrackedPlace> = HashMap::new();
+            let mut retry_reconnect = false;
+            for idx in 0..entries.len() {
+                let (client_id, mut entry) = entries[idx].clone();
+                let cmd = PlaceMuxCmd::Add {
+                    client_id: client_id.clone(),
+                    request: entry.request.clone(),
+                };
+                if send_mux(&self.stream, &cmd).is_err() {
+                    self.tracked.extend(restored.drain());
+                    self.tracked.extend(entries.drain(idx..));
+                    retry_reconnect = true;
+                    break;
+                }
+                loop {
+                    match self.read_event(&bounded) {
+                        Ok(PlaceMuxEvent::Added {
+                            client_id: cid,
+                            job,
+                            reregistered,
+                            ..
+                        }) if cid == client_id => {
+                            let was_told = entry.told;
+                            entry.request.resume = Some(job.resume.clone());
+                            if was_told && reregistered {
+                                let _ = send_mux(
+                                    &self.stream,
+                                    &PlaceMuxCmd::Cancel {
+                                        client_id: client_id.clone(),
+                                        reason: "told place lost across restart".into(),
+                                    },
+                                );
+                                loop {
+                                    match self.read_event(&bounded) {
+                                        Ok(PlaceMuxEvent::Cancelled { client_id: c })
+                                            if c == client_id =>
+                                        {
+                                            break;
+                                        }
+                                        Ok(other) => {
+                                            if mux_event_client_id(&other) != client_id {
+                                                self.pending_events.push_back(other);
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                self.pending_events.push_back(PlaceMuxEvent::Revoked {
+                                    client_id,
+                                    reason: PlaceError::Lost.reason(),
+                                });
+                            } else {
+                                restored.insert(client_id, entry);
+                            }
+                            break;
+                        }
+                        Ok(PlaceMuxEvent::Revoked {
+                            client_id: cid,
+                            reason,
+                        }) if cid == client_id => {
+                            self.pending_events.push_back(PlaceMuxEvent::Revoked {
+                                client_id,
+                                reason,
+                            });
+                            break;
+                        }
+                        Ok(PlaceMuxEvent::Error {
+                            client_id: cid,
+                            error,
+                        }) if cid == client_id => {
+                            self.pending_events.push_back(PlaceMuxEvent::Closed {
+                                client_id,
+                                reason: error,
+                            });
+                            break;
+                        }
+                        Ok(other) => {
+                            let other_cid = mux_event_client_id(&other);
+                            match &other {
+                                PlaceMuxEvent::Prepare { .. } => {
+                                    if restored.get(other_cid).is_some_and(|e| e.told)
+                                        || (other_cid == client_id && entry.told)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(e) = restored.get_mut(other_cid) {
+                                        e.told = true;
+                                    }
+                                }
+                                PlaceMuxEvent::Revoked { .. } | PlaceMuxEvent::Closed { .. } => {
+                                    restored.remove(other_cid);
+                                }
+                                _ => {}
+                            }
+                            self.pending_events.push_back(other);
+                        }
+                        Err(SessionError::Retry(_)) => {
+                            self.tracked.extend(restored.drain());
+                            self.tracked.extend(entries.drain(idx..));
+                            retry_reconnect = true;
+                            break;
+                        }
+                        Err(error) => {
+                            self.tracked.extend(restored.drain());
+                            self.tracked.extend(entries.drain(idx..));
+                            return Err(error.into());
+                        }
+                    }
+                }
+                if retry_reconnect {
+                    break;
+                }
+            }
+            if retry_reconnect {
+                if Instant::now() >= deadline {
+                    return Err(PlaceError::Unavailable(
+                        "place_mux reattachment timed out".into(),
+                    ));
+                }
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(100));
+                continue 'outer;
+            }
+            self.tracked = restored;
+            return Ok(());
+        }
+    }
+
+    pub fn add(
+        &mut self,
+        client_id: String,
+        mut request: LeaseRequest,
+    ) -> Result<PlaceMuxAdded, PlaceError> {
+        request.prepares = true;
+        let cmd = PlaceMuxCmd::Add {
+            client_id: client_id.clone(),
+            request: request.clone(),
+        };
+        let check = || Ok(());
+        if let Err(err) = send_mux(&self.stream, &cmd) {
+            if !self.tracked.is_empty() {
+                self.reconnect_all(&check)?;
+                send_mux(&self.stream, &cmd).map_err(PlaceError::Unavailable)?;
+            } else {
+                return Err(PlaceError::Unavailable(err));
+            }
+        }
+        loop {
+            match self.read_event(&check) {
+                Ok(PlaceMuxEvent::Added {
+                    client_id: cid,
+                    job,
+                    warning,
+                    preparation,
+                    ..
+                }) if cid == client_id => {
+                    if let Some(warning) = warning {
+                        eprintln!("gpu-queue: warning: {warning}");
+                    }
+                    crate::protocol::idle_echoed(request.idle_only, job.idle_only)
+                        .map_err(PlaceError::Unavailable)?;
+                    if job.watchdog != request.watchdog {
+                        return Err(PlaceError::Refused(format!(
+                            "gpu-switch cannot apply the {} watchdog policy; upgrade the service",
+                            request.watchdog.as_str()
+                        )));
+                    }
+                    crate::protocol::turn_echoed(request.turn_secs, job.turn_secs)
+                        .map_err(PlaceError::Refused)?;
+                    let told = preparation
+                        .as_ref()
+                        .and_then(|p| p["told"].as_bool())
+                        .unwrap_or(false);
+                    request.resume = Some(job.resume.clone());
+                    self.tracked.insert(
+                        client_id.clone(),
+                        TrackedPlace {
+                            request,
+                            told,
+                        },
+                    );
+                    return Ok(PlaceMuxAdded {
+                        client_id,
+                        job,
+                        told,
+                    });
+                }
+                Ok(PlaceMuxEvent::Error {
+                    client_id: cid,
+                    error,
+                }) if cid == client_id || cid.is_empty() => {
+                    return Err(PlaceError::Refused(error));
+                }
+                Ok(PlaceMuxEvent::Revoked {
+                    client_id: cid,
+                    reason,
+                }) if cid == client_id => {
+                    return Err(PlaceError::Revoked(reason));
+                }
+                Ok(other) => self.note_and_buffer(other),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, client_id: &str, reason: &str) -> Result<(), PlaceError> {
+        let cmd = PlaceMuxCmd::Cancel {
+            client_id: client_id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let check = || Ok(());
+        if let Err(err) = send_mux(&self.stream, &cmd) {
+            self.tracked.remove(client_id);
+            self.pending_events
+                .retain(|ev| mux_event_client_id(ev) != client_id);
+            if !self.tracked.is_empty() {
+                self.reconnect_all(&check)?;
+                return Ok(());
+            }
+            return Err(PlaceError::Unavailable(err));
+        }
+        loop {
+            match self.read_event(&check) {
+                Ok(PlaceMuxEvent::Cancelled { client_id: cid }) if cid == client_id => {
+                    self.tracked.remove(client_id);
+                    self.pending_events
+                        .retain(|ev| mux_event_client_id(ev) != client_id);
+                    return Ok(());
+                }
+                Ok(PlaceMuxEvent::Error {
+                    client_id: cid,
+                    error,
+                }) if cid == client_id || cid.is_empty() => {
+                    return Err(PlaceError::Refused(error));
+                }
+                Ok(other) => {
+                    if mux_event_client_id(&other) != client_id {
+                        self.note_and_buffer(other);
+                    }
+                }
+                Err(error) => {
+                    self.tracked.remove(client_id);
+                    self.pending_events
+                        .retain(|ev| mux_event_client_id(ev) != client_id);
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    pub fn transfer(
+        &mut self,
+        client_id: &str,
+        to_pid: u32,
+    ) -> Result<PlaceHandover, PlaceError> {
+        if !self.tracked.contains_key(client_id) {
+            return Err(PlaceError::Refused(format!(
+                "unknown place_mux client_id {client_id:?}"
+            )));
+        }
+        let birth = crate::procs::started(to_pid)
+            .ok_or_else(|| PlaceError::Refused(format!("transfer target {to_pid} is gone")))?;
+        let to = ProcessIdentity { pid: to_pid, birth };
+        let cmd = PlaceMuxCmd::Transfer {
+            client_id: client_id.to_owned(),
+            to,
+        };
+        let check = || Ok(());
+        if let Err(err) = send_mux(&self.stream, &cmd) {
+            self.reconnect_all(&check)?;
+            if !self.tracked.contains_key(client_id) {
+                return Err(PlaceError::Lost);
+            }
+            send_mux(&self.stream, &cmd).map_err(|_| PlaceError::Unavailable(err))?;
+        }
+        loop {
+            match self.read_event(&check) {
+                Ok(PlaceMuxEvent::Transferred {
+                    client_id: cid,
+                    job,
+                    ..
+                }) if cid == client_id => {
+                    let mut entry = self.tracked.remove(client_id).ok_or_else(|| {
+                        PlaceError::Refused(format!("unknown place_mux client_id {client_id:?}"))
+                    })?;
+                    self.pending_events
+                        .retain(|ev| mux_event_client_id(ev) != client_id);
+                    entry.request.resume = Some(job.resume.clone());
+                    let capability = Notices::of(job.device_loss_protocol).capability();
+                    return Ok(PlaceHandover {
+                        fd: -1,
+                        socket: self.socket.clone(),
+                        job,
+                        request: entry.request,
+                        unread: Vec::new(),
+                        capability,
+                    });
+                }
+                Ok(PlaceMuxEvent::Error {
+                    client_id: cid,
+                    error,
+                }) if cid == client_id || cid.is_empty() => {
+                    return Err(PlaceError::Refused(error));
+                }
+                Ok(PlaceMuxEvent::Revoked {
+                    client_id: cid,
+                    reason,
+                }) if cid == client_id => {
+                    self.tracked.remove(client_id);
+                    return Err(PlaceError::Revoked(reason));
+                }
+                Ok(PlaceMuxEvent::Closed {
+                    client_id: cid,
+                    reason,
+                }) if cid == client_id => {
+                    self.tracked.remove(client_id);
+                    return Err(PlaceError::Refused(reason));
+                }
+                Ok(other) => self.note_and_buffer(other),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn next_event(
+        &mut self,
+        timeout: Option<Duration>,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<Option<PlaceMuxEvent>, PlaceError> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            check().map_err(PlaceError::Interrupted)?;
+            if let Some(event) = self.pending_events.pop_front() {
+                self.note_event(&event);
+                return Ok(Some(event));
+            }
+            if !self.has_buffered() {
+                let mut polled_once = false;
+                loop {
+                    check().map_err(PlaceError::Interrupted)?;
+                    let slice_ms: libc::c_int = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                if polled_once {
+                                    return Ok(None);
+                                }
+                                0
+                            } else {
+                                rem.min(Duration::from_millis(50)).as_millis().max(1) as libc::c_int
+                            }
+                        }
+                        None => 50,
+                    };
+                    let mut pfd = libc::pollfd {
+                        fd: self.stream.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+                    polled_once = true;
+                    if rc > 0 {
+                        if pfd.revents & libc::POLLNVAL != 0 {
+                            return Err(PlaceError::Unavailable(
+                                "place_mux socket descriptor closed".into(),
+                            ));
+                        }
+                        break;
+                    }
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(PlaceError::Unavailable(err.to_string()));
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Ok(None);
+                    }
+                }
+            }
+            match self.read_event(check) {
+                Ok(event) => {
+                    if let PlaceMuxEvent::Prepare { client_id, .. } = &event {
+                        if self.tracked.get(client_id).is_some_and(|e| e.told) {
+                            continue;
+                        }
+                    }
+                    self.note_event(&event);
+                    return Ok(Some(event));
+                }
+                Err(SessionError::Retry(err)) => {
+                    if self.tracked.is_empty() {
+                        return Err(PlaceError::Unavailable(err));
+                    }
+                    self.reconnect_all(check)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    pub fn close(self) {
+        drop(self);
+    }
+
+    /// In a forked child only: closes the inherited descriptor without a word to gpu-switch,
+    /// so the parent's multiplexed places stay alive.
+    pub fn inherited_close(self) {
+        let fd = self.stream.as_raw_fd();
+        std::mem::forget(self);
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod retention_tests {
     use super::*;
@@ -1324,6 +1994,7 @@ mod place_tests {
             prepares,
             idle_only: false,
             idle_dwell_secs: None,
+            prepare_lead_secs: None,
         }
     }
 

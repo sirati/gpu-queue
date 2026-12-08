@@ -7,9 +7,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -210,7 +212,7 @@ class PythonCompilerTests(unittest.TestCase):
             self.assertEqual(own.memory_bytes, 8 << 20)
 
     def test_compiles_declare_their_runtime_and_results_report_the_contract(self):
-        with self.assertRaises(TypeError):
+        with self.assertRaises((TypeError, ValueError)):
             self.api.CompileJob('timeless', [sys.executable, '-S', '-c', 'pass'], str(self.directory))
         with self.assertWarnsRegex(UserWarning, 'very low priority'):
             self.queue.submit(self.api.CompileGroup('large', [self.job('large', 'pass', memory_bytes=11_000_000_000)]))
@@ -648,7 +650,8 @@ child.communicate(timeout=10)
 
     def test_a_package_names_the_executables_of_its_own_build(self):
         named = {name: os.fspath(path) for name, path in self.api.EXECUTABLES.items()}
-        built = {name: str(Path(PACKAGE_BIN) / name) for name in ('gpu-run', 'host-claim', 'gpu-switch')}
+        built = {name: str(Path(PACKAGE_BIN) / name)
+                 for name in ('gpu-run', 'host-claim', 'gpu-switch', 'gpu-queue-mux')}
         self.assertEqual(named, built if PACKAGE_BIN else {})
         self.assertTrue(all(os.access(path, os.X_OK) for path in named.values()), named)
 
@@ -991,6 +994,8 @@ except AuthorityUnavailable as error:
                  'acquire': (lambda: self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state))
                              .acquire(self.token()), 'host_memory_register'),
                  'enter': (entered, 'host_memory_register')}
+        with self.subTest(method='host_claim_waiter'), self.assertRaises(self.api.AuthorityUnavailable):
+            self.api.HostClaimWaiter(state_dir=str(self.state))
         with ThreadPoolExecutor(max_workers=len(local)) as threads:
             calls = {name: threads.submit(call) for name, (call, _) in local.items()}
             for name, (_, operation) in local.items():
@@ -1218,6 +1223,496 @@ print('released', flush=True)
             if owner.poll() == None:
                 owner.kill(); owner.communicate(timeout=5)
         self.assertEqual(self.claims(), [])
+
+    def mux_executable(self):
+        return os.fspath(self.api.EXECUTABLES.get('gpu-queue-mux', BINS / 'gpu-queue-mux'))
+
+    @staticmethod
+    def vm_rss_kib(pid):
+        for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1])
+        raise AssertionError(f'VmRSS missing for pid {pid}')
+
+    @staticmethod
+    def read_line_timeout(fd, buffer, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            newline = buffer.find(b'\n')
+            if newline != -1:
+                line = bytes(buffer[:newline])
+                del buffer[:newline + 1]
+                return line.decode()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'timed out reading line (buffered={bytes(buffer)!r})')
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                raise EOFError(f'unexpected EOF (buffered={bytes(buffer)!r})')
+            buffer.extend(chunk)
+
+    @staticmethod
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+    def test_host_claim_waiter_raises_authority_unavailable_without_a_service(self):
+        missing = str(self.directory / 'never-made')
+        with self.assertRaises(self.api.AuthorityUnavailable):
+            self.api.HostClaimWaiter(state_dir=missing)
+        absent = self.directory / 'no-service'
+        absent.mkdir()
+        with self.assertRaises(self.api.AuthorityUnavailable):
+            self.api.HostClaimWaiter(state_dir=str(absent))
+
+    def test_health_reports_generation_30_capabilities(self):
+        health = self.queue.health()
+        capabilities = health['capabilities']
+        for capability in ('claim_handoff', 'host_tasks', 'remote_compile_slots'):
+            self.assertIn(capability, capabilities)
+        if 'service_generation' in health:
+            self.assertGreaterEqual(health['service_generation'], 30)
+        generation = subprocess.check_output(
+            [str(BINS / 'compile-queue'), '--service-generation'], text=True, timeout=5
+        )
+        self.assertGreaterEqual(int(generation.strip()), 30)
+
+    def test_host_claim_waiter_registers_transfers_and_cleans_up(self):
+        child_script = """
+import json, os, sys
+from gpu_queue import HostMemoryClaim
+os.environ['HOST_MEMORY_CLAIM'] = sys.stdin.readline().strip()
+claim = HostMemoryClaim.inherited()
+settled = claim.settle(4 << 20)
+print(json.dumps({'claim_id': claim.claim_id, 'memory_bytes': settled['memory_bytes']}), flush=True)
+sys.stdin.readline()
+print(json.dumps(claim.release()), flush=True)
+"""
+        waiter = self.api.HostClaimWaiter(state_dir=str(self.state))
+        child = None
+        try:
+            self.assertIsInstance(waiter.fd, int)
+            self.assertGreaterEqual(waiter.fd, 0)
+            claim_a = waiter.register(memory_bytes=8 << 20, label='mux-a', purpose='host_only')
+            claim_b = waiter.register(memory_bytes=8 << 20, label='mux-b')
+            self.assertNotEqual(claim_a, claim_b)
+
+            granted = {}
+            deadline = time.monotonic() + 5.0
+            while len(granted) < 2:
+                event = waiter.next_event(timeout=max(0.05, deadline - time.monotonic()))
+                self.assertIsNotNone(event, f'timed out waiting for grants: {granted}')
+                self.assertEqual(event['event'], 'granted', event)
+                self.assertIsInstance(event['handoff_deadline'], float)
+                granted[event['claim_id']] = event
+            self.assertEqual(set(granted), {claim_a, claim_b})
+            self.assertIsNone(waiter.next_event(self.token(), timeout=0.05))
+
+            child = self.owner(child_script)
+            handover = waiter.transfer(claim_a, child.pid)
+            parsed = json.loads(handover)
+            self.assertEqual((parsed['claim_id'], parsed['memory_bytes']), (claim_a, 8 << 20))
+            self.assertEqual(os.path.realpath(parsed['state_dir']), os.path.realpath(self.state))
+
+            child.stdin.write(handover + '\n')
+            child.stdin.flush()
+            adopted = json.loads(child.stdout.readline())
+            self.assertEqual(adopted, {'claim_id': claim_a, 'memory_bytes': 8 << 20})
+
+            waiter.close()
+            self.eventually(lambda: [c['claim_id'] for c in self.claims()] == [claim_a])
+            remaining, = self.claims()
+            self.assertEqual(remaining['owner_pid'], child.pid)
+
+            output, errors = child.communicate('release\n', timeout=10)
+            self.assertEqual(child.returncode, 0, errors)
+            self.assertTrue(json.loads(output)['released'])
+            self.eventually(lambda: self.claims() == [])
+        finally:
+            waiter.close()
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+
+    def test_host_claim_waiter_fork_inherited_close_and_cancel(self):
+        script = """
+import os, sys
+from gpu_queue import HostClaimWaiter
+with HostClaimWaiter(state_dir=sys.argv[1]) as waiter:
+    parent_fd = waiter.fd
+    assert isinstance(parent_fd, int) and parent_fd >= 0
+    c1 = waiter.register(memory_bytes=8 << 20, label='before-fork', purpose='host_only')
+    ev1 = waiter.next_event(timeout=5.0)
+    assert ev1 is not None and ev1['event'] == 'granted' and ev1['claim_id'] == c1, ev1
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.fstat(parent_fd)
+        except OSError:
+            pass
+        else:
+            os._exit(3)
+        waiter.inherited_close()
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, status
+    c2 = waiter.register(memory_bytes=8 << 20, label='after-fork')
+    ev2 = waiter.next_event(timeout=5.0)
+    assert ev2 is not None and ev2['event'] == 'granted' and ev2['claim_id'] == c2, ev2
+    waiter.cancel(c1)
+    waiter.cancel(c2)
+print('ok', flush=True)
+"""
+        proc = self.owner(script)
+        try:
+            output, errors = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, errors)
+            self.assertEqual(output.strip(), 'ok', errors)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        self.eventually(lambda: self.claims() == [])
+
+    def test_execution_class_host_runs_with_claim_log_path_and_cancel_file(self):
+        with self.assertRaises(ValueError):
+            self.api.CompileJob('bad-class', [sys.executable, '-S', '-c', 'pass'], str(self.directory),
+                                execution_class='unknown')
+        with self.assertRaises(ValueError):
+            self.api.CompileJob('rel-log', [sys.executable, '-S', '-c', 'pass'], str(self.directory),
+                                execution_class='host', log_path='relative.log')
+        with self.assertRaises(ValueError):
+            self.api.CompileJob('rel-cancel', [sys.executable, '-S', '-c', 'pass'], str(self.directory),
+                                execution_class='host', cancel_file='relative.cancel')
+
+        log_path = self.directory / 'host-ok.log'
+        cancel_file = self.directory / 'host-ok.cancel'
+        pythonpath = str(ROOT / 'python') + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')
+        script = """
+import os, sys
+from gpu_queue import HostMemoryClaim
+assert 'HOST_MEMORY_CLAIM' in os.environ, 'HOST_MEMORY_CLAIM missing'
+claim = HostMemoryClaim.inherited()
+settled = claim.settle(4 << 20)
+assert settled['memory_bytes'] == 16 * 1024 * 1024, settled
+print('HOST_STDOUT_MARKER:' + claim.claim_id, flush=True)
+print('HOST_STDERR_MARKER:' + str(claim.memory_bytes), file=sys.stderr, flush=True)
+"""
+        host_job = self.api.CompileJob(
+            'host-ok',
+            [sys.executable, '-c', BOOTSTRAP + script, str(self.state), str(EXTENSION)],
+            str(self.directory),
+            env={'PYTHONPATH': pythonpath},
+            memory_bytes=16 * 1024 * 1024,
+            execution_class='host',
+            log_path=str(log_path),
+            cancel_file=str(cancel_file),
+        )
+        self.assertIsNone(host_job.expected_runtime_secs)
+        self.queue.submit(self.api.CompileGroup('host-ok-group', [host_job]))
+        status = self.queue.wait('host-ok-group', self.token())
+        self.assertTrue(status.successful)
+        self.assertEqual(status.jobs[0].returncode, 0)
+        self.assertTrue(log_path.exists())
+        logged = log_path.read_text()
+        self.assertIn('HOST_STDOUT_MARKER:', logged)
+        self.assertIn('HOST_STDERR_MARKER:16777216', logged)
+        self.eventually(lambda: self.claims() == [])
+
+        ran_marker = self.directory / 'host-cancelled.ran'
+        pre_cancel = self.directory / 'host-cancelled.cancel'
+        pre_cancel.write_text('cancelled before start\n')
+        cancelled_job = self.api.CompileJob(
+            'host-cancelled',
+            [sys.executable, '-S', '-c', f'from pathlib import Path; Path({str(ran_marker)!r}).touch()'],
+            str(self.directory),
+            memory_bytes=16 * 1024 * 1024,
+            execution_class='host',
+            log_path=str(self.directory / 'host-cancelled.log'),
+            cancel_file=str(pre_cancel),
+        )
+        self.queue.submit(self.api.CompileGroup('host-cancel-group', [cancelled_job]))
+        cancelled_status = self.queue.wait('host-cancel-group', self.token(), check=False)
+        self.assertTrue(cancelled_status.complete)
+        self.assertFalse(cancelled_status.successful)
+        self.assertEqual(cancelled_status.jobs[0].outcome, 'cancelled')
+        self.assertFalse(ran_marker.exists())
+        self.checked()
+
+    def test_execution_class_remote_wait_dag_and_log_path(self):
+        trace_file = self.directory / 'trace.txt'
+        remote_log = self.directory / 'remote.log'
+        trace = self.api.CompileJob(
+            'trace',
+            [sys.executable, '-S', '-c', f'from pathlib import Path; Path({str(trace_file)!r}).write_text("traced\\n")'],
+            str(self.directory),
+            expected_runtime_secs=5,
+            execution_class='compile',
+        )
+        remote = self.api.CompileJob(
+            'remote',
+            [sys.executable, '-S', '-c',
+             f'from pathlib import Path; print("REMOTE_SAW:" + Path({str(trace_file)!r}).read_text().strip())'],
+            str(self.directory),
+            expected_runtime_secs=None,
+            dependencies=['trace'],
+            execution_class='remote_wait',
+            log_path=str(remote_log),
+        )
+        self.assertIsNone(remote.expected_runtime_secs)
+        self.queue.submit(self.api.CompileGroup('remote-dag', [trace, remote]))
+        status = self.queue.wait('remote-dag', self.token())
+        self.assertTrue(status.successful)
+        by_id = {result.job_id: result for result in status.jobs}
+        self.assertEqual((by_id['trace'].returncode, by_id['remote'].returncode), (0, 0))
+        self.assertGreaterEqual(by_id['remote'].started_at, by_id['trace'].finished_at)
+        self.assertTrue(remote_log.exists())
+        self.assertIn('REMOTE_SAW:traced', remote_log.read_text())
+
+    def test_gpu_queue_mux_wait_group_rss_and_exec(self):
+        release = self.held_group('mux-wait')
+        proc = subprocess.Popen(
+            [self.mux_executable(), 'wait-group', '--group-id', 'mux-wait', '--state-dir', str(self.state),
+             '--', shutil.which('sh'), '-c', 'echo done'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.eventually(lambda: self.parked_waits()[0] == 1)
+            self.assertIsNone(proc.poll())
+            rss_kib = self.vm_rss_kib(proc.pid)
+            print(f'gpu-queue-mux wait-group VmRSS: {rss_kib} KiB', file=sys.stderr)
+            self.assertGreater(rss_kib, 0)
+            self.assertLess(rss_kib, 12 * 1024, f'gpu-queue-mux VmRSS too high: {rss_kib} KiB')
+            release.touch()
+            stdout, stderr = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertEqual(stdout.strip(), 'done', stderr)
+        finally:
+            release.touch()
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+
+        release_cancel = self.held_group('mux-wait-cancel')
+        cancel_path = self.directory / 'mux-wait.cancel'
+        proc_cancel = subprocess.Popen(
+            [self.mux_executable(), 'wait-group', '--group-id', 'mux-wait-cancel', '--state-dir', str(self.state),
+             '--cancel-file', str(cancel_path), '--', shutil.which('true')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.eventually(lambda: self.parked_waits()[0] == 1)
+            cancel_path.write_text('cancelled\n')
+            _, stderr = proc_cancel.communicate(timeout=5)
+            self.assertEqual(proc_cancel.returncode, 125, stderr)
+        finally:
+            release_cancel.touch()
+            if proc_cancel.poll() is None:
+                proc_cancel.kill()
+                proc_cancel.communicate(timeout=5)
+            self.queue.wait('mux-wait-cancel', self.token())
+
+    def test_gpu_queue_mux_wait_http_post_and_exec(self):
+        sock_path = self.directory / 'http.sock'
+        body_file = self.directory / 'request.json'
+        result_file = self.directory / 'result.json'
+        payload = {'kernel': 'demo', 'steps': 3}
+        body_file.write_text(json.dumps(payload))
+        response_body = json.dumps({'job_id': 'remote-42', 'status': 'ok'}).encode()
+        received = {}
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                request_line = self.rfile.readline().decode('ascii', 'replace').strip()
+                headers = {}
+                while True:
+                    line = self.rfile.readline()
+                    if line in (b'\r\n', b'\n', b''):
+                        break
+                    name, _, value = line.decode('ascii', 'replace').partition(':')
+                    headers[name.strip().lower()] = value.strip()
+                length = int(headers.get('content-length', '0'))
+                body = self.rfile.read(length) if length else b''
+                received['request_line'] = request_line
+                received['body'] = body
+                reply = (
+                    b'HTTP/1.1 200 OK\r\n'
+                    b'Content-Type: application/json\r\n'
+                    + f'Content-Length: {len(response_body)}\r\n'.encode('ascii')
+                    + b'Connection: close\r\n\r\n'
+                    + response_body
+                )
+                self.wfile.write(reply)
+                self.wfile.flush()
+
+        server = socketserver.UnixStreamServer(str(sock_path), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        thread.start()
+        try:
+            proc = subprocess.run(
+                [
+                    self.mux_executable(), 'wait-http',
+                    '--unix-sock', str(sock_path),
+                    '--post', '/v1/jobs',
+                    '--body-file', str(body_file),
+                    '--result-file', str(result_file),
+                    '--', sys.executable, '-S', '-c',
+                    'import sys; from pathlib import Path; print("FOLLOWUP:" + Path(sys.argv[1]).read_text())',
+                    str(result_file),
+                ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(received.get('request_line', '').startswith('POST /v1/jobs HTTP/1.1'), received)
+            self.assertEqual(json.loads(received['body']), payload)
+            self.assertEqual(json.loads(result_file.read_text()), {'job_id': 'remote-42', 'status': 'ok'})
+            self.assertEqual(proc.stdout.strip(), 'FOLLOWUP:' + response_body.decode())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_gpu_queue_mux_serve_claim_transfer_and_eof(self):
+        child_script = BOOTSTRAP + """
+import json, os, sys
+from gpu_queue import HostMemoryClaim
+os.environ['HOST_MEMORY_CLAIM'] = sys.stdin.readline().strip()
+claim = HostMemoryClaim.inherited()
+settled = claim.settle(4 << 20)
+print(json.dumps({'claim_id': claim.claim_id, 'memory_bytes': settled['memory_bytes']}), flush=True)
+sys.stdin.readline()
+print(json.dumps(claim.release()), flush=True)
+"""
+        launcher = """
+import os, subprocess, sys
+err_path, c_in_r, c_out_w, mux_bin, state_dir, gpu_sock, script, extension = sys.argv[1:]
+c_in_r, c_out_w = int(c_in_r), int(c_out_w)
+with open(err_path, 'wb') as err_file:
+    child = subprocess.Popen(
+        [sys.executable, '-c', script, state_dir, extension],
+        stdin=c_in_r, stdout=c_out_w, stderr=err_file, close_fds=True,
+    )
+os.write(c_out_w, f'{child.pid}\\n'.encode())
+os.close(c_in_r)
+os.close(c_out_w)
+os.execv(mux_bin, [mux_bin, 'serve', '--state-dir', state_dir, '--gpu-socket', gpu_sock])
+"""
+        child_err = self.directory / 'mux-serve-child.stderr'
+        c_in_r, c_in_w = os.pipe()
+        c_out_r, c_out_w = os.pipe()
+        mux_proc = None
+        child_pid = None
+        try:
+            mux_proc = subprocess.Popen(
+                [
+                    sys.executable, '-S', '-c', launcher,
+                    str(child_err), str(c_in_r), str(c_out_w),
+                    self.mux_executable(), str(self.state), str(self.directory / 'unused-gpu.sock'),
+                    child_script, str(EXTENSION),
+                ],
+                env=self.python_environment(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(c_in_r, c_out_w), bufsize=0,
+            )
+            os.close(c_in_r); c_in_r = None
+            os.close(c_out_w); c_out_w = None
+
+            c_out_buf = bytearray()
+            mux_buf = bytearray()
+            child_pid = int(self.read_line_timeout(c_out_r, c_out_buf, timeout=10.0).strip())
+
+            self.write_all(mux_proc.stdin.fileno(), b'{"op":"ping"}\n')
+            pong = json.loads(self.read_line_timeout(mux_proc.stdout.fileno(), mux_buf, timeout=5.0))
+            self.assertEqual(pong, {'event': 'pong'})
+
+            rss_kib = self.vm_rss_kib(mux_proc.pid)
+            print(f'gpu-queue-mux serve VmRSS: {rss_kib} KiB', file=sys.stderr)
+            self.assertLess(rss_kib, 12 * 1024, f'gpu-queue-mux serve VmRSS too high: {rss_kib} KiB')
+
+            register_cmd = json.dumps({
+                'op': 'claim_register',
+                'memory_bytes': 8 << 20,
+                'label': 'mux-serve',
+                'priority': 0,
+                'purpose': 'host_only',
+                'gpu_place_handle': None,
+                'claim_id': None,
+            }) + '\n'
+            self.write_all(mux_proc.stdin.fileno(), register_cmd.encode())
+
+            claim_id = None
+            granted_event = None
+            deadline = time.monotonic() + 5.0
+            while granted_event is None:
+                event = json.loads(self.read_line_timeout(
+                    mux_proc.stdout.fileno(), mux_buf, timeout=max(0.1, deadline - time.monotonic())
+                ))
+                if event.get('event') == 'claim_registered':
+                    claim_id = event['claim_id']
+                elif event.get('event') == 'claim_granted':
+                    granted_event = event
+                    if claim_id is None:
+                        claim_id = event['claim_id']
+                else:
+                    self.fail(f'unexpected serve event: {event}')
+            self.assertIsNotNone(claim_id)
+            self.assertEqual(granted_event['claim_id'], claim_id)
+            self.assertIsInstance(granted_event['handoff_deadline'], float)
+
+            transfer_cmd = json.dumps({'op': 'claim_transfer', 'claim_id': claim_id, 'pid': child_pid}) + '\n'
+            self.write_all(mux_proc.stdin.fileno(), transfer_cmd.encode())
+            transferred = json.loads(self.read_line_timeout(mux_proc.stdout.fileno(), mux_buf, timeout=5.0))
+            self.assertEqual(transferred.get('event'), 'claim_transferred', transferred)
+            self.assertEqual(transferred.get('claim_id'), claim_id, transferred)
+            handover = transferred['handover']
+            if isinstance(handover, dict):
+                handover = json.dumps(handover)
+            handover_obj = json.loads(handover)
+            self.assertEqual((handover_obj['claim_id'], handover_obj['memory_bytes']), (claim_id, 8 << 20))
+
+            self.write_all(c_in_w, (handover + '\n').encode())
+            adopted = json.loads(self.read_line_timeout(c_out_r, c_out_buf, timeout=10.0))
+            self.assertEqual(adopted, {'claim_id': claim_id, 'memory_bytes': 8 << 20})
+
+            mux_proc.stdin.close()
+            mux_proc.wait(timeout=5)
+            stderr = mux_proc.stderr.read().decode('utf-8', 'replace')
+            self.assertEqual(mux_proc.returncode, 0, stderr)
+
+            self.eventually(lambda: [c['claim_id'] for c in self.claims()] == [claim_id])
+            self.assertEqual(self.claims()[0]['owner_pid'], child_pid)
+
+            self.write_all(c_in_w, b'release\n')
+            os.close(c_in_w); c_in_w = None
+            released = json.loads(self.read_line_timeout(c_out_r, c_out_buf, timeout=10.0))
+            self.assertTrue(released['released'], child_err.read_text() if child_err.exists() else '')
+            self.eventually(lambda: self.claims() == [])
+        finally:
+            for fd in (c_in_r, c_in_w, c_out_r, c_out_w):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            if mux_proc is not None:
+                if mux_proc.poll() is None:
+                    mux_proc.kill()
+                    mux_proc.wait(timeout=5)
+                for stream in (mux_proc.stdin, mux_proc.stdout, mux_proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+            if child_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
 
 
 if __name__ == '__main__':

@@ -70,10 +70,13 @@ from what the one before left:
 2. Requests above 10 GB, compiles before claims, from what every smaller request left.
    They are never reserved for.
 
-A `gpu_place` claim is ordinary: nothing ties it to a told GPU place, so it is not known
-to be for work next on the GPU. The GPU pass, which would serve such claims first and
-reserve for the first one waiting, therefore admits none: each record's `gpu` is empty
-and health's `heads.gpu` is null.
+A `gpu_place` claim without a verified place handle is ordinary: nothing ties it to a told
+GPU place, so admission does not treat it as work next on the GPU. From generation 30, a
+`gpu_place` claim of at most 10 GB (`LARGE_REQUEST`) that carries a `gpu_place_handle`
+verified as a told place enters the `Class::Gpu` fast-lane. Admission runs the GPU pass
+before ordinary requests and reserves memory for the first waiting GPU claim in
+`heads.gpu`. Any `gpu_place` claim above 10 GB stays in the large class, and any claim
+without a verified told-place handle stays ordinary.
 
 What the service's own work can free, S, is what is left plus the declarations of its
 work that ends: the cells of running commands with a runtime, and granted `host_only`
@@ -226,6 +229,22 @@ expected to use, at most its cell. A command that declares it declares its
 caps the command as before, and a command that grew after an out-of-memory kill is
 admitted at its whole grown cell. Admission reads the expected figure from compile
 service generation 21 on; before it, the figure changes nothing.
+
+From generation 30, `CompileJob` also accepts `execution_class`, `log_path`, and
+`cancel_file`:
+
+- `execution_class="compile"` (default): schedules a local compilation with one compiler
+  CPU slot and requires a positive `expected_runtime_secs`.
+- `execution_class="host"` (capability `host_tasks`): schedules a host task under
+  `compile-queue` host-memory admission. `expected_runtime_secs` is optional, and the
+  daemon passes the granted claim to the spawned process in `HOST_MEMORY_CLAIM`.
+- `execution_class="remote_wait"` (capability `remote_compile_slots`): schedules a
+  remote-compilation waiter job with zero local compiler CPU slots. `expected_runtime_secs`
+  is optional.
+- `log_path` and `cancel_file`: optional absolute paths for the job's combined output log
+  and pre-launch cancel marker. Setting either on a `"compile"` job requires the
+  `host_tasks` capability. If `cancel_file` exists before spawn, the daemon marks the job
+  `cancelled` without starting the process.
 
 ## Results, errors and cancellation
 
@@ -589,6 +608,85 @@ after the retention still finds them. A sink that cannot be written (a
 directory that does not exist) fails only that publication; the group's
 status gives `result_sink_error`.
 
+### Multiplexed host-memory waiting (`HostClaimWaiter`)
+
+Generation 30 adds the `claim_handoff` capability and the persistent `host_memory_mux`
+operation (protocol 1). `HostClaimWaiter(state_dir=...)` opens one `host_memory_mux`
+connection to `compile-queue` and registers multiple concurrent claims with `handoff: true`,
+so an orchestrator can queue many pending host-memory claims without keeping a waiting
+process per claim.
+
+The waiter exposes `register(memory_bytes=..., label=..., priority=0, purpose=None,
+gpu_place_handle=None)`, `next_event(token=None, timeout=None)`, `transfer(claim_id, pid)`,
+`cancel(claim_id)`, `close()`, `inherited_close()`, and `fd` for `select`/`poll` loops.
+After `os.fork()`, a child calls `inherited_close()` to drop the inherited handle without
+disturbing the parent connection.
+
+When `compile-queue` grants a `handoff: true` claim, it sets `handoff_deadline` to
+`HANDOFF_TTL_SECS = 15.0` seconds ahead and pushes a `granted` event on the stream. The
+orchestrator transfers the claim to its spawned worker with `waiter.transfer(claim_id, pid)`,
+which returns the JSON handover string for `HOST_MEMORY_CLAIM`, and the worker adopts the
+claim with `HostMemoryClaim.inherited()`. Before transfer, the daemon refuses `track_worker`
+and `settle` on the handoff claim. If the orchestrator does not transfer the claim before
+`handoff_deadline` expires, or closes the `host_memory_mux` socket first, the daemon
+withdraws the claim automatically. Passing a verified told GPU place handle in
+`gpu_place_handle` with `purpose="gpu_place"` and `memory_bytes <= LARGE_REQUEST` (10 GB)
+places the claim in the `Class::Gpu` fast-lane.
+
+### Multiplexed GPU place waiting and lead time (`PlaceWaiter`)
+
+`gpu-switch` adds `"place_mux_protocol": 1` (`{"op":"place_mux"}`) and
+`"place_lead_time_protocol": 1`.
+
+`PlaceWaiter(socket=...)` opens one `place_mux` connection to `gpu-switch` and holds
+multiple queued places over that single socket. It exposes `add(client_id, ...)`,
+`next_event(timeout=None)`, `transfer(client_id, pid)`, `cancel(client_id, reason=...)`,
+`close()`, `inherited_close()`, and `fd`. Calling `transfer(client_id, pid)` transfers a
+told place to a live descendant process and returns a `PlaceHandover` JSON string with
+`fd = -1`. Because no session socket descriptor crosses `exec`, `Told::inherited` (and
+`gpu_queue.inherited_place`) detects `fd = -1`, connects to `handover.socket`, and resumes
+the transferred place using `handover.request.resume`.
+
+With `"place_lead_time_protocol": 1`, `gpu-switch` gates telling an untold normal place on
+its predicted shadow wait time until GPU entry. The daemon defaults to
+`preparation_lead_secs = 45.0` and `preparation_places_per_share = 0`. A request can set
+its own window with `prepare_lead_secs` (`--prepare-lead-secs` on `gpu-run`). When active
+or queued jobs ahead push a place's predicted wait past its lead time, `gpu-switch` leaves
+that place untold so it does not allocate preparation RAM until the GPU is within the lead
+window.
+
+### The `gpu-queue-mux` binary
+
+`gpu-queue-mux` (also listed in `gpu_queue.EXECUTABLES["gpu-queue-mux"]`) is a standalone
+single-threaded `libc::poll` binary that links only `std`, `libc`, `serde`, `serde_json`,
+and `sha2`. Steady-state RSS stays around 1 to 2 MiB. It provides three subcommands:
+
+- `gpu-queue-mux serve [--state-dir PATH] [--gpu-socket PATH]`: reads one JSON command per
+  line from `stdin` (`claim_register`, `claim_cancel`, `claim_transfer`, `place_add`,
+  `place_cancel`, `place_transfer`, `group_wait`, `ping`), lazily opens `host_memory_mux`,
+  `place_mux`, and per-group `group_wait` connections, and flushes one JSON event per line
+  to `stdout`. Closing `stdin` exits 0 and closes the daemon connections, cancelling any
+  un-transferred claims and places.
+- `gpu-queue-mux wait-group --group-id G [--state-dir PATH] [--cancel-file PATH]
+  [--outage-file PATH] [--result-env VAR] [-- ARGV...]`: connects to `compile-queue` and
+  waits for group `G` while polling every 100 ms for `--cancel-file` and `SIGTERM`/`SIGINT`
+  (exit 125). On transport failure or disconnect, it writes
+  `{"source":"compile-queue","operation":"wait","reason":...}` to `--outage-file` if given
+  and exits 75; on refusal it exits 1. When the group finishes, it sets `VAR` to the JSON
+  result string if requested and runs `ARGV` in place via `exec` (exiting 127 if not found
+  or 126 on another exec failure), or prints the result JSON to `stdout` when `ARGV` is
+  empty.
+- `gpu-queue-mux wait-http --unix-sock PATH (--get URL_PATH | --post URL_PATH
+  [--body-file FILE]) [--cancel-file PATH] [--timeout-secs SECS] [--result-file FILE]
+  [-- ARGV...]`: sends an HTTP/1.1 `GET` or `POST` request (`Connection: close`,
+  `Host: localhost`, plus `Content-Type: application/json` and `Content-Length` for `POST`)
+  over a Unix domain socket and polls every 100 ms for `--cancel-file`, `SIGTERM`/`SIGINT`
+  (exit 125), and optional `--timeout-secs` (exit 75). It decodes `Content-Length`,
+  `Transfer-Encoding: chunked`, and read-until-EOF responses, exits 75 on connection errors
+  or HTTP 502/503/504, and exits 1 on other non-2xx responses. On 2xx, it atomically writes
+  the response body to `--result-file` if given, then runs `ARGV` in place via `exec` or
+  writes the body to `stdout`.
+
 These are service generation 17. Memory admission as described above is
 generation 19, which serves `gpu_place` claims as ordinary where generation 18 served
 them first. Parties as described above are generation 20: a claim's or group's party is the
@@ -596,4 +694,11 @@ systemd unit of its registrant or submitter, read once and saved; `--handoff-cap
 unchanged and a successor of a lower generation is refused. Generation 27 adds `host_memory`
 protocol version to brief health so `host-claim` and `HostMemoryClaim` never fetch the full
 queue/claim tables before waiting, and `host-claim` watches `--cancel-file` via Linux `inotify`
-instead of polling every 200 ms.
+instead of polling every 200 ms. Generation 30 adds `compile_offload` (freeing unused local RAM and pinned
+local CPU cores while a compile parks on remote offload) and optional `extra-nix-pythonpath` injection.
+Generation 31 adds `compile-queue` capabilities
+`claim_handoff`, `host_tasks`, and `remote_compile_slots` (`HostClaimWaiter`, verified
+`gpu_place_handle` promotion to `Class::Gpu`, and `CompileJob` `execution_class`, `log_path`,
+and `cancel_file`), `gpu-switch` protocols `place_lead_time_protocol: 1` and
+`place_mux_protocol: 1` (`PlaceWaiter`, `PlaceHandover` with `fd = -1`, and lead-time gated
+preparation), and the standalone `gpu-queue-mux` binary.

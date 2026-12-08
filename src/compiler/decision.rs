@@ -595,7 +595,7 @@ fn derive_gpu(facts: &Record<Projected>, requests: &Requests, precedence: &mut P
     for turn in &facts.gpu {
         let id = RequestId::Claim(turn.registration());
         let bytes = requests.bytes(&id)?;
-        let class = Class::of(bytes, Some(Purpose::GpuPlace));
+        let class = Class::of_claim(bytes, Some(Purpose::GpuPlace), true);
         ensure(class == Class::Gpu, || {
             format!("tick {tick}: GPU claim {} of {bytes} bytes is of class {class:?}, not of the GPU pass", turn.claim)
         })?;
@@ -2644,19 +2644,19 @@ mod tests {
     }
 
     #[test]
-    fn no_gpu_pass_entry_is_of_the_gpu_class_whatever_its_decision() {
-        // A GPU-place claim is ordinary (`Class::of`), so the GPU pass holds none; a large one is large.
+    fn gpu_pass_accepts_told_gpu_claims_at_most_large_request_and_rejects_large_ones() {
+        // Large GPU-place claims stay Class::Large and are refused in the GPU pass; verified told GPU-place claims
+        // at most LARGE_REQUEST are Class::Gpu and replay cleanly across GPU-pass decisions.
         const LARGE: &str = "GPU claim gpu of 12884901888 bytes is of class Large, not of the GPU pass";
-        let ordinary = |bytes: u64| format!("GPU claim gpu of {bytes} bytes is of class Ordinary, not of the GPU pass");
         // Review round 4's finding 3: a 12 GiB claim as the GPU head, from 6 GiB with D's 8 GiB; and an 8 GiB one.
         rejected(&one_gpu_turn(6 * GIB, 12 * GIB, gpu_head(&["w"])), LARGE);
-        rejected(&one_gpu_turn(6 * GIB, 8 * GIB, gpu_head(&["w"])), &ordinary(8 * GIB));
+        check(&[one_gpu_turn(6 * GIB, 8 * GIB, gpu_head(&["w"]))]).unwrap();
         // Waiting, from nothing left.
         rejected(&one_gpu_turn(0, 12 * GIB, Gpu::NotServiceable), LARGE);
-        rejected(&one_gpu_turn(0, 9 * GIB, Gpu::NotServiceable), &ordinary(9 * GIB));
+        check(&[one_gpu_turn(0, 9 * GIB, Gpu::NotServiceable)]).unwrap();
         // Granted from 30 GiB.
         rejected(&one_gpu_turn(30 * GIB, 12 * GIB, Gpu::Granted), LARGE);
-        rejected(&one_gpu_turn(30 * GIB, 8 * GIB, Gpu::Granted), &ordinary(8 * GIB));
+        check(&[one_gpu_turn(30 * GIB, 8 * GIB, Gpu::Granted)]).unwrap();
     }
     #[test]
     fn a_registrations_grant_is_checked_against_its_earlier_listing() {

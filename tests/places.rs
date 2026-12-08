@@ -149,7 +149,7 @@ fn a_reattaching_place_hears_prepare_again_until_it_is_ready() {
 fn a_place_that_sent_ready_or_waits_on_a_large_claim_is_told_so_after_a_restart() {
     let mut h = Harness::start("places-ready", Opts { arbiter: false, ..Opts::default() });
     // An exclusive lease holds the GPU, so the prepared place stays in line.
-    let (mut holder, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 60}));
+    let (mut holder, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 30}));
     holder.until("granted", |line| line["granted"] == true);
     let (mut session, reply) = Session::open(&h, &place());
     session.until("prepare", |line| line["prepare"] == true);
@@ -268,4 +268,168 @@ fn gpu_run_place_exits_75_without_a_gpu_switch_or_one_without_places() {
     assert_eq!(output.status.code(), Some(75), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(old.join().unwrap().contains("\"prepares\":true"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnect() {
+    use gpu_arbiter::lease::{PlaceError, PlaceMux, Told};
+    use gpu_arbiter::protocol::{Category, LeaseRequest, Mode, PlaceMuxEvent, WatchdogPolicy};
+    use std::process::{Command, Stdio};
+
+    let h = Harness::start("places-mux", Opts { arbiter: false, ..Opts::default() });
+    let mut mux = PlaceMux::connect(h.sock(Who::Host)).unwrap();
+    let req = |label: &str| LeaseRequest {
+        category: Category::Other,
+        max_runtime_secs: None,
+        expected_runtime_secs: Some(60),
+        shutdown_grace_secs: Some(5.0),
+        mode: Mode::Shared,
+        vram: Some(1 << 30),
+        label: Some(label.into()),
+        priority: 0,
+        group: None,
+        requeued: false,
+        cooperative: false,
+        turn_secs: None,
+        resume: None,
+        watchdog: WatchdogPolicy::Standard,
+        share: Some("mux-test".into()),
+        prepares: true,
+        idle_only: false,
+        idle_dwell_secs: None,
+        prepare_lead_secs: None,
+    };
+
+    let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
+    let added2 = mux.add("p2".into(), req("mux-p2")).unwrap();
+    assert_ne!(added1.job.id, added2.job.id);
+
+    let mut prepared = std::collections::HashSet::new();
+    let deadline = Instant::now() + T;
+    while prepared.len() < 2 && Instant::now() < deadline {
+        if let Some(PlaceMuxEvent::Prepare { client_id, .. }) = mux
+            .next_event(Some(Duration::from_millis(500)), &|| Ok(()))
+            .unwrap()
+        {
+            prepared.insert(client_id);
+        }
+    }
+    assert!(prepared.contains("p1") && prepared.contains("p2"), "prepared: {prepared:?}");
+
+    // Spawn a live child role waiting on stdin for the fd=-1 handover JSON.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "place_mux_child_resume_role", "--ignored", "--nocapture"])
+        .env("GQ_PLACE_MUX_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let handover = mux.transfer("p1", child.id()).unwrap();
+    assert_eq!(handover.fd, -1, "place_mux transfer emits fd=-1 resume handover");
+    assert!(handover.request.resume.is_some());
+
+    // Closing mux cancels untransferred p2, while transferred p1 stays queued/detached.
+    mux.close();
+    h.wait_status(Who::Host, "p2 cancelled on mux disconnect", |s| {
+        s["jobs"].as_array().unwrap().iter().any(|j| {
+            j["id"] == added2.job.id && j["state"] == "cancelled"
+        })
+    });
+    h.wait_status(Who::Host, "p1 remains queued after mux disconnect", |s| {
+        s["jobs"].as_array().unwrap().iter().any(|j| {
+            j["id"] == added1.job.id && j["state"] == "queued"
+        })
+    });
+
+    // Previous owner (parent) cannot resume the transferred place.
+    let err = Told::inherited_place(handover.clone()).err().unwrap();
+    assert!(matches!(err, PlaceError::Refused(_)), "{err:?}");
+
+    // Hand the fd=-1 handover JSON to the live child; child resumes, sends Ready, gets Granted, and releases.
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let line = format!("{}\n", serde_json::to_string(&handover).unwrap());
+        stdin.write_all(line.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    h.wait_status(Who::Host, "transferred p1 completed as done", |s| {
+        s["jobs"].as_array().unwrap().iter().any(|j| {
+            j["id"] == added1.job.id && j["state"] == "done"
+        })
+    });
+}
+
+#[test]
+#[ignore]
+fn place_mux_child_resume_role() {
+    if std::env::var_os("GQ_PLACE_MUX_CHILD").is_none() {
+        return;
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let handover: gpu_arbiter::lease::PlaceHandover = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(handover.fd, -1);
+    let ready = gpu_arbiter::protocol::ReadyFigures::of(&handover.request);
+    let told = gpu_arbiter::lease::Told::inherited_place(handover).unwrap();
+    let mut lease = told.granted(ready, |_| {}, &|| Ok(())).unwrap();
+    lease.release();
+}
+
+#[test]
+fn place_lead_time_delays_wakeup_behind_long_exclusive_holder_and_cli_override_wakes_early() {
+    let h = Harness::start(
+        "places-lead",
+        Opts {
+            arbiter: false,
+            switch: json!({"preparation_lead_secs": 20.0}),
+            ..Opts::default()
+        },
+    );
+    let (mut holder, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 300}));
+    holder.until("granted", |line| line["granted"] == true);
+
+    // Default lead (20s) stays asleep behind the 300s exclusive holder.
+    let (mut delayed, _) = Session::open(
+        &h,
+        &json!({"mode": "exclusive", "expected_runtime_secs": 60, "prepares": true, "share": "lead-a"}),
+    );
+    let heard = delayed.quiet(Duration::from_millis(500));
+    assert!(
+        heard.iter().all(|line| line.get("prepare").is_none()),
+        "default-lead place must stay asleep behind 300s holder: {heard:?}"
+    );
+
+    // CLI `--prepare-lead-secs 400` overrides lead time and wakes immediately behind the 300s holder.
+    let output = gpu_run_place(
+        &h,
+        &[
+            "--exclusive",
+            "--expected-secs",
+            "60",
+            "--share",
+            "lead-b",
+            "--prepare-lead-secs",
+            "400",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo woken",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "woken");
+
+    // Releasing the exclusive holder early immediately wakes the delayed place.
+    holder.send(&json!({"op": "release"}));
+    delayed.until("prepare after early release", |line| line["prepare"] == true);
 }

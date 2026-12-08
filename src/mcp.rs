@@ -401,6 +401,7 @@ impl Server {
             turn_secs: None,
             idle_only: false,
             idle_dwell_secs: None,
+            prepare_lead_secs: None,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;

@@ -127,6 +127,10 @@ pub struct JobSpec {
     /// None takes gpu-switch's `idle_only_dwell_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dwell_secs: Option<f64>,
+    /// Seconds before predicted GPU admission at which a place is told to prepare.
+    /// None takes gpu-switch's `preparation_lead_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_lead_secs: Option<f64>,
 }
 
 /// The longest share name a client may give.
@@ -153,6 +157,7 @@ impl JobSpec {
         }
         validate_turn(self.turn_secs, self.cooperative)?;
         validate_idle(self.idle_only, self.idle_dwell_secs)?;
+        validate_prepare_lead(self.prepare_lead_secs)?;
         crate::estimate::validate(self.expected_runtime_secs)?;
         if !(PRIORITY_MIN..=PRIORITY_MAX).contains(&self.priority) {
             return Err(format!(
@@ -211,6 +216,17 @@ pub fn idle_echoed(asked: bool, echoed: bool) -> Result<(), String> {
     }
 }
 
+/// A preparation lead time is a non-negative finite number of seconds.
+pub fn validate_prepare_lead(lead_secs: Option<f64>) -> Result<(), String> {
+    match lead_secs {
+        Some(lead) if !lead.is_finite() || lead < 0.0 => Err(
+            "preparation lead time (--prepare-lead-secs) must be a non-negative finite number of seconds"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 // ---- gpu-run <-> gpu-switch ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +278,8 @@ pub enum Request {
     /// Turns the connection into a lease client: a grant for the peer's own
     /// process tree, held while the connection lasts.
     Lease(LeaseRequest),
+    /// Turns the connection into a multiplexed place session holding many places over one socket.
+    PlaceMux,
     /// Counts for a lease client's yield decisions, never across-side details.
     Census {
         #[serde(default)]
@@ -441,6 +459,73 @@ pub struct LeaseRequest {
     /// See `JobSpec::idle_dwell_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dwell_secs: Option<f64>,
+    /// See `JobSpec::prepare_lead_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_lead_secs: Option<f64>,
+}
+
+/// Client -> daemon commands inside a `place_mux` session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PlaceMuxCmd {
+    Add {
+        client_id: String,
+        request: LeaseRequest,
+    },
+    Cancel {
+        client_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    Transfer {
+        client_id: String,
+        to: ProcessIdentity,
+    },
+}
+
+/// Daemon -> client events inside a `place_mux` session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum PlaceMuxEvent {
+    Added {
+        client_id: String,
+        job: LeaseJob,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preparation: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reregistered: bool,
+    },
+    Cancelled {
+        client_id: String,
+    },
+    Transferred {
+        client_id: String,
+        to: ProcessIdentity,
+        job: LeaseJob,
+    },
+    Error {
+        client_id: String,
+        error: String,
+    },
+    Prepare {
+        client_id: String,
+        job_id: u64,
+        handle: String,
+    },
+    Revoked {
+        client_id: String,
+        reason: String,
+    },
+    Waiting {
+        client_id: String,
+        waiting: String,
+    },
+    Closed {
+        client_id: String,
+        reason: String,
+    },
 }
 
 /// A process by its pid and its start time, which tells it from a later process given the same pid.

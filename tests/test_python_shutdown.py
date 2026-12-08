@@ -480,7 +480,7 @@ class PythonShutdownTests(unittest.TestCase):
         package.mkdir()
         (package / '__init__.py').write_text(
             'from ._native import (AuthorityUnavailable, CardProcess, CardSample, CardWatcher, '
-            'GpuLeaseInterrupted, Lease, Place, PlaceHandover, PlaceLost, card_snapshot, '
+            'GpuLeaseInterrupted, Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, card_snapshot, '
             'inherited_place, place_handover)\n'
         )
         (package / '_native.so').symlink_to(EXTENSION)
@@ -1144,6 +1144,219 @@ print(json.dumps(claim.release()), flush=True)
             env=self.environment, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(direct_proc.returncode, 0, direct_proc.stderr)
+
+    def test_place_waiter_transfer_zero_fds_cancel_and_fork(self):
+        child_script = textwrap.dedent(r'''
+            import json, os, sys
+            from pathlib import Path
+            import gpu_queue
+
+            gpu_dir = Path(sys.argv[1])
+            handover_json = sys.stdin.readline().strip()
+            os.environ['GPU_QUEUE_PLACE'] = handover_json
+            handover = gpu_queue.place_handover()
+            assert handover is not None and handover.fd == -1, handover
+            place = gpu_queue.inherited_place(handover)
+            assert isinstance(place.fd, int) and place.fd >= 0, place.fd
+            with place.lease(vram=1 << 30, expected_runtime_secs=30, shutdown_grace_secs=5):
+                claim = gpu_dir / str(os.getpid())
+                claim.write_text('mem=1 sm=50 type=C')
+                print(json.dumps({'pid': os.getpid(), 'granted': True}), flush=True)
+                sys.stdin.readline()
+                claim.unlink(missing_ok=True)
+        ''')
+        driver_script = textwrap.dedent(r'''
+            import json, os, socket, subprocess, sys, time
+            import gpu_queue
+
+            sock, gpu_dir, child_code = sys.argv[1], sys.argv[2], sys.argv[3]
+
+            def status_jobs():
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.connect(sock)
+                    conn.sendall(b'{"op":"status"}\n')
+                    return json.loads(conn.makefile().readline())['status']['jobs']
+
+            def wait_for_job(job_id, predicate, timeout=5.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    job = next((j for j in status_jobs() if j['id'] == job_id), None)
+                    if job is not None and predicate(job):
+                        return job
+                    time.sleep(0.02)
+                raise AssertionError(f'timed out waiting for job {job_id}: {status_jobs()}')
+
+            try:
+                gpu_queue.PlaceWaiter(socket=sock + '.missing')
+                raise AssertionError('expected AuthorityUnavailable')
+            except gpu_queue.AuthorityUnavailable:
+                pass
+
+            waiter = gpu_queue.PlaceWaiter(socket=sock)
+            child = None
+            try:
+                assert isinstance(waiter.fd, int) and waiter.fd >= 0, waiter.fd
+                added1 = waiter.add(
+                    'p1', mode='shared', vram=1 << 30, expected_runtime_secs=30, share='mux-test'
+                )
+                assert added1['client_id'] == 'p1', added1
+                assert isinstance(added1['job_id'], int), added1
+                assert isinstance(added1['handle'], str) and added1['handle'], added1
+                assert isinstance(added1['told'], bool), added1
+
+                prepare = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ev = waiter.next_event(timeout=max(0.05, deadline - time.monotonic()))
+                    assert ev is not None, 'timed out waiting for prepare event for p1'
+                    if ev['event'] == 'prepare':
+                        prepare = ev
+                        break
+                    assert ev['event'] == 'waiting', ev
+                assert prepare is not None
+                assert prepare['client_id'] == 'p1', prepare
+                assert prepare['job_id'] == added1['job_id'], prepare
+                assert prepare['handle'] == added1['handle'], prepare
+
+                child = subprocess.Popen(
+                    [sys.executable, '-c', child_code, gpu_dir],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, pass_fds=(),
+                )
+                handover_json = waiter.transfer('p1', child.pid)
+                assert isinstance(handover_json, str), handover_json
+                parsed = gpu_queue.PlaceHandover.from_json(handover_json)
+                assert parsed.fd == -1, parsed.fd
+
+                child.stdin.write(handover_json + '\n')
+                child.stdin.flush()
+                line = child.stdout.readline()
+                assert line, f'child failed before grant: {child.stderr.read()}'
+                granted = json.loads(line)
+                assert granted == {'pid': child.pid, 'granted': True}, granted
+
+                added2 = waiter.add('p2', mode='exclusive', expected_runtime_secs=30, share='mux-p2')
+                assert added2['client_id'] == 'p2', added2
+                waiter.close()
+
+                wait_for_job(added2['job_id'], lambda j: j['state'] == 'cancelled')
+                p1_job = wait_for_job(added1['job_id'], lambda j: j['state'] == 'running')
+                assert p1_job['pid'] == child.pid, p1_job
+
+                _, child_err = child.communicate('release\n', timeout=10)
+                assert child.returncode == 0, child_err
+                wait_for_job(added1['job_id'], lambda j: j['state'] == 'done')
+            finally:
+                waiter.close()
+                if child is not None:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=5)
+                    for stream in (child.stdin, child.stdout, child.stderr):
+                        if stream is not None:
+                            stream.close()
+
+            with gpu_queue.PlaceWaiter(socket=sock) as w2:
+                a = w2.add('p3', mode='exclusive', expected_runtime_secs=30, share='mux-cancel')
+                w2.cancel('p3', reason='explicit cancel')
+                wait_for_job(a['job_id'], lambda j: j['state'] == 'cancelled')
+                parent_fd = w2.fd
+                fpid = os.fork()
+                if fpid == 0:
+                    try:
+                        os.fstat(parent_fd)
+                    except OSError:
+                        pass
+                    else:
+                        os._exit(3)
+                    w2.inherited_close()
+                    os._exit(0)
+                _, st = os.waitpid(fpid, 0)
+                assert os.waitstatus_to_exitcode(st) == 0, st
+                b = w2.add('p4', mode='exclusive', expected_runtime_secs=30, share='mux-after-fork')
+                w2.cancel('p4', reason='cleanup')
+                wait_for_job(b['job_id'], lambda j: j['state'] == 'cancelled')
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket), str(self.gpu), child_script],
+            env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_place_lead_time_defers_wakeup_behind_long_exclusive_until_release(self):
+        holder_script = textwrap.dedent(r'''
+            import os, sys
+            from pathlib import Path
+            import gpu_queue
+
+            sock, gpu_dir = sys.argv[1], Path(sys.argv[2])
+            with gpu_queue.Lease(socket=sock, mode='exclusive', expected_runtime_secs=300, shutdown_grace_secs=5):
+                claim = gpu_dir / str(os.getpid())
+                claim.write_text('mem=1 sm=50 type=C')
+                print('granted', flush=True)
+                sys.stdin.readline()
+                claim.unlink(missing_ok=True)
+        ''')
+        driver_script = textwrap.dedent(r'''
+            import subprocess, sys, time
+            import gpu_queue
+
+            sock, gpu_dir, holder_code = sys.argv[1], sys.argv[2], sys.argv[3]
+            holder = subprocess.Popen(
+                [sys.executable, '-c', holder_code, sock, gpu_dir],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready = holder.stdout.readline().strip()
+                assert ready == 'granted', f'holder failed: {ready!r} / {holder.stderr.read()}'
+
+                with gpu_queue.PlaceWaiter(socket=sock) as waiter:
+                    added = waiter.add(
+                        'lead-1', mode='exclusive', expected_runtime_secs=30, share='lead-test'
+                    )
+                    assert added['told'] is False, added
+
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        ev = waiter.next_event(timeout=remaining)
+                        if ev is None:
+                            break
+                        assert ev['event'] == 'waiting', f'unexpected event behind 300s exclusive: {ev}'
+                    assert waiter.next_event(timeout=0.1) is None
+
+                    _, holder_err = holder.communicate('release\n', timeout=5)
+                    assert holder.returncode == 0, holder_err
+
+                    prepare = None
+                    wake_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < wake_deadline:
+                        ev = waiter.next_event(timeout=max(0.05, wake_deadline - time.monotonic()))
+                        assert ev is not None, 'place did not wake after exclusive holder released'
+                        if ev['event'] == 'prepare':
+                            prepare = ev
+                            break
+                        assert ev['event'] == 'waiting', ev
+                    assert prepare is not None
+                    assert prepare['client_id'] == 'lead-1', prepare
+                    assert prepare['job_id'] == added['job_id'], prepare
+                    assert prepare['handle'] == added['handle'], prepare
+                    waiter.cancel('lead-1', reason='done')
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5)
+                for stream in (holder.stdin, holder.stdout, holder.stderr):
+                    if stream is not None:
+                        stream.close()
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket), str(self.gpu), holder_script],
+            env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 //! `container`: every peer is the container side. `arbiter`: the link of
 //! gpu-arbiter, which runs NInfer, and nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,14 +13,15 @@ use tokio::sync::mpsc;
 
 use crate::procs;
 use crate::protocol::{
-    now_unix, ArbiterEvent, ClientMsg, JobSpec, JobState, LeaseJob, LeaseRequest, Placement, Reply, Request,
-    Resume, RunnerEvent, RunnerReport, Sig, SubmitRequest,
+    now_unix, ArbiterEvent, ClientMsg, JobSpec, JobState, LeaseJob, LeaseRequest, PlaceMuxCmd,
+    PlaceMuxEvent, Placement, Reply, Request, Resume, RunnerEvent, RunnerReport, Sig,
+    SubmitRequest,
 };
 use crate::switch::config::secs;
 use crate::switch::daemon::{
     behind_head, census, end_job, finish_run, placement, schedule_kill, Daemon,
 };
-use crate::switch::state::{Arbiter, Conn, Job, NPhase, Police, Side, SideJobs, State};
+use crate::switch::state::{Arbiter, Conn, Job, MuxNotice, NPhase, Police, Side, SideJobs, State};
 use crate::switch::token::{Claim, Secret};
 use crate::switch::view;
 
@@ -117,6 +118,10 @@ async fn connection(
             }
             Request::Lease(request) => {
                 lease_session(d, side, peer_pid, request, lines, w).await;
+                return;
+            }
+            Request::PlaceMux => {
+                place_mux_session(d, side, peer_pid, lines, w).await;
                 return;
             }
             Request::Census { group } => Reply {
@@ -415,11 +420,22 @@ fn pending_change(s: &mut State, what: &str, active: bool, apply_now: bool) -> R
     Reply::message(format!("{what} pending; {when}"))
 }
 
-/// A queued lease client is turned away by closing its connection.
-pub(crate) fn hang_up(job: &mut Job) {
+/// A queued lease client is turned away by closing its connection or notifying its mux session.
+pub(crate) fn hang_up_with_reason(job: &mut Job, reason: &str) {
     if job.is_lease() {
+        if let Conn::MuxClient { client_id, tx } = &job.conn {
+            let _ = tx.send(MuxNotice::Closed {
+                client_id: client_id.clone(),
+                reason: reason.to_owned(),
+            });
+        }
         job.conn = Conn::Client(mpsc::unbounded_channel().0);
     }
+}
+
+/// A queued lease client is turned away by closing its connection.
+pub(crate) fn hang_up(job: &mut Job) {
+    hang_up_with_reason(job, "closed by gpu-switch");
 }
 
 fn cancel(d: &Daemon, s: &mut State, side: Side, id: u64) -> Reply {
@@ -430,7 +446,7 @@ fn cancel(d: &Daemon, s: &mut State, side: Side, id: u64) -> Reply {
     match job.state {
         JobState::Queued => {
             job.runner(RunnerEvent::Cancel);
-            hang_up(job);
+            hang_up_with_reason(job, "cancelled while queued");
             end_job(
                 &d,
                 s,
@@ -474,7 +490,7 @@ fn kill(d: &Daemon, s: &mut State, viewer: Side, handle: &str) -> Reply {
     match job.state {
         JobState::Queued => {
             job.runner(RunnerEvent::Cancel);
-            hang_up(job);
+            hang_up_with_reason(job, &reason);
             end_job(&d, s, Side::Container, id, JobState::Killed, reason);
             Reply::message(format!("{handle} removed from the line"))
         }
@@ -619,7 +635,7 @@ fn new_job(
         group: group.as_deref(),
         key,
     });
-    let lease = matches!(conn, Conn::Client(_));
+    let lease = matches!(conn, Conn::Client(_) | Conn::MuxClient { .. });
     let sj = s.sides.get_mut(&side).expect("inserted");
     let id = sj.next_id;
     sj.next_id += 1;
@@ -735,6 +751,17 @@ fn resume_job(
                 transferred: Some(owner),
                 revoked: None,
             });
+        }
+        if job.transferred_from.is_some()
+            && !(peer_pid == job.runner_pid
+                && job
+                    .process_started
+                    .is_none_or(|b| crate::procs::living(peer_pid) == Some(b)))
+        {
+            return Err(format!(
+                "job {} was transferred to pid {}; pid {peer_pid} may not resume it",
+                job.id, job.runner_pid
+            ));
         }
         if !job.active() {
             if job.state == JobState::Cancelled
@@ -1038,6 +1065,7 @@ async fn lease_session(
         prepares,
         idle_only,
         idle_dwell_secs,
+        prepare_lead_secs,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1060,6 +1088,7 @@ async fn lease_session(
         turn_secs,
         idle_only,
         idle_dwell_secs,
+        prepare_lead_secs,
     };
     if let Err(e) = spec.validate() {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
@@ -1161,7 +1190,7 @@ async fn lease_session(
     let id = job.id;
     eprintln!("gpu-switch: lease {} for pid {peer_pid}", job.handle);
     let mut reply = serde_json::json!({"ok": true, "job": job, "shutdown_protocol": 1, "lease_runtime_protocol": 1,
-        "lease_category_protocol": 1, "preparation_protocol": 1});
+        "lease_category_protocol": 1, "preparation_protocol": 1, "place_lead_time_protocol": 1, "place_mux_protocol": 1});
     if let Some(preparation) = preparation {
         reply["preparation"] = preparation;
     }
@@ -1281,6 +1310,372 @@ async fn answer_release(d: &Daemon, side: Side, id: u64, w: &mut OwnedWriteHalf)
             .unwrap_or_default()
     });
     let _ = write_lease(w, &ClientMsg::Violations { violations, device_lost, telemetry }).await;
+}
+
+fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
+    let job = s.job(side, id).expect("inserted");
+    LeaseJob {
+        id,
+        handle: job.handle.clone(),
+        resume: resume_of(s, side, id).expect("inserted"),
+        contract_protocol: 2,
+        cancel_protocol: 1,
+        vram_retention_protocol: 2,
+        watchdog: job.spec.watchdog,
+        device_loss_protocol: 1,
+        turn_secs: job.spec.turn_secs,
+        idle_only: job.spec.idle_only,
+        idle_dwell_secs: job.spec.idle_dwell_secs,
+    }
+}
+
+/// A multiplexed place session: holds many places for one orchestrator over a single Unix socket,
+/// forwarding Prepare/Revoked/Waiting/Closed notices and supporting durable transfer to live children.
+async fn place_mux_session(
+    d: Arc<Daemon>,
+    side: Side,
+    peer_pid: u32,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    if unsafe { libc::kill(peer_pid as i32, 0) } != 0 {
+        let _ = write_line(
+            &mut w,
+            &Reply::error("GPU manager cannot signal this client; the service requires CAP_KILL"),
+        )
+        .await;
+        return;
+    }
+    let hello = serde_json::json!({
+        "ok": true,
+        "place_mux_protocol": 1,
+        "place_lead_time_protocol": 1,
+        "preparation_protocol": 1,
+    });
+    if write_line(&mut w, &hello).await.is_err() {
+        return;
+    }
+    let mut active: HashMap<String, u64> = HashMap::new();
+    let (mux_tx, mut mux_rx) = mpsc::unbounded_channel::<MuxNotice>();
+    loop {
+        tokio::select! {
+            biased;
+            notice = mux_rx.recv() => match notice {
+                Some(MuxNotice::Msg { client_id, job_id, handle, msg }) => {
+                    if active.get(&client_id) != Some(&job_id) {
+                        continue;
+                    }
+                    let event = match msg {
+                        ClientMsg::Prepare { prepare: true } => Some(PlaceMuxEvent::Prepare {
+                            client_id,
+                            job_id,
+                            handle,
+                        }),
+                        ClientMsg::Revoked { revoked } => {
+                            active.remove(&client_id);
+                            Some(PlaceMuxEvent::Revoked {
+                                client_id,
+                                reason: revoked,
+                            })
+                        }
+                        ClientMsg::Waiting { waiting } => Some(PlaceMuxEvent::Waiting {
+                            client_id,
+                            waiting,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        if write_line(&mut w, &event).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Some(MuxNotice::Closed { client_id, reason }) => {
+                    let stale = match active.get(&client_id) {
+                        Some(&id) => d.with(|s| s.job(side, id).is_some_and(|j| j.active())),
+                        None => true,
+                    };
+                    if stale {
+                        continue;
+                    }
+                    active.remove(&client_id);
+                    let event = PlaceMuxEvent::Closed { client_id, reason };
+                    if write_line(&mut w, &event).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    let cmd: PlaceMuxCmd = match serde_json::from_str(&line) {
+                        Ok(cmd) => cmd,
+                        Err(error) => {
+                            let ev = PlaceMuxEvent::Error {
+                                client_id: String::new(),
+                                error: format!("bad place_mux command: {error}"),
+                            };
+                            if write_line(&mut w, &ev).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    match cmd {
+                        PlaceMuxCmd::Add { client_id, mut request } => {
+                            if client_id.is_empty() || active.contains_key(&client_id) {
+                                let error = if client_id.is_empty() {
+                                    "place_mux add requires a non-empty client_id".into()
+                                } else {
+                                    format!("place_mux client_id {client_id:?} is already active")
+                                };
+                                let ev = PlaceMuxEvent::Error { client_id, error };
+                                if write_line(&mut w, &ev).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            request.prepares = true;
+                            let LeaseRequest {
+                                category,
+                                max_runtime_secs,
+                                expected_runtime_secs,
+                                shutdown_grace_secs,
+                                mode,
+                                vram,
+                                label,
+                                priority,
+                                group,
+                                requeued,
+                                cooperative,
+                                turn_secs,
+                                resume,
+                                watchdog,
+                                share,
+                                prepares,
+                                idle_only,
+                                idle_dwell_secs,
+                                prepare_lead_secs,
+                            } = request;
+                            if shutdown_grace_secs
+                                .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
+                            {
+                                let ev = PlaceMuxEvent::Error {
+                                    client_id,
+                                    error: "shutdown grace must be 0..60 seconds".into(),
+                                };
+                                if write_line(&mut w, &ev).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let mut spec = JobSpec {
+                                mode,
+                                vram: vram.unwrap_or(0),
+                                category,
+                                cooperative,
+                                priority,
+                                max_runtime_secs,
+                                expected_runtime_secs,
+                                watchdog,
+                                share,
+                                turn_secs,
+                                idle_only,
+                                idle_dwell_secs,
+                                prepare_lead_secs,
+                            };
+                            if let Err(error) = spec.validate() {
+                                let ev = PlaceMuxEvent::Error { client_id, error };
+                                if write_line(&mut w, &ev).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if spec.idle_only && spec.idle_dwell_secs.is_none() {
+                                spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
+                            }
+                            let capped = super::fairness::Turn::grant(&mut spec, &d.config);
+                            let undeclared = crate::estimate::warning(spec.expected_runtime_secs)
+                                .filter(|_| resume.is_none());
+                            let warning = joined([capped, undeclared.map(str::to_owned)]);
+                            let label = label.map(|l| {
+                                l.lines().next().unwrap_or("").chars().take(200).collect()
+                            });
+                            let new = NewJob {
+                                spec,
+                                cmd: Vec::new(),
+                                label,
+                                group,
+                                cwd: String::new(),
+                                log_dir: None,
+                                arrival: match requeued {
+                                    true => Arrival::Requeued,
+                                    false => Arrival::Fresh,
+                                },
+                                prepares,
+                            };
+                            let conn = Conn::MuxClient {
+                                client_id: client_id.clone(),
+                                tx: mux_tx.clone(),
+                            };
+                            let created = d.update(|s| {
+                                let Resumed {
+                                    id,
+                                    reregistered,
+                                    transferred,
+                                    revoked,
+                                } = match &resume {
+                                    Some(resume) => {
+                                        resume_job(&d, s, side, peer_pid, conn, new, resume)?
+                                    }
+                                    None => Resumed {
+                                        id: new_job(s, &d.secret, side, peer_pid, conn, new),
+                                        reregistered: false,
+                                        transferred: None,
+                                        revoked: None,
+                                    },
+                                };
+                                if let Some(owner) = transferred {
+                                    return Err(Gone::Transferred(owner));
+                                }
+                                if let Some(reason) = revoked {
+                                    return Err(Gone::Revoked(reason));
+                                }
+                                let preparation = {
+                                    let job = s.job_mut(side, id).expect("inserted");
+                                    if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
+                                        job.shutdown_grace_secs = shutdown_grace_secs;
+                                    }
+                                    if job
+                                        .place
+                                        .as_ref()
+                                        .is_some_and(|place| place.told() && place.ready.is_none())
+                                    {
+                                        super::preparation::prepare(job);
+                                    }
+                                    super::preparation::summary(job)
+                                };
+                                let lease_job = lease_job_of(s, side, id);
+                                Ok::<_, Gone>((lease_job, preparation, reregistered))
+                            });
+                            let ev = match created {
+                                Ok((job, preparation, reregistered)) => {
+                                    active.insert(client_id.clone(), job.id);
+                                    eprintln!(
+                                        "gpu-switch: place_mux {} ({client_id}) for pid {peer_pid}",
+                                        job.handle
+                                    );
+                                    PlaceMuxEvent::Added {
+                                        client_id,
+                                        job,
+                                        warning,
+                                        preparation,
+                                        reregistered,
+                                    }
+                                }
+                                Err(Gone::Revoked(reason)) => {
+                                    PlaceMuxEvent::Revoked { client_id, reason }
+                                }
+                                Err(Gone::Transferred(owner)) => PlaceMuxEvent::Error {
+                                    client_id,
+                                    error: format!(
+                                        "the place was transferred to pid {}",
+                                        owner.pid
+                                    ),
+                                },
+                                Err(Gone::Refused(error)) => {
+                                    PlaceMuxEvent::Error { client_id, error }
+                                }
+                            };
+                            if write_line(&mut w, &ev).await.is_err() {
+                                break;
+                            }
+                        }
+                        PlaceMuxCmd::Cancel { client_id, reason } => {
+                            if let Some(id) = active.remove(&client_id) {
+                                let why = if reason.trim().is_empty() {
+                                    "place mux cancelled".to_owned()
+                                } else {
+                                    reason.chars().take(4096).collect()
+                                };
+                                d.update(|s| {
+                                    let queued = s
+                                        .job(side, id)
+                                        .is_some_and(|j| j.state == JobState::Queued);
+                                    if queued {
+                                        if let Some(job) = s.job_mut(side, id) {
+                                            job.conn = Conn::Client(mpsc::unbounded_channel().0);
+                                        }
+                                        end_job(&d, s, side, id, JobState::Cancelled, why);
+                                    }
+                                });
+                            }
+                            let ev = PlaceMuxEvent::Cancelled { client_id };
+                            if write_line(&mut w, &ev).await.is_err() {
+                                break;
+                            }
+                        }
+                        PlaceMuxCmd::Transfer { client_id, to } => {
+                            let Some(&id) = active.get(&client_id) else {
+                                let ev = PlaceMuxEvent::Error {
+                                    client_id,
+                                    error: "unknown place_mux client_id".into(),
+                                };
+                                if write_line(&mut w, &ev).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let result = d.update(|s| {
+                                {
+                                    let job = s
+                                        .job_mut(side, id)
+                                        .ok_or_else(|| format!("no job {id}"))?;
+                                    super::preparation::transfer(job, peer_pid, to)?;
+                                    job.conn = Conn::Detached {
+                                        until: Instant::now()
+                                            + secs(d.config.reattach_grace_secs),
+                                    };
+                                }
+                                Ok::<_, String>(lease_job_of(s, side, id))
+                            });
+                            let ev = match result {
+                                Ok(job) => {
+                                    active.remove(&client_id);
+                                    super::persist::durable(&d).await;
+                                    PlaceMuxEvent::Transferred { client_id, to, job }
+                                }
+                                Err(error) => PlaceMuxEvent::Error { client_id, error },
+                            };
+                            if write_line(&mut w, &ev).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            },
+        }
+    }
+    if !active.is_empty() {
+        d.update(|s| {
+            for (_, id) in active.drain() {
+                if s.job(side, id).is_some_and(|j| j.state == JobState::Queued) {
+                    if let Some(job) = s.job_mut(side, id) {
+                        job.conn = Conn::Client(mpsc::unbounded_channel().0);
+                    }
+                    end_job(
+                        &d,
+                        s,
+                        side,
+                        id,
+                        JobState::Cancelled,
+                        "place mux client left before transfer".into(),
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// The arbiter socket takes `arbiter_attach` and nothing else: no side's
@@ -1486,6 +1881,7 @@ pub(crate) mod tests {
             turn_secs: None,
             idle_only: false,
             idle_dwell_secs: None,
+            prepare_lead_secs: None,
         }
     }
 

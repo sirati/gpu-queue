@@ -2,7 +2,7 @@
 use super::{
     attempts::{Attempt, Launch, Move},
     client::{CancelToken, Client, Deadline, Failure},
-    model::{Group, Job},
+    model::{ExecutionClass, Group, Job},
 };
 use crate::python::AuthorityUnavailable;
 use pyo3::exceptions::{asyncio::CancelledError, PyRuntimeError, PyValueError};
@@ -100,12 +100,29 @@ pub struct PythonJob {
 #[pymethods]
 impl PythonJob {
     #[new]
-    #[pyo3(signature=(job_id, argv, cwd, *, expected_runtime_secs, env=None, memory_bytes=0, expected_memory_bytes=None, error_memory_bytes=None, dependencies=None, metadata=None, inherit_environment=true))]
+    #[pyo3(signature=(
+        job_id,
+        argv,
+        cwd,
+        *,
+        expected_runtime_secs=None,
+        env=None,
+        memory_bytes=0,
+        expected_memory_bytes=None,
+        error_memory_bytes=None,
+        dependencies=None,
+        metadata=None,
+        inherit_environment=true,
+        execution_class="compile",
+        log_path=None,
+        cancel_file=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         job_id: String,
         argv: Vec<String>,
         cwd: String,
-        expected_runtime_secs: u64,
+        expected_runtime_secs: Option<u64>,
         env: Option<BTreeMap<String, String>>,
         memory_bytes: u64,
         expected_memory_bytes: Option<u64>,
@@ -113,7 +130,14 @@ impl PythonJob {
         dependencies: Option<Vec<String>>,
         metadata: Option<BTreeMap<String, String>>,
         inherit_environment: bool,
+        execution_class: &str,
+        log_path: Option<std::path::PathBuf>,
+        cancel_file: Option<std::path::PathBuf>,
     ) -> PyResult<Self> {
+        let execution_class = ExecutionClass::parse(execution_class).map_err(PyValueError::new_err)?;
+        if execution_class.is_compile() && expected_runtime_secs.is_none() {
+            return Err(PyValueError::new_err(super::contract::UNDECLARED_RUNTIME));
+        }
         Self::validated(Job {
             job_id,
             argv,
@@ -122,11 +146,14 @@ impl PythonJob {
             timeout_seconds: None,
             memory_bytes,
             expected_memory_bytes,
-            expected_runtime_secs: Some(expected_runtime_secs),
+            expected_runtime_secs,
             error_memory_bytes,
             dependencies: dependencies.unwrap_or_default(),
             metadata: metadata.unwrap_or_default(),
             inherit_environment,
+            execution_class,
+            log_path,
+            cancel_file,
         })
     }
 
@@ -173,6 +200,18 @@ impl PythonJob {
     #[getter]
     fn inherit_environment(&self) -> bool {
         self.job.inherit_environment
+    }
+    #[getter]
+    fn execution_class(&self) -> &'static str {
+        self.job.execution_class.as_str()
+    }
+    #[getter]
+    fn log_path(&self) -> Option<std::path::PathBuf> {
+        self.job.log_path.clone()
+    }
+    #[getter]
+    fn cancel_file(&self) -> Option<std::path::PathBuf> {
+        self.job.cancel_file.clone()
     }
     fn with_env(&self, env: BTreeMap<String, String>) -> Self {
         let mut job = self.job.clone();

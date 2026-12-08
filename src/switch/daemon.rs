@@ -712,12 +712,14 @@ fn revoke_idle_places(d: &Daemon, s: &mut State, reason: String) -> bool {
     let why = format!("idle-only place revoked: {reason}");
     for (side, id) in doomed {
         if let Some(job) = s.job_mut(side, id) {
-            if let Conn::Client(tx) = &job.conn {
-                let _ = tx.send(crate::protocol::ClientMsg::Revoked {
-                    revoked: why.clone(),
-                });
+            job.send_client(crate::protocol::ClientMsg::Revoked {
+                revoked: why.clone(),
+            });
+            if matches!(job.conn, Conn::Client(_)) {
+                super::control::hang_up(job);
+            } else if matches!(job.conn, Conn::MuxClient { .. }) {
+                job.conn = Conn::Client(tokio::sync::mpsc::unbounded_channel().0);
             }
-            super::control::hang_up(job);
             eprintln!("gpu-switch: revoking idle-only place {}: {why}", job.handle);
         }
         end_job(d, s, side, id, JobState::Cancelled, why.clone());
@@ -1784,7 +1786,7 @@ mod tests {
             let newcomer = line.place("b");
             line.schedule();
             assert!(line.told(newcomer));
-            let mut line = Line::new(serde_json::json!({}));
+            let mut line = Line::new(serde_json::json!({"preparation_lead_secs": 120.0}));
             let backlog: Vec<u64> = (0..100).map(|_| line.enter(exclusive("uid-1000"), false)).collect();
             let campaign = line.place("kernel-x");
             assert_eq!(line.order()[..3], [backlog[0], campaign, backlog[1]]);
@@ -1852,7 +1854,7 @@ mod tests {
                 crate::switch::preparation::Telling::obeyed(&record).unwrap();
             }
             // The priority case: a third Y place told by the floor alone.
-            let mut line = Line::new(serde_json::json!({}));
+            let mut line = Line::new(serde_json::json!({"preparation_places_per_share": 2}));
             let x: Vec<u64> = (0..4).map(|_| line.place("x")).collect();
             let y: Vec<u64> = (0..2).map(|_| line.enter(JobSpec { priority: -10, ..spec(Some("y")) }, true)).collect();
             line.schedule();
@@ -1867,7 +1869,7 @@ mod tests {
             let alone: Vec<u64> = (0..6).map(|_| line.place("a")).collect();
             line.schedule();
             assert_eq!(line.told_ids(&alone), alone[..4]);
-            let mut line = Line::new(serde_json::json!({}));
+            let mut line = Line::new(serde_json::json!({"preparation_places_per_share": 2}));
             let lead: Vec<u64> = (0..4).map(|_| line.place("x")).collect();
             line.schedule();
             let parking: Vec<u64> = (0..4).map(|_| line.place("y")).collect();
@@ -1890,7 +1892,17 @@ mod tests {
             assert!(refused.contains("preparation_places_per_share"), "{refused}");
             std::fs::write(&path, br#"{"listen":[]}"#).unwrap();
             let defaults = crate::switch::config::SwitchConfig::load(&path).unwrap();
-            assert_eq!((defaults.preparation_places, defaults.preparation_places_per_share), (4, 2));
+            assert_eq!(
+                (
+                    defaults.preparation_places,
+                    defaults.preparation_places_per_share,
+                    defaults.preparation_lead_secs
+                ),
+                (4, 0, 45.0)
+            );
+            std::fs::write(&path, br#"{"listen":[],"preparation_lead_secs":-1.0}"#).unwrap();
+            let neg = crate::switch::config::SwitchConfig::load(&path).unwrap_err();
+            assert!(neg.contains("preparation_lead_secs"), "{neg}");
         }
 
         #[test]
@@ -1985,7 +1997,7 @@ mod tests {
         /// behind all seven shares. No place is ready, so none is admitted.
         #[test]
         fn a_thousand_places_are_scheduled_and_shown_within_fifty_milliseconds() {
-            let mut line = Line::new(serde_json::json!({}));
+            let mut line = Line::new(serde_json::json!({"preparation_places_per_share": 2}));
             let places: Vec<u64> = (0..1000).map(|index| line.place(&format!("share-{}", index % 7))).collect();
             let (cpu, wall) = (crate::posix_clock::thread_cpu(), Instant::now());
             line.schedule();
@@ -2094,6 +2106,201 @@ mod tests {
             assert!(crate::switch::preparation::Telling::obeyed(&record(5, 1)).is_ok());
             assert!(crate::switch::preparation::Telling::obeyed(&record(4, 2)).is_err());
             assert!(crate::switch::preparation::Telling::obeyed(&serde_json::json!({"event":"told"})).is_err());
+        }
+
+        #[test]
+        fn long_exclusive_holder_delays_place_wakeup_until_remaining_within_lead_time() {
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..exclusive("holder")
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            let default_place = line.enter(exclusive("a"), true);
+            let custom_place = line.enter(
+                JobSpec {
+                    prepare_lead_secs: Some(120.0),
+                    ..exclusive("b")
+                },
+                true,
+            );
+
+            // At t0 + 100s (remaining 200s): neither wakes.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(100)));
+            assert!(!line.told(default_place));
+            assert!(!line.told(custom_place));
+
+            // At t0 + 179s (remaining 121s): still neither wakes.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(179)));
+            assert!(!line.told(default_place));
+            assert!(!line.told(custom_place));
+
+            // At t0 + 180s (remaining 120s): custom 120s lead wakes, default 45s stays asleep.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(180)));
+            assert!(!line.told(default_place));
+            assert!(line.told(custom_place));
+
+            // At t0 + 254s (remaining 46s): default 45s still asleep.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(254)));
+            assert!(!line.told(default_place));
+
+            // At t0 + 255s (remaining 45s): default 45s wakes.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(255)));
+            assert!(line.told(default_place));
+
+            for record in line.told_records() {
+                crate::switch::preparation::Telling::obeyed(&record).unwrap();
+            }
+        }
+
+        #[test]
+        fn early_finish_of_exclusive_holder_immediately_wakes_queued_place() {
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..exclusive("holder")
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            let place = line.enter(exclusive("a"), true);
+            let t1 = t0 + Duration::from_secs(10);
+            line.d.with(|s| schedule_at(&line.d, s, t1));
+            assert!(!line.told(place), "remaining 290s > 45s keeps place asleep");
+
+            line.d.with(|s| {
+                finish_run(&line.d, s, SIDE, holder, Some(0), None);
+                schedule_at(&line.d, s, t1);
+            });
+            assert!(line.told(place), "early holder completion wakes queued place immediately");
+        }
+
+        #[test]
+        fn easy_backfill_wakes_short_fitting_shared_place_behind_exclusive_and_keeps_long_asleep() {
+            const GIB: u64 = 1 << 30;
+            const HOLDER_PID: u32 = 2_000_000_000;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({"nvml": mock}));
+            let t0 = Instant::now();
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let observation = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            let running_shared = line.enter(
+                JobSpec {
+                    vram: 10 * GIB,
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("r"))
+                },
+                false,
+            );
+            line.d.with(|s| {
+                s.job_mut(SIDE, running_shared).unwrap().pid_host = Some(HOLDER_PID);
+                schedule_at(&line.d, s, t0);
+            });
+            assert_eq!(line.state(running_shared), JobState::Running);
+
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    compute: vec![(HOLDER_PID, Some(10 * GIB))],
+                    memory: Some((32 * GIB, 22 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // Queue behind the 300s running shared job (22 GiB free):
+            // 1) exclusive place (blocked until 300s -> asleep, sets exclusive_barrier)
+            // 2) short shared place (8 GiB, 120s <= 300s) -> wakes immediately for EASY backfill
+            // 3) oversized shared place (20 GiB > remaining 14 GiB, 60s) -> stays asleep
+            // 4) long shared place (4 GiB, 400s > 300s) -> stays asleep
+            let excl = line.enter(exclusive("s"), true);
+            let short_fit = line.enter(
+                JobSpec {
+                    vram: 8 * GIB,
+                    expected_runtime_secs: Some(120),
+                    ..spec(Some("s"))
+                },
+                true,
+            );
+            let too_big = line.enter(
+                JobSpec {
+                    vram: 20 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("s"))
+                },
+                true,
+            );
+            let long_shared = line.enter(
+                JobSpec {
+                    vram: 4 * GIB,
+                    expected_runtime_secs: Some(400),
+                    ..spec(Some("s"))
+                },
+                true,
+            );
+
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
+            assert!(!line.told(excl), "exclusive waits 299s > 45s");
+            assert!(line.told(short_fit), "short fitting shared place wakes immediately for EASY backfill");
+            assert!(!line.told(too_big), "oversized shared place does not fit remaining backfill VRAM");
+            assert!(!line.told(long_shared), "long shared place exceeds backfill window behind exclusive");
+        }
+
+        #[test]
+        fn unknown_duration_exclusive_wakes_only_head_and_ninfer_serving_wakes_none_until_switch() {
+            // Unknown-duration running exclusive wakes only position 0 (eff_counted == 0).
+            let mut line = Line::new(serde_json::json!({}));
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: None,
+                    ..exclusive("holder")
+                },
+                false,
+            );
+            line.schedule();
+            assert_eq!(line.state(holder), JobState::Running);
+            let places: Vec<u64> = (0..4).map(|_| line.enter(exclusive("a"), true)).collect();
+            line.schedule();
+            assert_eq!(line.told_ids(&places), vec![places[0]], "only head wakes behind unknown-duration exclusive");
+
+            // NInfer serving wakes 0 places until switch_requested = true.
+            let mut line = Line::new(serde_json::json!({}));
+            line.d.with(|s| {
+                s.serve_wanted = true;
+                s.ninfer.phase = NPhase::Serving;
+            });
+            let places: Vec<u64> = (0..4).map(|_| line.enter(exclusive("a"), true)).collect();
+            line.schedule();
+            assert!(line.told_ids(&places).is_empty(), "NInfer serving wakes 0 places");
+
+            line.d.with(|s| {
+                s.switch_requested = true;
+            });
+            line.schedule();
+            assert_eq!(
+                line.told_ids(&places),
+                vec![places[0]],
+                "switch_requested allows head exclusive place to wake (remaining 0s <= 45s)"
+            );
         }
     }
 

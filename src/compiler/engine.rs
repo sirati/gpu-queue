@@ -9,9 +9,10 @@ use super::{
     decision::{Ahead, Counted, Decision, Decisions, Entry, Journal, Launching, Persisting, Record, Subject},
     exclusivity::{self, Exclusivity, Holder, Waiter},
     fairness::{self, LastTurn, Shares},
-    host_memory::{Compiles, Opened, Turn},
+    host_memory::{Compiles, InternalClaimState, Opened, Turn},
+    memory_client::{Handover, HANDOVER},
     memory_growth::Growth,
-    model::{Cell, Group, Job, EXPECTED_MEMORY},
+    model::{Cell, ExecutionClass, Group, Job, CLAIM_HANDOFF, EXPECTED_MEMORY, HOST_TASKS, REMOTE_COMPILE_SLOTS},
     protection,
     party::{self, Attribution, Parties},
     precedence::{self, At, Attempt, Candidate, Capacity, Catalogue, Class, Head, Lacks, RequestId, Standing, Units, Work},
@@ -47,14 +48,30 @@ const CAPABILITIES: &[&str] = &[
     EXPECTED_MEMORY,
     "claim_settle",
     "compile_offload",
+    CLAIM_HANDOFF,
+    HOST_TASKS,
+    REMOTE_COMPILE_SLOTS,
 ];
 /// Maximum concurrent remote-offloaded compiles so local + remote broker slots stay saturated
 /// without piling up unbounded sleeping Python processes.
 const MAX_OFFLOADED_COMPILES: usize = 48;
 /// Default local RAM headroom kept above live RSS while a compile waits on remote offload.
 const DEFAULT_OFFLOAD_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+/// Default host-memory reservation for an `ExecutionClass::Host` job declaring `memory_bytes == 0`.
+const HOST_TASK_DEFAULT_MEMORY: u64 = 256 * 1024 * 1024;
+/// Default memory footprint for an `ExecutionClass::RemoteWait` job declaring `memory_bytes == 0`.
+const REMOTE_WAIT_DEFAULT_MEMORY: u64 = 64 * 1024 * 1024;
+/// Maximum concurrent `ExecutionClass::RemoteWait` jobs per party.
+const REMOTE_WAIT_MAX_PER_PARTY: usize = 64;
+/// Maximum concurrent `ExecutionClass::RemoteWait` jobs globally.
+const REMOTE_WAIT_MAX_GLOBAL: usize = 128;
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
+
+struct MuxSession {
+    peer: Peer,
+    tx: tokio::sync::mpsc::UnboundedSender<Value>,
+}
 
 struct Running {
     record: Value,
@@ -66,6 +83,15 @@ struct Running {
     account: Account,
 }
 impl Running {
+    fn execution_class(&self) -> ExecutionClass {
+        self.record["job"]["execution_class"]
+            .as_str()
+            .and_then(|s| ExecutionClass::parse(s).ok())
+            .unwrap_or(ExecutionClass::Compile)
+    }
+    fn is_compile(&self) -> bool {
+        self.execution_class().is_compile()
+    }
     /// Whether the service's contract can end this compile: it declares its runtime, and its start is known in
     /// this boot. One that is not is held outside the service: its projection, the shares and the aged head's
     /// capacity rule do not count it.
@@ -75,6 +101,9 @@ impl Running {
     /// Its declared finish on the contract clock, its recorded start in this boot plus its declared runtime; none
     /// when the contract cannot end it.
     fn finish(&self, boot: &str) -> Option<f64> {
+        if !self.is_compile() {
+            return None;
+        }
         let start = self.record["started_monotonic"].as_f64().filter(|_| self.record["boot_id"] == boot)?;
         Some(contract::finish(start, self.record["job"]["expected_runtime_secs"].as_u64()?))
     }
@@ -229,6 +258,11 @@ pub struct Engine {
     store: Store,
     /// Which unit a process belongs to: a claim's registrant, a submission's sender, a migrated claim's processes.
     attribution: Attribution,
+    /// Staged (not yet spawned) internal host-memory claim IDs for `ExecutionClass::Host` jobs: `job_id -> claim_id`.
+    host_claims: BTreeMap<String, String>,
+    /// Active persistent `host_memory_mux` connections, keyed by `mux_id`.
+    mux_sessions: BTreeMap<u64, MuxSession>,
+    mux_sequence: u64,
 }
 /// A group as the engine saves it: the submitted group, and the party and priority it was given, published in one
 /// rename.
@@ -399,6 +433,9 @@ impl Engine {
             clock,
             store,
             attribution,
+            host_claims: BTreeMap::new(),
+            mux_sessions: BTreeMap::new(),
+            mux_sequence: 0,
         };
         let growth = engine.config.state.join("growth.json");
         engine.growth = match store::optional(&growth).await {
@@ -752,7 +789,7 @@ impl Engine {
         for group in self
             .running
             .values()
-            .filter(|r| !r.offloaded())
+            .filter(|r| r.is_compile() && !r.offloaded())
             .filter_map(|r| r.record["group_id"].as_str())
         {
             *held.group.entry(group).or_default() += 1;
@@ -761,7 +798,158 @@ impl Engine {
         held
     }
     fn offloaded_count(&self) -> usize {
-        self.running.values().filter(|r| r.offloaded()).count()
+        self.running.values().filter(|r| r.is_compile() && r.offloaded()).count()
+    }
+
+    fn group_running_all(&self, group_id: &str) -> usize {
+        self.running
+            .values()
+            .filter(|r| r.record["group_id"].as_str() == Some(group_id))
+            .count()
+    }
+
+    fn host_memory_need(job: &Job) -> u64 {
+        if job.memory_bytes > 0 {
+            job.memory_bytes
+        } else {
+            HOST_TASK_DEFAULT_MEMORY
+        }
+    }
+
+    fn remote_wait_memory_need(job: &Job) -> u64 {
+        if job.memory_bytes > 0 {
+            job.memory_bytes
+        } else {
+            REMOTE_WAIT_DEFAULT_MEMORY
+        }
+    }
+
+    fn flush_mux_events(&mut self) {
+        for event in self.host_memory.drain_mux_events() {
+            if let Some(session) = self.mux_sessions.get(&event.mux_id) {
+                let _ = session.tx.send(event.payload);
+            }
+        }
+    }
+
+    /// Registers a new persistent `host_memory_mux` connection in the engine actor.
+    pub fn mux_open(
+        &mut self,
+        peer: Peer,
+        tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> Result<(u64, Value), String> {
+        self.store.serving()?;
+        self.mux_sequence = self
+            .mux_sequence
+            .checked_add(1)
+            .ok_or("host memory mux sequence exhausted")?;
+        let mux_id = self.mux_sequence;
+        self.mux_sessions.insert(mux_id, MuxSession { peer, tx });
+        Ok((mux_id, json!({"protocol": 1, "capabilities": CAPABILITIES})))
+    }
+
+    /// Handles one command (`register`, `cancel`, `transfer`) on persistent `host_memory_mux` connection `mux_id`.
+    pub async fn mux_command(
+        &mut self,
+        mux_id: u64,
+        request: Value,
+        reply: tokio::sync::oneshot::Sender<Value>,
+    ) -> Result<(), String> {
+        let claim_id = request["claim_id"].as_str().unwrap_or("").to_owned();
+        if let Err(stopped) = self.store.serving() {
+            let _ = reply.send(json!({"event": "error", "claim_id": claim_id, "error": stopped}));
+            return Ok(());
+        }
+        let Some(session) = self.mux_sessions.remove(&mux_id) else {
+            let _ = reply.send(json!({"event": "error", "claim_id": claim_id, "error": "mux session closed"}));
+            return Ok(());
+        };
+        let mut trigger_tick = false;
+        let answer = match request["op"].as_str().unwrap_or("") {
+            "register" => match self
+                .host_memory
+                .register_mux(
+                    mux_id,
+                    &request,
+                    &session.peer,
+                    self.sample.as_ref(),
+                    self.config.minimum_ram,
+                    &self.attribution,
+                )
+                .await
+            {
+                Ok(status) => {
+                    trigger_tick = true;
+                    json!({"event": "registered", "claim_id": status["claim_id"], "status": status})
+                }
+                Err(error) => json!({"event": "error", "claim_id": claim_id, "error": error}),
+            },
+            "cancel" => match self
+                .host_memory
+                .cancel_mux(mux_id, &claim_id, &session.peer)
+                .await
+            {
+                Ok(()) => json!({"event": "cancelled", "claim_id": claim_id}),
+                Err(error) => json!({"event": "error", "claim_id": claim_id, "error": error}),
+            },
+            "transfer" => {
+                let target = request["target_pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .zip(request["target_birth"].as_u64());
+                match target {
+                    Some((target_pid, target_birth)) => match self
+                        .host_memory
+                        .transfer_mux(
+                            mux_id,
+                            &claim_id,
+                            &session.peer,
+                            target_pid,
+                            target_birth,
+                            self.sample.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(status) => json!({
+                            "event": "transferred",
+                            "claim_id": claim_id,
+                            "handover": {
+                                "claim_id": claim_id,
+                                "memory_bytes": status["memory_bytes"],
+                                "state_dir": self.config.state,
+                            }
+                        }),
+                        Err(error) => json!({"event": "error", "claim_id": claim_id, "error": error}),
+                    },
+                    None => json!({
+                        "event": "error",
+                        "claim_id": claim_id,
+                        "error": "transfer requires target_pid and target_birth"
+                    }),
+                }
+            }
+            _ => json!({"event": "error", "claim_id": claim_id, "error": "unknown host_memory_mux operation"}),
+        };
+        self.mux_sessions.insert(mux_id, session);
+        let _ = reply.send(answer);
+        if trigger_tick && !self.exclusivity.active() {
+            if let Some(sample) = self.sample.clone() {
+                self.tick(sample).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleans up a closed `host_memory_mux` connection, withdrawing all pending and un-transferred handoff claims.
+    pub async fn mux_closed(&mut self, mux_id: u64) -> Result<(), String> {
+        self.mux_sessions.remove(&mux_id);
+        let withdrawn = self.host_memory.withdraw_mux(mux_id, self.clock.wall());
+        if !withdrawn.is_empty() {
+            self.host_memory
+                .persist(Operation::new("claims", format!("withdraw mux {mux_id}")))
+                .await?;
+        }
+        Ok(())
     }
 
     // A group keeps its declared limit; its party, however many groups it
@@ -795,7 +983,7 @@ impl Engine {
         self.progress
             .pending(&group.group_id)
             .map(|index| &group.jobs[index])
-            .find(|job| self.dependencies_met(job) && fits(job))
+            .find(|job| job.execution_class.is_compile() && self.dependencies_met(job) && fits(job))
     }
 
     fn core_cap(&self) -> usize {
@@ -887,7 +1075,7 @@ impl Engine {
         let contracted = |filter: &dyn Fn(&str) -> bool| {
             self.running
                 .values()
-                .filter(|running| !running.offloaded())
+                .filter(|running| running.is_compile() && !running.offloaded())
                 .filter(|running| filter(running.record["group_id"].as_str().unwrap_or_default()))
                 .fold(Units::default(), |units, running| Units {
                     running: units.running + 1,
@@ -933,6 +1121,9 @@ impl Engine {
             let mut large: Option<(usize, &Job)> = None;
             for index in self.progress.pending(id) {
                 let job = &group.jobs[index];
+                if !job.execution_class.is_compile() {
+                    continue;
+                }
                 let cell = self.cell(job).limit;
                 let class = Class::of(cell, None);
                 let slot = match class {
@@ -987,11 +1178,12 @@ impl Engine {
         ))
     }
 
-    /// The smallest and largest cell among a group's jobs.
+    /// The smallest and largest cell among a group's compile jobs.
     fn cells(&self, group: &Group) -> (u64, u64) {
         group
             .jobs
             .iter()
+            .filter(|job| job.execution_class.is_compile())
             .map(|job| self.cell(job).limit)
             .fold((u64::MAX, 0), |(smallest, largest), cell| (smallest.min(cell), largest.max(cell)))
     }
@@ -1024,19 +1216,24 @@ impl Engine {
                 decisions.insert(subject, Decisions::One(*decision));
             }
             let (smallest, largest) = self.bounds[id];
-            let rest = match (decide(smallest) == decide(largest), self.progress.pending(id).next()) {
-                (_, None) => None,
-                (true, Some(_)) => Some(Decisions::One(decide(largest))),
-                (false, Some(_)) => Some(Decisions::Jobs(
-                    self.progress
-                        .pending(id)
-                        .map(|index| &group.jobs[index])
+            let mut compile_pending = self
+                .progress
+                .pending(id)
+                .map(|index| &group.jobs[index])
+                .filter(|job| job.execution_class.is_compile())
+                .peekable();
+            let rest = match (decide(smallest) == decide(largest), compile_pending.peek().is_some()) {
+                (_, false) => None,
+                (true, true) => Some(Decisions::One(decide(largest))),
+                (false, true) => {
+                    let counts = compile_pending
                         .filter(|job| !lone.contains_key(job.job_id.as_str()))
                         .fold(BTreeMap::new(), |mut counts, job| {
                             *counts.entry(decide(self.cell(job).limit)).or_insert(0) += 1;
                             counts
-                        }),
-                )),
+                        });
+                    (!counts.is_empty()).then_some(Decisions::Jobs(counts))
+                }
             };
             if let Some(rest) = rest {
                 decisions.insert(Subject::Group { group: id.clone() }, rest);
@@ -1059,6 +1256,9 @@ impl Engine {
         let now = self.clock.monotonic();
         let mut overran = Vec::new();
         for (id, running) in &mut self.running {
+            if !running.is_compile() {
+                continue;
+            }
             if let Some((memory, cpu)) = self.containment.sample(id) {
                 running.samples.observe(memory, cpu, now);
             }
@@ -1119,6 +1319,26 @@ impl Engine {
     fn waiting_reason(&self, admission: Option<&Admission>, group: &Group, job: &Job) -> String {
         if !self.dependencies_met(job) {
             return "waiting for compile prerequisites".into();
+        }
+        match job.execution_class {
+            ExecutionClass::Host => {
+                if let Some(claim_id) = self.host_claims.get(&job.job_id) {
+                    if let Some(reason) = self.host_memory.claim_waiting_reason(claim_id) {
+                        return reason;
+                    }
+                }
+                if group.max_running > 0 && self.group_running_all(&group.group_id) >= group.max_running {
+                    return "waiting for group concurrency limit".into();
+                }
+                return "waiting for host memory admission".into();
+            }
+            ExecutionClass::RemoteWait => {
+                if group.max_running > 0 && self.group_running_all(&group.group_id) >= group.max_running {
+                    return "waiting for group concurrency limit".into();
+                }
+                return "ready for remote wait admission".into();
+            }
+            ExecutionClass::Compile => {}
         }
         if !self.ready(group, job) {
             return "waiting for subqueue concurrency capacity: at most two thirds of eligible compiler cores".into();
@@ -1192,10 +1412,18 @@ impl Engine {
     fn lending(&self) -> Lending {
         Lending {
             lent: self.overcommit,
-            held: self.running.values().fold(0u64, |held, running| held.saturating_add(running.lending())),
+            held: self
+                .running
+                .values()
+                .filter(|running| running.is_compile())
+                .fold(0u64, |held, running| held.saturating_add(running.lending())),
         }
     }
     pub async fn publish_reaper_custody(&mut self) -> Result<(), String> {
+        let staged: Vec<String> = std::mem::take(&mut self.host_claims).into_values().collect();
+        for claim_id in staged {
+            self.host_memory.withdraw_internal(&claim_id).await?;
+        }
         let reaper = serde_json::to_value(&self.instance).map_err(|e| e.to_string())?;
         for (id, running) in &mut self.running {
             if running.child.is_some() {
@@ -1253,6 +1481,10 @@ impl Engine {
     }
     pub fn drain(&mut self) {
         self.draining = true;
+        let staged: Vec<String> = std::mem::take(&mut self.host_claims).into_values().collect();
+        if !staged.is_empty() {
+            self.host_memory.withdraw_internal_sync(&staged);
+        }
         self.release_exclusivity_for_handover();
     }
     pub fn drained(&self) -> bool {
@@ -1410,6 +1642,7 @@ impl Engine {
         let running_ids: Vec<(String, u32, Option<u64>)> = self
             .running
             .iter()
+            .filter(|(_, r)| r.is_compile())
             .map(|(id, r)| (id.clone(), r.record["pid"].as_u64().unwrap_or(0) as u32, r.record["start_ticks"].as_u64()))
             .collect();
         let mut to_stop: Vec<(u32, u64)> = Vec::new();
@@ -1513,7 +1746,7 @@ impl Engine {
             signal(pid, birth, libc::SIGCONT);
         }
         if paused > 0.0 {
-            for running in self.running.values_mut() {
+            for running in self.running.values_mut().filter(|running| running.is_compile()) {
                 if let Some(started) = running.record["started_monotonic"].as_f64() {
                     running.record["started_monotonic"] = json!(started + paused);
                 }
@@ -1639,7 +1872,11 @@ impl Engine {
                 let group: Group =
                     serde_json::from_value(request["group"].clone()).map_err(|e| e.to_string())?;
                 group.validate()?;
-                if let Some(job) = group.jobs.iter().find(|job| job.expected_runtime_secs.is_none()) {
+                if let Some(job) = group
+                    .jobs
+                    .iter()
+                    .find(|job| job.execution_class.is_compile() && job.expected_runtime_secs.is_none())
+                {
                     return Err(format!("compile job {} {}", job.job_id, contract::UNDECLARED_RUNTIME));
                 }
                 let warnings: Vec<String> = group
@@ -1850,7 +2087,16 @@ impl Engine {
                 &json!({"pending":pending,"running":running,"reason":reason}),
             )
             .await?;
+            let pending_ids: Vec<String> = pending
+                .iter()
+                .filter_map(|result| result["job_id"].as_str().map(str::to_owned))
+                .collect();
             self.finish_all(pending).await?;
+            for job_id in pending_ids {
+                if let Some(claim_id) = self.host_claims.remove(&job_id) {
+                    self.host_memory.withdraw_internal(&claim_id).await?;
+                }
+            }
             for target in running {
                 let id = target["job_id"].as_str().unwrap();
                 let active = self.running.get_mut(id).unwrap();
@@ -1883,6 +2129,7 @@ impl Engine {
     fn recontain(&self) -> usize {
         self.running
             .iter()
+            .filter(|(_, running)| running.is_compile())
             .filter(|(id, running)| {
                 running.record["memory_bytes"]
                     .as_u64()
@@ -1907,20 +2154,25 @@ impl Engine {
     fn cores_held(&self) -> BTreeSet<usize> {
         self.running
             .values()
-            .filter(|running| !running.offloaded())
+            .filter(|running| running.is_compile() && !running.offloaded())
             .filter_map(|running| running.record["cpu"].as_u64())
             .map(|cpu| cpu as usize)
             .collect()
     }
-    /// What running compiles reserve beyond the resident memory of their process trees in `sample`.
+    /// What running compiles (and lightweight remote-wait processes) reserve beyond the resident memory of their
+    /// process trees in `sample`. Running `ExecutionClass::Host` tasks are accounted solely by their
+    /// `HostMemoryClaim` in `claims_unused`, never here.
     fn memory_reserved(&self, sample: &Snapshot) -> u64 {
         let processes = sample.process_tree();
         self.running.values().fold(0u64, |memory, running| {
             let r = &running.record;
+            let declared = match running.execution_class() {
+                ExecutionClass::Compile => running.effective_memory_bytes(self.config.average_ram),
+                ExecutionClass::Host => return memory,
+                ExecutionClass::RemoteWait => r["memory_bytes"].as_u64().unwrap_or(REMOTE_WAIT_DEFAULT_MEMORY),
+            };
             memory.saturating_add(
-                running
-                    .effective_memory_bytes(self.config.average_ram)
-                    .saturating_sub(processes.rss(r["pid"].as_u64().map(|pid| pid as u32))),
+                declared.saturating_sub(processes.rss(r["pid"].as_u64().map(|pid| pid as u32))),
             )
         })
     }
@@ -1973,7 +2225,8 @@ impl Engine {
             let mut asked = 0usize;
             for index in self.progress.pending(id) {
                 let job = &group.jobs[index];
-                if self.dependencies_met(job)
+                if job.execution_class.is_compile()
+                    && self.dependencies_met(job)
                     && self.class(job) == Class::Ordinary
                     && !head.is_some_and(|head| head.is_job(&job.job_id))
                 {
@@ -2022,11 +2275,13 @@ impl Engine {
             self.reap().await?;
             return Ok(());
         }
+        self.check_cancel_files().await?;
         self.observe().await?;
         self.reap().await?;
         if !self.draining {
             self.fail_unrunnable(&sample).await?;
         }
+        self.stage_host_tasks().await?;
         let now = self.clock.wall();
         let headroom = self.config.minimum_ram;
         let mut record = self.journal.begin(now);
@@ -2037,6 +2292,7 @@ impl Engine {
             .host_memory
             .open(&sample, fresh, charged, headroom, own, &mut record)
             .await?;
+        self.flush_mux_events();
         self.protect(&sample, fresh).await?;
         let candidates = self.compile_candidates(opened, now);
         let standing = self.compile_standing();
@@ -2047,6 +2303,7 @@ impl Engine {
             .host_memory
             .serve(&sample, headroom, turns, compile_slots, &mut record)
             .await?;
+        self.flush_mux_events();
         self.retire(now).await?;
         record.persisted(Persisting::Serve, self.clock.monotonic(), budget);
         let mut slots = Slots::of(&sample, self.cores_held());
@@ -2070,6 +2327,7 @@ impl Engine {
             .host_memory
             .close(&sample, headroom, self.ram_held(), Persisting::Close, purse.memory, &mut record)
             .await?;
+        self.flush_mux_events();
         record.persisted(Persisting::Close, self.clock.monotonic(), purse.memory);
         if launching {
             self.launch_large(&sample, &mut slots, &mut purse, &oldest, &mut record).await?;
@@ -2078,7 +2336,12 @@ impl Engine {
             .host_memory
             .close(&sample, headroom, self.ram_held(), Persisting::LargeClose, purse.memory, &mut record)
             .await?;
+        self.flush_mux_events();
         record.persisted(Persisting::LargeClose, self.clock.monotonic(), left);
+        self.launch_host_tasks(&sample).await?;
+        if launching {
+            self.launch_remote_waits(left).await?;
+        }
         self.order.retain(|id| !self.progress.complete(id));
         let mut decisions = self.decisions(opened.serviceable);
         decisions.extend(self.host_memory.decisions());
@@ -2098,11 +2361,16 @@ impl Engine {
                 .sample(id)
                 .map_or_else(|| processes.rss(running.record["pid"].as_u64().map(|pid| pid as u32)), |(memory, _)| memory)
         };
-        let ending: u64 = self.running.iter().filter(|(_, running)| running.record["preempted"] == true).map(|(id, running)| holds(id, running)).sum();
+        let ending: u64 = self
+            .running
+            .iter()
+            .filter(|(_, running)| running.is_compile() && running.record["preempted"] == true)
+            .map(|(id, running)| holds(id, running))
+            .sum();
         let candidates = self
             .running
             .iter()
-            .filter(|(_, running)| !running.record["termination_reason"].is_string())
+            .filter(|(_, running)| running.is_compile() && !running.record["termination_reason"].is_string())
             .map(|(id, running)| protection::Candidate {
                 job: id.clone(),
                 started: running.record["started_monotonic"].as_f64().unwrap_or(0.0),
@@ -2137,7 +2405,11 @@ impl Engine {
         self.store
             .write(Operation::new("protection", id), &self.config.state.join("running").join(format!("{id}.json")), &running.record)
             .await?;
-        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(self.config.state.join("logs").join(format!("{id}.log"))) {
+        let log_path = running.record["log_path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.config.state.join("logs").join(format!("{id}.log")));
+        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(log_path) {
             let _ = writeln!(log, "compile-queue: {PREEMPTED}");
         }
         self.containment.kill(id);
@@ -2158,7 +2430,16 @@ impl Engine {
             };
             let impossible: Vec<_> = self.progress.pending(&id).map(|index| &group.jobs[index])
                 .filter_map(|job| self.refusal(sample, job).map(|detail| self.result(&id, job, "fail", detail))).collect();
+            let impossible_ids: Vec<String> = impossible
+                .iter()
+                .filter_map(|r| r["job_id"].as_str().map(str::to_owned))
+                .collect();
             self.finish_all(impossible).await?;
+            for job_id in impossible_ids {
+                if let Some(claim_id) = self.host_claims.remove(&job_id) {
+                    self.host_memory.withdraw_internal(&claim_id).await?;
+                }
+            }
         }
         // Propagate failed dependencies to a fixed point before choosing work.
         // A failure re-marks its group, so the loop ends when none remains.
@@ -2179,18 +2460,427 @@ impl Engine {
                 })
                 .map(|job| self.result(&id, job, "fail", "compile prerequisite failed"))
                 .collect();
+            let blocked_ids: Vec<String> = blocked
+                .iter()
+                .filter_map(|r| r["job_id"].as_str().map(str::to_owned))
+                .collect();
             self.finish_all(blocked).await?;
+            for job_id in blocked_ids {
+                if let Some(claim_id) = self.host_claims.remove(&job_id) {
+                    self.host_memory.withdraw_internal(&claim_id).await?;
+                }
+            }
         }
         Ok(())
     }
-    /// Why a pending job can never run: its cell exceeds the host's capacity, or it declares no runtime, which
-    /// every compile the service starts declares.
+    /// Why a pending job can never run: its memory exceeds the host's capacity, or a compile job declares no runtime.
     fn refusal(&self, sample: &Snapshot, job: &Job) -> Option<&'static str> {
-        let beyond = sample.capacity > 0 && self.cell(job).limit > sample.capacity.saturating_sub(self.config.minimum_ram);
-        match (beyond, job.expected_runtime_secs) {
-            (true, _) => Some("compiler memory requirement exceeds host/cgroup capacity after required headroom"),
-            (false, None) => Some(contract::UNDECLARED_RUNTIME),
-            (false, Some(_)) => None,
+        let limit = match job.execution_class {
+            ExecutionClass::Compile => self.cell(job).limit,
+            ExecutionClass::Host => Self::host_memory_need(job),
+            ExecutionClass::RemoteWait => Self::remote_wait_memory_need(job),
+        };
+        let beyond = sample.capacity > 0 && limit > sample.capacity.saturating_sub(self.config.minimum_ram);
+        match (beyond, job.execution_class, job.expected_runtime_secs) {
+            (true, _, _) => Some("compiler memory requirement exceeds host/cgroup capacity after required headroom"),
+            (false, ExecutionClass::Compile, None) => Some(contract::UNDECLARED_RUNTIME),
+            _ => None,
+        }
+    }
+    /// Cancels queued jobs whose `cancel_file` exists and marks running jobs whose `cancel_file` appeared so `reap`
+    /// terminates their process group cleanly.
+    async fn check_cancel_files(&mut self) -> Result<(), String> {
+        let mut cancel_pending = Vec::new();
+        let mut cancelled_job_ids = Vec::new();
+        for group_id in &self.order {
+            let group = &self.groups[group_id];
+            for index in self.progress.pending(group_id) {
+                let job = &group.jobs[index];
+                if job.cancel_file.as_ref().is_some_and(|path| path.exists()) {
+                    let mut result = self.result(group_id, job, "cancelled", "cancel file appeared");
+                    result["returncode"] = json!(125);
+                    cancel_pending.push(result);
+                    cancelled_job_ids.push(job.job_id.clone());
+                }
+            }
+        }
+        if !cancel_pending.is_empty() {
+            self.finish_all(cancel_pending).await?;
+            for job_id in cancelled_job_ids {
+                if let Some(claim_id) = self.host_claims.remove(&job_id) {
+                    self.host_memory.withdraw_internal(&claim_id).await?;
+                }
+            }
+        }
+        let mut to_mark = Vec::new();
+        for (id, running) in &mut self.running {
+            if running.record["termination_reason"].is_string() {
+                continue;
+            }
+            let appeared = running.record["job"]["cancel_file"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path).exists());
+            if appeared {
+                running.record["termination_reason"] = json!("cancel file appeared");
+                running.record["cancelled"] = json!(true);
+                to_mark.push(id.clone());
+            }
+        }
+        for id in to_mark {
+            self.store
+                .write(
+                    Operation::new("cancel file mark", &id),
+                    &self.config.state.join("running").join(format!("{id}.json")),
+                    &self.running[&id].record,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+    /// Registers internal `HostOnly` `handoff: true` claims in `HostMemory` for ready `ExecutionClass::Host` jobs
+    /// before the tick's `open` / `serve` / `close` passes.
+    async fn stage_host_tasks(&mut self) -> Result<(), String> {
+        if self.draining {
+            let staged: Vec<String> = std::mem::take(&mut self.host_claims).into_values().collect();
+            for claim_id in staged {
+                self.host_memory.withdraw_internal(&claim_id).await?;
+            }
+            return Ok(());
+        }
+        let stale: Vec<String> = self
+            .host_claims
+            .keys()
+            .filter(|job_id| self.results.contains_key(*job_id) || self.running.contains_key(*job_id))
+            .cloned()
+            .collect();
+        for job_id in stale {
+            if let Some(claim_id) = self.host_claims.remove(&job_id) {
+                self.host_memory.withdraw_internal(&claim_id).await?;
+            }
+        }
+        let mut group_active: BTreeMap<String, usize> = BTreeMap::new();
+        for running in self.running.values() {
+            if let Some(group) = running.record["group_id"].as_str() {
+                *group_active.entry(group.to_owned()).or_default() += 1;
+            }
+        }
+        for job_id in self.host_claims.keys() {
+            if let Some(group) = self.progress.owner(job_id) {
+                *group_active.entry(group.to_owned()).or_default() += 1;
+            }
+        }
+        let mut to_stage: Vec<(String, Job)> = Vec::new();
+        for group_id in &self.order {
+            let group = &self.groups[group_id];
+            let mut active = group_active.get(group_id).copied().unwrap_or(0);
+            for index in self.progress.pending(group_id) {
+                if group.max_running > 0 && active >= group.max_running {
+                    break;
+                }
+                let job = &group.jobs[index];
+                if job.execution_class == ExecutionClass::Host
+                    && !self.host_claims.contains_key(&job.job_id)
+                    && self.dependencies_met(job)
+                    && !job.cancel_file.as_ref().is_some_and(|p| p.exists())
+                {
+                    to_stage.push((group_id.clone(), job.clone()));
+                    active += 1;
+                }
+            }
+        }
+        for (group_id, job) in to_stage {
+            self.sequence += 1;
+            let claim_id = format!("ht-{}-{}-{}", self.instance.pid, self.instance.start_ticks, self.sequence);
+            let need = Self::host_memory_need(&job);
+            let party = self.parties.of(&group_id).to_owned();
+            let priority = self.parties.priority(&group_id);
+            self.host_memory
+                .register_internal_host_task(
+                    claim_id.clone(),
+                    self.instance.pid,
+                    self.instance.start_ticks,
+                    need,
+                    format!("host:{group_id}:{}", job.job_id),
+                    party,
+                    priority,
+                )
+                .await?;
+            self.host_claims.insert(job.job_id, claim_id);
+        }
+        Ok(())
+    }
+    /// Spawns `ExecutionClass::Host` jobs whose staged internal claims were just granted by `HostMemory`.
+    async fn launch_host_tasks(&mut self, sample: &Snapshot) -> Result<(), String> {
+        let staged: Vec<(String, String)> = self
+            .host_claims
+            .iter()
+            .map(|(job_id, claim_id)| (job_id.clone(), claim_id.clone()))
+            .collect();
+        for (job_id, claim_id) in staged {
+            match self.host_memory.internal_claim_state(&claim_id) {
+                InternalClaimState::Pending => {}
+                InternalClaimState::Missing => {
+                    self.host_claims.remove(&job_id);
+                }
+                InternalClaimState::Failed(error) => {
+                    self.host_claims.remove(&job_id);
+                    self.host_memory.withdraw_internal(&claim_id).await?;
+                    if !self.results.contains_key(&job_id) && !self.running.contains_key(&job_id) {
+                        if let Some((group_id, job)) = self.find_job(&job_id) {
+                            let result = self.result(&group_id, &job, "fail", &error);
+                            self.finish(result).await?;
+                        }
+                    }
+                }
+                InternalClaimState::Granted { bytes } => {
+                    self.host_claims.remove(&job_id);
+                    if self.draining || self.results.contains_key(&job_id) || self.running.contains_key(&job_id) {
+                        self.host_memory.withdraw_internal(&claim_id).await?;
+                        continue;
+                    }
+                    let Some((group_id, job)) = self.find_job(&job_id) else {
+                        self.host_memory.withdraw_internal(&claim_id).await?;
+                        continue;
+                    };
+                    if job.cancel_file.as_ref().is_some_and(|p| p.exists()) {
+                        self.host_memory.withdraw_internal(&claim_id).await?;
+                        let mut result = self.result(&group_id, &job, "cancelled", "cancel file appeared");
+                        result["returncode"] = json!(125);
+                        self.finish(result).await?;
+                        continue;
+                    }
+                    let _ = self
+                        .launch_non_compile(group_id, job, bytes, Some(claim_id), Some(sample))
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn find_job(&self, job_id: &str) -> Option<(String, Job)> {
+        let group_id = self.progress.owner(job_id)?.to_owned();
+        let job = self
+            .groups
+            .get(&group_id)?
+            .jobs
+            .iter()
+            .find(|job| job.job_id == job_id)?
+            .clone();
+        Some((group_id, job))
+    }
+    /// Launches ready `ExecutionClass::RemoteWait` jobs using 0 local CPU slots, bounded by `group.max_running`,
+    /// `REMOTE_WAIT_MAX_PER_PARTY`, `REMOTE_WAIT_MAX_GLOBAL`, and remaining RAM budget.
+    async fn launch_remote_waits(&mut self, mut budget: Budget) -> Result<(), String> {
+        let mut global_running = 0usize;
+        let mut party_running: BTreeMap<String, usize> = BTreeMap::new();
+        let mut group_running: BTreeMap<String, usize> = BTreeMap::new();
+        for running in self.running.values() {
+            if let Some(group) = running.record["group_id"].as_str() {
+                *group_running.entry(group.to_owned()).or_default() += 1;
+                if running.execution_class() == ExecutionClass::RemoteWait {
+                    global_running += 1;
+                    *party_running.entry(self.parties.of(group).to_owned()).or_default() += 1;
+                }
+            }
+        }
+        while global_running < REMOTE_WAIT_MAX_GLOBAL {
+            let mut picked: Option<(String, Job, u64)> = None;
+            let mut best_held = usize::MAX;
+            for id in &self.order {
+                let group = &self.groups[id];
+                let g_run = group_running.get(id).copied().unwrap_or(0);
+                if group.max_running > 0 && g_run >= group.max_running {
+                    continue;
+                }
+                let party = self.parties.of(id);
+                let p_run = party_running.get(party).copied().unwrap_or(0);
+                if p_run >= REMOTE_WAIT_MAX_PER_PARTY || p_run >= best_held {
+                    continue;
+                }
+                let job = self
+                    .progress
+                    .pending(id)
+                    .map(|index| &group.jobs[index])
+                    .find(|job| {
+                        job.execution_class == ExecutionClass::RemoteWait
+                            && self.dependencies_met(job)
+                            && !job.cancel_file.as_ref().is_some_and(|p| p.exists())
+                            && budget.fits(Self::remote_wait_memory_need(job))
+                    });
+                if let Some(job) = job {
+                    best_held = p_run;
+                    picked = Some((id.clone(), job.clone(), Self::remote_wait_memory_need(job)));
+                }
+            }
+            let Some((group_id, job, need)) = picked else {
+                break;
+            };
+            let party = self.parties.of(&group_id).to_owned();
+            if self
+                .launch_non_compile(group_id.clone(), job, need, None, None)
+                .await?
+            {
+                budget = budget.less(need);
+                global_running += 1;
+                *party_running.entry(party).or_default() += 1;
+                *group_running.entry(group_id).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+    /// Launches an `ExecutionClass::Host` or `ExecutionClass::RemoteWait` job without CPU slot reservation,
+    /// affinity pinning, compile thread limits, cgroup `memory.max`, or `COMPILE_QUEUE_JOB`.
+    async fn launch_non_compile(
+        &mut self,
+        group: String,
+        job: Job,
+        memory_bytes: u64,
+        host_claim_id: Option<String>,
+        sample: Option<&Snapshot>,
+    ) -> Result<bool, String> {
+        let id = job.job_id.clone();
+        let kind = if job.execution_class == ExecutionClass::Host {
+            "host task"
+        } else {
+            "remote wait"
+        };
+        let log_path = job
+            .log_path
+            .clone()
+            .unwrap_or_else(|| self.config.state.join("logs").join(format!("{id}.log")));
+        let path = self.config.state.join("running").join(format!("{id}.json"));
+        let started = self.clock.monotonic();
+        let mut record = json!({
+            "group_id": group,
+            "job_id": id,
+            "boot_id": self.instance.boot_id,
+            "pid": null,
+            "start_ticks": null,
+            "cpu": null,
+            "memory_bytes": memory_bytes,
+            "job": job,
+            "log_path": log_path,
+            "queued_at": self.queued_at(&group),
+            "started_at": self.clock.wall(),
+            "started_monotonic": started,
+        });
+        if let Some(claim_id) = &host_claim_id {
+            record["host_claim_id"] = json!(claim_id);
+        }
+        self.store
+            .write(Operation::new("intent", &id), &path, &record)
+            .await?;
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| e.to_string());
+        let spawned = opened.and_then(|log| {
+            let mut command = Command::new(&job.argv[0]);
+            command.args(&job.argv[1..]).current_dir(&job.cwd);
+            if !job.inherit_environment {
+                command.env_clear();
+            }
+            command.envs(job.env.iter());
+            for name in [
+                "NOTIFY_SOCKET",
+                "WATCHDOG_PID",
+                "WATCHDOG_USEC",
+                "LISTEN_FDS",
+                "LISTEN_PID",
+                "LISTEN_FDNAMES",
+            ] {
+                command.env_remove(name);
+            }
+            command
+                .env("COMPILE_QUEUE_GROUP", &group)
+                .env("COMPILE_QUEUE_STATE", &self.config.state);
+            if let Some(claim_id) = &host_claim_id {
+                let handover = Handover {
+                    claim_id: claim_id.clone(),
+                    memory_bytes,
+                    state_dir: self.config.state.clone(),
+                };
+                let encoded = serde_json::to_string(&handover).map_err(|e| e.to_string())?;
+                command.env(HANDOVER, encoded);
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().map_err(|e| e.to_string())?)
+                .stderr(log)
+                .kill_on_drop(false);
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut empty: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut empty);
+                    let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                    if rc != 0 {
+                        return Err(std::io::Error::from_raw_os_error(rc));
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn().map_err(|e| e.to_string())
+        });
+        match spawned {
+            Ok(mut child) => {
+                let pid = child.id().ok_or("missing task PID")?;
+                let birth = identity(pid)
+                    .ok()
+                    .map(|v| v.0)
+                    .or_else(|| crate::procs::started(pid));
+                if let Some(claim_id) = &host_claim_id {
+                    self.host_memory
+                        .attach_internal_owner(claim_id, pid, birth.unwrap_or(0), sample)
+                        .await?;
+                }
+                record["pid"] = json!(pid);
+                record["start_ticks"] = json!(birth);
+                if let Err(error) = self
+                    .store
+                    .write(Operation::new("pid", &id), &path, &record)
+                    .await
+                {
+                    let _ = child.kill().await;
+                    if let Some(claim_id) = &host_claim_id {
+                        let _ = self.host_memory.withdraw_internal(claim_id).await;
+                    }
+                    return Err(error.into());
+                }
+                self.progress.start(&id);
+                self.running.insert(
+                    id,
+                    Running {
+                        record,
+                        child: Some(child),
+                        exit: None,
+                        awaiting_exit: false,
+                        samples: Samples::default(),
+                        account: Account::restored(),
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(claim_id) = &host_claim_id {
+                    let _ = self.host_memory.withdraw_internal(claim_id).await;
+                }
+                let mut result =
+                    self.result(&group, &job, "fail", &format!("cannot launch {kind}: {error}"));
+                result["returncode"] = json!(127);
+                result["log_path"] = json!(log_path);
+                self.finish(result).await?;
+                self.store
+                    .remove_file(Operation::new("intent removal", &id), &path)
+                    .await?;
+                Ok(false)
+            }
         }
     }
     /// Ordinary jobs take the free slots by slot shares, the aged head among them. A job's budget is the memory
@@ -2342,7 +3032,10 @@ impl Engine {
             self.clock.wall(),
         );
         let id = job.job_id.clone();
-        let log_path = self.config.state.join("logs").join(format!("{id}.log"));
+        let log_path = job
+            .log_path
+            .clone()
+            .unwrap_or_else(|| self.config.state.join("logs").join(format!("{id}.log")));
         let path = self.config.state.join("running").join(format!("{id}.json"));
         let limit = cell.limit;
         let launched = Launch { cell_bytes: cell.limit, expected_bytes: cell.expected, lending_bytes: charge.lending };
@@ -2354,6 +3047,9 @@ impl Engine {
         // explicit unknown result after restart; only an attempt that outgrew
         // its memory cell runs again.
         self.store.write(Operation::new("intent", &id), &path, &record).await?;
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2575,16 +3271,20 @@ impl Engine {
                         &running.record,
                     )
                     .await?;
+                    let sig = if running.is_compile() {
+                        match stage {
+                            0 => libc::SIGINT,
+                            1 => libc::SIGTERM,
+                            _ => libc::SIGKILL,
+                        }
+                    } else {
+                        match stage {
+                            0 | 1 => libc::SIGTERM,
+                            _ => libc::SIGKILL,
+                        }
+                    };
                     for (p, birth) in members {
-                        signal(
-                            p,
-                            birth,
-                            match stage {
-                                0 => libc::SIGINT,
-                                1 => libc::SIGTERM,
-                                _ => libc::SIGKILL,
-                            },
-                        );
+                        signal(p, birth, sig);
                     }
                 }
                 continue;
@@ -2597,10 +3297,65 @@ impl Engine {
             {
                 continue;
             }
-            let usage = self.containment.release(id);
             let record = &running.record;
             let job: Job =
                 serde_json::from_value(record["job"].clone()).map_err(|e| e.to_string())?;
+            if !job.execution_class.is_compile() {
+                self.host_claims.remove(id);
+                let claim_observed = match record["host_claim_id"].as_str() {
+                    Some(claim_id) => self.host_memory.withdraw_internal(claim_id).await?,
+                    None => None,
+                };
+                let reason = record["termination_reason"].as_str();
+                let limit = record["memory_bytes"].as_u64().unwrap_or(0);
+                let kind = if job.execution_class == ExecutionClass::Host {
+                    "host task"
+                } else {
+                    "remote wait"
+                };
+                let (outcome, detail) = if record["cancelled"] == true {
+                    ("cancelled", reason.unwrap_or("owner cancelled task").to_owned())
+                } else if let Some(reason) = reason {
+                    ("fail", reason.to_owned())
+                } else {
+                    match running.exit {
+                        Some(0) => ("success", format!("{kind} exited successfully")),
+                        Some(_) => ("fail", format!("{kind} exited with non-zero status")),
+                        None => (
+                            "lost",
+                            format!("daemon lost the {kind} exit status; exact signal/cause unknown"),
+                        ),
+                    }
+                };
+                let mut result = self.result(
+                    record["group_id"].as_str().ok_or("missing group")?,
+                    &job,
+                    outcome,
+                    &detail,
+                );
+                result["returncode"] = json!(running.exit);
+                result["started_at"] = record["started_at"].clone();
+                result["queued_at"] = record["queued_at"].clone();
+                result["log_path"] = record["log_path"].clone();
+                result["pid"] = record["pid"].clone();
+                result["memory_limit_bytes"] = json!(limit);
+                result["peak_memory_bytes"] = json!(claim_observed.as_ref().and_then(|obs| {
+                    obs["observed_peak_bytes"]
+                        .as_u64()
+                        .or_else(|| obs["observed_high_water_bytes"].as_u64())
+                }));
+                let seconds = elapsed(record, &self.instance.boot_id, self.clock.monotonic());
+                result["execution_seconds"] = json!(seconds);
+                result["warnings"] = json!([]);
+                self.finish(result).await?;
+                let path = self.config.state.join("running").join(format!("{id}.json"));
+                self.store
+                    .remove_file(Operation::new("reaped running record", id), &path)
+                    .await?;
+                finished.insert(id.clone());
+                continue;
+            }
+            let usage = self.containment.release(id);
             if record["preempted"] == true {
                 self.progress.requeue(id);
                 let path = self.config.state.join("running").join(format!("{id}.json"));
@@ -2620,9 +3375,13 @@ impl Engine {
                     started_at: record["started_at"].as_f64().unwrap_or(0.0),
                 };
                 outgrew.push((group.to_owned(), Charge::held(limit, running.lending()), donor));
+                let log_path = record["log_path"]
+                    .as_str()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.config.state.join("logs").join(format!("{id}.log")));
                 let mut log = std::fs::OpenOptions::new()
                     .append(true)
-                    .open(self.config.state.join("logs").join(format!("{id}.log")))
+                    .open(log_path)
                     .map_err(|e| e.to_string())?;
                 writeln!(log, "compile-queue: out of memory in its {} MiB cell", limit >> 20)
                     .map_err(|e| e.to_string())?;
@@ -2699,7 +3458,7 @@ impl Engine {
         let running: Vec<(String, u64)> = self
             .running
             .values()
-            .filter(|running| running.record["group_id"] == group)
+            .filter(|running| running.is_compile() && running.record["group_id"] == group)
             .filter_map(|running| {
                 Some((
                     running.record["job_id"].as_str()?.to_owned(),
@@ -2711,6 +3470,7 @@ impl Engine {
             .progress
             .pending(group)
             .map(|index| &self.groups[group].jobs[index])
+            .filter(|pending| pending.execution_class.is_compile())
             .map(|pending| (pending.job_id.clone(), self.cell(pending).limit))
             .collect();
         for (id, limit) in self.growth.out_of_memory(released.cap(), &running, &waiting) {
@@ -4350,7 +5110,7 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload", "claim_handoff", "host_tasks", "remote_compile_slots"])
         );
         finish_fixture(engine, sample).await;
     }
@@ -8902,6 +9662,206 @@ mod tests {
             !engine.running.contains_key("med"),
             "120 s exceeds 10 s shadow time and must NOT backfill behind long_run's 900 s horizon"
         );
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn host_execution_class_runs_without_cpu_slots_receives_claim_writes_log_and_honors_cancel_file_and_dag() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        // Fill every eligible CPU compile slot so zero compile slots remain.
+        cores(&mut sample, 4); // 3 eligible compile cores
+        sample.available = 30 * GIB;
+        sample.idle = 3;
+        publish_timed(&mut engine, "c1", "fill-1", &[("fill-1", GIB, 60)], 0.0, 0).await;
+        publish_timed(&mut engine, "c2", "fill-2", &[("fill-2", GIB, 60)], 0.0, 0).await;
+        publish_timed(&mut engine, "c3", "fill-3", &[("fill-3", GIB, 60)], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.cores_held().len(), 3, "all 3 eligible compile cores are full");
+        sample.idle = 0;
+
+        let state = engine.config.state.clone();
+        let host_log = state.join("custom-host.log");
+        let queued_cancel = state.join("queued.cancel");
+        let running_cancel = state.join("running.cancel");
+        std::fs::write(&queued_cancel, b"stop").unwrap();
+
+        let program = std::env::var("PATH")
+            .unwrap()
+            .split(':')
+            .map(|p| PathBuf::from(p).join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let host_script = "import json, os, sys\n\
+            claim = json.loads(os.environ['HOST_MEMORY_CLAIM'])\n\
+            assert claim['memory_bytes'] == 512 * 1024 * 1024\n\
+            assert 'COMPILE_QUEUE_JOB' not in os.environ\n\
+            print('HOST_OK:' + claim['claim_id'], flush=True)\n\
+            print('HOST_ERR', file=sys.stderr, flush=True)";
+        let dep_script = "print('DEP_OK', flush=True)";
+        let slow_script = "import time\nwhile True: time.sleep(0.05)";
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "host-party",
+                "group": {
+                    "group_id": "host-dag",
+                    "jobs": [
+                        {
+                            "job_id": "host-first",
+                            "argv": [program, "-S", "-c", host_script],
+                            "cwd": state,
+                            "memory_bytes": 512 * MIB,
+                            "execution_class": "host",
+                            "log_path": host_log
+                        },
+                        {
+                            "job_id": "host-after",
+                            "argv": [program, "-S", "-c", dep_script],
+                            "cwd": state,
+                            "execution_class": "host",
+                            "dependencies": ["host-first"]
+                        },
+                        {
+                            "job_id": "host-cancelled-queued",
+                            "argv": [program, "-S", "-c", dep_script],
+                            "cwd": state,
+                            "execution_class": "host",
+                            "cancel_file": queued_cancel
+                        },
+                        {
+                            "job_id": "host-cancelled-running",
+                            "argv": [program, "-S", "-c", slow_script],
+                            "cwd": state,
+                            "execution_class": "host",
+                            "cancel_file": running_cancel
+                        }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+
+        // Tick 1: queued cancel file cancels immediately; host-first and host-cancelled-running launch with 0 CPU slots!
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.results["host-cancelled-queued"]["outcome"], "cancelled");
+        assert_eq!(engine.results["host-cancelled-queued"]["returncode"], 125);
+        assert!(engine.running.contains_key("host-first") || engine.results.contains_key("host-first"));
+        assert!(engine.running.contains_key("host-cancelled-running"));
+        assert!(!engine.running.contains_key("host-after"), "host-after waits for host-first");
+        assert_eq!(engine.cores_held().len(), 3, "host tasks consume 0 compiler CPU slots");
+
+        // Wait for host-first and then its dependent host-after to complete.
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if engine.results.contains_key("host-after") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.results["host-first"]["outcome"], "success");
+        assert_eq!(engine.results["host-after"]["outcome"], "success");
+        assert_eq!(engine.results["host-first"]["log_path"], json!(host_log));
+        let logged = std::fs::read_to_string(&host_log).unwrap();
+        assert!(logged.contains("HOST_OK:") && logged.contains("HOST_ERR"), "host log: {logged}");
+
+        // Touch cancel_file while host-cancelled-running is live: terminates cleanly and marks cancelled.
+        std::fs::write(&running_cancel, b"stop").unwrap();
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if engine.results.contains_key("host-cancelled-running") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.results["host-cancelled-running"]["outcome"], "cancelled");
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn remote_wait_runs_with_zero_local_cpu_slots_respects_dag_max_running_and_64mib_default() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 4); // 3 eligible cores, party 2/3 cap = 2
+        sample.available = 30 * GIB;
+        sample.idle = 3;
+        // Saturate party "p"'s 2/3 local CPU cap (2 compiles) AND the 3rd eligible core with party "q".
+        publish_timed(&mut engine, "p", "p-compiles", &[("p1", GIB, 60), ("p2", GIB, 60)], 0.0, 0).await;
+        publish_timed(&mut engine, "q", "q-compile", &[("q1", GIB, 60)], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.cores_held().len(), 3, "all local compile cores saturated");
+        assert_eq!(engine.party_running("p"), 2, "party p is at its 2/3 local compile cap");
+        sample.idle = 0;
+
+        let state = engine.config.state.clone();
+        let rw_log = state.join("remote-wait.log");
+        let program = std::env::var("PATH")
+            .unwrap()
+            .split(':')
+            .map(|p| PathBuf::from(p).join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let rw_script = "import pathlib, time\n\
+            print('RW_STARTED', flush=True)\n\
+            while not pathlib.Path('rw-done').exists(): time.sleep(0.01)";
+        // Submit a remote_wait group for the ALREADY-SATURATED party "p" with max_running = 1 and memory_bytes = 0.
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "p",
+                "group": {
+                    "group_id": "remote-group",
+                    "max_running": 1,
+                    "jobs": [
+                        {
+                            "job_id": "rw-1",
+                            "argv": [program, "-S", "-c", rw_script],
+                            "cwd": state,
+                            "execution_class": "remote_wait",
+                            "log_path": rw_log
+                        },
+                        {
+                            "job_id": "rw-2",
+                            "argv": [program, "-S", "-c", "print('RW2_OK')"],
+                            "cwd": state,
+                            "execution_class": "remote_wait",
+                            "dependencies": ["rw-1"]
+                        },
+                        {
+                            "job_id": "rw-3",
+                            "argv": [program, "-S", "-c", "print('RW3_OK')"],
+                            "cwd": state,
+                            "execution_class": "remote_wait"
+                        }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(engine.running.contains_key("rw-1"), "rw-1 launches despite 0 free CPU slots and full 2/3 party cap");
+        assert!(!engine.running.contains_key("rw-2"), "rw-2 waits for rw-1 dependency");
+        assert!(!engine.running.contains_key("rw-3"), "rw-3 waits for group.max_running=1");
+        assert_eq!(engine.running["rw-1"].record["memory_bytes"], json!(64 * MIB), "defaults to 64 MiB, not average_ram");
+        assert!(engine.running["rw-1"].record["cpu"].is_null(), "no CPU core pinned");
+        assert_eq!(engine.cores_held().len(), 3, "compile CPU slots unchanged");
+
+        std::fs::write(state.join("rw-done"), b"ok").unwrap();
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if engine.progress.complete("remote-group") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(engine.progress.complete("remote-group"));
+        for id in ["rw-1", "rw-2", "rw-3"] {
+            assert_eq!(engine.results[id]["outcome"], "success", "{id} result: {}", engine.results[id]);
+        }
+        assert!(std::fs::read_to_string(&rw_log).unwrap().contains("RW_STARTED"));
         replays(&engine);
         finish_fixture(engine, sample).await;
     }

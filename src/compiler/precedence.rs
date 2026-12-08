@@ -53,6 +53,17 @@ impl Class {
         }
     }
 
+    /// A claim's class when it may be tied to a told GPU place: a `gpu_place` claim at most `LARGE_REQUEST`
+    /// carrying a verified told-place handle enters the GPU pass (`Class::Gpu`); every other claim follows
+    /// `Class::of`.
+    pub fn of_claim(bytes: u64, purpose: Option<Purpose>, has_told_place: bool) -> Self {
+        if bytes <= LARGE_REQUEST && purpose == Some(Purpose::GpuPlace) && has_told_place {
+            Self::Gpu
+        } else {
+            Self::of(bytes, purpose)
+        }
+    }
+
     /// Why a request of this class waits beyond its memory.
     pub fn waiting(self) -> Option<&'static str> {
         match self {
@@ -808,6 +819,16 @@ mod tests {
         assert_eq!(Class::of(LARGE_REQUEST + 1, Some(Purpose::GpuPlace)), Class::Large, "a large GPU place parks");
         assert_eq!(Class::of(1, Some(Purpose::HostOnly)), Class::Ordinary);
         assert!(Class::Gpu < Class::Ordinary && Class::Ordinary < Class::Large, "the order the passes serve them in");
+    }
+
+    #[test]
+    fn only_a_told_gpu_place_claim_at_most_large_request_is_gpu_class() {
+        assert_eq!(Class::of_claim(LARGE_REQUEST, Some(Purpose::GpuPlace), true), Class::Gpu);
+        assert_eq!(Class::of_claim(LARGE_REQUEST, Some(Purpose::GpuPlace), false), Class::Ordinary);
+        assert_eq!(Class::of_claim(LARGE_REQUEST + 1, Some(Purpose::GpuPlace), true), Class::Large);
+        assert_eq!(Class::of_claim(LARGE_REQUEST + 1, Some(Purpose::GpuPlace), false), Class::Large);
+        assert_eq!(Class::of_claim(1, Some(Purpose::HostOnly), true), Class::Ordinary);
+        assert_eq!(Class::of_claim(1, None, true), Class::Ordinary);
     }
 
     const GIB: u64 = 1 << 30;

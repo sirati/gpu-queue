@@ -1249,8 +1249,8 @@ struct Unwritten {
     table: &'static str,
     row: Row,
 }
-/// Why no record holds a GPU turn or a GPU decision, and nothing of the GPU head is carried.
-const NO_GPU_TURN: &str = "no claim is of the GPU class (`Class::of` makes a GPU-place claim ordinary), so the GPU pass holds no claim: a GPU turn is not of the GPU pass (`derive_gpu`), and no GPU head is held, carried or shown";
+/// Why the base journals hold no GPU turn or GPU decision (valid told-place GPU turns are tested in `decision::tests`).
+const NO_GPU_TURN: &str = "the base journals hold no told GPU-place claim, so their GPU pass is empty and any injected GPU turn or GPU decision on them is rejected";
 /// J3's GPU pass holding the 1 GiB claim gpu, which J3 names nowhere else, with `decision` and its fields.
 fn gpu_turn(journal: &mut [Value], decision: Value) {
     let mut turn = json!({"claim": "gpu", "order": 10, "bytes": G, "budget": 0});
@@ -1261,9 +1261,9 @@ fn gpu_turn(journal: &mut [Value], decision: Value) {
 fn gpu_listed(journal: &mut [Value], decision: &str) {
     journal[J3]["decisions"].as_array_mut().unwrap().push(json!({"subject": {"claim": {"claim": "gpu", "order": 10}}, "decision": {"one": decision}}));
 }
-/// The variants no record holds.
+/// The variants no base journal holds.
 fn unwritten() -> Vec<Unwritten> {
-    const ORDINARY: &str = "tick 9: GPU claim gpu of 1073741824 bytes is of class Ordinary, not of the GPU pass";
+    const MISSING_GPU_DECISION: &str = "tick 9: Claim(Registration { claim: \"gpu\", order: 10 })'s derivation says Is(Admitted), its last listed decision is None";
     const HEAD: &str = "tick 9: Claim(Registration { claim: \"gpu\", order: 10 }) is One(GpuHead), which a request the record does not describe cannot be";
     const BEHIND: &str = "tick 9: Claim(Registration { claim: \"gpu\", order: 10 }) is One(BehindGpuHead), which a request the record does not describe cannot be";
     let gpu = |variant: &str, row: Row| Unwritten {
@@ -1276,16 +1276,16 @@ fn unwritten() -> Vec<Unwritten> {
     vec![
         Unwritten {
             variant: ("Class", Discriminator::Unit("gpu".into())),
-            reason: "every grant the share passes record and every launch is of the ordinary or the large class, which the replay derives from its bytes (`Class::of`); no claim is of the GPU class, and the GPU pass's turns name no class (`Precedence::gpu_turn`)",
+            reason: "every grant the share passes record and every launch is of the ordinary or the large class, which the replay derives from its bytes (`Class::of`); the GPU pass's turns name no class (`Precedence::gpu_turn`)",
             table: "J",
             row: row("admitted[][event=granted].class=ordinary", "J3's y granted by the share pass as of the GPU class", |j| j[J3]["admitted"][2]["class"] = json!("gpu"), Rejected("tick 9: the record's /admitted/2/class is \"gpu\", its derivation \"ordinary\"")),
         },
-        gpu("granted", row("gpu", "J3's GPU pass granting gpu", |j| gpu_turn(j, json!({"decision": "granted"})), Rejected(ORDINARY))),
-        gpu("head", row("gpu", "J3's GPU pass holding gpu as its head", |j| gpu_turn(j, json!({"decision": "head", "recorded": []})), Rejected(ORDINARY))),
-        gpu("ended_in_vain", row("gpu", "J3's GPU head gpu ending in vain", |j| gpu_turn(j, json!({"decision": "ended_in_vain", "recorded": []})), Rejected(ORDINARY))),
-        gpu("giving_way", row("gpu", "J3's GPU pass with gpu giving way", |j| gpu_turn(j, json!({"decision": "giving_way"})), Rejected(ORDINARY))),
-        gpu("behind_gpu_head", row("gpu", "J3's GPU pass with gpu behind a GPU head", |j| gpu_turn(j, json!({"decision": "behind_gpu_head"})), Rejected(ORDINARY))),
-        gpu("not_serviceable", row("gpu", "J3's GPU pass with gpu not serviceable", |j| gpu_turn(j, json!({"decision": "not_serviceable"})), Rejected(ORDINARY))),
+        gpu("granted", row("gpu", "J3's GPU pass granting gpu", |j| gpu_turn(j, json!({"decision": "granted"})), Rejected(MISSING_GPU_DECISION))),
+        gpu("head", row("gpu", "J3's GPU pass holding gpu as its head", |j| gpu_turn(j, json!({"decision": "head", "recorded": []})), Rejected(MISSING_GPU_DECISION))),
+        gpu("ended_in_vain", row("gpu", "J3's GPU head gpu ending in vain", |j| gpu_turn(j, json!({"decision": "ended_in_vain", "recorded": []})), Rejected(MISSING_GPU_DECISION))),
+        gpu("giving_way", row("gpu", "J3's GPU pass with gpu giving way", |j| gpu_turn(j, json!({"decision": "giving_way"})), Rejected(MISSING_GPU_DECISION))),
+        gpu("behind_gpu_head", row("gpu", "J3's GPU pass with gpu behind a GPU head", |j| gpu_turn(j, json!({"decision": "behind_gpu_head"})), Rejected(MISSING_GPU_DECISION))),
+        gpu("not_serviceable", row("gpu", "J3's GPU pass with gpu not serviceable", |j| gpu_turn(j, json!({"decision": "not_serviceable"})), Rejected(MISSING_GPU_DECISION))),
         decision("gpu_head", row("decisions", "J3 listing gpu as the GPU head", |j| gpu_listed(j, "gpu_head"), Rejected(HEAD))),
         decision("behind_gpu_head", row("decisions", "J3 listing gpu behind the GPU head", |j| gpu_listed(j, "behind_gpu_head"), Rejected(BEHIND))),
     ]

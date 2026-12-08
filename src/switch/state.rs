@@ -40,11 +40,29 @@ pub struct SideJobs {
     pub jobs: BTreeMap<u64, Job>,
 }
 
-/// Who acts on a job's grant: a gpu-run runner, or a lease client itself;
+/// What a multiplexed place session hears for one of its active places.
+pub enum MuxNotice {
+    Msg {
+        client_id: String,
+        job_id: u64,
+        handle: String,
+        msg: ClientMsg,
+    },
+    Closed {
+        client_id: String,
+        reason: String,
+    },
+}
+
+/// Who acts on a job's grant: a gpu-run runner, a lease client itself, or a multiplexed place session;
 /// after a restart of gpu-switch, nobody until the client resumes it.
 pub enum Conn {
     Runner(mpsc::UnboundedSender<RunnerEvent>),
     Client(mpsc::UnboundedSender<ClientMsg>),
+    MuxClient {
+        client_id: String,
+        tx: mpsc::UnboundedSender<MuxNotice>,
+    },
     Detached { until: Instant },
 }
 
@@ -221,28 +239,49 @@ impl Job {
         }
     }
 
+    pub fn send_client(&self, msg: ClientMsg) {
+        match &self.conn {
+            Conn::Client(tx) => {
+                let _ = tx.send(msg);
+            }
+            Conn::MuxClient { client_id, tx } => {
+                let _ = tx.send(MuxNotice::Msg {
+                    client_id: client_id.clone(),
+                    job_id: self.id,
+                    handle: self.handle.clone(),
+                    msg,
+                });
+            }
+            Conn::Runner(_) | Conn::Detached { .. } => {}
+        }
+    }
+
     pub fn go(&self) {
-        let _ = match &self.conn {
-            Conn::Runner(tx) => tx.send(RunnerEvent::Go).map_err(|_| ()),
-            Conn::Client(tx) => tx
-                .send(ClientMsg::Granted { granted: true })
-                .map_err(|_| ()),
-            Conn::Detached { .. } => Ok(()),
-        };
+        match &self.conn {
+            Conn::Runner(tx) => {
+                let _ = tx.send(RunnerEvent::Go);
+            }
+            Conn::Client(_) | Conn::MuxClient { .. } => {
+                self.send_client(ClientMsg::Granted { granted: true });
+            }
+            Conn::Detached { .. } => {}
+        }
     }
 
     pub fn signal(&self, sig: Sig) {
-        let _ = match &self.conn {
-            Conn::Runner(tx) => tx.send(RunnerEvent::Signal { sig }).map_err(|_| ()),
-            Conn::Client(tx) => tx.send(ClientMsg::Signal { signal: sig }).map_err(|_| ()),
-            Conn::Detached { .. } => Ok(()),
-        };
+        match &self.conn {
+            Conn::Runner(tx) => {
+                let _ = tx.send(RunnerEvent::Signal { sig });
+            }
+            Conn::Client(_) | Conn::MuxClient { .. } => {
+                self.send_client(ClientMsg::Signal { signal: sig });
+            }
+            Conn::Detached { .. } => {}
+        }
     }
 
     pub fn shutdown_notice(&self, request: crate::protocol::ShutdownRequest) {
-        if let Conn::Client(tx) = &self.conn {
-            let _ = tx.send(ClientMsg::Shutdown { shutdown: request });
-        }
+        self.send_client(ClientMsg::Shutdown { shutdown: request });
     }
 
     /// The holder reports that its run failed, before its own teardown: the run ends when it releases or exits.
@@ -316,22 +355,28 @@ impl Job {
     /// The holder hears of a card loss linked to one of its runs: a lease client itself, a gpu-run job through its
     /// runner.
     fn loss_notice(&self, device_lost: crate::protocol::GrantLoss) {
-        let _ = match &self.conn {
-            Conn::Runner(tx) => tx.send(RunnerEvent::DeviceLost { device_lost }).map_err(|_| ()),
-            Conn::Client(tx) => tx.send(ClientMsg::DeviceLost { device_lost }).map_err(|_| ()),
-            Conn::Detached { .. } => Ok(()),
-        };
+        match &self.conn {
+            Conn::Runner(tx) => {
+                let _ = tx.send(RunnerEvent::DeviceLost { device_lost });
+            }
+            Conn::Client(_) | Conn::MuxClient { .. } => {
+                self.send_client(ClientMsg::DeviceLost { device_lost });
+            }
+            Conn::Detached { .. } => {}
+        }
     }
 
     /// The holder hears of each broken contract rule: a lease client itself, a gpu-run job through its runner.
     pub fn violation_notice(&self, violation: crate::protocol::Violation) {
-        let _ = match &self.conn {
-            Conn::Runner(tx) => tx
-                .send(RunnerEvent::Violation { violation })
-                .map_err(|_| ()),
-            Conn::Client(tx) => tx.send(ClientMsg::Violation { violation }).map_err(|_| ()),
-            Conn::Detached { .. } => Ok(()),
-        };
+        match &self.conn {
+            Conn::Runner(tx) => {
+                let _ = tx.send(RunnerEvent::Violation { violation });
+            }
+            Conn::Client(_) | Conn::MuxClient { .. } => {
+                self.send_client(ClientMsg::Violation { violation });
+            }
+            Conn::Detached { .. } => {}
+        }
     }
 
     pub fn runner(&self, ev: RunnerEvent) {
@@ -346,12 +391,10 @@ impl Job {
             .place
             .as_ref()
             .is_some_and(|place| place.told() && place.ready.is_none());
-        if let Conn::Client(tx) = &self.conn {
-            if self.reason.as_ref() != Some(&why) && !preparing {
-                let _ = tx.send(ClientMsg::Waiting {
-                    waiting: why.clone(),
-                });
-            }
+        if self.reason.as_ref() != Some(&why) && !preparing {
+            self.send_client(ClientMsg::Waiting {
+                waiting: why.clone(),
+            });
         }
         self.reason = Some(why);
         self.blocker = blocker;

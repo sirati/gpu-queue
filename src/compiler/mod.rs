@@ -120,6 +120,19 @@ pub fn endpoint(state: &std::path::Path) -> Result<std::os::unix::net::SocketAdd
 
 enum Message {
     Request(Value, crate::procs::Peer, oneshot::Sender<Result<Value, String>>),
+    MuxOpen {
+        peer: crate::procs::Peer,
+        tx: mpsc::UnboundedSender<Value>,
+        reply: oneshot::Sender<Result<(u64, Value), String>>,
+    },
+    MuxCommand {
+        mux_id: u64,
+        request: Value,
+        reply: oneshot::Sender<Value>,
+    },
+    MuxClosed {
+        mux_id: u64,
+    },
     Exit(String, i32),
     ReaperGone,
     CommitUpgrade(PathBuf),
@@ -139,6 +152,16 @@ async fn connection(stream: UnixStream, sender: mpsc::Sender<Message>) -> Result
         .map_err(|_| "compiler request was not received in time")?
         .map_err(|e| e.to_string())?;
     let request: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if request["op"] == "host_memory_mux" {
+        if !request["protocol"].is_null() && request["protocol"] != 1 {
+            return deliver(
+                &mut writer,
+                &json!({"ok":false,"error":"unsupported compiler protocol"}),
+            )
+            .await;
+        }
+        return mux_connection(reader.into_inner(), writer, peer, sender).await;
+    }
     let upgrade = request["op"] == "upgrade";
     let upgrade_path = request["executable"].as_str().map(PathBuf::from);
     // Reject incompatible successors outside the actor, before they restore
@@ -176,6 +199,99 @@ async fn connection(stream: UnixStream, sender: mpsc::Sender<Message>) -> Result
                 .map_err(|e| e.to_string())?;
         }
     }
+    Ok(())
+}
+
+async fn mux_connection(
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    peer: crate::procs::Peer,
+    sender: mpsc::Sender<Message>,
+) -> Result<(), String> {
+    const LINE_LIMIT: usize = 16 * 1024 * 1024;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    sender
+        .send(Message::MuxOpen {
+            peer,
+            tx: event_tx,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mux_id, welcome) = match reply_rx.await.map_err(|e| e.to_string())? {
+        Ok(opened) => opened,
+        Err(error) => {
+            return deliver(&mut writer, &json!({"ok": false, "error": error})).await;
+        }
+    };
+    if deliver(&mut writer, &json!({"ok": true, "value": welcome}))
+        .await
+        .is_err()
+    {
+        let _ = sender.send(Message::MuxClosed { mux_id }).await;
+        return Ok(());
+    }
+    // Reused across select! iterations so partial reads are never dropped when an async event fires.
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = LINE_LIMIT.saturating_sub(buf.len()) as u64;
+        tokio::select! {
+            read = async {
+                let mut bounded = (&mut reader).take(remaining);
+                bounded.read_until(b'\n', &mut buf).await
+            } => {
+                match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let raw = std::mem::take(&mut buf);
+                        if !raw.ends_with(b"\n") {
+                            let _ = deliver(
+                                &mut writer,
+                                &json!({"event":"error","claim_id":"","error":"mux command exceeds protocol limit"}),
+                            ).await;
+                            break;
+                        }
+                        let request: Value = match serde_json::from_slice(&raw) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                if deliver(
+                                    &mut writer,
+                                    &json!({"event":"error","claim_id":"","error":error.to_string()}),
+                                ).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let (cmd_tx, cmd_rx) = oneshot::channel();
+                        if sender
+                            .send(Message::MuxCommand {
+                                mux_id,
+                                request,
+                                reply: cmd_tx,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let Ok(answer) = cmd_rx.await else { break };
+                        if deliver(&mut writer, &answer).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            event = event_rx.recv() => {
+                let Some(event) = event else { break };
+                if deliver(&mut writer, &event).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = sender.send(Message::MuxClosed { mux_id }).await;
     Ok(())
 }
 
@@ -283,6 +399,17 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                         }else{Err("upgrade requires an absolute successor executable".into())};
                         let _=reply.send(answer);
                     } else { engine.serve(request, peer, reply).await; store.serving()?; }
+                }
+                Some(Message::MuxOpen { peer, tx, reply }) => {
+                    let _ = reply.send(engine.mux_open(peer, tx));
+                }
+                Some(Message::MuxCommand { mux_id, request, reply }) => {
+                    engine.mux_command(mux_id, request, reply).await?;
+                    store.serving()?;
+                }
+                Some(Message::MuxClosed { mux_id }) => {
+                    engine.mux_closed(mux_id).await?;
+                    store.serving()?;
                 }
                 Some(Message::Exit(id,code))=>engine.external_exit(&id,code).await?,
                 Some(Message::ReaperGone)=>engine.reaper_gone(),

@@ -55,6 +55,7 @@ pub const WATCHDOG: &str = "--watchdog";
 pub const SHARE: &str = "--share";
 pub const IDLE_ONLY: &str = "--idle-only";
 pub const IDLE_DWELL: &str = "--idle-dwell-secs";
+pub const PREPARE_LEAD: &str = "--prepare-lead-secs";
 pub const MAX_RUNTIME: &str = "--max-runtime-secs";
 pub const SHUTDOWN_GRACE: &str = "--shutdown-grace-secs";
 pub const LABEL: &str = "--label";

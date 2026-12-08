@@ -2,17 +2,18 @@
 from ._native import (
     AuthorityUnavailable, CancelToken, CardProcess, CardSample, CardWatcher, CompilationFailed, CompileAttempt,
     CompileGroup, CompileJob, CompileLaunch, CompileMove, CompileResult, CompileStatus,
-    CompilerQueue, DEVICE_LOSS_NONE, EXECUTABLES, FrontEndOutage, HostExclusivity, HostMemoryClaim,
-    HostMemoryProtection,
+    CompilerQueue, DEVICE_LOSS_NONE, EXECUTABLES, FrontEndOutage, HostClaimWaiter, HostExclusivity,
+    HostMemoryClaim, HostMemoryProtection,
     GpuLeaseInterrupted, LARGE_REQUEST,
-    Lease, Place, PlaceHandover, PlaceLost, card_snapshot, inherited_place, place_handover, transfer_place,
+    Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, card_snapshot, inherited_place, place_handover,
+    transfer_place,
 )
 
 __all__ = [
     'AuthorityUnavailable', 'CancelToken', 'CardProcess', 'CardSample', 'CardWatcher', 'CompilationFailed',
     'CompileAttempt', 'CompileGroup', 'CompileJob', 'CompileLaunch', 'CompileMove', 'CompileResult',
-    'CompileStatus', 'CompilerQueue', 'DEVICE_LOSS_NONE', 'EXECUTABLES', 'FrontEndOutage', 'HostExclusivity',
-    'HostMemoryClaim', 'HostMemoryProtection',
-    'GpuLeaseInterrupted', 'LARGE_REQUEST', 'Lease', 'Place', 'PlaceHandover', 'PlaceLost', 'card_snapshot',
-    'inherited_place', 'place_handover', 'transfer_place',
+    'CompileStatus', 'CompilerQueue', 'DEVICE_LOSS_NONE', 'EXECUTABLES', 'FrontEndOutage', 'HostClaimWaiter',
+    'HostExclusivity', 'HostMemoryClaim', 'HostMemoryProtection',
+    'GpuLeaseInterrupted', 'LARGE_REQUEST', 'Lease', 'Place', 'PlaceHandover', 'PlaceLost', 'PlaceWaiter',
+    'card_snapshot', 'inherited_place', 'place_handover', 'transfer_place',
 ]

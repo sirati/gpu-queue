@@ -7,10 +7,10 @@
 //! with `yields="boundary"` they wait for pending_shutdown(), and only requests that
 //! end the job interrupt. The request deadline holds either way.
 use crate::client::{CardError, CardStream};
-use crate::lease::{PlaceError, PlaceHandover, Told, PLACE_HANDOVER};
+use crate::lease::{PlaceError, PlaceHandover, PlaceMux, Told, PLACE_HANDOVER};
 use crate::protocol::{
-    CardProcess, CardSample, Category, LeaseRequest, Mode, ReadyFigures, ShutdownRequest,
-    WatchdogPolicy,
+    CardProcess, CardSample, Category, LeaseRequest, Mode, PlaceMuxEvent, ReadyFigures,
+    ShutdownRequest, WatchdogPolicy,
 };
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyStopIteration, PyValueError};
@@ -28,7 +28,7 @@ pyo3::create_exception!(_native, AuthorityUnavailable, PyRuntimeError);
 pyo3::create_exception!(_native, PlaceLost, PyRuntimeError);
 
 /// The executables of this build: the front-ends a runner puts in front of its jobs, and the daemon.
-const EXECUTABLES: [&str; 3] = ["gpu-run", "host-claim", "gpu-switch"];
+const EXECUTABLES: [&str; 4] = ["gpu-run", "host-claim", "gpu-switch", "gpu-queue-mux"];
 
 /// A failure before the grant as Python raises it: the exception that interrupted the wait, if one did.
 fn place_raised(error: PlaceError, interruption: Option<PyErr>) -> PyErr {
@@ -177,6 +177,7 @@ impl PythonLease {
                     prepares: false,
                     idle_only,
                     idle_dwell_secs,
+                    prepare_lead_secs: None,
                     watchdog,
                 },
                 native: None,
@@ -559,7 +560,26 @@ fn transfer_place(py: Python<'_>, handover: &PythonHandover, to_pid: u32) -> PyR
 /// The place handed to this process, held here: closed on exec, and in a forked child.
 #[pyfunction]
 fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<PythonPlace>> {
-    let told = Told::inherited(handover.inner.clone()).map_err(PyValueError::new_err)?;
+    let told = if handover.inner.fd < 0 {
+        let inner = handover.inner.clone();
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while resuming place".into())
+                }
+            })
+        };
+        let result = py.detach(move || Told::inherited_place_checked(inner, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        result.map_err(|error| place_raised(error, interrupted))?
+    } else {
+        Told::inherited_place(handover.inner.clone())
+            .map_err(|error| PyValueError::new_err(error.reason()))?
+    };
     let place = Py::new(
         py,
         PythonPlace {
@@ -670,6 +690,263 @@ impl PythonPlace {
                 told.inherited_close();
             }
         }
+    }
+}
+
+/// Multiplexed waiter holding many queued GPU places over one `gpu-switch` connection.
+#[pyclass(name = "PlaceWaiter", module = "gpu_queue._native", weakref)]
+struct PythonPlaceWaiter {
+    mux: Option<PlaceMux>,
+    owner: u32,
+}
+
+#[pymethods]
+impl PythonPlaceWaiter {
+    #[new]
+    #[pyo3(signature = (*, socket="/run/gpu-switch/host.sock"))]
+    fn new(py: Python<'_>, socket: &str) -> PyResult<Py<Self>> {
+        let path = PathBuf::from(socket);
+        let mux = py
+            .detach(|| PlaceMux::connect(&path))
+            .map_err(|error| place_raised(error, None))?;
+        let waiter = Py::new(
+            py,
+            Self {
+                mux: Some(mux),
+                owner: std::process::id(),
+            },
+        )?;
+        py.import("gpu_queue._native")?
+            .getattr("_place_waiters")?
+            .call_method1("add", (&waiter,))?;
+        Ok(waiter)
+    }
+
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=0, group=None, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, shutdown_grace_secs=30.0, watchdog="standard"))]
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        py: Python<'_>,
+        client_id: String,
+        mode: &str,
+        vram: u64,
+        category: &str,
+        expected_runtime_secs: Option<i64>,
+        max_runtime_secs: Option<u64>,
+        label: &str,
+        priority: i8,
+        group: Option<String>,
+        cooperative: bool,
+        turn_secs: Option<f64>,
+        share: Option<String>,
+        idle_only: bool,
+        idle_dwell_secs: Option<f64>,
+        prepare_lead_secs: Option<f64>,
+        shutdown_grace_secs: f64,
+        watchdog: &str,
+    ) -> PyResult<Py<PyAny>> {
+        if client_id.is_empty() {
+            return Err(PyValueError::new_err("client_id must not be empty"));
+        }
+        let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
+        let category = Category::parse(category)
+            .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
+        let mode = match mode {
+            "exclusive" => Mode::Exclusive,
+            "shared" => Mode::Shared,
+            _ => return Err(PyValueError::new_err("mode must be exclusive or shared")),
+        };
+        if max_runtime_secs == Some(0) {
+            return Err(PyValueError::new_err(
+                "max runtime must be positive seconds",
+            ));
+        }
+        crate::estimate::validate(expected_runtime_secs).map_err(PyValueError::new_err)?;
+        crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
+        crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
+        crate::protocol::validate_prepare_lead(prepare_lead_secs).map_err(PyValueError::new_err)?;
+        if (mode == Mode::Shared) != (vram > 0) {
+            return Err(PyValueError::new_err(
+                "shared leases require vram > 0; exclusive leases require vram = 0",
+            ));
+        }
+        if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
+            return Err(PyValueError::new_err(
+                "shutdown grace must be 0..60 seconds",
+            ));
+        }
+        let request = LeaseRequest {
+            category,
+            max_runtime_secs,
+            expected_runtime_secs,
+            shutdown_grace_secs: Some(shutdown_grace_secs),
+            mode,
+            vram: Some(vram),
+            label: Some(label.into()),
+            priority,
+            group,
+            requeued: false,
+            cooperative,
+            turn_secs,
+            resume: None,
+            watchdog,
+            share,
+            prepares: true,
+            idle_only,
+            idle_dwell_secs,
+            prepare_lead_secs,
+        };
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
+        };
+        let added = py
+            .detach(|| mux.add(client_id, request))
+            .map_err(|error| place_raised(error, None))?;
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("client_id", added.client_id)?;
+        dict.set_item("job_id", added.job.id)?;
+        dict.set_item("handle", added.job.handle)?;
+        dict.set_item("told", added.told)?;
+        Ok(dict.into_any().unbind())
+    }
+
+    #[pyo3(signature = (client_id, *, reason=""))]
+    fn cancel(&mut self, py: Python<'_>, client_id: &str, reason: &str) -> PyResult<()> {
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
+        };
+        py.detach(|| mux.cancel(client_id, reason))
+            .map_err(|error| place_raised(error, None))
+    }
+
+    #[pyo3(signature = (*, timeout=None))]
+    fn next_event(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
+        let limit = match timeout {
+            Some(secs) => {
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "timeout must be non-negative finite seconds",
+                    ));
+                }
+                Some(Duration::from_secs_f64(secs))
+            }
+            None => None,
+        };
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
+        };
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while waiting for place event".into())
+                }
+            })
+        };
+        let result = py.detach(|| mux.next_event(limit, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(event) = result.map_err(|error| place_raised(error, interrupted))? else {
+            return Ok(None);
+        };
+        let dict = pyo3::types::PyDict::new(py);
+        match event {
+            PlaceMuxEvent::Prepare {
+                client_id,
+                job_id,
+                handle,
+            } => {
+                dict.set_item("event", "prepare")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("job_id", job_id)?;
+                dict.set_item("handle", handle)?;
+            }
+            PlaceMuxEvent::Revoked { client_id, reason } => {
+                dict.set_item("event", "revoked")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("reason", reason)?;
+            }
+            PlaceMuxEvent::Waiting { client_id, waiting } => {
+                dict.set_item("event", "waiting")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("waiting", waiting)?;
+            }
+            PlaceMuxEvent::Closed { client_id, reason } => {
+                dict.set_item("event", "closed")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("reason", reason)?;
+            }
+            PlaceMuxEvent::Error { client_id, error } => {
+                dict.set_item("event", "error")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("error", error)?;
+            }
+            PlaceMuxEvent::Cancelled { client_id } => {
+                dict.set_item("event", "cancelled")?;
+                dict.set_item("client_id", client_id)?;
+            }
+            PlaceMuxEvent::Added { client_id, job, .. } => {
+                dict.set_item("event", "added")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("job_id", job.id)?;
+                dict.set_item("handle", job.handle)?;
+            }
+            PlaceMuxEvent::Transferred { client_id, job, .. } => {
+                dict.set_item("event", "transferred")?;
+                dict.set_item("client_id", client_id)?;
+                dict.set_item("job_id", job.id)?;
+                dict.set_item("handle", job.handle)?;
+            }
+        }
+        Ok(Some(dict.into_any().unbind()))
+    }
+
+    fn transfer(&mut self, py: Python<'_>, client_id: &str, pid: u32) -> PyResult<String> {
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
+        };
+        let handover = py
+            .detach(|| mux.transfer(client_id, pid))
+            .map_err(|error| place_raised(error, None))?;
+        serde_json::to_string(&handover).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn fd(&self) -> PyResult<i32> {
+        self.mux
+            .as_ref()
+            .map(PlaceMux::fd)
+            .ok_or_else(|| PyRuntimeError::new_err("PlaceWaiter is closed"))
+    }
+
+    fn close(&mut self) {
+        if let Some(mux) = self.mux.take() {
+            mux.close();
+        }
+    }
+
+    fn inherited_close(&mut self) {
+        if self.owner != std::process::id() {
+            if let Some(mux) = self.mux.take() {
+                mux.inherited_close();
+            }
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
     }
 }
 
@@ -979,6 +1256,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::compiler::python::register(py, module)?;
     module.add_class::<PythonLease>()?;
     module.add_class::<PythonPlace>()?;
+    module.add_class::<PythonPlaceWaiter>()?;
     module.add_class::<PythonHandover>()?;
     module.add_class::<PythonOutage>()?;
     module.add_class::<PythonCardProcess>()?;
@@ -1017,6 +1295,14 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         "_card_watchers",
         py.import("weakref")?.getattr("WeakSet")?.call0()?,
     )?;
+    module.add(
+        "_place_waiters",
+        py.import("weakref")?.getattr("WeakSet")?.call0()?,
+    )?;
+    module.add(
+        "_claim_waiters",
+        py.import("weakref")?.getattr("WeakSet")?.call0()?,
+    )?;
     module.add_function(wrap_pyfunction!(_after_fork, module)?)?;
     let kwargs = pyo3::types::PyDict::new(py);
     kwargs.set_item("after_in_child", module.getattr("_after_fork")?)?;
@@ -1036,6 +1322,12 @@ fn _after_fork(py: Python<'_>) -> PyResult<()> {
     }
     for watcher in native.getattr("_card_watchers")?.try_iter()? {
         watcher?.call_method0("inherited_close")?;
+    }
+    for waiter in native.getattr("_place_waiters")?.try_iter()? {
+        waiter?.call_method0("inherited_close")?;
+    }
+    for waiter in native.getattr("_claim_waiters")?.try_iter()? {
+        waiter?.call_method0("inherited_close")?;
     }
     Ok(())
 }

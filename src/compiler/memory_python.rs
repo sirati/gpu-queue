@@ -1,12 +1,18 @@
 //! PyO3 owns a native RAM claim handle, never the admission policy.
 use super::{
     client::{CancelToken, Client},
-    memory_client::{Handover, HostExclusivity, HostMemoryClaim, HostMemoryProtection, ProtectionHandover, LARGE_REQUEST},
+    memory_client::{
+        Handover, HostClaimMux, HostExclusivity, HostMemoryClaim, HostMemoryProtection,
+        ProtectionHandover, LARGE_REQUEST,
+    },
+    model::Purpose,
     party,
     python::{answered, raised, runtime, PythonCancel},
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// A pending claim stays queued until granted or its owner is interrupted.
 #[pyclass(name = "HostMemoryClaim", module = "gpu_queue._native")]
@@ -223,9 +229,188 @@ impl PythonExclusivity {
         Ok(false)
     }
 }
+/// Multiplexed waiter holding many pending or granted-handoff host memory claims over one
+/// `compile-queue` `host_memory_mux` connection.
+#[pyclass(name = "HostClaimWaiter", module = "gpu_queue._native", weakref)]
+pub struct PythonClaimWaiter {
+    mux: Option<HostClaimMux>,
+    owner: u32,
+}
+
+#[pymethods]
+impl PythonClaimWaiter {
+    #[new]
+    #[pyo3(signature=(*, state_dir=None))]
+    fn new(py: Python<'_>, state_dir: Option<String>) -> PyResult<Py<Self>> {
+        let state = state_dir.map_or_else(super::default_state, std::path::PathBuf::from);
+        let mux = py
+            .detach(|| HostClaimMux::connect(&state))
+            .map_err(|failure| raised(py, failure))?;
+        let waiter = Py::new(
+            py,
+            Self {
+                mux: Some(mux),
+                owner: std::process::id(),
+            },
+        )?;
+        py.import("gpu_queue._native")?
+            .getattr("_claim_waiters")?
+            .call_method1("add", (&waiter,))?;
+        Ok(waiter)
+    }
+
+    #[pyo3(signature=(*, memory_bytes, label="", priority=0, purpose=None, gpu_place_handle=None, claim_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        py: Python<'_>,
+        memory_bytes: u64,
+        label: &str,
+        priority: i64,
+        purpose: Option<&str>,
+        gpu_place_handle: Option<&str>,
+        claim_id: Option<String>,
+    ) -> PyResult<String> {
+        if memory_bytes == 0 {
+            return Err(PyValueError::new_err(
+                "host memory claim must be positive bytes",
+            ));
+        }
+        let priority = party::bounded(priority).map_err(PyValueError::new_err)?;
+        let purpose = match purpose {
+            None => None,
+            Some("gpu_place") => Some(Purpose::GpuPlace),
+            Some("host_only") => Some(Purpose::HostOnly),
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown host memory claim purpose {other:?}; expected 'gpu_place' or 'host_only'"
+                )));
+            }
+        };
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("HostClaimWaiter is closed"));
+        };
+        py.detach(|| {
+            mux.register(
+                claim_id,
+                memory_bytes,
+                label,
+                priority,
+                purpose,
+                gpu_place_handle,
+            )
+        })
+        .map_err(|failure| raised(py, failure))
+    }
+
+    fn cancel(&mut self, py: Python<'_>, claim_id: &str) -> PyResult<()> {
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("HostClaimWaiter is closed"));
+        };
+        py.detach(|| mux.cancel(claim_id))
+            .map_err(|failure| raised(py, failure))
+    }
+
+    #[pyo3(signature=(token=None, *, timeout=None))]
+    fn next_event(
+        &mut self,
+        py: Python<'_>,
+        token: Option<&Bound<'_, PythonCancel>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let limit = match timeout {
+            Some(secs) => {
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "timeout must be non-negative finite seconds",
+                    ));
+                }
+                Some(Duration::from_secs_f64(secs))
+            }
+            None => None,
+        };
+        let latch = token.map(|token| token.get().latch());
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("HostClaimWaiter is closed"));
+        };
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while waiting for claim event".into())
+                }
+            })
+        };
+        let result = py.detach(|| mux.next_event(latch.as_ref(), limit, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let event = match result {
+            Ok(event) => event,
+            Err(failure) => {
+                if let Some(error) = interrupted {
+                    return Err(error);
+                }
+                return Err(raised(py, failure));
+            }
+        };
+        event
+            .map(|value| super::python::json_object(py, value))
+            .transpose()
+    }
+
+    fn transfer(&mut self, py: Python<'_>, claim_id: &str, pid: u32) -> PyResult<String> {
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("HostClaimWaiter is closed"));
+        };
+        let handover = py
+            .detach(|| mux.transfer(claim_id, pid))
+            .map_err(|failure| raised(py, failure))?;
+        serde_json::to_string(&handover).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn fd(&self) -> PyResult<i32> {
+        self.mux
+            .as_ref()
+            .map(HostClaimMux::fd)
+            .ok_or_else(|| PyRuntimeError::new_err("HostClaimWaiter is closed"))
+    }
+
+    fn close(&mut self) {
+        if let Some(mux) = self.mux.take() {
+            mux.close();
+        }
+    }
+
+    fn inherited_close(&mut self) {
+        if self.owner != std::process::id() {
+            if let Some(mux) = self.mux.take() {
+                mux.inherited_close();
+            }
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("LARGE_REQUEST", LARGE_REQUEST)?;
     module.add_class::<PythonMemory>()?;
     module.add_class::<PythonProtection>()?;
-    module.add_class::<PythonExclusivity>()
+    module.add_class::<PythonExclusivity>()?;
+    module.add_class::<PythonClaimWaiter>()
 }

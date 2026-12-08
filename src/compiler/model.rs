@@ -1,9 +1,44 @@
 use super::environment::Environment;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 fn yes() -> bool {
     true
+}
+
+/// How the compile service schedules and isolates a job in a submitted group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionClass {
+    #[default]
+    Compile,
+    Host,
+    RemoteWait,
+}
+
+impl ExecutionClass {
+    pub fn is_compile(&self) -> bool {
+        matches!(self, Self::Compile)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compile => "compile",
+            Self::Host => "host",
+            Self::RemoteWait => "remote_wait",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "compile" => Ok(Self::Compile),
+            "host" => Ok(Self::Host),
+            "remote_wait" => Ok(Self::RemoteWait),
+            other => Err(format!(
+                "unknown execution_class {other:?}; expected compile, host, or remote_wait"
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -24,7 +59,7 @@ pub struct Job {
     /// declares its cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_memory_bytes: Option<u64>,
-    /// How long one run takes; required of every submission. Groups persisted
+    /// How long one run takes; required of every compile submission. Groups persisted
     /// before it was required restore without one and run uncontracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_runtime_secs: Option<u64>,
@@ -37,6 +72,12 @@ pub struct Job {
     pub metadata: BTreeMap<String, String>,
     #[serde(default = "yes")]
     pub inherit_environment: bool,
+    #[serde(default, skip_serializing_if = "ExecutionClass::is_compile")]
+    pub execution_class: ExecutionClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_file: Option<PathBuf>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +96,12 @@ pub struct Group {
 
 /// The capability a service names when its admission reads a job's expected memory: the protocol's one spelling.
 pub const EXPECTED_MEMORY: &str = "expected_memory";
+/// The capability a service names when it supports `host_memory_mux` and handoff claims.
+pub const CLAIM_HANDOFF: &str = "claim_handoff";
+/// The capability a service names when it schedules `ExecutionClass::Host` jobs and job `log_path`/`cancel_file`.
+pub const HOST_TASKS: &str = "host_tasks";
+/// The capability a service names when it schedules `ExecutionClass::RemoteWait` jobs with 0 local CPU slots.
+pub const REMOTE_COMPILE_SLOTS: &str = "remote_compile_slots";
 
 /// What a host memory claim holds its bytes for. GPU-place claims are ordinary (`Class::of`); host-only claims count
 /// as work that ends in what the service's own work can free.
@@ -101,6 +148,53 @@ impl Job {
         };
         Cell { limit, expected: self.expected_memory_bytes.unwrap_or(limit).min(limit) }
     }
+
+    /// Validates a single job declaration's fields (independent of group dependency graph).
+    /// Note: `expected_runtime_secs: None` is permitted here for persisted legacy compile descriptors and for
+    /// `ExecutionClass::Host` / `ExecutionClass::RemoteWait`; fresh compile submissions require `Some(s > 0)`.
+    pub fn validate(&self) -> Result<(), String> {
+        identifier(&self.job_id)?;
+        if !std::path::Path::new(&self.cwd).is_absolute()
+            || self.cwd.contains('\0')
+            || self.argv.is_empty()
+            || self.argv.iter().any(|s| s.contains('\0'))
+            || self.argv[0].is_empty()
+            || self
+                .timeout_seconds
+                .is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0)
+            || self.expected_runtime_secs == Some(0)
+            || self
+                .error_memory_bytes
+                .is_some_and(|limit| limit < self.memory_bytes.max(1))
+            || self
+                .env
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+        {
+            return Err("invalid compiler command/environment".into());
+        }
+        if self
+            .expected_memory_bytes
+            .is_some_and(|expected| expected == 0 || self.memory_bytes == 0 || expected > self.memory_bytes)
+        {
+            return Err("a job that declares its expected memory declares its cell, and expects more than nothing and at most its cell".into());
+        }
+        if self
+            .log_path
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute() || path.as_os_str().as_bytes().contains(&0))
+        {
+            return Err("a job's log_path must be an absolute path".into());
+        }
+        if self
+            .cancel_file
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute() || path.as_os_str().as_bytes().contains(&0))
+        {
+            return Err("a job's cancel_file must be an absolute path".into());
+        }
+        Ok(())
+    }
 }
 
 pub fn identifier(id: &str) -> Result<(), String> {
@@ -116,15 +210,27 @@ pub fn identifier(id: &str) -> Result<(), String> {
     Ok(())
 }
 impl Group {
-    /// The capabilities a service must name to admit this group as declared: `EXPECTED_MEMORY` when a job declares
-    /// an expected figure.
+    /// The capabilities a service must name to admit this group as declared.
     pub fn capabilities(&self) -> Vec<&'static str> {
-        self.jobs
+        let mut required = Vec::new();
+        if self.jobs.iter().any(|job| job.expected_memory_bytes.is_some()) {
+            required.push(EXPECTED_MEMORY);
+        }
+        if self.jobs.iter().any(|job| {
+            job.execution_class == ExecutionClass::Host
+                || (job.execution_class.is_compile()
+                    && (job.log_path.is_some() || job.cancel_file.is_some()))
+        }) {
+            required.push(HOST_TASKS);
+        }
+        if self
+            .jobs
             .iter()
-            .any(|job| job.expected_memory_bytes.is_some())
-            .then_some(EXPECTED_MEMORY)
-            .into_iter()
-            .collect()
+            .any(|job| job.execution_class == ExecutionClass::RemoteWait)
+        {
+            required.push(REMOTE_COMPILE_SLOTS);
+        }
+        required
     }
     pub fn validate(&self) -> Result<(), String> {
         identifier(&self.group_id)?;
@@ -133,34 +239,9 @@ impl Group {
         }
         let mut ids = BTreeSet::new();
         for job in &self.jobs {
-            identifier(&job.job_id)?;
+            job.validate()?;
             if !ids.insert(job.job_id.as_str()) {
                 return Err("duplicate job identity".into());
-            }
-            if !std::path::Path::new(&job.cwd).is_absolute()
-                || job.cwd.contains('\0')
-                || job.argv.is_empty()
-                || job.argv.iter().any(|s| s.contains('\0'))
-                || job.argv[0].is_empty()
-                || job
-                    .timeout_seconds
-                    .is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0)
-                || job.expected_runtime_secs == Some(0)
-                || job
-                    .error_memory_bytes
-                    .is_some_and(|limit| limit < job.memory_bytes.max(1))
-                || job
-                    .env
-                    .iter()
-                    .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
-            {
-                return Err("invalid compiler command/environment".into());
-            }
-            if job
-                .expected_memory_bytes
-                .is_some_and(|expected| expected == 0 || job.memory_bytes == 0 || expected > job.memory_bytes)
-            {
-                return Err("a job that declares its expected memory declares its cell, and expects more than nothing and at most its cell".into());
             }
         }
         for job in &self.jobs {
@@ -214,6 +295,9 @@ mod tests {
                 dependencies: Vec::new(),
                 metadata: BTreeMap::new(),
                 inherit_environment: true,
+                execution_class: ExecutionClass::Compile,
+                log_path: None,
+                cancel_file: None,
             }],
             metadata: BTreeMap::new(),
             max_running: 0,
@@ -242,5 +326,32 @@ mod tests {
         let group: Group = serde_json::from_str(&with).unwrap();
         assert_eq!(group.jobs[0].expected_memory_bytes, Some(GIB));
         assert_eq!(serde_json::to_value(&group).unwrap().to_string(), with, "written back with it");
+    }
+
+    #[test]
+    fn execution_class_and_paths_validate_and_require_capabilities() {
+        assert_eq!(ExecutionClass::parse("compile"), Ok(ExecutionClass::Compile));
+        assert_eq!(ExecutionClass::parse("host"), Ok(ExecutionClass::Host));
+        assert_eq!(ExecutionClass::parse("remote_wait"), Ok(ExecutionClass::RemoteWait));
+        assert!(ExecutionClass::parse("gpu").is_err());
+
+        let mut g = job(0, None);
+        g.jobs[0].execution_class = ExecutionClass::Host;
+        g.jobs[0].expected_runtime_secs = None;
+        g.jobs[0].log_path = Some(PathBuf::from("/tmp/host.log"));
+        g.jobs[0].cancel_file = Some(PathBuf::from("/tmp/host.cancel"));
+        assert_eq!(g.validate(), Ok(()));
+        assert_eq!(g.capabilities(), vec![HOST_TASKS]);
+
+        g.jobs[0].log_path = Some(PathBuf::from("relative.log"));
+        assert!(g.validate().unwrap_err().contains("log_path"));
+        g.jobs[0].log_path = None;
+        g.jobs[0].cancel_file = Some(PathBuf::from("relative.cancel"));
+        assert!(g.validate().unwrap_err().contains("cancel_file"));
+        g.jobs[0].cancel_file = None;
+
+        g.jobs[0].execution_class = ExecutionClass::RemoteWait;
+        assert_eq!(g.validate(), Ok(()));
+        assert_eq!(g.capabilities(), vec![REMOTE_COMPILE_SLOTS]);
     }
 }

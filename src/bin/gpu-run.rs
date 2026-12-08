@@ -38,7 +38,8 @@ usage: gpu-run [--socket PATH] COMMAND
                                  (default: gpu-switch's idle_only_dwell_secs)
   place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
         [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N] [--label L]
-        [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--cancel-file PATH] -- ARGV
+        [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--prepare-lead-secs L]
+        [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
                                  if PATH appears first, 75 if gpu-switch is unreachable or lacks
@@ -325,6 +326,7 @@ impl SpecFlags {
             turn_secs: self.turn_secs,
             idle_only: self.idle_only,
             idle_dwell_secs: self.idle_dwell_secs,
+            prepare_lead_secs: None,
         };
         spec.validate()?;
         Ok(spec)
@@ -377,7 +379,8 @@ struct PlaceArguments {
 
 fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
     let mut flags = SpecFlags::default();
-    let (mut label, mut max_runtime_secs, mut grace, mut cancel) = (None, None, None, None);
+    let (mut label, mut max_runtime_secs, mut grace, mut cancel, mut prepare_lead_secs) =
+        (None, None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -402,6 +405,19 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
                         .ok()
                         .filter(|s| s.is_finite() && (0.0..=60.0).contains(s))
                         .ok_or_else(|| format!("shutdown grace must be 0..60 seconds: {v:?}"))?,
+                );
+            }
+            cli::PREPARE_LEAD => {
+                let v = value()?;
+                prepare_lead_secs = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "--prepare-lead-secs needs a non-negative finite number of seconds: {v:?}"
+                            )
+                        })?,
                 );
             }
             flag if flags.take(flag, &mut value)? => {}
@@ -434,6 +450,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             prepares: true,
             idle_only: spec.idle_only,
             idle_dwell_secs: spec.idle_dwell_secs,
+            prepare_lead_secs,
         },
         cancel: CancelFile::new(cancel),
         argv,
