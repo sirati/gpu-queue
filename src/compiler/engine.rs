@@ -46,7 +46,13 @@ const CAPABILITIES: &[&str] = &[
     exclusivity::CAPABILITY,
     EXPECTED_MEMORY,
     "claim_settle",
+    "compile_offload",
 ];
+/// Maximum concurrent remote-offloaded compiles so local + remote broker slots stay saturated
+/// without piling up unbounded sleeping Python processes.
+const MAX_OFFLOADED_COMPILES: usize = 48;
+/// Default local RAM headroom kept above live RSS while a compile waits on remote offload.
+const DEFAULT_OFFLOAD_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
 
@@ -72,13 +78,26 @@ impl Running {
         let start = self.record["started_monotonic"].as_f64().filter(|_| self.record["boot_id"] == boot)?;
         Some(contract::finish(start, self.record["job"]["expected_runtime_secs"].as_u64()?))
     }
+    /// Whether this running compile is currently parked waiting on a remote compile backend.
+    fn offloaded(&self) -> bool {
+        self.record["offloaded"].as_bool().unwrap_or(false)
+    }
+    /// Effective local memory reservation: settled offload cap while offloaded, otherwise full declared cell.
+    fn effective_memory_bytes(&self, average: u64) -> u64 {
+        if self.offloaded() {
+            if let Some(bytes) = self.record["offload_memory_bytes"].as_u64() {
+                return bytes;
+            }
+        }
+        self.record["memory_bytes"].as_u64().unwrap_or(average)
+    }
     /// The part of its cap the overcommit budget lends it: its record's `lending_bytes`, 0 when it names none.
     fn lending(&self) -> u64 {
         self.record["lending_bytes"].as_u64().unwrap_or(0)
     }
-    /// Its ordinary reservation: its cap, `average` when its record names none, less its lending.
+    /// Its ordinary reservation: its effective cap, `average` when its record names none, less its lending.
     fn ordinary(&self, average: u64) -> u64 {
-        self.record["memory_bytes"].as_u64().unwrap_or(average) - self.lending()
+        self.effective_memory_bytes(average).saturating_sub(self.lending())
     }
 }
 /// Writes an attempt's holding into its running record: its cap as `memory_bytes`, and its lending as `lending_bytes`
@@ -727,14 +746,22 @@ impl Engine {
             && self.dependencies_met(job)
     }
 
-    /// How many running compiles each group and each party holds, counted once for a pass over the groups.
+    /// How many locally active (non-offloaded) running compiles each group and each party holds.
     fn holdings(&self) -> Holdings<'_> {
         let mut held = Holdings::default();
-        for group in self.running.values().filter_map(|r| r.record["group_id"].as_str()) {
+        for group in self
+            .running
+            .values()
+            .filter(|r| !r.offloaded())
+            .filter_map(|r| r.record["group_id"].as_str())
+        {
             *held.group.entry(group).or_default() += 1;
             *held.party.entry(self.parties.of(group)).or_default() += 1;
         }
         held
+    }
+    fn offloaded_count(&self) -> usize {
+        self.running.values().filter(|r| r.offloaded()).count()
     }
 
     // A group keeps its declared limit; its party, however many groups it
@@ -860,6 +887,7 @@ impl Engine {
         let contracted = |filter: &dyn Fn(&str) -> bool| {
             self.running
                 .values()
+                .filter(|running| !running.offloaded())
                 .filter(|running| filter(running.record["group_id"].as_str().unwrap_or_default()))
                 .fold(Units::default(), |units, running| Units {
                     running: units.running + 1,
@@ -1644,7 +1672,129 @@ impl Engine {
             }
             "group_status" => self.status(request["group_id"].as_str().ok_or("missing group ID")?),
             "cancel" => self.cancel(&request).await,
+            "compile_offload" => self.compile_offload(&request, peer).await,
             _ => Err("unknown compiler operation".into()),
+        }
+    }
+    /// Marks or clears remote-offload parking on a running compile job.
+    /// While parked (`active: true`), the job releases its pinned local CPU core and settles its
+    /// local RAM reservation to `live_rss + headroom_bytes` (clamped between `lending_bytes` and
+    /// its declared `memory_bytes`) so remote-waiting Python processes do not starve local CPU
+    /// cores or local spillover workers. Before falling back to a local compile, the hook calls
+    /// `active: false` to restore the full declared reservation.
+    async fn compile_offload(&mut self, request: &Value, peer: &Peer) -> Result<Value, String> {
+        let active = request["active"]
+            .as_bool()
+            .ok_or("compile_offload requires boolean active")?;
+        let job_id = if let Some(id) = request["job_id"].as_str() {
+            if !self.running.contains_key(id) {
+                return Err(format!("unknown running compile job {id}"));
+            }
+            id.to_owned()
+        } else if let Some(pid) = request["pid"].as_u64() {
+            self.running
+                .iter()
+                .find(|(_, r)| r.record["pid"].as_u64() == Some(pid))
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| format!("no running compile job with pid {pid}"))?
+        } else {
+            let mut current = peer
+                .process()
+                .map(|p| p.pid)
+                .map_err(|_| "compile_offload requires a live peer process or job_id/pid".to_string())?;
+            let mut seen = BTreeSet::new();
+            let mut found = None;
+            while seen.insert(current) {
+                if let Some((id, _)) = self
+                    .running
+                    .iter()
+                    .find(|(_, r)| r.record["pid"].as_u64() == Some(u64::from(current)))
+                {
+                    found = Some(id.clone());
+                    break;
+                }
+                let Some(parent) = crate::procs::parent(current) else {
+                    break;
+                };
+                current = parent;
+            }
+            found.ok_or("caller does not belong to any running compile job")?
+        };
+        let declared = self.running[&job_id].record["memory_bytes"]
+            .as_u64()
+            .unwrap_or(self.config.average_ram);
+        let lending = self.running[&job_id].lending();
+        let pid = self.running[&job_id].record["pid"].as_u64().map(|p| p as u32);
+        if active {
+            let headroom = request["headroom_bytes"]
+                .as_u64()
+                .unwrap_or(DEFAULT_OFFLOAD_HEADROOM_BYTES);
+            let sampled_rss = self
+                .sample
+                .as_ref()
+                .map(|s| s.process_tree().rss(pid))
+                .unwrap_or(0);
+            let live_rss = if sampled_rss > 0 {
+                sampled_rss
+            } else {
+                pid.and_then(|p| {
+                    std::fs::read_to_string(format!("/proc/{p}/status"))
+                        .ok()
+                        .and_then(|text| {
+                            text.lines()
+                                .find(|line| line.starts_with("VmRSS:"))
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .and_then(|kb| kb.parse::<u64>().ok())
+                                .map(|kb| kb.saturating_mul(1024))
+                        })
+                })
+                .unwrap_or(0)
+            };
+            let settled = live_rss.saturating_add(headroom).max(lending).min(declared);
+            let running = self.running.get_mut(&job_id).expect("found");
+            running.record["offloaded"] = json!(true);
+            running.record["offload_memory_bytes"] = json!(settled);
+            if let (Some(target_pid), Some(sample)) = (pid, self.sample.as_ref()) {
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    for &core in &sample.cores {
+                        libc::CPU_SET(core, &mut set);
+                    }
+                    libc::sched_setaffinity(target_pid as libc::pid_t, std::mem::size_of_val(&set), &set);
+                }
+            }
+            self.store
+                .write(
+                    Operation::new("compile offload", &job_id),
+                    &self.config.state.join("running").join(format!("{job_id}.json")),
+                    &self.running[&job_id].record,
+                )
+                .await?;
+            Ok(json!({
+                "job_id": job_id,
+                "offloaded": true,
+                "declared_bytes": declared,
+                "rss_bytes": live_rss,
+                "offload_memory_bytes": settled,
+            }))
+        } else {
+            let running = self.running.get_mut(&job_id).expect("found");
+            running.record["offloaded"] = json!(false);
+            if let Some(obj) = running.record.as_object_mut() {
+                obj.remove("offload_memory_bytes");
+            }
+            self.store
+                .write(
+                    Operation::new("compile offload clear", &job_id),
+                    &self.config.state.join("running").join(format!("{job_id}.json")),
+                    &self.running[&job_id].record,
+                )
+                .await?;
+            Ok(json!({
+                "job_id": job_id,
+                "offloaded": false,
+                "declared_bytes": declared,
+            }))
         }
     }
     async fn cancel(&mut self, request: &Value) -> Result<Value, String> {
@@ -1753,10 +1903,11 @@ impl Engine {
     fn compiler_reserved(&self, sample: &Snapshot) -> (BTreeSet<usize>, u64) {
         (self.cores_held(), self.memory_reserved(sample))
     }
-    /// The cores running compiles hold.
+    /// The cores locally active (non-offloaded) running compiles hold.
     fn cores_held(&self) -> BTreeSet<usize> {
         self.running
             .values()
+            .filter(|running| !running.offloaded())
             .filter_map(|running| running.record["cpu"].as_u64())
             .map(|cpu| cpu as usize)
             .collect()
@@ -1767,12 +1918,15 @@ impl Engine {
         self.running.values().fold(0u64, |memory, running| {
             let r = &running.record;
             memory.saturating_add(
-                r["memory_bytes"]
-                    .as_u64()
-                    .unwrap_or(self.config.average_ram)
+                running
+                    .effective_memory_bytes(self.config.average_ram)
                     .saturating_sub(processes.rss(r["pid"].as_u64().map(|pid| pid as u32))),
             )
         })
+    }
+    fn available_slots(&self, sample: &Snapshot, used: &BTreeSet<usize>) -> usize {
+        Self::free_slots(sample, used)
+            .min(MAX_OFFLOADED_COMPILES.saturating_sub(self.offloaded_count()))
     }
     fn free_slots(sample: &Snapshot, used: &BTreeSet<usize>) -> usize {
         sample
@@ -1791,7 +1945,7 @@ impl Engine {
         let free_slots = if self.draining || self.clock.monotonic() < self.protection_hold {
             0
         } else {
-            Self::free_slots(sample, &self.cores_held())
+            self.available_slots(sample, &self.cores_held())
         };
         if free_slots == 0 {
             return (shares, 0);
@@ -1896,6 +2050,9 @@ impl Engine {
         self.retire(now).await?;
         record.persisted(Persisting::Serve, self.clock.monotonic(), budget);
         let mut slots = Slots::of(&sample, self.cores_held());
+        slots.left = slots
+            .left
+            .min(MAX_OFFLOADED_COMPILES.saturating_sub(self.offloaded_count()));
         record.slots = slots.left;
         let mut purse = Purse {
             memory: budget,
@@ -4164,8 +4321,45 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload"])
         );
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn compile_offload_releases_unused_ram_and_core_and_replays_cleanly() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        sample.available = 20 * GIB;
+        admit_group(&mut engine, "heavy", 9 * GIB, 0.0).await;
+        start(&mut engine, &mut sample, "heavy", GIB).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.cores_held().len(), 1);
+        assert_eq!(engine.memory_reserved(&sample), 8 * GIB);
+        let reply = engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "compile_offload",
+                "job_id": "heavy",
+                "active": true,
+                "headroom_bytes": 512 * 1024 * 1024u64
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reply["offloaded"], true);
+        assert_eq!(reply["offload_memory_bytes"], GIB + 512 * 1024 * 1024);
+        assert_eq!(engine.cores_held().len(), 0, "offloaded job releases its pinned local core");
+        assert_eq!(engine.memory_reserved(&sample), 512 * 1024 * 1024);
+        engine.tick(sample.clone()).await.unwrap();
+        replays(&engine);
+        let cleared = engine
+            .requested(json!({"protocol": 1, "op": "compile_offload", "job_id": "heavy", "active": false}))
+            .await
+            .unwrap();
+        assert_eq!(cleared["offloaded"], false);
+        assert_eq!(engine.cores_held().len(), 1);
+        assert_eq!(engine.memory_reserved(&sample), 8 * GIB);
+        engine.tick(sample.clone()).await.unwrap();
+        replays(&engine);
         finish_fixture(engine, sample).await;
     }
 
