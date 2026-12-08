@@ -2369,6 +2369,13 @@ impl Engine {
             command.env_clear();
         }
         command.envs(job.env.iter());
+        if let Some(existing) = job.env.iter().find_map(|(k, v)| (k == "NIX_PYTHONPATH" && !v.is_empty()).then_some(v)) {
+            if let Some(extra) = extra_nix_pythonpath() {
+                if !existing.split(':').any(|entry| entry == extra) {
+                    command.env("NIX_PYTHONPATH", format!("{extra}:{existing}"));
+                }
+            }
+        }
         for name in [
             "NOTIFY_SOCKET",
             "WATCHDOG_PID",
@@ -2740,6 +2747,28 @@ impl Engine {
         self.bounds.insert(group.to_owned(), self.cells(&self.groups[group]));
         Ok(())
     }
+}
+
+fn extra_nix_pythonpath() -> Option<String> {
+    if let Ok(value) = std::env::var("COMPILE_QUEUE_EXTRA_NIX_PYTHONPATH") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let config = std::path::PathBuf::from(home).join(".config/cute-remote-compile/extra-nix-pythonpath");
+    let meta = std::fs::metadata(&config).ok()?;
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != unsafe { libc::geteuid() } || !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&config).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !std::path::Path::new(trimmed).is_dir() {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 #[cfg(test)]
