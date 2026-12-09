@@ -236,7 +236,7 @@ def worker(scenario, socket_path, checkpoint, directory):
             if scenario == 'cancel':
                 lease.cancel('compiler continuation required; attempt incomplete')
                 return
-            if scenario in ('normal', 'independent', 'no_estimate', 'explicit_no_estimate', 'category', 'turn'):
+            if scenario in ('normal', 'independent', 'no_estimate', 'explicit_no_estimate', 'category', 'turn', 'turn_exclusive'):
                 claim = Path(os.environ['NINFER_MOCK_GPU_DIR']) / str(os.getpid())
                 claim.write_text('mem=1 sm=50 type=C')
                 time.sleep(0.4)
