@@ -98,6 +98,15 @@ pub struct SwitchConfig {
     /// Seconds of predicted shadow wait within which an untold normal place is told to prepare.
     #[serde(default = "d_lead_secs")]
     pub preparation_lead_secs: f64,
+    /// Hard upper bound on simultaneously preparing/ready queued places when packing shared waves or
+    /// pipelining fast GPU jobs. None resolves to `16.max(preparation_places)` (or 0 when both
+    /// `preparation_places` and `preparation_places_per_share` are 0).
+    #[serde(default)]
+    pub preparation_max_jobs: Option<usize>,
+    /// Throttle adaptive preparation concurrency down toward `preparation_places` when host
+    /// `/proc/meminfo` `MemAvailable` is tight.
+    #[serde(default = "d_memory_throttle")]
+    pub preparation_memory_throttle: bool,
     /// Default continuous GPU emptiness required before an `--idle-only` job is told to prepare or admitted.
     #[serde(default = "d_idle_only_dwell")]
     pub idle_only_dwell_secs: f64,
@@ -175,6 +184,9 @@ fn d_places_per_share() -> usize {
 fn d_lead_secs() -> f64 {
     45.0
 }
+fn d_memory_throttle() -> bool {
+    true
+}
 fn d_idle_only_dwell() -> f64 {
     10.0
 }
@@ -184,6 +196,20 @@ pub fn secs(v: f64) -> Duration {
 }
 
 impl SwitchConfig {
+    pub fn effective_preparation_max_jobs(&self) -> usize {
+        if self.preparation_places == 0 && self.preparation_places_per_share == 0 {
+            return 0;
+        }
+        if let Some(max_jobs) = self.preparation_max_jobs {
+            return max_jobs;
+        }
+        // Respect configs that explicitly lower `preparation_places` below the default (4).
+        if self.preparation_places < d_places() {
+            return self.preparation_places;
+        }
+        self.preparation_places.max(16)
+    }
+
     pub fn load(path: &Path) -> Result<SwitchConfig, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -252,6 +278,11 @@ impl SwitchConfig {
         }
         if self.preparation_places_per_share > self.preparation_places {
             return Err("preparation_places_per_share must not exceed preparation_places".into());
+        }
+        if let Some(max_jobs) = self.preparation_max_jobs {
+            if max_jobs < self.preparation_places {
+                return Err("preparation_max_jobs must not be less than preparation_places".into());
+            }
         }
         Ok(())
     }

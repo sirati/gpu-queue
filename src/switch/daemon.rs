@@ -2614,6 +2614,347 @@ mod tests {
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
             assert!(line.told(next_excl));
         }
+
+        #[test]
+        fn shared_wave_packing_tells_entire_wave1_together_and_defers_wave2_until_lead() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let observation = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // 8 shared 4 GiB places fill Wave 1 (32 GiB); next 8 fill Wave 2 (32 GiB); then 1 exclusive (Wave 3).
+            let shared4 = || JobSpec {
+                mode: Mode::Shared,
+                vram: 4 * GIB,
+                category: crate::protocol::Category::Test,
+                expected_runtime_secs: Some(120),
+                ..spec(Some("uid-1000"))
+            };
+            let mut wave1 = Vec::new();
+            let mut wave2 = Vec::new();
+            for _ in 0..8 {
+                wave1.push(line.enter(shared4(), true));
+            }
+            for _ in 0..8 {
+                wave2.push(line.enter(shared4(), true));
+            }
+            let wave3 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(120),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+
+            line.schedule();
+            assert_eq!(
+                line.told_ids(&wave1),
+                wave1,
+                "all 8 fitting shared jobs in Wave 1 must prepare together, not be cut at 4"
+            );
+            assert!(
+                line.told_ids(&wave2).is_empty(),
+                "Wave 2 (eta=120s > 45s) must stay asleep while Wave 1 is expected to run 120s"
+            );
+            assert!(!line.told(wave3), "Wave 3 stays asleep");
+
+            // Now record 1 fast completion for this exact workload (prep=10s, gpu=1.0s): Wave 2's
+            // calibrated eta drops from 120s to 1.0s (<= lead), so ALL 8 of Wave 2 wake!
+            let probe = line.enter(shared4(), true);
+            line.d.with(|s| {
+                let j = s.job_mut(SIDE, probe).unwrap();
+                j.state = JobState::Done;
+                j.runs = 1;
+                j.started_at = Some(1000.0);
+                j.finished_at = Some(1001.0);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(990.0);
+                p.ready_at = Some(1000.0);
+            });
+            line.schedule();
+            assert_eq!(
+                line.told_ids(&wave2),
+                wave2,
+                "after observing 1.0s GPU runtime, all 8 jobs in Wave 2 wake together (total 16 <= max_jobs)"
+            );
+            assert!(!line.told(wave3), "Wave 3 hits preparation_max_jobs=16 ceiling");
+        }
+
+        #[test]
+        fn adaptive_runtime_and_prep_time_pipeline_fast_jobs_ignoring_inflated_expected_secs() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let observation = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // Seed 1 completed fast job declaring 600s that took 12s to prepare and 0.6s on GPU.
+            let seed = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line.d.with(|s| {
+                let j = s.job_mut(SIDE, seed).unwrap();
+                j.label = Some("engram-lookups case0".into());
+                j.state = JobState::Done;
+                j.runs = 1;
+                j.started_at = Some(1000.0);
+                j.finished_at = Some(1000.6);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(988.0);
+                p.ready_at = Some(1000.0);
+            });
+
+            // Queue 20 identical 24 GiB shared places declaring 600s (1 job per wave on 32 GiB card).
+            let mut places = Vec::new();
+            for i in 0..20 {
+                let id = line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 24 * GIB,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(600),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line.d.with(|s| s.job_mut(SIDE, id).unwrap().label = Some(format!("engram-lookups case{}", i + 1)));
+                places.push(id);
+            }
+
+            line.schedule();
+            assert_eq!(
+                line.told_ids(&places).len(),
+                16,
+                "adaptive pipeline must ignore inflated 600s and wake up to preparation_max_jobs=16"
+            );
+
+            // Ready-buffer brake: start a long Train job (not affected by Test history!) and mark 8 places Ready;
+            // verify remaining untold places stay asleep even if max_jobs were higher.
+            let mut line2 = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_max_jobs": 20,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line2,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let t0 = Instant::now();
+            let train = line2.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    category: crate::protocol::Category::Train,
+                    expected_runtime_secs: Some(450),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            // Seed 3 fast Test completions: must NOT contaminate Category::Train!
+            for i in 0..3 {
+                let done_test = line2.enter(
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(450),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line2.d.with(|s| {
+                    let j = s.job_mut(SIDE, done_test).unwrap();
+                    j.state = JobState::Done;
+                    j.runs = 1;
+                    j.started_at = Some(500.0 + i as f64);
+                    j.finished_at = Some(500.6 + i as f64);
+                    let p = j.place.as_mut().unwrap();
+                    p.told_at = Some(488.0 + i as f64);
+                    p.ready_at = Some(500.0 + i as f64);
+                });
+            }
+            line2.d.with(|s| schedule_at(&line2.d, s, t0));
+            assert_eq!(line2.state(train), JobState::Running);
+            let behind_train = line2.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line2.d.with(|s| schedule_at(&line2.d, s, t0 + Duration::from_secs(10)));
+            assert!(
+                !line2.told(behind_train),
+                "fast Test history must not override a running Train job's remaining time"
+            );
+        }
+
+        #[test]
+        fn lindy_survival_and_stale_departure_card_prevent_over_preparation() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let observation = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // Seed 1 fast job (prep=10s -> adaptive lead ~16.5s, gpu=0.6s, exp=600s).
+            let seed = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line.d.with(|s| {
+                let j = s.job_mut(SIDE, seed).unwrap();
+                j.state = JobState::Done;
+                j.runs = 1;
+                j.started_at = Some(1000.0);
+                j.finished_at = Some(1000.6);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(990.0);
+                p.ready_at = Some(1000.0);
+            });
+
+            // Start an unexpectedly slow job of the same workload, already running for 60s (> lead 16.5s).
+            let t0 = Instant::now();
+            let slow = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(slow), JobState::Running);
+
+            let waiter = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(60)));
+            assert!(
+                !line.told(waiter),
+                "Lindy survival (elapsed 60s > adaptive lead ~16.5s) must stop waking behind a slow run"
+            );
+
+            // Stale-card check: a 24 GiB shared job runs on a 32 GiB card; right after another job leaves
+            // (left_gpu_at set so sample is stale), a 24 GiB queued place must NOT assume infinite VRAM!
+            let mut line2 = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line2,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let t1 = Instant::now();
+            let holder = line2.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line2.d.with(|s| schedule_at(&line2.d, s, t1));
+            assert_eq!(line2.state(holder), JobState::Running);
+            // Mark a departure after the card sample so fresh_after(left_gpu_at) is false.
+            line2.d.with(|s| s.left_gpu_at = Some(Instant::now() + Duration::from_secs(1)));
+            let big_waiter = line2.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let small_fit = line2.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line2.d.with(|s| schedule_at(&line2.d, s, t1 + Duration::from_secs(2)));
+            assert!(
+                !line2.told(big_waiter),
+                "stale card after departure must still enforce 32G - 24G = 8G so 24G waiter stays asleep"
+            );
+            assert!(
+                line2.told(small_fit),
+                "6 GiB shared place still fits conservatively in 32G - 24G = 8G and wakes as Wave 0"
+            );
+        }
     }
 
     /// The gate: every admission path asks the card at its decision (PLAN-L §3.3; T-4, T-9, T-10, T-11, T-16, T-17).

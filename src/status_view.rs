@@ -44,9 +44,45 @@ pub fn what(j: &OwnJob) -> String {
 }
 
 pub fn display_state(j: &OwnJob) -> &str {
-    j.terminal_status
-        .map(|s| s.as_str())
-        .unwrap_or(j.state.as_str())
+    if let Some(status) = j.terminal_status {
+        return status.as_str();
+    }
+    if j.state == JobState::Queued {
+        if let Some(prep) = &j.preparation {
+            if prep.ready_at.is_some() {
+                return "ready";
+            }
+            if prep.parked {
+                return "parked";
+            }
+            if prep.told_at.is_some() {
+                return "preparing";
+            }
+        }
+    }
+    j.state.as_str()
+}
+
+/// Total preparation duration before GPU execution: for a `Place`, pre-GPU host preparation
+/// (`told_at -> ready_at`, or live elapsed `told_at -> now` while still preparing) plus any
+/// post-grant VRAM-startup time (`timing.preparation_seconds`); for non-place jobs, post-grant
+/// VRAM-startup time only.
+pub fn prep_seconds(j: &OwnJob) -> Option<f64> {
+    let gpu_init = j.timing.as_ref().map(|t| t.preparation_seconds);
+    let Some(prep) = &j.preparation else {
+        return gpu_init;
+    };
+    let Some(told) = prep.told_at else {
+        return gpu_init;
+    };
+    let host_prep = match prep.ready_at {
+        Some(ready) => (ready - told).max(0.0),
+        None => {
+            let end = j.finished_at.unwrap_or_else(crate::protocol::now_unix);
+            (end - told).max(0.0)
+        }
+    };
+    Some(host_prep + gpu_init.unwrap_or(0.0))
 }
 
 pub fn command_line(cmd: &[String], max: usize) -> String {
@@ -339,7 +375,7 @@ fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
             cooperation(j.cooperative),
             exit_of(j),
             duration(j.expected_runtime_secs.map(|n| n as f64)),
-            duration(timing.map(|t| t.preparation_seconds)),
+            duration(prep_seconds(j)),
             duration(timing.map(|t| t.gpu_seconds)),
             duration(timing.map(|t| t.no_vram_seconds)),
             duration(timing.map(|t| t.no_utilisation_seconds)),
@@ -868,5 +904,90 @@ mod tests {
         let lines = jobs(&status(vec![own(1, JobState::Running)], Vec::new()), false, Listing::Recent);
         let coop = lines[0].find("COOP").unwrap();
         assert_eq!(&lines[1][coop..coop + 2], "no", "{lines:#?}");
+    }
+
+    #[test]
+    fn place_prep_column_and_display_state_reflect_pre_gpu_preparation() {
+        use crate::protocol::PreparationView;
+
+        let mut untold = own(1, JobState::Queued);
+        untold.label = Some("untold".into());
+        untold.preparation = Some(PreparationView {
+            told_at: None,
+            ready_at: None,
+            waiting: None,
+            parked: false,
+        });
+        assert_eq!(display_state(&untold), "queued");
+        assert_eq!(prep_seconds(&untold), None);
+
+        let now = crate::protocol::now_unix();
+        let mut preparing = own(2, JobState::Queued);
+        preparing.label = Some("preparing".into());
+        preparing.preparation = Some(PreparationView {
+            told_at: Some(now - 12.5),
+            ready_at: None,
+            waiting: None,
+            parked: false,
+        });
+        assert_eq!(display_state(&preparing), "preparing");
+        let live_prep = prep_seconds(&preparing).unwrap();
+        assert!((12.0..=15.0).contains(&live_prep), "live_prep={live_prep}");
+
+        let mut parked = own(3, JobState::Queued);
+        parked.preparation = Some(PreparationView {
+            told_at: Some(now - 5.0),
+            ready_at: None,
+            waiting: Some("large claim".into()),
+            parked: true,
+        });
+        assert_eq!(display_state(&parked), "parked");
+
+        let mut ready = own(4, JobState::Queued);
+        ready.label = Some("ready".into());
+        ready.preparation = Some(PreparationView {
+            told_at: Some(100.0),
+            ready_at: Some(113.2),
+            waiting: None,
+            parked: false,
+        });
+        assert_eq!(display_state(&ready), "ready");
+        assert!((prep_seconds(&ready).unwrap() - 13.2).abs() < 1e-6);
+
+        let mut done = own(5, JobState::Done);
+        done.label = Some("done-place".into());
+        done.preparation = Some(PreparationView {
+            told_at: Some(100.0),
+            ready_at: Some(113.2),
+            waiting: None,
+            parked: false,
+        });
+        done.timing = Some(JobTiming {
+            preparation_seconds: 0.2,
+            gpu_seconds: 0.8,
+            no_vram_seconds: 0.0,
+            no_utilisation_seconds: 0.0,
+        });
+        assert_eq!(display_state(&done), "done");
+        assert!((prep_seconds(&done).unwrap() - 13.4).abs() < 1e-6);
+
+        let mut plain = own(6, JobState::Done);
+        plain.timing = Some(JobTiming {
+            preparation_seconds: 1.5,
+            gpu_seconds: 5.0,
+            no_vram_seconds: 0.0,
+            no_utilisation_seconds: 0.0,
+        });
+        assert!((prep_seconds(&plain).unwrap() - 1.5).abs() < 1e-6);
+
+        let lines = jobs(
+            &status(vec![done, ready, untold], Vec::new()),
+            false,
+            Listing::Recent,
+        );
+        let done_row = lines.iter().find(|l| l.contains("done-place")).unwrap();
+        let ready_row = lines.iter().find(|l| l.contains("ready")).unwrap();
+        assert!(done_row.contains("13.4s"), "done row must show full prep: {done_row}");
+        assert!(ready_row.contains("ready") && ready_row.contains("13.2s"), "ready row: {ready_row}");
     }
 }

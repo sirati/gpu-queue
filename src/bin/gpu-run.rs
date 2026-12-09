@@ -622,6 +622,18 @@ fn print_job(j: &OwnJob, show_command: bool) {
         "expected GPU runtime: {}",
         dash(duration(j.expected_runtime_secs.map(|n| n as f64)))
     );
+    if let Some(p) = &j.preparation {
+        if let Some(prep) = gpu_arbiter::status_view::prep_seconds(j) {
+            let status = if p.ready_at.is_some() {
+                "done"
+            } else if p.parked {
+                "parked"
+            } else {
+                "in progress"
+            };
+            println!("pre-GPU preparation: {prep:.3}s ({status})");
+        }
+    }
     if let Some(t) = &j.timing {
         println!("GPU preparation: {:.3}s, GPU grant time: {:.3}s, without VRAM: {:.3}s, without utilisation: {:.3}s",
             t.preparation_seconds, t.gpu_seconds, t.no_vram_seconds, t.no_utilisation_seconds);

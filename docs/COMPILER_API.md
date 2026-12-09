@@ -658,12 +658,19 @@ told place to a live descendant process and returns a `PlaceHandover` JSON strin
 the transferred place using `handover.request.resume`.
 
 With `"place_lead_time_protocol": 1`, `gpu-switch` gates telling an untold normal place on
-its predicted shadow wait time until GPU entry. The daemon defaults to
-`preparation_lead_secs = 45.0` and `preparation_places_per_share = 0`. A request can set
-its own window with `prepare_lead_secs` (`--prepare-lead-secs` on `gpu-run`). When active
-or queued jobs ahead push a place's predicted wait past its lead time, `gpu-switch` leaves
-that place untold so it does not allocate preparation RAM until the GPU is within the lead
-window.
+its predicted shadow wait time until GPU entry. On a GPU with known VRAM, shared jobs that fit
+together pack into the same GPU wave (Wave 0 for immediate backfill alongside running shared
+jobs, Wave 1 for the next full GPU combination, Wave 2 for the next combination after that, ...)
+so every job in a fitting shared wave prepares together rather than being cut off by a single-job
+count. Lookahead calibrates both GPU runtimes (median of recent completed `Done` runs in matching
+workload buckets, with Lindy survival when an active run exceeds its historical median) and
+preparation lead times (`max(preparation_lead_secs, 1.35 * p80(ready_at - told_at) + margin)`,
+defaulting `preparation_lead_secs = 45.0` or honoring explicit `prepare_lead_secs` /
+`--prepare-lead-secs`). Concurrency is bounded by `preparation_max_jobs` (default `16`,
+automatically throttled down toward `preparation_places` when host `/proc/meminfo` `MemAvailable`
+is tight) and a ready-buffer cap so the GPU stays fed without flooding host RAM. `gpu-run status`
+and `status --live` report total preparation time (pre-GPU `told_at -> ready_at` plus post-grant
+VRAM init) in `PREP` and show queued place states as `preparing`, `ready`, `parked`, or `queued`.
 
 ### The `gpu-queue-mux` binary
 

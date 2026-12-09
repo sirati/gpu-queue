@@ -81,18 +81,45 @@ impl RunningHorizon {
     /// lookahead (`place_lead_time`). Unlike `backfill_remaining`, a cooperative job with an
     /// unknown runtime estimate still has a bounded finish time from its turn/budget policy.
     pub fn finish_remaining(&self, cfg: &SwitchConfig, j: &Job, now: Instant) -> Option<f64> {
+        self.finish_remaining_with_estimate(cfg, j, now, None)
+    }
+
+    /// Predicted remaining time until this running job leaves the GPU, optionally calibrated by
+    /// observed GPU runtimes for this workload (`hist_gpu_secs`). When an active job outlives its
+    /// historical median (`elapsed > hist`), falls back to Lindy survival (`elapsed`) capped by
+    /// its declared remaining estimate and cooperative turn/budget ceiling.
+    pub(crate) fn finish_remaining_with_estimate(
+        &self,
+        cfg: &SwitchConfig,
+        j: &Job,
+        now: Instant,
+        hist_gpu_secs: Option<f64>,
+    ) -> Option<f64> {
         if j.yield_sent || j.kill.is_some() || j.departing {
             return Some(0.0);
         }
         if let Some(retention) = &j.retention {
             return Some(retention.deadline_ns.saturating_sub(self.now_ns) as f64 / 1e9);
         }
+        let elapsed = j
+            .admitted_at
+            .map(|a| now.saturating_duration_since(a).as_secs_f64());
         let expected_rem = crate::estimate::seconds(j.spec.expected_runtime_secs).and_then(|expected| {
-            let elapsed = now.saturating_duration_since(j.admitted_at?).as_secs_f64();
+            let elapsed = elapsed?;
             Some((expected as f64 - elapsed).max(0.0))
         });
+        let base_rem = match (hist_gpu_secs, elapsed) {
+            (Some(hist), Some(elap)) => {
+                let lindy = if elap <= hist { hist - elap } else { elap };
+                Some(match expected_rem {
+                    Some(decl) => lindy.min(decl),
+                    None => lindy,
+                })
+            }
+            _ => expected_rem,
+        };
         let coop_cap = self.coop_cap(cfg, j, now);
-        match (expected_rem, coop_cap) {
+        match (base_rem, coop_cap) {
             (Some(e), Some(c)) => Some(e.min(c)),
             (Some(e), None) => Some(e),
             (None, Some(c)) => Some(c),

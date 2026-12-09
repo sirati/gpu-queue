@@ -653,3 +653,94 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
     }
     assert!(got_prepare, "never received Prepare via caller epoll after gpu-switch restart");
 }
+
+#[test]
+fn shared_wave_packing_and_adaptive_fast_pipelining_on_mock_gpu() {
+    const GIB: u64 = 1 << 30;
+    let h = Harness::start(
+        "places-wave-adaptive",
+        Opts {
+            arbiter: false,
+            gpu_total_mib: Some(32 * 1024),
+            switch: json!({
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }),
+            ..Opts::default()
+        },
+    );
+
+    // Part 1: 6 shared 5 GiB places (30 GiB <= 32 GiB) are all Wave 1 (Position 1) and wake together,
+    // while the 7th shared 5 GiB place overflows into Wave 2 (eta=120s > 45s) and stays asleep.
+    let shared5 = json!({
+        "mode": "shared",
+        "vram": 5 * GIB,
+        "category": "test",
+        "expected_runtime_secs": 120,
+        "prepares": true,
+        "share": "wave-pack",
+        "label": "wave-pack-suite"
+    });
+    let mut wave1 = Vec::new();
+    for _ in 0..6 {
+        let (s, _) = Session::open(&h, &shared5);
+        wave1.push(s);
+    }
+    let (mut wave2_first, _) = Session::open(&h, &shared5);
+    for (i, s) in wave1.iter_mut().enumerate() {
+        s.until(&format!("wave1[{i}] prepare"), |line| line["prepare"] == true);
+    }
+    let heard = wave2_first.quiet(Duration::from_millis(400));
+    assert!(
+        heard.iter().all(|line| line.get("prepare").is_none()),
+        "Wave 2 place must stay asleep while Wave 1 expects 120s: {heard:?}"
+    );
+    drop(wave2_first);
+    drop(wave1);
+
+    // Part 2: 24 GiB shared jobs declaring expected_runtime_secs=600 (1 job per wave on 32 GiB card).
+    // Run 1 job that finishes quickly (~0.1s), then queue 8 more: adaptive history must ignore 600s
+    // and wake all 8 immediately (past the old N=4 cap!).
+    let big_req = json!({
+        "mode": "shared",
+        "vram": 24 * GIB,
+        "category": "test",
+        "expected_runtime_secs": 600,
+        "prepares": true,
+        "share": "fast-overdeclared",
+        "label": "overdeclared-suite case"
+    });
+    let big_ready = json!({
+        "op": "ready",
+        "vram": 24 * GIB,
+        "expected_runtime_secs": 600,
+        "max_runtime_secs": null,
+        "shutdown_grace_secs": 5
+    });
+    let (mut first, _) = Session::open(&h, &big_req);
+    first.until("first prepare", |line| line["prepare"] == true);
+    std::thread::sleep(Duration::from_millis(150));
+    first.send(&big_ready);
+    first.until("first granted", |line| line["granted"] == true);
+    std::thread::sleep(Duration::from_millis(100));
+    first.send(&json!({"op": "release"}));
+    drop(first);
+
+    // Wait for gpu-switch to record the first job as Done before submitting the burst.
+    h.wait_status(Who::Host, "first overdeclared job done", |s| {
+        s["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["label"] == "overdeclared-suite case" && j["state"] == "done")
+    });
+
+    let mut burst = Vec::new();
+    for _ in 0..8 {
+        let (s, _) = Session::open(&h, &big_req);
+        burst.push(s);
+    }
+    for (i, s) in burst.iter_mut().enumerate() {
+        s.until(&format!("burst[{i}] prepare"), |line| line["prepare"] == true);
+    }
+}

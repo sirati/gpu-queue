@@ -217,10 +217,18 @@ untold or preparing: ready jobs behind them cannot jump onto an empty GPU,
 and shared jobs behind them only EASY-backfill within the currently running
 shared workload's remaining horizon (capped by cooperative turn/budget
 deadlines). Parked places and unparked shared places do not block ready
-shared jobs from using spare capacity. A place is told while fewer than
-`preparation_places` (N, default 4) counted entries stand ahead of it, or
-fewer than `preparation_places_per_share` (K, default 0, at most N) counted
-entries of its own share do, gated by `preparation_lead_secs` (default 45 s). Counted are waiting entries that arrived ready
+shared jobs from using spare capacity. On a GPU with known VRAM, shared jobs
+that fit together pack into the same GPU wave (Wave 0 for immediate backfill
+alongside running shared jobs, Wave 1 for the next full GPU combination, Wave 2
+for the next combination after that, ...) and prepare together up to
+`preparation_max_jobs` (default 16, throttled toward `preparation_places` under
+host `/proc/meminfo` memory pressure and paused once a multi-wave ready buffer
+is full), gated by calibrated shadow-time lookahead (observed GPU runtimes and
+observed pre-GPU preparation times, falling back to `preparation_lead_secs`
+default 45 s or honoring explicit `prepare_lead_secs`). On a cardless host, a
+place is told while fewer than `preparation_places` (N, default 4) counted
+entries stand ahead of it, or fewer than `preparation_places_per_share` (K,
+default 0, at most N) counted entries of its own share do. Counted are waiting entries that arrived ready
 and told places that are not parked. A told place reports why its
 preparation waits with `preparation_wait {reason, parked}`; it parks only
 while its front-end waits for a large host claim, holding nothing else, and

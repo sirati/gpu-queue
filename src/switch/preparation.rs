@@ -1,21 +1,28 @@
 //! Places: GPU-line entries that prepare only once told, at the front of the line, and are admissible once
-//! prepared. A place is told while fewer than N counted entries stand ahead of it (the line window), or fewer
-//! than K counted entries of its own share (the share floor). Counted are the waiting entries that arrived
-//! ready and the told places that are not parked; a parked place waits for a large host claim in a process
-//! that holds nothing. Telling is never taken back.
+//! prepared. On a GPU with known VRAM, shared jobs that fit together pack into the same GPU wave (Wave 0
+//! for immediate backfill alongside running shared jobs, Wave 1 for the next full GPU combination, Wave 2
+//! for the next combination after that, ...). Lookahead uses observed GPU runtimes and preparation times
+//! from recent completed jobs so conservative `expected_runtime_secs` upper bounds do not starve the GPU,
+//! bounded by `preparation_max_jobs`, host `/proc/meminfo` pressure, and a ready-buffer cap.
+//! Telling is never taken back.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    now_unix, Blocker, BlockerKind, ClientMsg, JobSpec, JobState, Mode, PreparationView,
+    now_unix, Blocker, BlockerKind, Category, ClientMsg, JobSpec, JobState, Mode, PreparationView,
     ProcessIdentity, ReadyFigures,
 };
-use crate::switch::config::secs;
+use crate::switch::config::{secs, SwitchConfig};
 use crate::switch::daemon::Daemon;
 use crate::switch::room::{self, Holder};
 use crate::switch::state::{Entry, Job, NPhase, Party, Side, State};
+
+/// Maximum recent samples kept per workload bucket when estimating observed GPU and prep durations.
+const SAMPLE_WINDOW: usize = 16;
+/// Floor on historical GPU duration estimates so instantaneous exits cannot cause runaway pipelining.
+const MIN_OBSERVED_GPU_SECS: f64 = 0.25;
 
 /// A place's preparation, kept with its job and saved with it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -81,6 +88,7 @@ pub struct Telling {
     pub counted_share_ahead: usize,
     pub places: usize,
     pub per_share: usize,
+    pub wave: usize,
     pub shadow_wait_secs: Option<f64>,
     pub prepare_lead_secs: f64,
 }
@@ -104,14 +112,271 @@ impl Telling {
     }
 }
 
-/// Tells every untold place the line window or its share floor admits, in line order, gated by shadow-time
-/// proximity (`preparation_lead_secs` / `JobSpec::prepare_lead_secs`); returns, for each place left untold, the
-/// shares of the counted entries ahead of it. Idle-only places never enter the normal lookahead window: at most
-/// one is told at a time, and only when nothing stands ahead of it and the GPU has remained continuously idle
-/// (`State::idle_since`) for its dwell window.
+type ExactKey = (String, Category, Mode, String, Option<i64>);
+type CatExpKey = (String, Category, Mode, Option<i64>);
+type CatKey = (String, Category, Mode);
+
+fn label_family(label: Option<&str>) -> String {
+    label
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn percentile(samples: &[(f64, f64)], pct: f64) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut recent: Vec<(f64, f64)> = samples.to_vec();
+    recent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let start = recent.len().saturating_sub(SAMPLE_WINDOW);
+    let mut vals: Vec<f64> = recent[start..].iter().map(|&(_, v)| v).collect();
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = (((vals.len() - 1) as f64) * pct.clamp(0.0, 1.0)).round() as usize;
+    vals.get(idx).copied()
+}
+
+/// Recent observed GPU runtimes and pre-GPU preparation times across completed jobs in `State`.
+#[derive(Default)]
+struct RuntimeProfile {
+    gpu_exact: HashMap<ExactKey, Vec<(f64, f64)>>,
+    gpu_cat_exp: HashMap<CatExpKey, Vec<(f64, f64)>>,
+    gpu_cat: HashMap<CatKey, Vec<(f64, f64)>>,
+    prep_exact: HashMap<ExactKey, Vec<(f64, f64)>>,
+    prep_cat_exp: HashMap<CatExpKey, Vec<(f64, f64)>>,
+    prep_cat: HashMap<CatKey, Vec<(f64, f64)>>,
+    prep_global: Vec<(f64, f64)>,
+}
+
+impl RuntimeProfile {
+    fn from_state(s: &State) -> Self {
+        let mut p = Self::default();
+        for j in s.jobs() {
+            let fam = label_family(j.label.as_deref());
+            let exact = (
+                j.share.clone(),
+                j.spec.category,
+                j.spec.mode,
+                fam,
+                j.spec.expected_runtime_secs,
+            );
+            let cat_exp = (
+                j.share.clone(),
+                j.spec.category,
+                j.spec.mode,
+                j.spec.expected_runtime_secs,
+            );
+            let cat = (j.share.clone(), j.spec.category, j.spec.mode);
+            if j.state == JobState::Done && j.runs > 0 {
+                if let (Some(st), Some(fin)) = (j.started_at, j.finished_at) {
+                    let wall = fin - st;
+                    let timed = j
+                        .timing
+                        .as_ref()
+                        .map(|t| t.snapshot(0).gpu_seconds)
+                        .filter(|&g| g.is_finite() && g > 0.0);
+                    let dur = timed.unwrap_or(wall);
+                    if dur.is_finite() && dur > 0.0 {
+                        let sample = (fin, dur.max(MIN_OBSERVED_GPU_SECS));
+                        p.gpu_exact.entry(exact.clone()).or_default().push(sample);
+                        p.gpu_cat_exp.entry(cat_exp.clone()).or_default().push(sample);
+                        p.gpu_cat.entry(cat.clone()).or_default().push(sample);
+                    }
+                }
+            }
+            if let Some(place) = &j.place {
+                if let (Some(told), Some(ready)) = (place.told_at, place.ready_at) {
+                    let dur = ready - told;
+                    if dur.is_finite() && dur >= 0.0 {
+                        let sample = (ready, dur);
+                        p.prep_exact.entry(exact).or_default().push(sample);
+                        p.prep_cat_exp.entry(cat_exp).or_default().push(sample);
+                        p.prep_cat.entry(cat).or_default().push(sample);
+                        p.prep_global.push(sample);
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    fn observed_gpu_secs(&self, j: &Job) -> Option<f64> {
+        let fam = label_family(j.label.as_deref());
+        let exact = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            fam,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(v) = self.gpu_exact.get(&exact).and_then(|s| percentile(s, 0.5)) {
+            return Some(v);
+        }
+        let cat_exp = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(v) = self.gpu_cat_exp.get(&cat_exp).and_then(|s| percentile(s, 0.5)) {
+            return Some(v);
+        }
+        let cat = (j.share.clone(), j.spec.category, j.spec.mode);
+        if let Some(samples) = self.gpu_cat.get(&cat).filter(|s| s.len() >= 2) {
+            return percentile(samples, 0.5);
+        }
+        None
+    }
+
+    fn est_gpu_secs(&self, j: &Job) -> Option<f64> {
+        self.observed_gpu_secs(j)
+            .or_else(|| crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64))
+    }
+
+    fn observed_prep_p80(&self, j: &Job) -> Option<f64> {
+        let fam = label_family(j.label.as_deref());
+        let exact = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            fam,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(v) = self.prep_exact.get(&exact).and_then(|s| percentile(s, 0.8)) {
+            return Some(v);
+        }
+        let cat_exp = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(v) = self.prep_cat_exp.get(&cat_exp).and_then(|s| percentile(s, 0.8)) {
+            return Some(v);
+        }
+        let cat = (j.share.clone(), j.spec.category, j.spec.mode);
+        if let Some(samples) = self.prep_cat.get(&cat).filter(|s| s.len() >= 2) {
+            return percentile(samples, 0.8);
+        }
+        if self.prep_global.len() >= 2 {
+            return percentile(&self.prep_global, 0.8);
+        }
+        None
+    }
+
+    fn effective_lead(&self, cfg: &SwitchConfig, j: &Job) -> f64 {
+        if let Some(explicit) = j.spec.prepare_lead_secs {
+            return explicit;
+        }
+        if cfg.preparation_lead_secs <= 0.0 {
+            return 0.0;
+        }
+        let Some(p80) = self.observed_prep_p80(j) else {
+            return cfg.preparation_lead_secs;
+        };
+        let margin = 3.0_f64.min(cfg.preparation_lead_secs * 0.5);
+        let adaptive = p80 * 1.35 + margin;
+        let max_lead = (cfg.preparation_lead_secs * 2.0).max(90.0);
+        // Never shrink below the configured lead window, and expand automatically if observed
+        // pre-GPU preparation takes longer than `preparation_lead_secs`.
+        cfg.preparation_lead_secs.max(adaptive).min(max_lead)
+    }
+}
+
+fn read_meminfo_kib() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total = None;
+    let mut avail = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if total.is_some() && avail.is_some() {
+            break;
+        }
+    }
+    Some((total?, avail?))
+}
+
+fn host_memory_cap_from(
+    base_places: usize,
+    max_jobs: usize,
+    throttle: bool,
+    meminfo: Option<(u64, u64)>,
+) -> usize {
+    if !throttle || max_jobs <= base_places {
+        return max_jobs;
+    }
+    let Some((total_kib, avail_kib)) = meminfo else {
+        return max_jobs;
+    };
+    if total_kib == 0 {
+        return max_jobs;
+    }
+    const GIB_KIB: f64 = 1024.0 * 1024.0;
+    let ratio = avail_kib as f64 / total_kib as f64;
+    let avail_gib = avail_kib as f64 / GIB_KIB;
+    if ratio >= 0.25 || avail_gib >= 24.0 {
+        return max_jobs;
+    }
+    if ratio <= 0.10 && avail_gib <= 8.0 {
+        return base_places.max(1);
+    }
+    let frac_ratio = ((ratio - 0.10) / 0.15).clamp(0.0, 1.0);
+    let frac_gib = ((avail_gib - 8.0) / 16.0).clamp(0.0, 1.0);
+    let frac = frac_ratio.max(frac_gib);
+    let span = (max_jobs - base_places) as f64;
+    base_places + (span * frac).round() as usize
+}
+
+/// An open queued GPU wave packed from consecutive line entries that execute together.
+struct OpenWave {
+    index: usize,
+    is_shared: bool,
+    vram: u64,
+    /// VRAM still held by running jobs when this shared wave starts early via `vram_releases`.
+    still_running_vram: u64,
+    parties: HashSet<Party>,
+    start: Horizon,
+    finish: Horizon,
+    has_counted: bool,
+    unparked_jobs: usize,
+    ready_jobs: usize,
+}
+
+fn close_wave(
+    open: &mut Option<OpenWave>,
+    counted_waves: &mut usize,
+    ready_waves: &mut usize,
+    prev_finish: &mut Horizon,
+    prev_still_running_vram: &mut u64,
+) {
+    if let Some(w) = open.take() {
+        if w.has_counted {
+            *counted_waves += 1;
+        }
+        if w.unparked_jobs > 0 && w.ready_jobs == w.unparked_jobs {
+            *ready_waves += 1;
+        }
+        *prev_finish = w.finish;
+        *prev_still_running_vram = w.still_running_vram;
+    }
+}
+
+/// Tells every untold place admitted by the wave pipeline or its share floor, in line order, gated by
+/// calibrated shadow-time proximity (`preparation_lead_secs` / adaptive observed prep time /
+/// `JobSpec::prepare_lead_secs`); returns, for each place left untold, the shares of the counted entries
+/// ahead of it. On a GPU with known VRAM, shared jobs that fit together share the same wave position
+/// (Wave 0 for immediate shared backfill alongside running jobs, Wave 1 for the next full GPU combination,
+/// Wave 2 for the next combination after that, ...) and prepare together up to `effective_max_jobs`.
+/// Idle-only places never enter the normal lookahead window: at most one is told at a time, and only when
+/// nothing stands ahead of it and the GPU has remained continuously idle (`State::idle_since`) for its dwell
+/// window.
 pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blocker> {
     let (places, per_share) = (d.config.preparation_places, d.config.preparation_places_per_share);
-    let usable_card = if s.view.card.fresh_after(s.left_gpu_at) {
+    let fresh_card = if s.view.card.fresh_after(s.left_gpu_at) {
         match super::card::usable(d, s) {
             super::card::Usable::Card(Some(card)) => Some(card),
             _ => None,
@@ -119,10 +384,26 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     } else {
         None
     };
-    let foreign_card = usable_card.filter(|card| {
+    let known_card = fresh_card.or_else(|| match super::card::usable(d, s) {
+        super::card::Usable::Card(Some(card)) => Some(card),
+        _ => None,
+    });
+    let foreign_card = fresh_card.filter(|card| {
         super::daemon::foreign_busy(s, Some(card), &HashSet::new()) > 0
     });
     let foreign_active = foreign_card.is_some();
+
+    let has_untold_normal = s.line().iter().any(|(_, entry)| match *entry {
+        Entry::Job(side, id) => s.job(side, id).is_some_and(|j| {
+            !j.spec.idle_only && j.place.as_ref().is_some_and(|place| !place.told())
+        }),
+        Entry::Ninfer => false,
+    });
+    let profile = if has_untold_normal {
+        RuntimeProfile::from_state(s)
+    } else {
+        RuntimeProfile::default()
+    };
 
     let ninfer_holds_indefinitely = s.ninfer_owns()
         && !s.switch_requested
@@ -144,7 +425,12 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         if let Some(r) = running_horizon.backfill_remaining(&d.config, j, now) {
             backfill_window = backfill_window.max(r);
         }
-        let rem = running_horizon.finish_remaining(&d.config, j, now);
+        let hist_gpu = if has_untold_normal {
+            profile.observed_gpu_secs(j)
+        } else {
+            None
+        };
+        let rem = running_horizon.finish_remaining_with_estimate(&d.config, j, now, hist_gpu);
         match rem {
             Some(r) => finish_window = finish_window.max(r),
             None => any_running_unknown = true,
@@ -168,68 +454,122 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         Horizon::Secs(finish_window)
     };
 
-    let (avail_now, card_total, vram_releases) =
-        match usable_card.and_then(|card| card.memory.map(|m| (card, m))) {
-            Some((card, (total, free))) => {
-                let mut parties: HashMap<Party, Holder> = HashMap::new();
-                for j in s.running() {
-                    if j.retention.is_some() {
-                        parties
-                            .entry(j.party())
-                            .or_insert(Holder {
-                                declared: 0,
-                                actual: None,
-                            })
-                            .actual = None;
-                        continue;
-                    }
-                    let tree = s.tree(j.pid_host);
-                    let mut actual = 0u64;
-                    let mut unverified = false;
-                    for (pid, mem) in &card.compute {
-                        if tree.contains(pid) {
-                            match mem {
-                                Some(m) => actual += m,
-                                None => {
-                                    unverified = true;
-                                    break;
-                                }
+    let (avail_now, wave_capacity, vram_releases) =
+        if let Some((card, (total, free))) = fresh_card.and_then(|c| c.memory.map(|m| (c, m))) {
+            let mut parties: HashMap<Party, Holder> = HashMap::new();
+            for j in s.running() {
+                if j.retention.is_some() {
+                    parties
+                        .entry(j.party())
+                        .or_insert(Holder {
+                            declared: 0,
+                            actual: None,
+                        })
+                        .actual = None;
+                    continue;
+                }
+                let tree = s.tree(j.pid_host);
+                let mut actual = 0u64;
+                let mut unverified = false;
+                for (pid, mem) in &card.compute {
+                    if tree.contains(pid) {
+                        match mem {
+                            Some(m) => actual += m,
+                            None => {
+                                unverified = true;
+                                break;
                             }
                         }
                     }
-                    let holder = parties.entry(j.party()).or_insert(Holder {
-                        declared: 0,
-                        actual: Some(0),
-                    });
-                    holder.declared = holder.declared.max(j.reserved_vram());
-                    if unverified {
-                        holder.actual = None;
-                    } else {
-                        holder.actual = holder.actual.map(|a| a + actual);
-                    }
                 }
-                let others: Vec<Holder> = parties.values().copied().collect();
-                let used = total.saturating_sub(free);
-                let avail = room::available(total, used, &others);
-                let all_attr = !any_running_unknown && others.iter().all(|h| h.actual.is_some());
-                let releases = if all_attr && running_count > 0 {
-                    let mut v: Vec<(f64, u64)> = parties
-                        .into_iter()
-                        .filter_map(|(party, holder)| {
-                            let rem = party_remaining.get(&party).copied().flatten()?;
-                            let actual = holder.actual?;
-                            Some((rem, holder.declared.max(actual)))
-                        })
-                        .collect();
-                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    Some(v)
+                let holder = parties.entry(j.party()).or_insert(Holder {
+                    declared: 0,
+                    actual: Some(0),
+                });
+                holder.declared = holder.declared.max(j.reserved_vram());
+                if unverified {
+                    holder.actual = None;
                 } else {
-                    None
-                };
-                (Some(avail), Some(total), releases)
+                    holder.actual = holder.actual.map(|a| a + actual);
+                }
             }
-            None => (None, None, None),
+            let others: Vec<Holder> = parties.values().copied().collect();
+            let used = total.saturating_sub(free);
+            let avail = room::available(total, used, &others);
+            let all_attr = others.iter().all(|h| h.actual.is_some());
+            let attr_actual: u64 = others
+                .iter()
+                .filter_map(|h| h.actual)
+                .fold(0u64, u64::saturating_add);
+            let foreign_used = if foreign_active && all_attr {
+                used.saturating_sub(attr_actual)
+            } else {
+                0
+            };
+            let cap = total.saturating_sub(foreign_used);
+            let releases = if !any_running_unknown && all_attr && running_count > 0 {
+                let mut v: Vec<(f64, u64)> = parties
+                    .into_iter()
+                    .filter_map(|(party, holder)| {
+                        let rem = party_remaining.get(&party).copied().flatten()?;
+                        let actual = holder.actual?;
+                        Some((rem, holder.declared.max(actual)))
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                Some(v)
+            } else {
+                None
+            };
+            (Some(avail), Some(cap), releases)
+        } else if let Some((total, _)) = known_card.and_then(|c| c.memory) {
+            // Card sample is momentarily stale after a job departure: never treat VRAM as infinite.
+            // Use the conservative declared reservation of still-running parties against the card total.
+            let mut declared_by_party: HashMap<Party, u64> = HashMap::new();
+            for j in s.running() {
+                if j.retention.is_some() {
+                    continue;
+                }
+                declared_by_party
+                    .entry(j.party())
+                    .and_modify(|d| *d = (*d).max(j.reserved_vram()))
+                    .or_insert(j.reserved_vram());
+            }
+            let running_declared: u64 = declared_by_party
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
+            let avail = total as i128 - running_declared as i128;
+            let releases = if !any_running_unknown && running_count > 0 {
+                let mut v: Vec<(f64, u64)> = declared_by_party
+                    .into_iter()
+                    .filter_map(|(party, declared)| {
+                        let rem = party_remaining.get(&party).copied().flatten()?;
+                        Some((rem, declared))
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                Some(v)
+            } else {
+                None
+            };
+            (Some(avail), Some(total), releases)
+        } else {
+            (None, None, None)
         };
+
+    let wave_mode = wave_capacity.is_some();
+    let effective_max_jobs = if wave_mode {
+        host_memory_cap_from(
+            places,
+            d.config.effective_preparation_max_jobs(),
+            d.config.preparation_memory_throttle,
+            read_meminfo_kib(),
+        )
+    } else {
+        places
+    };
+    let max_ready_jobs = (effective_max_jobs / 2).max(4);
 
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
@@ -239,12 +579,16 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let mut shared_counted = 0usize;
     let mut shared_by_share: HashMap<String, usize> = HashMap::new();
     let mut shared_ahead: BTreeSet<String> = BTreeSet::new();
+    let mut ready_jobs_ahead = 0usize;
+    let mut counted_waves_ahead = 0usize;
+    let mut ready_waves_ahead = 0usize;
+    let mut next_wave_index = 1usize;
     let mut exclusive_barrier = s.switch_to_ninfer;
     let mut backfill_avail = avail_now;
-    let mut wave_start = running_all_finish;
-    let mut wave_finish = running_all_finish;
-    let mut wave_vram = 0u64;
-    let mut wave_is_shared = false;
+    let mut wave0_parties: HashSet<Party> = running_groups.clone();
+    let mut prev_finish = running_all_finish;
+    let mut prev_still_running_vram = 0u64;
+    let mut open_wave: Option<OpenWave> = None;
     let mut told = Vec::new();
     let mut untold = HashMap::new();
     for (_, entry) in s.line() {
@@ -253,10 +597,17 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             if !foreign_active || s.switch_to_ninfer {
                 shared_counted += 1;
                 exclusive_barrier = true;
-                wave_is_shared = false;
-                wave_vram = 0;
-                wave_start = Horizon::Unknown;
-                wave_finish = Horizon::Unknown;
+                close_wave(
+                    &mut open_wave,
+                    &mut counted_waves_ahead,
+                    &mut ready_waves_ahead,
+                    &mut prev_finish,
+                    &mut prev_still_running_vram,
+                );
+                counted_waves_ahead += 1;
+                next_wave_index += 1;
+                prev_finish = Horizon::Unknown;
+                prev_still_running_vram = 0;
             }
             continue;
         };
@@ -264,6 +615,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
         let shared_share_ahead = shared_by_share.get(&job.share).copied().unwrap_or(0);
         let waiting_untold = job.place.as_ref().is_some_and(|place| !place.told());
+        let job_parked = job.place.as_ref().is_some_and(|place| place.parked);
+        let job_ready = job.admissible();
         let shared_bypass = foreign_active && !job.spec.idle_only && job.mode() == Mode::Shared;
         let (eff_counted, eff_share_ahead) = if shared_bypass {
             (shared_counted, shared_share_ahead)
@@ -274,32 +627,82 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             job.mode() == Mode::Exclusive
                 && super::daemon::foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
         });
-        let job_expected = crate::estimate::seconds(job.spec.expected_runtime_secs).map(|s| s as f64);
-        let need = job.reserved_vram();
-        let same_running_group = job.mode() == Mode::Shared && running_groups.contains(&job.party());
-        let mut starts_now_as_shared = false;
-        let mut vram_release_start: Option<(f64, i128)> = None;
-        let shadow_wait = if ninfer_holds_indefinitely || s.switch_to_ninfer {
-            Horizon::Unknown
-        } else if same_running_group {
-            Horizon::Secs(0.0)
-        } else if job.mode() == Mode::Exclusive {
-            wave_finish
+        let declared_expected = crate::estimate::seconds(job.spec.expected_runtime_secs).map(|s| s as f64);
+        let est_gpu = if has_untold_normal {
+            profile.est_gpu_secs(job)
         } else {
-            let fits_backfill_vram = backfill_avail.is_none_or(|avail| avail >= need as i128);
+            declared_expected
+        };
+        let need = job.reserved_vram();
+        let party = job.party();
+        let same_running_group = job.mode() == Mode::Shared && running_groups.contains(&party);
+
+        let mut in_wave0 = false;
+        let mut wave_index = 0usize;
+        let mut shadow_wait = Horizon::Unknown;
+        let mut opens_new_wave: Option<(bool, Horizon, u64, u64)> = None;
+        let mut joins_open_wave = false;
+        let mut wave0_extra_vram = 0u64;
+
+        if job.spec.idle_only {
+            // Idle-only jobs never participate in normal wave packing.
+        } else if ninfer_holds_indefinitely || s.switch_to_ninfer {
+            shadow_wait = Horizon::Unknown;
+            wave_index = next_wave_index;
+        } else if job_parked {
+            // Parked places are already told and do not consume wave capacity or delay later waves.
+            wave_index = open_wave.as_ref().map_or(next_wave_index, |w| w.index);
+        } else if job_foreign_blocked {
+            shadow_wait = open_wave
+                .as_ref()
+                .map_or(prev_finish, |w| w.finish)
+                .max_with(running_all_finish);
+            wave_index = next_wave_index;
+        } else if same_running_group {
+            in_wave0 = true;
+            wave_index = 0;
+            shadow_wait = Horizon::Secs(0.0);
+        } else if job.mode() == Mode::Exclusive {
+            let start = open_wave
+                .as_ref()
+                .map_or(prev_finish, |w| w.finish)
+                .max_with(running_all_finish);
+            shadow_wait = start;
+            wave_index = next_wave_index;
+            opens_new_wave = Some((false, start, wave_capacity.unwrap_or(0), 0));
+        } else {
+            let extra0 = if wave0_parties.contains(&party) { 0 } else { need };
+            let fits_backfill_vram = backfill_avail.is_none_or(|avail| avail >= extra0 as i128);
             let fits_backfill_time = !exclusive_barrier
-                || job_expected.is_some_and(|exp| exp <= backfill_window);
+                || declared_expected.is_some_and(|exp| exp <= backfill_window);
             if running_count > 0 && !running_exclusive && fits_backfill_vram && fits_backfill_time {
-                starts_now_as_shared = true;
-                Horizon::Secs(0.0)
-            } else if wave_is_shared
-                && card_total.is_none_or(|tot| wave_vram.saturating_add(need) <= tot)
-            {
-                wave_start
+                in_wave0 = true;
+                wave_index = 0;
+                wave0_extra_vram = extra0;
+                shadow_wait = Horizon::Secs(0.0);
+            } else if let Some(w) = open_wave.as_ref().filter(|w| w.is_shared) {
+                let extra = if w.parties.contains(&party) { 0 } else { need };
+                if wave_capacity.is_none_or(|cap| w.vram.saturating_add(extra) <= cap) {
+                    joins_open_wave = true;
+                    wave_index = w.index;
+                    shadow_wait = w.start;
+                } else {
+                    // Close current shared wave and open the next shared wave.
+                    let (start, still_running) =
+                        if w.still_running_vram > 0 && wave_capacity.is_some_and(|cap| w.still_running_vram.saturating_add(need) > cap) {
+                            (w.finish.max_with(running_all_finish), 0)
+                        } else {
+                            (w.finish, w.still_running_vram)
+                        };
+                    shadow_wait = start;
+                    wave_index = next_wave_index;
+                    opens_new_wave = Some((true, start, still_running.saturating_add(need), still_running));
+                }
             } else if running_count > 0
                 && !running_exclusive
                 && !exclusive_barrier
-                && !wave_is_shared
+                && open_wave.is_none()
+                && counted_waves_ahead == 0
             {
                 if let (Some(avail), Some(releases)) = (backfill_avail, vram_releases.as_ref()) {
                     let mut acc = avail;
@@ -312,22 +715,71 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                         }
                     }
                     if let Some((rem, acc)) = found {
-                        vram_release_start = Some((rem, acc));
-                        Horizon::Secs(rem)
+                        let still_running = wave_capacity
+                            .map(|cap| (cap as i128 - acc).max(0) as u64)
+                            .unwrap_or(0);
+                        shadow_wait = Horizon::Secs(rem);
+                        wave_index = next_wave_index;
+                        opens_new_wave = Some((
+                            true,
+                            Horizon::Secs(rem),
+                            still_running.saturating_add(need),
+                            still_running,
+                        ));
                     } else {
-                        wave_finish
+                        let start = prev_finish.max_with(running_all_finish);
+                        shadow_wait = start;
+                        wave_index = next_wave_index;
+                        opens_new_wave = Some((true, start, need, 0));
                     }
                 } else {
-                    wave_finish
+                    let start = prev_finish.max_with(running_all_finish);
+                    shadow_wait = start;
+                    wave_index = next_wave_index;
+                    opens_new_wave = Some((true, start, need, 0));
                 }
             } else {
-                wave_finish
+                let prev_end = open_wave.as_ref().map_or(prev_finish, |w| w.finish);
+                let prev_still = open_wave
+                    .as_ref()
+                    .map_or(prev_still_running_vram, |w| w.still_running_vram);
+                let (start, still_running) = if prev_still > 0
+                    && wave_capacity.is_some_and(|cap| prev_still.saturating_add(need) > cap)
+                {
+                    (prev_end.max_with(running_all_finish), 0)
+                } else {
+                    (prev_end, prev_still)
+                };
+                shadow_wait = start;
+                wave_index = next_wave_index;
+                opens_new_wave = Some((true, start, still_running.saturating_add(need), still_running));
             }
+        }
+
+        // Compute waves ahead of this job's wave (if this job opens a new wave after an open one,
+        // the currently open wave stands ahead of it).
+        let (waves_ahead_for_job, ready_waves_for_job) = if in_wave0 {
+            (0, 0)
+        } else if opens_new_wave.is_some() {
+            if let Some(w) = open_wave.as_ref() {
+                (
+                    counted_waves_ahead + usize::from(w.has_counted),
+                    ready_waves_ahead + usize::from(w.unparked_jobs > 0 && w.ready_jobs == w.unparked_jobs),
+                )
+            } else {
+                (counted_waves_ahead, ready_waves_ahead)
+            }
+        } else {
+            (counted_waves_ahead, ready_waves_ahead)
         };
-        let lead = job
-            .spec
-            .prepare_lead_secs
-            .unwrap_or(d.config.preparation_lead_secs);
+
+        let lead = if has_untold_normal && !job.spec.idle_only {
+            profile.effective_lead(&d.config, job)
+        } else {
+            job.spec
+                .prepare_lead_secs
+                .unwrap_or(d.config.preparation_lead_secs)
+        };
         let tells = if job.spec.idle_only {
             let dwell = secs(job.spec.idle_dwell_secs.unwrap_or(d.config.idle_only_dwell_secs));
             let dwelled = s
@@ -338,10 +790,24 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let proximity_ok = match shadow_wait {
                 Horizon::Secs(w) => w <= lead,
                 Horizon::Unknown => {
-                    !ninfer_holds_indefinitely && !s.switch_to_ninfer && lead > 0.0 && eff_counted == 0
+                    !ninfer_holds_indefinitely
+                        && !s.switch_to_ninfer
+                        && lead > 0.0
+                        && if wave_mode {
+                            waves_ahead_for_job == 0
+                        } else {
+                            eff_counted == 0
+                        }
                 }
             };
-            waiting_untold && (eff_counted < places || eff_share_ahead < per_share) && proximity_ok
+            let cap_ok = eff_counted < effective_max_jobs || eff_share_ahead < per_share;
+            let ready_brake = wave_mode
+                && !in_wave0
+                && waves_ahead_for_job >= 1
+                && ready_waves_for_job >= 2
+                && ready_jobs_ahead >= max_ready_jobs
+                && eff_share_ahead >= per_share;
+            waiting_untold && cap_ok && proximity_ok && !ready_brake
         };
         if tells {
             let shadow_wait_secs = if job.spec.idle_only {
@@ -358,8 +824,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 Telling {
                     counted_ahead: eff_counted,
                     counted_share_ahead: eff_share_ahead,
-                    places,
+                    places: effective_max_jobs,
                     per_share,
+                    wave: wave_index,
                     shadow_wait_secs,
                     prepare_lead_secs: lead,
                 },
@@ -373,13 +840,10 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     shares: shares_set.iter().cloned().collect(),
                 },
             );
-            if job.mode() == Mode::Exclusive && !job.spec.idle_only && !job_foreign_blocked {
-                exclusive_barrier = true;
-                wave_is_shared = false;
-                wave_vram = 0;
-            }
         }
-        if tells || job.counted() {
+
+        let is_counted_now = tells || job.counted();
+        if is_counted_now {
             counted += 1;
             *by_share.entry(job.share.clone()).or_default() += 1;
             ahead.insert(job.share.clone());
@@ -387,40 +851,78 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 shared_counted += 1;
                 *shared_by_share.entry(job.share.clone()).or_default() += 1;
                 shared_ahead.insert(job.share.clone());
-                if !job.spec.idle_only && !ninfer_holds_indefinitely && !s.switch_to_ninfer {
-                    if same_running_group {
-                        // Same-group shared member joins immediately; its group's VRAM is already counted.
-                    } else if starts_now_as_shared {
-                        if let Some(avail) = &mut backfill_avail {
-                            *avail -= need as i128;
-                        }
-                        wave_finish = wave_finish.max_with(Horizon::Secs(0.0).add(job_expected));
-                    } else if job.mode() == Mode::Exclusive {
-                        exclusive_barrier = true;
-                        wave_is_shared = false;
-                        wave_vram = 0;
-                        wave_start = wave_finish;
-                        wave_finish = wave_finish.add(job_expected);
-                    } else if wave_is_shared
-                        && card_total.is_none_or(|tot| wave_vram.saturating_add(need) <= tot)
-                    {
-                        wave_vram = wave_vram.saturating_add(need);
-                        wave_finish = wave_finish.max_with(wave_start.add(job_expected));
-                    } else if let Some((rem, acc)) = vram_release_start {
-                        wave_is_shared = true;
-                        wave_start = Horizon::Secs(rem);
-                        wave_finish = wave_finish.max_with(Horizon::Secs(rem).add(job_expected));
-                        wave_vram = card_total
-                            .map(|tot| (tot as i128 - acc).max(0) as u64)
-                            .unwrap_or(0)
-                            .saturating_add(need);
-                    } else {
-                        wave_is_shared = true;
-                        wave_start = wave_finish;
-                        wave_vram = need;
-                        wave_finish = wave_start.add(job_expected);
+                if job_ready {
+                    ready_jobs_ahead += 1;
+                }
+            }
+        }
+
+        // Advance wave packing for all non-idle, non-parked, non-foreign-blocked jobs (even untold ones,
+        // so later jobs see the true wave structure and shadow start time ahead of them).
+        if !job.spec.idle_only
+            && !job_parked
+            && !job_foreign_blocked
+            && !ninfer_holds_indefinitely
+            && !s.switch_to_ninfer
+        {
+            if in_wave0 {
+                if !same_running_group {
+                    wave0_parties.insert(party);
+                    if let Some(avail) = &mut backfill_avail {
+                        *avail -= wave0_extra_vram as i128;
+                    }
+                    let end = Horizon::Secs(0.0).add(est_gpu);
+                    prev_finish = prev_finish.max_with(end);
+                    if let Some(w) = &mut open_wave {
+                        w.finish = w.finish.max_with(end);
                     }
                 }
+            } else if joins_open_wave {
+                if let Some(w) = &mut open_wave {
+                    if w.parties.insert(party) {
+                        w.vram = w.vram.saturating_add(need);
+                    }
+                    if is_counted_now {
+                        w.finish = w.finish.max_with(w.start.add(est_gpu));
+                    }
+                    w.has_counted |= is_counted_now;
+                    w.unparked_jobs += 1;
+                    if job_ready {
+                        w.ready_jobs += 1;
+                    }
+                }
+            } else if let Some((is_shared, start, init_vram, still_running)) = opens_new_wave {
+                close_wave(
+                    &mut open_wave,
+                    &mut counted_waves_ahead,
+                    &mut ready_waves_ahead,
+                    &mut prev_finish,
+                    &mut prev_still_running_vram,
+                );
+                if !is_shared {
+                    exclusive_barrier = true;
+                }
+                let mut parties = HashSet::new();
+                parties.insert(party);
+                let idx = next_wave_index;
+                next_wave_index += 1;
+                let finish = if is_counted_now {
+                    start.add(est_gpu)
+                } else {
+                    start
+                };
+                open_wave = Some(OpenWave {
+                    index: idx,
+                    is_shared,
+                    vram: init_vram,
+                    still_running_vram: still_running,
+                    parties,
+                    start,
+                    finish,
+                    has_counted: is_counted_now,
+                    unparked_jobs: 1,
+                    ready_jobs: usize::from(job_ready),
+                });
             }
         }
     }
@@ -567,4 +1069,38 @@ pub fn summary(job: &Job) -> Option<serde_json::Value> {
     job.place.as_ref().map(|place| {
         serde_json::json!({"told": place.told(), "ready": place.ready.is_some(), "parked": place.parked})
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_memory_cap_scales_down_only_when_available_ram_is_tight() {
+        const GIB: u64 = 1024 * 1024;
+        // 91 GiB host with 46 GiB available -> full max_jobs (16).
+        assert_eq!(host_memory_cap_from(4, 16, true, Some((91 * GIB, 46 * GIB))), 16);
+        // 91 GiB host with 24 GiB available -> still full 16.
+        assert_eq!(host_memory_cap_from(4, 16, true, Some((91 * GIB, 24 * GIB))), 16);
+        // 91 GiB host with 16 GiB available (~17.5%) -> throttles smoothly (~10).
+        let mid = host_memory_cap_from(4, 16, true, Some((91 * GIB, 16 * GIB)));
+        assert!((8..=12).contains(&mid), "expected mid throttle, got {mid}");
+        // 91 GiB host with 7 GiB available (<10% and <8 GiB) -> throttles to base_places (4).
+        assert_eq!(host_memory_cap_from(4, 16, true, Some((91 * GIB, 7 * GIB))), 4);
+        // Throttle disabled -> always full max_jobs.
+        assert_eq!(host_memory_cap_from(4, 16, false, Some((91 * GIB, 4 * GIB))), 16);
+    }
+
+    #[test]
+    fn percentile_uses_most_recent_window_sorted_by_timestamp() {
+        let mut samples = Vec::new();
+        for i in 0..20 {
+            // Earlier 10 samples are slow (100s), later 10 samples are fast (1s).
+            let val = if i < 10 { 100.0 } else { 1.0 };
+            samples.push((i as f64, val));
+        }
+        // Last 16 samples contain 6 slow and 10 fast -> median is 1.0s, p80 is 100.0s.
+        assert_eq!(percentile(&samples, 0.5), Some(1.0));
+        assert_eq!(percentile(&samples, 0.8), Some(100.0));
+    }
 }
