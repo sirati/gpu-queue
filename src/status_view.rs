@@ -47,6 +47,9 @@ pub fn display_state(j: &OwnJob) -> &str {
     if let Some(status) = j.terminal_status {
         return status.as_str();
     }
+    if j.state == JobState::Running && j.vram_retention_deadline.is_some() {
+        return "teardown";
+    }
     if j.state == JobState::Queued {
         if let Some(prep) = &j.preparation {
             if prep.ready_at.is_some() {
@@ -1007,5 +1010,21 @@ mod tests {
         let ready_row = lines.iter().find(|l| l.contains("ready")).unwrap();
         assert!(done_row.contains("13.4s"), "done row must show full prep: {done_row}");
         assert!(ready_row.contains("ready") && ready_row.contains("13.2s"), "ready row: {ready_row}");
+
+        let mut tearing_down = own(8, JobState::Running);
+        tearing_down.mode = Mode::Exclusive;
+        tearing_down.vram = 0;
+        tearing_down.vram_retention_deadline = Some(now + 120.0);
+        tearing_down.label = Some("excl-teardown".into());
+        assert_eq!(display_state(&tearing_down), "teardown");
+        let td_lines = jobs(&status(vec![tearing_down.clone()], Vec::new()), false, Listing::Recent);
+        let td_row = td_lines.iter().find(|l| l.contains("excl-teardown")).unwrap();
+        assert!(
+            td_row.contains("teardown") && td_row.contains("exclusive"),
+            "teardown row must show teardown state and preserve exclusive mode: {td_row}"
+        );
+        let mut finished_after_td = tearing_down;
+        finished_after_td.state = JobState::Done;
+        assert_eq!(display_state(&finished_after_td), "done");
     }
 }

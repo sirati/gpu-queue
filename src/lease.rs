@@ -1092,7 +1092,15 @@ impl Lease {
         }))
     }
 
-    /// End exclusivity permanently for a fixed no-compute VRAM retention phase.
+    /// Begin bounded no-compute VRAM teardown: releases exclusivity for admission so fitting shared
+    /// jobs can already join while VRAM shrinks, while keeping the job's declared `mode` in status
+    /// and history and displaying its state as `teardown`. Returns the fixed Unix deadline.
+    pub fn begin_teardown(&self, seconds: f64) -> Result<f64, String> {
+        self.retain_vram(seconds)
+    }
+
+    /// End exclusivity permanently for a fixed no-compute VRAM retention phase (alias for
+    /// [`Lease::begin_teardown`]).
     /// The independent authenticated RPC needs no session writer lock.
     pub fn retain_vram(&self, seconds: f64) -> Result<f64, String> {
         if !self.retention_supported {

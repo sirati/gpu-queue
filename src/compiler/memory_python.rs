@@ -14,6 +14,17 @@ use pyo3::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+fn parse_purpose(purpose: Option<&str>) -> PyResult<Option<Purpose>> {
+    match purpose {
+        None => Ok(None),
+        Some("gpu_place") => Ok(Some(Purpose::GpuPlace)),
+        Some("host_only") => Ok(Some(Purpose::HostOnly)),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unknown host memory claim purpose {other:?}; expected 'gpu_place' or 'host_only'"
+        ))),
+    }
+}
+
 /// A pending claim stays queued until granted or its owner is interrupted.
 #[pyclass(name = "HostMemoryClaim", module = "gpu_queue._native")]
 pub struct PythonMemory {
@@ -22,19 +33,24 @@ pub struct PythonMemory {
 #[pymethods]
 impl PythonMemory {
     #[new]
-    #[pyo3(signature=(*,memory_bytes,state_dir=None,label="",priority=0))]
+    #[pyo3(signature=(*,memory_bytes,state_dir=None,label="",priority=0,purpose=None,gpu_place_handle=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         memory_bytes: u64,
         state_dir: Option<String>,
         label: &str,
         priority: i64,
+        purpose: Option<&str>,
+        gpu_place_handle: Option<String>,
     ) -> PyResult<Self> {
         let priority = party::bounded(priority).map_err(PyValueError::new_err)?;
+        let purpose = parse_purpose(purpose)?;
         let state = state_dir.map_or_else(super::default_state, std::path::PathBuf::from);
         let client = Client::new(&state).map_err(|failure| raised(py, failure))?;
-        let claim = HostMemoryClaim::new(client, memory_bytes, label.into(), priority, None)
-            .map_err(PyValueError::new_err)?;
+        let claim = HostMemoryClaim::new(client, memory_bytes, label.into(), priority, purpose)
+            .map_err(PyValueError::new_err)?
+            .with_gpu_place_handle(gpu_place_handle);
         Ok(Self { claim })
     }
     /// The granted claim a `host-claim` front-end handed to this process through `HOST_MEMORY_CLAIM`.
@@ -277,16 +293,7 @@ impl PythonClaimWaiter {
             ));
         }
         let priority = party::bounded(priority).map_err(PyValueError::new_err)?;
-        let purpose = match purpose {
-            None => None,
-            Some("gpu_place") => Some(Purpose::GpuPlace),
-            Some("host_only") => Some(Purpose::HostOnly),
-            Some(other) => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown host memory claim purpose {other:?}; expected 'gpu_place' or 'host_only'"
-                )));
-            }
-        };
+        let purpose = parse_purpose(purpose)?;
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("HostClaimWaiter is closed"));
         };

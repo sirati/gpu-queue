@@ -295,15 +295,22 @@ impl PythonLease {
         Ok(slf)
     }
 
-    /// Remain shared or permanently become shared, retaining decreasing VRAM without
-    /// compute for at most seconds. Returns the fixed Unix deadline.
-    fn retain_vram(&self, py: Python<'_>, seconds: f64) -> PyResult<f64> {
+    /// Begin bounded no-compute teardown: releases GPU exclusivity so fitting shared jobs can already
+    /// join while VRAM shrinks, while keeping the job's declared `mode` (e.g. `exclusive`) in status
+    /// and history and showing its state as `teardown`. Returns the fixed Unix deadline.
+    fn begin_teardown(&self, py: Python<'_>, seconds: f64) -> PyResult<f64> {
         let native = self
             .native
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("no active lease"))?;
-        py.detach(|| native.retain_vram(seconds))
+        py.detach(|| native.begin_teardown(seconds))
             .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Alias for `begin_teardown(seconds)`: enter bounded no-compute VRAM teardown and return the
+    /// fixed Unix deadline while preserving the job's declared mode in status and history.
+    fn retain_vram(&self, py: Python<'_>, seconds: f64) -> PyResult<f64> {
+        self.begin_teardown(py, seconds)
     }
 
     /// Monotonically shrink a running shared lease's reserved VRAM down to observed/reported peak + headroom.

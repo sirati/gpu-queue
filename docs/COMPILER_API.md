@@ -641,7 +641,9 @@ and `settle` on the handoff claim. If the orchestrator does not transfer the cla
 `handoff_deadline` expires, or closes the `host_memory_mux` socket first, the daemon
 withdraws the claim automatically. Passing a verified told GPU place handle in
 `gpu_place_handle` with `purpose="gpu_place"` and `memory_bytes <= LARGE_REQUEST` (10 GB)
-places the claim in the `Class::Gpu` fast-lane.
+places the claim in the `Class::Gpu` fast-lane (`HostMemoryClaim(..., purpose=...,
+gpu_place_handle=...)` accepts the same optional `purpose` and `gpu_place_handle`
+keyword arguments for direct in-process acquisition).
 
 ### Multiplexed GPU place waiting and lead time (`PlaceWaiter`)
 
@@ -683,8 +685,10 @@ unparked place continuously blocks runnable `Ready` jobs on a usable GPU for
 (`stalled = true`) without cancelling it, holds off waking new untold places while `Ready` jobs
 drain, and restores its head-of-line position as soon as it sends `Ready` or clears its wait.
 `gpu-run status` and `status --live` report total preparation time (pre-GPU `told_at -> ready_at`
-plus post-grant VRAM init) in `PREP` and show queued place states as `preparing`, `ready`,
-`parked`, `stalled`, or `queued`.
+plus post-grant VRAM init) in `PREP`, show queued place states as `preparing`, `ready`,
+`parked`, `stalled`, or `queued`, and show running leases in bounded VRAM teardown
+(`Lease.begin_teardown(seconds)` / `Lease.retain_vram(seconds)`) as `teardown` while preserving
+the job's original declared `mode` (`exclusive` or `shared`) in status and history.
 
 ### The `gpu-queue-mux` binary
 

@@ -194,6 +194,9 @@ pub enum Party {
 }
 
 impl Job {
+    /// Effective scheduling mode: a job in bounded VRAM teardown (`retention.is_some()`) releases
+    /// exclusivity so fitting shared jobs may join while VRAM drains. External status and history
+    /// views report `self.spec.mode` so exclusive jobs stay listed as exclusive.
     pub fn mode(&self) -> Mode {
         match self.retention {
             Some(_) => Mode::Shared,

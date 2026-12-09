@@ -148,8 +148,9 @@ def worker(scenario, socket_path, checkpoint, directory):
                         else:
                             raise AssertionError('invalid duration accepted')
                     seconds = .25 if scenario == 'vram_expire' else 30
-                    deadline = lease.retain_vram(seconds)
+                    deadline = lease.begin_teardown(seconds)
                     assert lease.retain_vram(seconds) == deadline
+                    assert lease.begin_teardown(seconds) == deadline
                     try:
                         lease.retain_vram(seconds + 1)
                     except RuntimeError as error:
@@ -396,7 +397,17 @@ class PythonShutdownTests(unittest.TestCase):
         retained, directory = self.start_worker('vram_retain', 'retainer')
         self.wait_for(lambda: (directory / 'ready').exists())
         record = next(job for job in self.status() if job['runner_pid'] == retained.pid)
-        self.assertEqual((record['mode'], record['vram']), ('shared', 0))
+        self.assertEqual((record['mode'], record['vram']), ('exclusive', 0))
+        status_text = subprocess.check_output(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'status'],
+            env=self.environment, text=True, timeout=5,
+        )
+        ret_line = next(
+            line for line in status_text.splitlines()
+            if line.split()[:1] == [str(record['id'])]
+        )
+        self.assertIn('teardown', ret_line)
+        self.assertIn('exclusive', ret_line)
         deadline = record['vram_retention_deadline']
         waiter, waiting = self.start_worker('vram_waiter', 'waiter')
         self.wait_for(lambda: any(job['runner_pid'] == waiter.pid for job in self.status()))
@@ -415,6 +426,8 @@ class PythonShutdownTests(unittest.TestCase):
         for path in (directory, waiting):
             (path / 'finish').touch()
         self.assertEqual(retained.wait(timeout=5), 0)
+        done_record = next(job for job in self.status() if job['id'] == record['id'])
+        self.assertEqual((done_record['state'], done_record['mode']), ('done', 'exclusive'))
         self.assertEqual(waiter.wait(timeout=5), 0)
         self.wait_for(lambda: (excluding / 'ready').exists())
         (excluding / 'finish').touch()
@@ -433,7 +446,7 @@ class PythonShutdownTests(unittest.TestCase):
         self.wait_for(lambda: (directory / 'rechecked').exists())
         after = next(job for job in self.status() if job['runner_pid'] == process.pid)
         self.assertEqual((after['id'], after['vram_retention_deadline'], after['mode']),
-                         (before['id'], before['vram_retention_deadline'], 'shared'))
+                         (before['id'], before['vram_retention_deadline'], 'exclusive'))
         (directory / 'finish').touch()
         self.assertEqual(process.wait(timeout=5), 0)
 

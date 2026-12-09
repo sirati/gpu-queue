@@ -1869,6 +1869,37 @@ os.execv(mux_bin, [mux_bin, 'serve', '--state-dir', state_dir, '--gpu-socket', g
                     tight_daemon.wait(timeout=5)
                 tight_log.close()
 
+    def test_host_memory_claim_accepts_purpose_and_gpu_place_handle(self):
+        with self.assertRaises(ValueError):
+            self.api.HostMemoryClaim(
+                memory_bytes=16 << 20,
+                state_dir=str(self.state),
+                label='bad-purpose',
+                purpose='invalid',
+            )
+        with self.api.HostMemoryClaim(
+            memory_bytes=16 << 20,
+            state_dir=str(self.state),
+            label='wave-gpu-place',
+            priority=0,
+            purpose='gpu_place',
+            gpu_place_handle='s42',
+        ) as claim:
+            live = [c for c in self.claims() if c['claim_id'] == claim.claim_id]
+            self.assertEqual(len(live), 1)
+            self.assertEqual(live[0]['purpose'], 'gpu_place')
+            self.assertEqual(live[0]['gpu_place_handle'], 's42')
+        with self.api.HostMemoryClaim(
+            memory_bytes=16 << 20,
+            state_dir=str(self.state),
+            label='wave-host-only',
+            purpose='host_only',
+        ) as claim:
+            live = [c for c in self.claims() if c['claim_id'] == claim.claim_id]
+            self.assertEqual(len(live), 1)
+            self.assertEqual(live[0]['purpose'], 'host_only')
+            self.assertNotIn('gpu_place_handle', live[0])
+
 
 if __name__ == '__main__':
     unittest.main()
