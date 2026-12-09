@@ -1622,12 +1622,21 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     assert!(cooked(&terminal));
 
     let mut view = live();
-    assert!(drawn(&shown_until(&terminal, Duration::from_secs(20), drawn)));
+    let entered = shown_until(&terminal, Duration::from_secs(20), drawn);
+    assert!(drawn(&entered));
+    assert!(
+        entered.contains("\x1b[?1000h\x1b[?1006h"),
+        "live view did not enable SGR mouse tracking: {entered:?}"
+    );
     (&terminal).write_all(b"\x1b").unwrap();
     std::thread::sleep(Duration::from_millis(10));
     (&terminal).write_all(b"[B").unwrap();
+    // 2D SGR touchpad scroll + Ctrl+Arrow must stay alive and pan without quitting.
+    (&terminal)
+        .write_all(b"\x1b[<65;10;5M\x1b[<67;10;5M\x1b[1;5C\x1b[1;5D")
+        .unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    assert!(view.try_wait().unwrap().is_none(), "an arrow split across two reads quit the view");
+    assert!(view.try_wait().unwrap().is_none(), "scroll or modified arrow quit the view");
     (&terminal).write_all(b"q").unwrap();
     assert!(exited_within(&mut view, Duration::from_secs(5)).success());
     assert!(cooked(&terminal), "q left the terminal raw");
@@ -1644,7 +1653,10 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     assert!(exited_within(&mut view, Duration::from_secs(5)).success());
     assert!(cooked(&terminal), "SIGTERM left the terminal raw");
     let left = shown_until(&terminal, Duration::from_secs(2), |seen| seen.contains("\x1b[?1049l"));
-    assert!(left.contains("\x1b[?1049l"), "SIGTERM left the alternate screen up: {left:?}");
+    assert!(
+        left.contains("\x1b[?1006l\x1b[?1000l") && left.contains("\x1b[?1049l"),
+        "SIGTERM left mouse tracking or alternate screen up: {left:?}"
+    );
 }
 
 #[test]

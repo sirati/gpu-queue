@@ -28,6 +28,12 @@ use crate::cells;
 /// Columns one horizontal arrow press moves.
 const COLUMN_STEP: usize = 8;
 
+/// Rows one vertical mouse/touchpad wheel tick moves.
+const SCROLL_ROWS: usize = 3;
+
+/// Columns one horizontal mouse/touchpad wheel tick moves.
+const SCROLL_COLUMNS: usize = 4;
+
 /// Bytes an escape sequence may take before it counts as garbled.
 const SEQUENCE_MAX: usize = 32;
 
@@ -55,6 +61,10 @@ pub enum Key {
     Down,
     Left,
     Right,
+    ScrollUp,
+    ScrollDown,
+    ScrollLeft,
+    ScrollRight,
     PageUp,
     PageDown,
     Home,
@@ -71,16 +81,53 @@ enum Token {
 
 fn token(bytes: &[u8]) -> Token {
     match bytes {
-        [] | [0x1b] | [0x1b, b'O'] => Token::Rest,
+        [] | [0x1b] | [0x1b, b'O'] | [0x1b, 0x1b] | [0x1b, 0x1b, b'O'] => Token::Rest,
+        [0x1b, 0x1b, b'[', rest @ ..] => meta_control(rest),
+        [0x1b, 0x1b, b'O', last, ..] => Token::Read(modified_cursor(*last), 4),
         [0x1b, b'[', rest @ ..] => control(rest),
-        [0x1b, b'O', last, ..] => Token::Read(cursor(*last), 3),
+        [0x1b, b'O', last, ..] => Token::Read(ss3_key(*last), 3),
+        // macOS Terminal / iTerm2 Option+Left / Option+Right defaults.
+        [0x1b, b'b', ..] => Token::Read(Some(Key::Home), 2),
+        [0x1b, b'f', ..] => Token::Read(Some(Key::End), 2),
         [0x1b, ..] | [b'q' | b'Q' | 0x03, ..] => Token::Read(Some(Key::Quit), 1),
+        [b'k', ..] => Token::Read(Some(Key::Up), 1),
+        [b'j', ..] => Token::Read(Some(Key::Down), 1),
+        [b'h', ..] => Token::Read(Some(Key::Left), 1),
+        [b'l', ..] => Token::Read(Some(Key::Right), 1),
+        [b'K' | 0x15 | 0x02, ..] => Token::Read(Some(Key::PageUp), 1),
+        [b'J' | b' ' | 0x04 | 0x06, ..] => Token::Read(Some(Key::PageDown), 1),
+        [b'g' | b'H', ..] => Token::Read(Some(Key::Home), 1),
+        [b'G' | b'L', ..] => Token::Read(Some(Key::End), 1),
         [_, ..] => Token::Read(None, 1),
     }
 }
 
-/// A control sequence after its `ESC [`: parameter and intermediate bytes, then one final byte.
+/// A Meta-prefixed control sequence (`ESC ESC [ ...`, e.g. Alt+Arrow on macOS/iTerm2/xterm).
+fn meta_control(rest: &[u8]) -> Token {
+    match rest.iter().position(|b| !(0x20..=0x3f).contains(b)) {
+        Some(at) if (0x40..=0x7e).contains(&rest[at]) => {
+            let key = match (&rest[..at], rest[at]) {
+                (_, last) if modified_cursor(last).is_some() => modified_cursor(last),
+                (params, last) => control_key(params, last),
+            };
+            Token::Read(key, at + 4)
+        }
+        Some(_) => Token::Read(None, 3),
+        None if rest.len() < SEQUENCE_MAX => Token::Rest,
+        None => Token::Read(None, 3),
+    }
+}
+
+/// A control sequence after its `ESC [`: legacy X10 mouse (`M Cb Cx Cy`), or CSI parameter and
+/// intermediate bytes followed by one final byte.
 fn control(rest: &[u8]) -> Token {
+    if rest.starts_with(b"M") {
+        return if rest.len() < 4 {
+            Token::Rest
+        } else {
+            Token::Read(mouse_wheel(rest[1].saturating_sub(32)), 6)
+        };
+    }
     match rest.iter().position(|b| !(0x20..=0x3f).contains(b)) {
         Some(at) if (0x40..=0x7e).contains(&rest[at]) => {
             Token::Read(control_key(&rest[..at], rest[at]), at + 3)
@@ -91,13 +138,81 @@ fn control(rest: &[u8]) -> Token {
     }
 }
 
+fn parse_u32_prefix(bytes: &[u8]) -> Option<u32> {
+    let end = bytes
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(bytes.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[..end]).ok()?.parse().ok()
+}
+
+/// Parses an xterm/SGR 1006 mouse button byte into a 2D scroll action.
+fn mouse_wheel(cb: u8) -> Option<Key> {
+    if cb & 64 == 0 || cb & 32 != 0 {
+        return None;
+    }
+    let shift = cb & 4 != 0;
+    let ctrl = cb & 16 != 0;
+    match cb & 3 {
+        0 if shift => Some(Key::ScrollLeft),
+        1 if shift => Some(Key::ScrollRight),
+        0 if ctrl => Some(Key::PageUp),
+        1 if ctrl => Some(Key::PageDown),
+        2 if ctrl => Some(Key::Home),
+        3 if ctrl => Some(Key::End),
+        0 => Some(Key::ScrollUp),
+        1 => Some(Key::ScrollDown),
+        2 => Some(Key::ScrollLeft),
+        3 => Some(Key::ScrollRight),
+        _ => None,
+    }
+}
+
 fn control_key(parameters: &[u8], last: u8) -> Option<Key> {
-    match (parameters, last) {
-        (b"", last) => cursor(last),
-        (b"5", b'~') => Some(Key::PageUp),
-        (b"6", b'~') => Some(Key::PageDown),
-        (b"1" | b"7", b'~') => Some(Key::Home),
-        (b"4" | b"8", b'~') => Some(Key::End),
+    // SGR 1006 extended mouse reporting: `ESC [ < Cb ; Cx ; Cy M` (press/wheel) / `m` (release).
+    if let Some(sgr) = parameters.strip_prefix(b"<") {
+        if last != b'M' {
+            return None;
+        }
+        let cb = parse_u32_prefix(sgr)?;
+        return u8::try_from(cb).ok().and_then(mouse_wheel);
+    }
+    if parameters.is_empty() {
+        return cursor(last).or_else(|| rxvt_modified_cursor(last));
+    }
+    // Check modifier parameter (`1;<mod>`, `<n>;<mod>`, or single `<mod>` before arrow/Home/End).
+    let (first, second) = match parameters.iter().position(|&b| b == b';') {
+        Some(semi) => (&parameters[..semi], Some(&parameters[semi + 1..])),
+        None => (parameters, None),
+    };
+    // Ignore Kitty keyboard protocol key-release events (`:<event>` where 3 = release).
+    if second.is_some_and(|s| s.ends_with(b":3")) {
+        return None;
+    }
+    match last {
+        b'A' | b'B' | b'C' | b'D' => {
+            let modifier = second
+                .and_then(parse_u32_prefix)
+                .or_else(|| parse_u32_prefix(first))
+                .unwrap_or(1);
+            if modifier >= 2 {
+                modified_cursor(last)
+            } else {
+                cursor(last)
+            }
+        }
+        b'H' => Some(Key::Home),
+        b'F' => Some(Key::End),
+        b'~' => match parse_u32_prefix(first) {
+            Some(5) => Some(Key::PageUp),
+            Some(6) => Some(Key::PageDown),
+            Some(1 | 7) => Some(Key::Home),
+            Some(4 | 8) => Some(Key::End),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -113,6 +228,31 @@ fn cursor(last: u8) -> Option<Key> {
         b'F' => Some(Key::End),
         _ => None,
     }
+}
+
+/// Modified arrow keys (Ctrl/Alt/Shift/Super + Arrow): Left=Home, Up=PageUp, Down=PageDown, Right=End.
+fn modified_cursor(last: u8) -> Option<Key> {
+    match last {
+        b'A' | b'a' => Some(Key::PageUp),
+        b'B' | b'b' => Some(Key::PageDown),
+        b'C' | b'c' => Some(Key::End),
+        b'D' | b'd' => Some(Key::Home),
+        b'H' => Some(Key::Home),
+        b'F' => Some(Key::End),
+        _ => None,
+    }
+}
+
+/// rxvt/urxvt encode Shift+Arrow as `ESC [ a/b/c/d` and Ctrl+Arrow as `ESC O a/b/c/d`.
+fn rxvt_modified_cursor(last: u8) -> Option<Key> {
+    match last {
+        b'a' | b'b' | b'c' | b'd' => modified_cursor(last),
+        _ => None,
+    }
+}
+
+fn ss3_key(last: u8) -> Option<Key> {
+    cursor(last).or_else(|| rxvt_modified_cursor(last))
 }
 
 /// The keys in the terminal's bytes, and the start of an escape sequence the next read may complete;
@@ -179,6 +319,22 @@ impl Window {
             },
             Key::Right => Window {
                 left: self.left + COLUMN_STEP,
+                ..self
+            },
+            Key::ScrollUp => Window {
+                top: self.top.saturating_sub(SCROLL_ROWS),
+                ..self
+            },
+            Key::ScrollDown => Window {
+                top: self.top + SCROLL_ROWS,
+                ..self
+            },
+            Key::ScrollLeft => Window {
+                left: self.left.saturating_sub(SCROLL_COLUMNS),
+                ..self
+            },
+            Key::ScrollRight => Window {
+                left: self.left + SCROLL_COLUMNS,
                 ..self
             },
             Key::PageUp => Window {
@@ -412,7 +568,7 @@ impl Screen {
         if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &raw) } != 0 {
             return Err(format!("terminal: {}", std::io::Error::last_os_error()));
         }
-        written(Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l"))?;
+        written(Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"))?;
         Ok(screen)
     }
 
@@ -446,7 +602,7 @@ impl Screen {
             )
         };
         let terminal = watched[0].revents;
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; 512];
         let read = match (ready, terminal & libc::POLLIN != 0, terminal != 0) {
             (0, ..) => return Ok(Input::Quiet),
             (ready, ..) if ready < 0 => return interrupted(std::io::Error::last_os_error()),
@@ -517,7 +673,9 @@ impl Drop for Screen {
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open("/proc/self/fd/1");
-        let _ = terminal.and_then(|mut terminal| terminal.write(b"\x1b[?7h\x1b[?25h\x1b[?1049l"));
+        let _ = terminal.and_then(|mut terminal| {
+            terminal.write(b"\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l")
+        });
     }
 }
 
@@ -563,7 +721,7 @@ fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
         }
         if dirty {
             let status = format!(
-                " q quit  \u{2191}\u{2193} PgUp PgDn Home End rows  \u{2190}\u{2192} columns   rows {}-{} of {}, column {}",
+                " q quit  \u{2191}\u{2193}\u{2190}\u{2192}/scroll pan  Ctrl/Alt/Shift+\u{2190}\u{2191}\u{2193}\u{2192} Home/PgUp/PgDn/End   rows {}-{} of {}, col {}",
                 window.top + 1,
                 (window.top + height).min(page.scrolled.len()),
                 page.scrolled.len(),
@@ -592,8 +750,12 @@ fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
                 }
                 Vec::new()
             }
-            // An escape nothing followed within the wait is the Esc key.
-            (Input::Quiet, false) => vec![Key::Quit],
+            // A bare escape nothing followed within the wait is the Esc key; drop other stale partials.
+            (Input::Quiet, false) => {
+                let is_esc = pending == [0x1b];
+                pending.clear();
+                if is_esc { vec![Key::Quit] } else { Vec::new() }
+            }
             (Input::Quiet, true) => Vec::new(),
             (Input::Interrupted, _) => {
                 dirty = true;
@@ -639,8 +801,112 @@ mod tests {
                 none
             )
         );
-        assert_eq!(keys(b"x\x1b[Zq\x1b[1;5A"), (vec![Key::Quit], none));
+        assert_eq!(keys(b"x\x1b[Zq"), (vec![Key::Quit], none));
         assert_eq!(keys(b"\x03\x1bx"), (vec![Key::Quit, Key::Quit], none));
+    }
+
+    #[test]
+    fn modified_arrows_and_pager_keys_map_to_home_page_end() {
+        let none: &[u8] = b"";
+        // Ctrl+Arrows (modifier 5): Left=Home, Up=PageUp, Down=PageDown, Right=End.
+        assert_eq!(
+            keys(b"\x1b[1;5D\x1b[1;5A\x1b[1;5B\x1b[1;5C"),
+            (vec![Key::Home, Key::PageUp, Key::PageDown, Key::End], none)
+        );
+        // Alt/Option (modifier 3) and Shift (modifier 2) + Arrows, plus Kitty subparam form.
+        assert_eq!(
+            keys(b"\x1b[1;3D\x1b[1;3A\x1b[1;2B\x1b[1;2:1C"),
+            (vec![Key::Home, Key::PageUp, Key::PageDown, Key::End], none)
+        );
+        // Meta-prefixed CSI (iTerm2/macOS Alt+Arrow), macOS Option+Left/Right (ESC b / ESC f), and rxvt.
+        assert_eq!(
+            keys(b"\x1b\x1b[D\x1b\x1b[A\x1b\x1b[B\x1b\x1b[C\x1bb\x1bf\x1bOa\x1b[b"),
+            (
+                vec![
+                    Key::Home,
+                    Key::PageUp,
+                    Key::PageDown,
+                    Key::End,
+                    Key::Home,
+                    Key::End,
+                    Key::PageUp,
+                    Key::PageDown
+                ],
+                none
+            )
+        );
+        // Vim/pager fallbacks for terminals that swallow modified arrows.
+        assert_eq!(
+            keys(b"gG KJhjl k\x15\x04"),
+            (
+                vec![
+                    Key::Home,
+                    Key::End,
+                    Key::PageDown,
+                    Key::PageUp,
+                    Key::PageDown,
+                    Key::Left,
+                    Key::Down,
+                    Key::Right,
+                    Key::PageDown,
+                    Key::Up,
+                    Key::PageUp,
+                    Key::PageDown
+                ],
+                none
+            )
+        );
+    }
+
+    #[test]
+    fn sgr_and_x10_mouse_wheel_events_scroll_in_two_dimensions() {
+        let none: &[u8] = b"";
+        // SGR 1006: 64=up, 65=down, 66=left, 67=right; 68/69=Shift+up/down -> left/right; clicks/releases ignored.
+        assert_eq!(
+            keys(b"\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<66;10;5M\x1b[<67;10;5M\x1b[<68;10;5M\x1b[<69;10;5M\x1b[<0;1;1M\x1b[<64;1;1m"),
+            (
+                vec![
+                    Key::ScrollUp,
+                    Key::ScrollDown,
+                    Key::ScrollLeft,
+                    Key::ScrollRight,
+                    Key::ScrollLeft,
+                    Key::ScrollRight,
+                ],
+                none
+            )
+        );
+        // SGR Ctrl+Wheel: 80=Ctrl+up -> PageUp, 81=Ctrl+down -> PageDown, 82=Ctrl+left -> Home, 83=Ctrl+right -> End.
+        assert_eq!(
+            keys(b"\x1b[<80;5;5M\x1b[<81;5;5M\x1b[<82;5;5M\x1b[<83;5;5M"),
+            (vec![Key::PageUp, Key::PageDown, Key::Home, Key::End], none)
+        );
+        // Legacy X10 mouse wheel: cb+32 -> 96=up, 97=down, 98=left, 99=right; split reads wait for all 6 bytes.
+        assert_eq!(keys(b"\x1b[M\x60!"), (Vec::new(), &b"\x1b[M\x60!"[..]));
+        assert_eq!(
+            keys(b"\x1b[M\x60!!\x1b[M\x61!!\x1b[M\x62!!\x1b[M\x63!!"),
+            (
+                vec![
+                    Key::ScrollUp,
+                    Key::ScrollDown,
+                    Key::ScrollLeft,
+                    Key::ScrollRight,
+                ],
+                none
+            )
+        );
+        let page = Page {
+            fixed: vec!["x".repeat(40)],
+            scrolled: (0..20).map(|n| format!("row {n}")).collect(),
+        };
+        let w = Window::default()
+            .moved(Key::ScrollDown, &page, 5, 10)
+            .moved(Key::ScrollRight, &page, 5, 10);
+        assert_eq!(w, Window { top: SCROLL_ROWS, left: SCROLL_COLUMNS });
+        let w = w
+            .moved(Key::ScrollUp, &page, 5, 10)
+            .moved(Key::ScrollLeft, &page, 5, 10);
+        assert_eq!(w, Window::default());
     }
 
     #[test]
