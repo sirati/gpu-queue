@@ -644,6 +644,62 @@ impl State {
         })
     }
 
+    /// An admissible non-idle shared entry waits specifically because running jobs do not leave
+    /// enough VRAM room for it (`BlockerKind::VramRoom`), so yielding cooperative shared jobs
+    /// frees the card for it.
+    pub fn shared_vram_waiting(&self) -> bool {
+        self.line().iter().any(|(_, e)| match e {
+            Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
+                !j.spec.idle_only
+                    && j.mode() == Mode::Shared
+                    && j.admissible()
+                    && j.blocker
+                        .as_ref()
+                        .is_some_and(|b| b.kind == crate::protocol::BlockerKind::VramRoom)
+            }),
+            Entry::Ninfer => false,
+        })
+    }
+
+    /// Any non-idle, non-parked shared entry (ready, preparing, or untold) whose declared VRAM
+    /// cannot fit beside the currently running shared jobs (or is already marked `VramRoom`).
+    pub fn shared_vram_queued(&self) -> bool {
+        if self.shared_vram_waiting() {
+            return true;
+        }
+        let Some((total, _)) = self.view.card.sample().and_then(|c| c.memory) else {
+            return false;
+        };
+        let mut running_by_party: HashMap<Party, u64> = HashMap::new();
+        for j in self.running() {
+            if j.retention.is_some() {
+                continue;
+            }
+            running_by_party
+                .entry(j.party())
+                .and_modify(|v| *v = (*v).max(j.reserved_vram()))
+                .or_insert(j.reserved_vram());
+        }
+        if running_by_party.is_empty() {
+            return false;
+        }
+        let used: u64 = running_by_party
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let free = total.saturating_sub(used);
+        self.line().iter().any(|(_, e)| match e {
+            Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
+                !j.spec.idle_only
+                    && j.mode() == Mode::Shared
+                    && !j.place.as_ref().is_some_and(|p| p.parked)
+                    && !running_by_party.contains_key(&j.party())
+                    && j.reserved_vram() > free
+            }),
+            Entry::Ninfer => false,
+        })
+    }
+
     /// An admissible non-idle entry (exclusive, shared, or NInfer) waits in the line and is not blocked by a
     /// foreign GPU compute process. Used by cooperative exclusive jobs, which block every waiting job
     /// regardless of mode.

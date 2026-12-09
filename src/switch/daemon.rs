@@ -274,6 +274,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     let grace = secs(cfg.reattach_grace_secs);
     // Scheduled signals, yield requests.
     let exclusive_waiting = s.exclusive_waiting();
+    let shared_vram_waiting = s.shared_vram_waiting();
     let any_waiting = s.any_waiting();
     let all_cooperative = s.running().all(|j| j.spec.cooperative);
     for side in s.sides.values_mut() {
@@ -292,7 +293,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             let min_hold = secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold);
             let waiter = match job.mode() {
                 Mode::Exclusive => any_waiting,
-                Mode::Shared => exclusive_waiting,
+                Mode::Shared => exclusive_waiting || shared_vram_waiting,
             };
             if job.state == JobState::Running
                 && job.spec.cooperative
@@ -306,7 +307,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 if job.shutdown_grace_secs.is_some() {
                     let why = match job.mode() {
                         Mode::Exclusive => "cooperative yield to a waiting job",
-                        Mode::Shared => "cooperative yield to a waiting exclusive job",
+                        Mode::Shared => "cooperative yield to a waiting blocked job",
                     };
                     job.end_reason = Some((JobState::Cancelled, why.into()));
                     super::enforcement::signal(d, job, Sig::Int);
@@ -590,6 +591,64 @@ fn room_for(
     }
 }
 
+/// Checks whether a ready shared job (`need`) fits on the card while still leaving enough VRAM for
+/// unparked preparing shared places ahead of it (`preparing_vram`). On a cardless host, admits.
+fn fits_beside_preparing_shared(
+    s: &State,
+    card: Option<&crate::gpu::Sample>,
+    need: u64,
+    preparing_vram: u64,
+) -> Result<(), String> {
+    if preparing_vram == 0 {
+        return Ok(());
+    }
+    let Some(g) = card else {
+        return Ok(());
+    };
+    let Some((total, free)) = g.memory else {
+        return Err("waiting for a GPU sample".into());
+    };
+    let mut parties: HashMap<Party, Holder> = HashMap::new();
+    for j in s.running() {
+        if j.retention.is_some() {
+            parties
+                .entry(j.party())
+                .or_insert(Holder {
+                    declared: 0,
+                    actual: None,
+                })
+                .actual = None;
+            continue;
+        }
+        let tree = s.tree(j.pid_host);
+        let mut actual = 0u64;
+        for (pid, mem) in &g.compute {
+            if tree.contains(pid) {
+                match mem {
+                    Some(m) => actual += m,
+                    None => {
+                        return Err("GPU memory of a running job cannot be verified".into());
+                    }
+                }
+            }
+        }
+        let holder = parties.entry(j.party()).or_insert(Holder {
+            declared: 0,
+            actual: Some(0),
+        });
+        holder.declared = holder.declared.max(j.reserved_vram());
+        holder.actual = holder.actual.map(|a| a + actual);
+    }
+    let others: Vec<Holder> = parties.into_values().collect();
+    let used = total.saturating_sub(free);
+    let avail = room::available(total, used, &others);
+    if avail >= need.saturating_add(preparing_vram) as i128 {
+        Ok(())
+    } else {
+        Err("waiting behind a shared job preparing for the GPU".into())
+    }
+}
+
 fn mib(b: u64) -> String {
     format!("{} MiB", b >> 20)
 }
@@ -827,6 +886,10 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     // Entries blocked by a foreign GPU compute process do not set this, so fitting shared jobs skip them
     // instead of idling the GPU while the unmanaged foreign process runs.
     let mut shared_horizon: Option<Option<Blocker>> = None;
+    let mut preparing_shared_vram = 0u64;
+    let mut preparing_shared_blocker: Option<Blocker> = None;
+    let mut preparing_shared_parties: HashSet<Party> = HashSet::new();
+    let known_card_total = s.view.card.sample().and_then(|c| c.memory.map(|(tot, _)| tot));
     let mut holders = Holders::of(s);
     for (pos, (_, entry)) in line.iter().enumerate() {
         if let Entry::Job(side, id) = *entry {
@@ -898,6 +961,26 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                                         BlockerKind::PreparingAhead,
                                         &[job.share.clone()],
                                     ));
+                                }
+                                let pvram = job.reserved_vram();
+                                if pvram > 0 && preparing_shared_parties.insert(job.party()) {
+                                    if known_card_total.is_none_or(|tot| {
+                                        preparing_shared_vram.saturating_add(pvram) <= tot
+                                    }) {
+                                        preparing_shared_vram =
+                                            preparing_shared_vram.saturating_add(pvram);
+                                        if preparing_shared_blocker.is_none() {
+                                            preparing_shared_blocker = Holders::blocker(
+                                                BlockerKind::PreparingAhead,
+                                                &[job.share.clone()],
+                                            );
+                                        }
+                                    } else if shared_horizon.is_none() {
+                                        shared_horizon = Some(Holders::blocker(
+                                            BlockerKind::PreparingAhead,
+                                            &[job.share.clone()],
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -977,7 +1060,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                 }
             }
             Entry::Job(side, id) => {
-                let (mode, vram, root, detached, share, idle_only, idle_dwell_secs) = match s.job(side, id) {
+                let (mode, vram, root, detached, share, idle_only, idle_dwell_secs, party) = match s.job(side, id) {
                     Some(j) => (
                         j.mode(),
                         j.reserved_vram(),
@@ -986,6 +1069,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         j.share.clone(),
                         j.spec.idle_only,
                         j.spec.idle_dwell_secs,
+                        j.party(),
                     ),
                     None => continue,
                 };
@@ -1080,10 +1164,31 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                     )),
                     Mode::Shared => {
                         let check = room_for(s, card, vram, foreign);
-                        check.admitted.map_err(|why| {
-                            let blocker = if holders.count == 0 { None } else { room };
-                            (Wait::Card(why), blocker, check.blocked_by_foreign)
-                        })
+                        check
+                            .admitted
+                            .map_err(|why| {
+                                let blocker = if holders.count == 0 { None } else { room };
+                                (Wait::Card(why), blocker, check.blocked_by_foreign)
+                            })
+                            .and_then(|()| {
+                                if preparing_shared_vram > 0
+                                    && !preparing_shared_parties.contains(&party)
+                                    && !(holders.count > 0
+                                        && super::backfill::fits(&d.config, s, side, id, now))
+                                {
+                                    fits_beside_preparing_shared(
+                                        s,
+                                        card,
+                                        vram,
+                                        preparing_shared_vram,
+                                    )
+                                    .map_err(|why| {
+                                        (Wait::Event(why), preparing_shared_blocker.clone(), false)
+                                    })
+                                } else {
+                                    Ok(())
+                                }
+                            })
                     }
                 });
                 match verdict {
@@ -2953,6 +3058,147 @@ mod tests {
             assert!(
                 line2.told(small_fit),
                 "6 GiB shared place still fits conservatively in 32G - 24G = 8G and wakes as Wave 0"
+            );
+        }
+
+        #[test]
+        fn preparing_shared_place_reserves_vram_against_crowding_ready_shared_and_coop_shared_yields_to_vram_waiter() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "coop_min_hold_secs": 180.0,
+                "shared_turn_secs": 300.0,
+                "preparation_memory_throttle": false
+            }));
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let observation = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // 1) A 24 GiB shared place is preparing at pos=1 on an empty 32 GiB GPU.
+            //    An 8.5 GiB ready-on-arrival cooperative job (exp=720s) MUST NOT crowd it out,
+            //    while a 6 GiB ready shared job (24 + 6 = 30 <= 32) CAN still coexist alongside it!
+            let big_place = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let crowding_coop = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 9 * GIB,
+                    cooperative: true,
+                    expected_runtime_secs: Some(720),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let t0 = Instant::now();
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert!(line.told(big_place));
+            assert_eq!(
+                line.state(crowding_coop),
+                JobState::Queued,
+                "9 GiB shared job must not steal empty 32 GiB GPU from preparing 24 GiB shared place"
+            );
+
+            // A 6 GiB ready shared job (behind crowding_coop? no, test directly behind big_place) fits!
+            let mut line_fit = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line_fit,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let big_p = line_fit.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let small_ready = line_fit.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line_fit.d.with(|s| schedule_at(&line_fit.d, s, t0));
+            assert!(line_fit.told(big_p));
+            assert_eq!(
+                line_fit.state(small_ready),
+                JobState::Running,
+                "6 GiB ready shared job still coexists beside preparing 24 GiB shared place (30 <= 32)"
+            );
+
+            // 2) Cooperative shared job running (10 GiB) with a ready 24 GiB shared waiter blocked on
+            //    VramRoom: cooperative shared MUST yield at min_hold (180s) instead of starving it!
+            let mut line_coop = Line::new(serde_json::json!({
+                "nvml": mock,
+                "coop_min_hold_secs": 180.0,
+                "shared_turn_secs": 300.0,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line_coop,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let coop = line_coop.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 10 * GIB,
+                    cooperative: true,
+                    expected_runtime_secs: Some(720),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line_coop.d.with(|s| reconcile(&line_coop.d, s, t0));
+            assert_eq!(line_coop.state(coop), JobState::Running);
+            let blocked_shared = line_coop.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line_coop.d.with(|s| reconcile(&line_coop.d, s, t0 + Duration::from_secs(10)));
+            assert_eq!(line_coop.state(blocked_shared), JobState::Queued);
+            assert!(
+                line_coop.d.with(|s| s.shared_vram_waiting()),
+                "24 GiB waiter blocked beside 10 GiB running shared job sets shared_vram_waiting"
+            );
+            assert!(!line_coop.job(coop, |j| j.yield_sent), "must not yield before min_hold");
+            line_coop.d.with(|s| reconcile(&line_coop.d, s, t0 + Duration::from_secs(181)));
+            assert!(
+                line_coop.job(coop, |j| j.yield_sent),
+                "cooperative shared job must yield at min_hold to a VRAM-blocked shared waiter"
             );
         }
     }

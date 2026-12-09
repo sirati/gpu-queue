@@ -12,6 +12,7 @@ pub struct RunningHorizon {
     others: usize,
     all_cooperative: bool,
     exclusive_queued: bool,
+    shared_vram_queued: bool,
     any_queued: bool,
     now_ns: u64,
 }
@@ -22,11 +23,13 @@ impl RunningHorizon {
         let others = parties.len().saturating_sub(1);
         let all_cooperative = s.running().all(|j| j.spec.cooperative);
         let exclusive_queued = s.exclusive_queued();
+        let shared_vram_queued = s.shared_vram_queued();
         let any_queued = s.any_queued();
         Self {
             others,
             all_cooperative,
             exclusive_queued,
+            shared_vram_queued,
             any_queued,
             now_ns: super::state::monotonic_ns(),
         }
@@ -47,7 +50,7 @@ impl RunningHorizon {
         let mut cap = ((turn.budget - grace - spent_now).max(0.0)) * weight;
         let waiter_queued = match j.mode() {
             Mode::Exclusive => self.any_queued,
-            Mode::Shared => self.exclusive_queued,
+            Mode::Shared => self.exclusive_queued || self.shared_vram_queued,
         };
         if waiter_queued {
             cap = cap.min((turn.turn - elapsed).max(0.0));

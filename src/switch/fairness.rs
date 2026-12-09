@@ -54,12 +54,12 @@ fn reason(
     if others == 0 && waiting && held >= turn {
         Some(match mode {
             Mode::Exclusive => "exclusive GPU turn ended with another job waiting",
-            Mode::Shared => "shared GPU turn ended with an exclusive job waiting",
+            Mode::Shared => "shared GPU turn ended with a blocked job waiting",
         })
     } else if others == 0 && waiting && idle >= idle_limit {
         Some(match mode {
             Mode::Exclusive => "exclusive GPU idle turn ended with another job waiting",
-            Mode::Shared => "shared GPU idle turn ended with an exclusive job waiting",
+            Mode::Shared => "shared GPU idle turn ended with a blocked job waiting",
         })
     } else if spent + grace >= budget {
         Some(match mode {
@@ -74,6 +74,7 @@ fn reason(
 pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
     let parties: HashSet<_> = s.running().map(|j| j.party()).collect();
     let exclusive_waiting = s.exclusive_waiting();
+    let shared_vram_waiting = s.shared_vram_waiting();
     let any_waiting = s.any_waiting();
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
@@ -91,7 +92,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
             let mode = job.mode();
             let waiting = match mode {
                 Mode::Exclusive => any_waiting,
-                Mode::Shared => exclusive_waiting,
+                Mode::Shared => exclusive_waiting || shared_vram_waiting,
             };
             let others = parties.len().saturating_sub(1);
             let previous = job.police.shared_sample_at.replace(now).unwrap_or(admitted);
