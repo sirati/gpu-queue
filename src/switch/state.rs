@@ -619,6 +619,29 @@ impl State {
         })
     }
 
+    /// Any non-idle, non-parked exclusive entry (ready, preparing, or untold) or NInfer waits in the line and
+    /// is not blocked by a foreign GPU compute process. Unlike [`State::exclusive_waiting`], this includes
+    /// unready places so backfill horizons and preparation lookahead do not deadlock with `place_lead_time`.
+    pub fn exclusive_queued(&self) -> bool {
+        let card = self
+            .view
+            .card
+            .fresh_after(self.left_gpu_at)
+            .then(|| self.view.card.sample())
+            .flatten();
+        self.line().iter().any(|(_, e)| {
+            self.entry_mode(*e) == Mode::Exclusive
+                && match e {
+                    Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
+                        !j.spec.idle_only
+                            && !j.place.as_ref().is_some_and(|p| p.parked)
+                            && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
+                    }),
+                    Entry::Ninfer => super::daemon::foreign_busy(self, card, &HashSet::new()) == 0,
+                }
+        })
+    }
+
     pub fn entry_mode(&self, e: Entry) -> Mode {
         match e {
             Entry::Job(side, id) => self.job(side, id).map(Job::mode).unwrap_or(Mode::Exclusive),

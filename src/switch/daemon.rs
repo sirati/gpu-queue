@@ -786,8 +786,12 @@ impl Holders {
 }
 
 /// Admit fitting jobs in line order. A blocked waiter does not prevent a later
-/// shared job from using spare capacity. An admitted exclusive remains exclusive.
-/// Places not yet prepared are told first, then skipped: they block nothing.
+/// shared job from using spare capacity within the running workload's remaining
+/// horizon. An admitted exclusive remains exclusive. Unparked places not yet
+/// prepared are told first and cannot be admitted yet, but hold their line
+/// barrier (an unparked exclusive place blocks queue jumps onto an empty GPU
+/// and enforces the backfill horizon; an unparked shared place preserves line
+/// order ahead of later exclusives while still letting ready shared jobs share).
 #[cfg(test)]
 fn schedule(d: &Daemon, s: &mut State) {
     schedule_at(d, s, Instant::now());
@@ -851,6 +855,44 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         };
                         reasons.push((*entry, reason, blocker));
                         continue;
+                    }
+                    if !job.spec.idle_only && !place.parked {
+                        match job.mode() {
+                            Mode::Exclusive if exclusive_ahead.is_none() || shared_horizon.is_none() => {
+                                let ahead_blocker = Holders::blocker(
+                                    BlockerKind::ExclusiveAhead,
+                                    &[job.share.clone()],
+                                );
+                                if exclusive_ahead.is_none() {
+                                    exclusive_ahead = Some(ahead_blocker.clone());
+                                }
+                                if shared_horizon.is_none() {
+                                    let usable_card = if s.view.card.fresh_after(s.left_gpu_at) {
+                                        match super::card::usable(d, s) {
+                                            super::card::Usable::Card(Some(card)) => Some(card),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let foreign_blocked = usable_card.is_some_and(|card| {
+                                        foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
+                                    });
+                                    if !foreign_blocked {
+                                        shared_horizon = Some(ahead_blocker);
+                                    }
+                                }
+                            }
+                            Mode::Exclusive => {}
+                            Mode::Shared => {
+                                if exclusive_ahead.is_none() {
+                                    exclusive_ahead = Some(Holders::blocker(
+                                        BlockerKind::PreparingAhead,
+                                        &[job.share.clone()],
+                                    ));
+                                }
+                            }
+                        }
                     }
                     let reason = Wait::Event(place.reason(pos + 1));
                     reasons.push((*entry, reason, untold.get(&(side, id)).cloned()));
@@ -1009,13 +1051,16 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                     )),
                     Mode::Exclusive => Ok(()),
                     Mode::Shared
-                        if shared_horizon.is_some() && !super::backfill::fits(s, side, id, now) =>
+                        if shared_horizon.is_some()
+                            && !super::backfill::fits(&d.config, s, side, id, now) =>
                     {
+                        let why = if running == 0 {
+                            "waiting behind an exclusive job preparing for the GPU"
+                        } else {
+                            "expected runtime does not fit the running jobs' remaining time"
+                        };
                         Err((
-                            Wait::Event(
-                                "expected runtime does not fit the running jobs' remaining time"
-                                    .into(),
-                            ),
+                            Wait::Event(why.into()),
                             shared_horizon.clone().flatten(),
                             false,
                         ))
@@ -1710,24 +1755,54 @@ mod tests {
         }
 
         #[test]
-        fn a_ready_entry_passes_a_preparing_place_and_an_unready_place_is_never_admitted() {
+        fn a_ready_entry_passes_a_preparing_shared_or_parked_place_but_not_an_unparked_exclusive_place() {
+            // Unparked preparing exclusive place holds the empty GPU against ready entries behind it.
             let mut line = Line::new(serde_json::json!({}));
-            let place = line.enter(exclusive("a"), true);
+            let excl_place = line.enter(exclusive("a"), true);
+            let ready_shared = line.enter(spec(Some("b")), false);
+            let ready_excl = line.enter(exclusive("c"), false);
+            line.schedule();
+            assert!(line.told(excl_place));
+            assert_eq!(line.state(excl_place), JobState::Queued, "an unready place is never admitted");
+            assert_eq!(line.state(ready_shared), JobState::Queued, "ready shared must not steal empty GPU from preparing exclusive");
+            assert_eq!(line.state(ready_excl), JobState::Queued, "ready exclusive must not jump preparing exclusive");
+            assert_eq!(line.job(excl_place, |j| j.reason.clone()).as_deref(), Some("preparing"));
+            assert_eq!(
+                line.job(ready_shared, |j| j.reason.clone()).as_deref(),
+                Some("waiting behind an exclusive job preparing for the GPU")
+            );
+            assert_eq!(
+                line.job(ready_shared, |j| j.blocker.clone()),
+                Some(Blocker { kind: BlockerKind::ExclusiveAhead, shares: vec!["a".into()] })
+            );
+            line.ready(excl_place).unwrap();
+            line.schedule();
+            assert_eq!(line.state(excl_place), JobState::Running, "once ready, the exclusive immediately takes the GPU");
+            assert_eq!(line.state(ready_shared), JobState::Queued);
+
+            // A parked exclusive place does not block a ready shared job behind it.
+            let mut line = Line::new(serde_json::json!({}));
+            let parked_excl = line.enter(exclusive("a"), true);
+            let ready_shared = line.enter(spec(Some("b")), false);
+            line.schedule();
+            assert!(line.told(parked_excl));
+            assert_eq!(line.state(ready_shared), JobState::Queued);
+            line.wait(parked_excl, "waiting for host memory: 12884901888 bytes", true).unwrap();
+            line.schedule();
+            assert_eq!(line.state(ready_shared), JobState::Running, "parked exclusive lets ready shared pass");
+
+            // A ready shared job passes a preparing shared place, and admit_members skips an unready group member.
+            let mut line = Line::new(serde_json::json!({}));
+            let shared_place = line.enter(spec(Some("a")), true);
             let ready = line.enter(spec(Some("b")), false);
             line.schedule();
-            assert!(line.told(place));
-            assert_eq!(line.state(place), JobState::Queued, "a preparing place is skipped");
-            assert_eq!(line.state(ready), JobState::Running, "the ready entry behind it is admitted");
-            assert_eq!(line.job(place, |j| j.reason.clone()).as_deref(), Some("preparing"));
-            line.ready(place).unwrap();
-            line.schedule();
-            assert_eq!(line.state(place), JobState::Queued, "once ready, the exclusive waits for the GPU");
-            assert_eq!(line.job(place, |j| j.reason.clone()).as_deref(), Some("waiting for 1 job(s) on the GPU to finish"));
-            // A shared place of a group that runs does not join it before its Ready.
+            assert!(line.told(shared_place));
+            assert_eq!(line.state(shared_place), JobState::Queued);
+            assert_eq!(line.state(ready), JobState::Running, "ready shared passes preparing shared place");
             let (running, _a) = enter(&line.d, SIDE, spec(Some("g")), false, Some("group"));
             let (member, _b) = enter(&line.d, SIDE, spec(Some("g")), true, Some("group"));
             line.d.with(|s| {
-                s.job_mut(SIDE, place).unwrap().state = JobState::Cancelled;
+                s.job_mut(SIDE, shared_place).unwrap().state = JobState::Cancelled;
                 s.job_mut(SIDE, ready).unwrap().state = JobState::Done;
             });
             line.schedule();
@@ -2301,6 +2376,174 @@ mod tests {
                 vec![places[0]],
                 "switch_requested allows head exclusive place to wake (remaining 0s <= 45s)"
             );
+        }
+
+        #[test]
+        fn untold_exclusive_place_blocks_long_shared_and_coop_jobs_while_allowing_fitting_backfill() {
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            // Exclusive place stays untold (remaining 290s > 45s) yet must still enforce shared_horizon.
+            let excl = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(7200),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            let long_coop = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(3961),
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let unknown_shared = line.enter(
+                JobSpec {
+                    expected_runtime_secs: None,
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let short_fit = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(120),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(10)));
+            assert!(!line.told(excl), "exclusive place stays untold at 290s remaining");
+            assert_eq!(line.state(long_coop), JobState::Queued, "long coop must not jump untold exclusive");
+            assert_eq!(line.state(unknown_shared), JobState::Queued, "unknown-estimate shared must not jump untold exclusive");
+            assert_eq!(
+                line.job(long_coop, |j| j.blocker.clone()),
+                Some(Blocker { kind: BlockerKind::ExclusiveAhead, shares: vec!["uid-1000".into()] })
+            );
+            assert_eq!(line.state(short_fit), JobState::Running, "short shared still EASY-backfills within 290s");
+        }
+
+        #[test]
+        fn cooperative_turn_caps_backfill_horizon_and_wakes_head_exclusive_without_deadlock() {
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let running_coop = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(3961),
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(running_coop), JobState::Running);
+
+            // Queue exclusive place + jobs behind it at t0 + 200s (400s until turn=600, 3761s until expected=3961).
+            let excl = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(7200),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            let coop_450 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(450),
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let place_500 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(500),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let short_300 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(200)));
+            assert!(!line.told(excl), "400s until turn end > 45s lead");
+            assert_eq!(line.state(coop_450), JobState::Queued, "450s exceeds remaining 400s of 600s turn");
+            assert!(!line.told(place_500), "500s shared place must not wake past 400s turn horizon");
+            assert_eq!(line.state(short_300), JobState::Running, "300s fits remaining 400s of turn");
+
+            // Even while non-coop short_300 shares the GPU (others=1, all_cooperative=false), coop_450 stays blocked.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(201)));
+            assert_eq!(line.state(coop_450), JobState::Queued, "non-coop companion must not inflate coop turn horizon");
+
+            // Finish short_300, then verify excl wakes 45s before turn=600 (breaking exclusive_waiting deadlock).
+            line.d.with(|s| {
+                finish_run(&line.d, s, SIDE, short_300, Some(0), None);
+                schedule_at(&line.d, s, t0 + Duration::from_secs(554));
+            });
+            assert!(!line.told(excl), "46s until turn end > 45s lead");
+
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
+            assert!(line.told(excl), "45s before cooperative turn end wakes head exclusive place");
+
+            // Once yield_sent is true, even a 1s shared job cannot backfill.
+            let tiny = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(1),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| {
+                s.job_mut(SIDE, running_coop).unwrap().yield_sent = true;
+                schedule_at(&line.d, s, t0 + Duration::from_secs(556));
+            });
+            assert_eq!(line.state(tiny), JobState::Queued, "yielding job offers zero backfill horizon");
+
+            // Unknown-estimate cooperative job still wakes head exclusive 45s before turn end without authorizing backfill.
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let unknown_coop = line.enter(
+                JobSpec {
+                    expected_runtime_secs: None,
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(unknown_coop), JobState::Running);
+            let excl = line.enter(exclusive("uid-1000"), true);
+            let short = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(10),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(100)));
+            assert!(!line.told(excl), "unknown-estimate coop still uses turn=600 (500s > 45s)");
+            assert_eq!(line.state(short), JobState::Queued, "unknown-estimate running job never authorizes backfill");
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
+            assert!(line.told(excl), "unknown-estimate coop wakes head exclusive 45s before turn end");
         }
     }
 

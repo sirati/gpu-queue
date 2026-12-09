@@ -209,13 +209,18 @@ between it and its neighbours.
 
 **Places** (`prepares: true` in a lease request, `gpu-run place`). A place
 is an entry that prepares only once gpu-switch tells it (`{"prepare": true}`),
-and that admission skips until it sends `ready` with the final figures of its
+and cannot be admitted until it sends `ready` with the final figures of its
 run (`vram`, `expected_runtime_secs`, `max_runtime_secs`,
 `shutdown_grace_secs`); its mode, category, priority, label, watchdog and
-share stay as placed. A place is told while fewer than
+share stay as placed. Unparked exclusive places hold their barrier while
+untold or preparing: ready jobs behind them cannot jump onto an empty GPU,
+and shared jobs behind them only EASY-backfill within the currently running
+shared workload's remaining horizon (capped by cooperative turn/budget
+deadlines). Parked places and unparked shared places do not block ready
+shared jobs from using spare capacity. A place is told while fewer than
 `preparation_places` (N, default 4) counted entries stand ahead of it, or
-fewer than `preparation_places_per_share` (K, default 2, at most N) counted
-entries of its own share do. Counted are waiting entries that arrived ready
+fewer than `preparation_places_per_share` (K, default 0, at most N) counted
+entries of its own share do, gated by `preparation_lead_secs` (default 45 s). Counted are waiting entries that arrived ready
 and told places that are not parked. A told place reports why its
 preparation waits with `preparation_wait {reason, parked}`; it parks only
 while its front-end waits for a large host claim, holding nothing else, and

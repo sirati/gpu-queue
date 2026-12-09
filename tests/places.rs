@@ -433,3 +433,76 @@ fn place_lead_time_delays_wakeup_behind_long_exclusive_holder_and_cli_override_w
     holder.send(&json!({"op": "release"}));
     delayed.until("prepare after early release", |line| line["prepare"] == true);
 }
+
+#[test]
+fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_before_coop_turn_ends() {
+    let h = Harness::start(
+        "places-no-starve",
+        Opts {
+            arbiter: false,
+            switch: json!({
+                "preparation_lead_secs": 0.6,
+                "coop_min_hold_secs": 1.2,
+                "shared_turn_secs": 1.2,
+                "shared_budget_secs": 1.5,
+                "job_kill_grace_secs": 0.2
+            }),
+            ..Opts::default()
+        },
+    );
+    // 1) Exclusive holder exits; next exclusive place is told and takes time to prepare;
+    //    a ready-on-arrival cooperative shared lease behind it must NOT steal the empty GPU.
+    let (mut first, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 7200}));
+    first.until("granted", |line| line["granted"] == true);
+    let (mut excl_place, _) = Session::open(
+        &h,
+        &json!({"mode": "exclusive", "expected_runtime_secs": 7200, "prepares": true}),
+    );
+    let (mut coop, _) = Session::open(
+        &h,
+        &json!({
+            "mode": "shared",
+            "vram": 1 << 30,
+            "expected_runtime_secs": 3961,
+            "cooperative": true,
+            "turn_secs": 1.2,
+            "shutdown_grace_secs": 0.2
+        }),
+    );
+    first.send(&json!({"op": "release"}));
+    excl_place.until("prepare", |line| line["prepare"] == true);
+    let heard = coop.quiet(Duration::from_millis(500));
+    assert!(
+        heard.iter().all(|line| line.get("granted").is_none()),
+        "cooperative lease must not steal empty GPU while exclusive place prepares: {heard:?}"
+    );
+    excl_place.send(&json!({
+        "op": "ready",
+        "vram": 0,
+        "expected_runtime_secs": 7200,
+        "max_runtime_secs": null,
+        "shutdown_grace_secs": 5
+    }));
+    excl_place.until("exclusive granted first", |line| line["granted"] == true);
+    excl_place.send(&json!({"op": "release"}));
+
+    // 2) Now cooperative lease runs (expected=3961, turn=1.2s); a new exclusive place behind it
+    //    must wake ~0.6s before turn=1.2s (NOT wait 3960s) and cause the cooperative lease to yield.
+    coop.until("coop granted", |line| line["granted"] == true);
+    let (mut next_excl, _) = Session::open(
+        &h,
+        &json!({"mode": "exclusive", "expected_runtime_secs": 7200, "prepares": true}),
+    );
+    next_excl.until("prepare before coop turn ends", |line| line["prepare"] == true);
+    next_excl.send(&json!({
+        "op": "ready",
+        "vram": 0,
+        "expected_runtime_secs": 7200,
+        "max_runtime_secs": null,
+        "shutdown_grace_secs": 5
+    }));
+    coop.until("coop shutdown yield", |line| line.get("shutdown").is_some());
+    coop.send(&json!({"op": "release"}));
+    next_excl.until("next exclusive granted", |line| line["granted"] == true);
+    next_excl.send(&json!({"op": "release"}));
+}

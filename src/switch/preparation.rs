@@ -135,21 +135,18 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         .map(Job::party)
         .collect();
 
-    let now_ns = super::state::monotonic_ns();
+    let running_horizon = super::backfill::RunningHorizon::of(s);
     let mut backfill_window = 0.0_f64;
+    let mut finish_window = 0.0_f64;
     let mut any_running_unknown = false;
     let mut party_remaining: HashMap<Party, Option<f64>> = HashMap::new();
     for j in s.running() {
-        let rem = if let Some(retention) = &j.retention {
-            Some(retention.deadline_ns.saturating_sub(now_ns) as f64 / 1e9)
-        } else {
-            crate::estimate::seconds(j.spec.expected_runtime_secs).and_then(|expected| {
-                let elapsed = now.saturating_duration_since(j.admitted_at?).as_secs_f64();
-                Some((expected as f64 - elapsed).max(0.0))
-            })
-        };
+        if let Some(r) = running_horizon.backfill_remaining(&d.config, j, now) {
+            backfill_window = backfill_window.max(r);
+        }
+        let rem = running_horizon.finish_remaining(&d.config, j, now);
         match rem {
-            Some(r) => backfill_window = backfill_window.max(r),
+            Some(r) => finish_window = finish_window.max(r),
             None => any_running_unknown = true,
         }
         party_remaining
@@ -168,7 +165,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     } else if any_running_unknown {
         Horizon::Unknown
     } else {
-        Horizon::Secs(backfill_window)
+        Horizon::Secs(finish_window)
     };
 
     let (avail_now, card_total, vram_releases) =
