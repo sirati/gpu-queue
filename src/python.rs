@@ -302,6 +302,23 @@ impl PythonLease {
             .map_err(PyRuntimeError::new_err)
     }
 
+    /// Monotonically shrink a running shared lease's reserved VRAM down to observed/reported peak + headroom.
+    /// Returns the new effective reserved VRAM in bytes (0 for exclusive or retained leases).
+    #[pyo3(signature = (peak_bytes=None, headroom_bytes=268_435_456))]
+    fn settle_vram(
+        &self,
+        py: Python<'_>,
+        peak_bytes: Option<u64>,
+        headroom_bytes: u64,
+    ) -> PyResult<u64> {
+        let native = self
+            .native
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("no active lease"))?;
+        py.detach(|| native.settle_vram(peak_bytes, headroom_bytes))
+            .map_err(PyRuntimeError::new_err)
+    }
+
     fn fail(&self, py: Python<'_>, reason: String) -> PyResult<()> {
         let native = self
             .native

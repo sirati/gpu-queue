@@ -391,6 +391,16 @@ catches the exception inside the context calls `lease.run_shutdown_handler()`;
 a caller managing cleanup itself acknowledges with
 `lease.shutdown_started(request_id)`. Cleanup does not renew the GPU grant.
 
+Once a shared grant has allocated its hot working set, it may call
+`lease.settle_vram(peak_bytes=None, headroom_bytes=256 << 20) -> int`
+(`vram_settle_protocol: 1` on the lease grant reply) to monotonically shrink its
+reserved VRAM down to `max(current_nvml, observed_nvml_peak, peak_bytes or 0) + headroom_bytes`
+(capped at its current reservation; fail-closed if no VRAM has been observed or
+reported yet). Shrinking triggers an immediate fresh NVML sample and reschedules
+waiting shared jobs into the freed room while `room.rs` still accounts for
+`max(declared, actual)`. On exclusive or retained leases, `settle_vram` is a
+no-op returning `0`; settled reservations persist across `gpu-switch` restarts.
+
 ## Python packaging
 
 The Nix Python package is built with the interpreter supplied by its package set.

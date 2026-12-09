@@ -88,6 +88,8 @@ struct SavedJob {
     #[serde(default)]
     retention: Option<super::retention::Retention>,
     #[serde(default)]
+    settled_vram: Option<u64>,
+    #[serde(default)]
     terminal_status: Option<crate::protocol::TerminalStatus>,
     #[serde(default)]
     violations: Vec<crate::protocol::Violation>,
@@ -219,6 +221,7 @@ fn saved(s: &State, boot_id: &str) -> Saved {
                     .values()
                     .map(|j| SavedJob {
                         retention: j.retention.clone(),
+                        settled_vram: j.settled_vram,
                         terminal_status: j.terminal_status,
                         violations: j.violations.clone(),
                         device_lost: j.device_lost.clone(),
@@ -398,6 +401,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
             .map(|j| {
                 let job = Job {
                     retention: j.retention,
+                    settled_vram: j.settled_vram,
                     terminal_status: j.terminal_status,
                     violations: j.violations,
                     device_lost: j.device_lost,

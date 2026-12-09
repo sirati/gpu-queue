@@ -55,8 +55,8 @@ def worker(scenario, socket_path, checkpoint, directory):
     lease = gpu_queue.Lease(socket=socket_path, shutdown_handler=save, expected_runtime_secs=expected,
                             category='accuracy' if scenario == 'category' else 'other',
                             max_runtime_secs=1 if scenario in RUNTIME_LIMITED else None,
-                            mode='shared' if scenario in ('restart_shared', 'vram_waiter', 'vram_shared', 'boundary_yield', 'turn') else 'exclusive',
-                            vram=(16 << 30) if scenario == 'vram_waiter' else ((31 << 30) if scenario == 'vram_shared' else ((1 << 30) if scenario in ('restart_shared', 'boundary_yield', 'turn') else 0)),
+                            mode='shared' if scenario in ('restart_shared', 'vram_waiter', 'vram_shared', 'vram_settle', 'boundary_yield', 'turn') else 'exclusive',
+                            vram=(16 << 30) if scenario == 'vram_waiter' else ((31 << 30) if scenario == 'vram_shared' else ((24 << 30) if scenario == 'vram_settle' else ((1 << 30) if scenario in ('restart_shared', 'boundary_yield', 'turn') else 0))),
                             cooperative=scenario in ('boundary_yield', 'turn', 'turn_exclusive'),
                             turn_secs=600 if scenario in ('turn', 'turn_exclusive') else None,
                             yields='boundary' if scenario.startswith('boundary_') else 'interrupt',
@@ -118,6 +118,19 @@ def worker(scenario, socket_path, checkpoint, directory):
                 claim.write_text('mem=1 sm=0 type=C')
                 lease.fail('reported before an idle teardown')
                 time.sleep(3.6)
+                claim.unlink()
+                return
+            if scenario == 'vram_settle':
+                claim = Path(os.environ['NINFER_MOCK_GPU_DIR']) / str(os.getpid())
+                claim.write_text('mem=4096 sm=50 type=C')
+                time.sleep(0.3)
+                settled = lease.settle_vram()
+                assert settled == (4096 + 256) << 20, settled
+                assert lease.settle_vram(peak_bytes=12 << 30) == settled
+                checkpoint.write_text(json.dumps({'settled': settled}))
+                (directory / 'ready').write_text(str(os.getpid()))
+                while not (directory / 'finish').exists():
+                    time.sleep(0.02)
                 claim.unlink()
                 return
             if scenario.startswith('vram_'):
@@ -356,6 +369,28 @@ class PythonShutdownTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr)
         self.wait_for(lambda: any(job['category'] == 'accuracy' and job['state'] == 'done'
                                   for job in self.status()))
+
+    def test_vram_settle_shrinks_shared_reservation_and_admits_waiting_shared_lease(self):
+        holder, directory = self.start_worker('vram_settle', 'settler')
+        self.wait_for(lambda: (directory / 'ready').exists())
+        expected = (4096 + 256) << 20
+        self.assertEqual(json.loads((directory / 'checkpoint.json').read_text())['settled'], expected)
+        record = next(job for job in self.status() if job['runner_pid'] == holder.pid)
+        self.assertEqual((record['mode'], record['vram']), ('shared', expected))
+        waiter, waiting = self.start_worker('vram_waiter', 'waiter')
+        self.wait_for(lambda: (waiting / 'ready').exists())
+        for path in (directory, waiting):
+            (path / 'finish').touch()
+        self.assertEqual(holder.wait(timeout=5), 0)
+        self.assertEqual(waiter.wait(timeout=5), 0)
+
+        # Exclusive lease settle_vram returns 0 cleanly.
+        excl = subprocess.run([sys.executable, '-c', textwrap.dedent(f'''
+            import gpu_queue
+            with gpu_queue.Lease(socket={str(self.socket)!r}, mode='exclusive', vram=0, expected_runtime_secs=30) as lease:
+                assert lease.settle_vram(peak_bytes=1 << 30) == 0
+            ''')], env=self.environment, capture_output=True, text=True, timeout=8)
+        self.assertEqual(excl.returncode, 0, excl.stderr)
 
     def test_vram_retention_releases_exclusivity_and_admits_by_actual_free_memory(self):
         retained, directory = self.start_worker('vram_retain', 'retainer')

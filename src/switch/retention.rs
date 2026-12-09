@@ -2,7 +2,7 @@
 //! mode with zero reservation; measured card usage remains accounted normally.
 use super::daemon::Daemon;
 use super::state::{deadline_after, monotonic_ns, Side, State};
-use crate::protocol::{now_unix, JobState, Reply, Resume, Rule};
+use crate::protocol::{now_unix, JobState, Mode, Reply, Resume, Rule};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +66,79 @@ fn begin(
     // Admission must see memory allocated before this transition.
     s.left_gpu_at = Some(std::time::Instant::now());
     Ok(deadline)
+}
+
+/// Monotonically shrink a running shared lease's reserved VRAM down to observed/reported peak + headroom.
+/// Exclusive or already-retained leases return `0` as a clean no-op.
+pub fn settle(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    peer_pid: u32,
+    resume: &Resume,
+    peak_bytes: Option<u64>,
+    headroom_bytes: u64,
+) -> Reply {
+    match settle_inner(d, s, side, peer_pid, resume, peak_bytes, headroom_bytes) {
+        Ok(vram) => Reply::message(vram.to_string()),
+        Err(error) => Reply::error(error),
+    }
+}
+
+fn settle_inner(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    peer_pid: u32,
+    resume: &Resume,
+    peak_bytes: Option<u64>,
+    headroom_bytes: u64,
+) -> Result<u64, String> {
+    let (pid_host, mode, retention, current_reserved, telemetry_peak) = {
+        let job = s.owned_lease(side, peer_pid, resume, "VRAM settle")?;
+        (
+            job.pid_host,
+            job.mode(),
+            job.retention.is_some(),
+            job.reserved_vram(),
+            job.telemetry.vram_peak_bytes().unwrap_or(0),
+        )
+    };
+    if retention || mode != Mode::Shared {
+        return Ok(0);
+    }
+    let tree = s.tree(pid_host);
+    let mut current_nvml = 0u64;
+    if let Some(card) = s.view.card.sample() {
+        for (pid, mem) in &card.compute {
+            if tree.contains(pid) {
+                match mem {
+                    Some(m) => current_nvml = current_nvml.saturating_add(*m),
+                    None => {
+                        // Unverifiable NVML memory on a tree PID: fail closed and keep current reservation.
+                        return Ok(current_reserved);
+                    }
+                }
+            }
+        }
+    }
+    let observed = current_nvml.max(telemetry_peak).max(peak_bytes.unwrap_or(0));
+    if observed == 0 {
+        // Neither NVML nor the caller reported any VRAM usage yet: fail closed rather than collapsing to headroom alone.
+        return Ok(current_reserved);
+    }
+    let target = observed.saturating_add(headroom_bytes);
+    let new_vram = target.min(current_reserved);
+    if new_vram < current_reserved {
+        if let Some(job) = s.job_mut(side, resume.id) {
+            job.settled_vram = Some(new_vram);
+        }
+        // Require a fresh post-settle NVML sample before admitting waiting shared jobs into freed room
+        // so room_for sees any memory allocated right before settle_vram was called.
+        s.left_gpu_at = Some(std::time::Instant::now());
+        d.want_sample();
+    }
+    Ok(new_vram)
 }
 
 pub fn reconcile(d: &Daemon, s: &mut State) {

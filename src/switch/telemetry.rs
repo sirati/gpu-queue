@@ -391,6 +391,28 @@ impl Telemetry {
             Telemetry::Sealed(_) => None,
         }
     }
+
+    /// Peak observed NVML VRAM in bytes across active and buffered samples so far.
+    pub fn vram_peak_bytes(&self) -> Option<u64> {
+        let peak_mib = match self {
+            Telemetry::Recording(record) => match (
+                record.totals.vram.peak,
+                record.idle.as_ref().and_then(|idle| idle.vram.peak),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
+            Telemetry::Sealed(summary) => summary
+                .as_ref()
+                .and_then(|s| s.vram_mib.as_ref())
+                .map(|v| v.peak),
+        }?;
+        if !peak_mib.is_finite() || peak_mib <= 0.0 {
+            return None;
+        }
+        Some((peak_mib * MIB).ceil() as u64)
+    }
 }
 
 #[cfg(test)]

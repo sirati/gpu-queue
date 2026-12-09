@@ -131,6 +131,13 @@ async fn connection(
             Request::RetainVram { resume, seconds } => {
                 d.update(|s| super::retention::request(&d, s, side, peer_pid, &resume, seconds))
             }
+            Request::SettleVram {
+                resume,
+                peak_bytes,
+                headroom_bytes,
+            } => d.update(|s| {
+                super::retention::settle(&d, s, side, peer_pid, &resume, peak_bytes, headroom_bytes)
+            }),
             Request::Release
             | Request::ShutdownStarted { .. }
             | Request::Failed { .. }
@@ -652,6 +659,7 @@ fn new_job(
         id,
         Job {
             retention: None,
+            settled_vram: None,
             terminal_status: None,
             violations: Vec::new(),
             device_lost: Vec::new(),
@@ -1162,6 +1170,7 @@ async fn lease_session(
                 contract_protocol: 2,
                 cancel_protocol: 1,
                 vram_retention_protocol: 2,
+                vram_settle_protocol: 1,
                 watchdog,
                 device_loss_protocol: 1,
                 turn_secs,
@@ -1321,6 +1330,7 @@ fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
         contract_protocol: 2,
         cancel_protocol: 1,
         vram_retention_protocol: 2,
+        vram_settle_protocol: 1,
         watchdog: job.spec.watchdog,
         device_loss_protocol: 1,
         turn_secs: job.spec.turn_secs,

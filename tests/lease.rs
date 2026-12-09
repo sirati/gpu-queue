@@ -1614,3 +1614,117 @@ fn idle_only_place_dwells_revokes_on_normal_or_serve_arrival_and_runs_when_idle(
     h.run_ok(Who::Host, &["serve", "off"]);
     h.wait_word("OFF");
 }
+
+#[test]
+fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_survives_restart() {
+    use gpu_arbiter::lease::Lease;
+    use gpu_arbiter::protocol::{Category, LeaseRequest, Mode, WatchdogPolicy};
+
+    const GIB: u64 = 1 << 30;
+    let mut h = Harness::start(
+        "vram-settle",
+        Opts {
+            gpu_total_mib: Some(32768),
+            ..Opts::default()
+        },
+    );
+
+    let shared_req = |vram: u64, label: &str| LeaseRequest {
+        category: Category::Other,
+        max_runtime_secs: None,
+        expected_runtime_secs: Some(60),
+        shutdown_grace_secs: Some(5.0),
+        mode: Mode::Shared,
+        vram: Some(vram),
+        label: Some(label.into()),
+        priority: 0,
+        group: None,
+        requeued: false,
+        cooperative: false,
+        turn_secs: None,
+        resume: None,
+        watchdog: WatchdogPolicy::Standard,
+        share: None,
+        prepares: false,
+        idle_only: false,
+        idle_dwell_secs: None,
+        prepare_lead_secs: None,
+    };
+
+    // 1) Shared lease declares 24 GiB on a 32 GiB card.
+    let mut holder = Lease::acquire(
+        h.sock(Who::Host),
+        shared_req(24 * GIB, "settle-holder"),
+        |_| {},
+    )
+    .expect("holder granted");
+    let holder_id = holder.id;
+    assert_eq!(h.job(Who::Host, holder_id)["vram"], 24 * GIB);
+
+    // Before NVML sees any allocation and with peak_bytes=None, settle fails closed (keeps 24 GiB).
+    assert_eq!(holder.settle_vram(None, GIB).unwrap(), 24 * GIB);
+
+    // A 16 GiB shared waiter cannot fit beside 24 GiB declared.
+    let mut waiter = Client::start(
+        &h,
+        Who::Cont,
+        &[
+            "--shared",
+            "--vram",
+            &(16 * GIB).to_string(),
+            "--expected-secs",
+            "30",
+        ],
+    );
+    waiter.json(T, "waiting").expect("16 GiB waiter blocked behind 24 GiB declaration");
+
+    // Record 4 GiB mock NVML usage for this process and let the poller sample it.
+    let claim = h.gpu_dir.join(std::process::id().to_string());
+    std::fs::write(&claim, "mem=4096 sm=50 type=C").unwrap();
+    wait_until("poller observed 4 GiB", T, || {
+        h.job(Who::Host, holder_id)["gpu_processes"]
+            .as_array()
+            .is_some_and(|procs| procs.iter().any(|p| p["memory_mib"] == 4096))
+    });
+
+    // 2) Settle to observed 4 GiB + 1 GiB headroom = 5 GiB -> waiter (16 GiB) is immediately admitted!
+    let settled = holder.settle_vram(None, GIB).unwrap();
+    assert_eq!(settled, 5 * GIB);
+    assert_eq!(h.job(Who::Host, holder_id)["vram"], 5 * GIB);
+    assert!(waiter.granted(T), "16 GiB waiter must fit after holder settled to 5 GiB");
+
+    // 3) Monotonicity: a larger peak_bytes never grows the settled reservation back up.
+    assert_eq!(holder.settle_vram(Some(10 * GIB), GIB).unwrap(), 5 * GIB);
+    assert_eq!(h.job(Who::Host, holder_id)["vram"], 5 * GIB);
+
+    // Release the mock waiter before restart (ninfer-mock does not reattach after daemon restart).
+    waiter.release();
+
+    // 4) Smooth handover: settled_vram persists across gpu-switch restart.
+    h.stop_switch();
+    h.start_switch();
+    wait_until("settled vram survived restart", T, || {
+        h.job(Who::Host, holder_id)["vram"] == 5 * GIB
+    });
+
+    // 5) After retain_vram, settle_vram is a clean no-op returning 0.
+    let _deadline = holder.retain_vram(30.0).unwrap();
+    assert_eq!(holder.settle_vram(Some(4 * GIB), GIB).unwrap(), 0);
+
+    let _ = std::fs::remove_file(&claim);
+    holder.release();
+
+    // 6) Exclusive lease: settle_vram is a clean no-op returning 0.
+    let mut excl = Lease::acquire(
+        h.sock(Who::Host),
+        LeaseRequest {
+            mode: Mode::Exclusive,
+            vram: Some(0),
+            ..shared_req(0, "settle-exclusive")
+        },
+        |_| {},
+    )
+    .expect("exclusive granted");
+    assert_eq!(excl.settle_vram(Some(4 * GIB), GIB).unwrap(), 0);
+    excl.release();
+}

@@ -287,6 +287,13 @@ pub enum Request {
         resume: Resume,
         seconds: f64,
     },
+    /// Monotonically shrink a running shared lease's reserved VRAM down to observed/reported peak + headroom.
+    SettleVram {
+        resume: Resume,
+        #[serde(default)]
+        peak_bytes: Option<u64>,
+        headroom_bytes: u64,
+    },
     /// Lease session: give the grant back.
     Release,
     /// Lease session: cleanup has begun for this exact shutdown request.
@@ -1399,6 +1406,9 @@ pub struct LeaseJob {
     pub contract_protocol: u64,
     #[serde(default)]
     pub vram_retention_protocol: u64,
+    /// 1: the service supports monotonic VRAM hot-shrinking (`Request::SettleVram`).
+    #[serde(default)]
+    pub vram_settle_protocol: u64,
     #[serde(default)]
     pub cancel_protocol: u64,
     /// The policy the client declared, echoed: clients refuse a daemon that cannot echo it. Every grant keeps

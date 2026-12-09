@@ -22,6 +22,7 @@ pub struct Lease {
     socket: std::path::PathBuf,
     identity: crate::protocol::Resume,
     retention_supported: bool,
+    settle_supported: Arc<AtomicBool>,
     cancel_supported: bool,
     writer_fd: RawFd,
     stream: Arc<UnixStream>,
@@ -272,8 +273,12 @@ fn replace(
     Ok(())
 }
 
-/// One authenticated owner request that answers with a fixed Unix deadline.
-fn deadline_update(socket: &Path, request: &Request, what: &str) -> Result<f64, SessionError> {
+/// One authenticated owner request that answers with a scalar value in `Reply::message`.
+fn owner_update<T: std::str::FromStr>(
+    socket: &Path,
+    request: &Request,
+    what: &str,
+) -> Result<T, SessionError> {
     let stream = UnixStream::connect(socket).map_err(|e| SessionError::Retry(e.to_string()))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -303,9 +308,9 @@ fn deadline_update(socket: &Path, request: &Request, what: &str) -> Result<f64, 
     }
     reply
         .message
-        .ok_or_else(|| SessionError::Refused(format!("{what} acknowledgement missing deadline")))?
+        .ok_or_else(|| SessionError::Refused(format!("{what} acknowledgement missing value")))?
         .parse()
-        .map_err(|_| SessionError::Refused(format!("invalid {what} deadline")))
+        .map_err(|_| SessionError::Refused(format!("invalid {what} value")))
 }
 
 /// Prints a notice the first time the holder hears it.
@@ -510,6 +515,7 @@ impl Session {
         let cancel_supported = job.cancel_protocol == 1;
         let answers_release = Arc::new(AtomicBool::new(job.contract_protocol == 2));
         let retention_supported = job.vram_retention_protocol == 2;
+        let settle_supported = Arc::new(AtomicBool::new(job.vram_settle_protocol == 1));
         let mut line = String::new();
         request.resume.as_mut().expect("resume token").running = true;
         let identity = request.resume.clone().expect("resume token");
@@ -532,6 +538,7 @@ impl Session {
         let watch_writer = writer.clone();
         let watch_connected = connected.clone();
         let answering = answers_release.clone();
+        let settling = settle_supported.clone();
         let watcher = std::thread::spawn(move || {
             loop {
                 line.clear();
@@ -555,6 +562,7 @@ impl Session {
                             check()?;
                             replace(&watch_stream, &mut reader, next, next_reader)?;
                             answering.store(job.contract_protocol == 2, Ordering::Release);
+                            settling.store(job.vram_settle_protocol == 1, Ordering::Release);
                             heard.lock().unwrap_or_else(|e| e.into_inner()).connected(job.device_loss_protocol);
                             watch_connected.store(true, Ordering::Release);
                             request.resume = Some(job.resume);
@@ -635,6 +643,7 @@ impl Session {
             socket: client_socket,
             identity,
             retention_supported,
+            settle_supported,
             cancel_supported,
             writer_fd,
             stream,
@@ -1080,10 +1089,27 @@ impl Lease {
             return Err("daemon lacks bounded VRAM retention support".into());
         }
         let resume = self.identity.clone();
-        self.owner_deadline(&Request::RetainVram { resume, seconds }, "VRAM retention")
+        self.owner_rpc(&Request::RetainVram { resume, seconds }, "VRAM retention")
     }
 
-    fn owner_deadline(&self, request: &Request, what: &str) -> Result<f64, String> {
+    /// Monotonically shrink a running shared lease's reserved VRAM down to observed/reported peak + headroom.
+    /// Returns the effective reserved VRAM in bytes (`0` for exclusive or retained leases).
+    pub fn settle_vram(&self, peak_bytes: Option<u64>, headroom_bytes: u64) -> Result<u64, String> {
+        if !self.settle_supported.load(Ordering::Acquire) {
+            return Err("daemon lacks VRAM settle support".into());
+        }
+        let resume = self.identity.clone();
+        self.owner_rpc(
+            &Request::SettleVram {
+                resume,
+                peak_bytes,
+                headroom_bytes,
+            },
+            "VRAM settle",
+        )
+    }
+
+    fn owner_rpc<T: std::str::FromStr>(&self, request: &Request, what: &str) -> Result<T, String> {
         self.check_owner()?;
         if self.is_released() {
             return Err("lease released".into());
@@ -1093,14 +1119,14 @@ impl Lease {
             if self.is_released() {
                 return Err("lease released".into());
             }
-            match deadline_update(&self.socket, request, what) {
-                Ok(deadline) => return Ok(deadline),
+            match owner_update(&self.socket, request, what) {
+                Ok(value) => return Ok(value),
                 Err(SessionError::Retry(error)) => {
                     if Instant::now() >= deadline {
                         return Err(error);
                     }
-                    // Same identity and duration: a lost acknowledgement cannot
-                    // create a fresh phase or renew an existing deadline.
+                    // Idempotent owner RPCs (same identity/parameters): retrying a lost
+                    // acknowledgement cannot renew retention or grow a settled reservation.
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => return Err(error.reason()),
@@ -2053,7 +2079,7 @@ mod retention_tests {
                 running: true,
             };
             assert!(matches!(
-                deadline_update(
+                owner_update::<f64>(
                     &socket,
                     &Request::RetainVram {
                         resume: identity,
