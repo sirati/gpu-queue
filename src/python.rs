@@ -103,7 +103,8 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         mode: &str,
@@ -115,10 +116,12 @@ impl PythonLease {
         label: &str,
         priority: i8,
         group: Option<String>,
+        requeued: bool,
         cooperative: bool,
         turn_secs: Option<f64>,
         idle_only: bool,
         idle_dwell_secs: Option<f64>,
+        host_memory_bytes: Option<u64>,
         shutdown_grace_secs: f64,
         shutdown_handler: Option<Py<PyAny>>,
         independent: bool,
@@ -168,7 +171,7 @@ impl PythonLease {
                     label: Some(label.into()),
                     priority,
                     group,
-                    requeued: false,
+                    requeued,
                     cooperative,
                     turn_secs,
                     resume: None,
@@ -178,6 +181,7 @@ impl PythonLease {
                     idle_only,
                     idle_dwell_secs,
                     prepare_lead_secs: None,
+                    host_memory_bytes,
                     watchdog,
                 },
                 native: None,
@@ -610,6 +614,114 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
     Ok(place)
 }
 
+/// Place a direct entry in the GPU line and block until `gpu-switch` tells it to prepare (interruptible by
+/// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
+/// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
+#[pyfunction]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, watchdog="standard"))]
+#[allow(clippy::too_many_arguments)]
+fn acquire_place(
+    py: Python<'_>,
+    mode: &str,
+    vram: u64,
+    category: &str,
+    expected_runtime_secs: Option<i64>,
+    max_runtime_secs: Option<u64>,
+    socket: &str,
+    label: &str,
+    priority: i8,
+    group: Option<String>,
+    requeued: bool,
+    cooperative: bool,
+    turn_secs: Option<f64>,
+    share: Option<String>,
+    idle_only: bool,
+    idle_dwell_secs: Option<f64>,
+    prepare_lead_secs: Option<f64>,
+    host_memory_bytes: Option<u64>,
+    shutdown_grace_secs: f64,
+    watchdog: &str,
+) -> PyResult<Py<PythonPlace>> {
+    let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
+    let category = Category::parse(category)
+        .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
+    let mode = match mode {
+        "exclusive" => Mode::Exclusive,
+        "shared" => Mode::Shared,
+        _ => return Err(PyValueError::new_err("mode must be exclusive or shared")),
+    };
+    if max_runtime_secs == Some(0) {
+        return Err(PyValueError::new_err(
+            "max runtime must be positive seconds",
+        ));
+    }
+    crate::estimate::validate(expected_runtime_secs).map_err(PyValueError::new_err)?;
+    crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
+    crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
+    crate::protocol::validate_prepare_lead(prepare_lead_secs).map_err(PyValueError::new_err)?;
+    if (mode == Mode::Shared) != (vram > 0) {
+        return Err(PyValueError::new_err(
+            "shared leases require vram > 0; exclusive leases require vram = 0",
+        ));
+    }
+    if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
+        return Err(PyValueError::new_err(
+            "shutdown grace must be 0..60 seconds",
+        ));
+    }
+    let request = LeaseRequest {
+        category,
+        max_runtime_secs,
+        expected_runtime_secs,
+        shutdown_grace_secs: Some(shutdown_grace_secs),
+        mode,
+        vram: Some(vram),
+        label: Some(label.into()),
+        priority,
+        group,
+        requeued,
+        cooperative,
+        turn_secs,
+        resume: None,
+        watchdog,
+        share,
+        prepares: true,
+        idle_only,
+        idle_dwell_secs,
+        prepare_lead_secs,
+        host_memory_bytes,
+    };
+    let path = PathBuf::from(socket);
+    let interruption = Arc::new(Mutex::new(None));
+    let caught = interruption.clone();
+    let check = move || {
+        Python::attach(|py| match py.check_signals() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                Err("Python interrupted while waiting for place".into())
+            }
+        })
+    };
+    let result = py.detach(move || {
+        crate::lease::Lease::place(&path, request, &check)
+            .and_then(|placed| placed.told(&check, &mut |_| {}))
+    });
+    let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let told = result.map_err(|error| place_raised(error, interrupted))?;
+    let place = Py::new(
+        py,
+        PythonPlace {
+            told: Some(told),
+            owner: std::process::id(),
+        },
+    )?;
+    py.import("gpu_queue._native")?
+        .getattr("_places")?
+        .call_method1("add", (&place,))?;
+    Ok(place)
+}
+
 #[pyclass(name = "Place", module = "gpu_queue._native", weakref)]
 struct PythonPlace {
     told: Option<Told>,
@@ -625,6 +737,47 @@ impl PythonPlace {
             .as_ref()
             .map(Told::fd)
             .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
+    /// This told place's `gpu-switch` handle (e.g. `"s42"`), usable as `gpu_place_handle` in `HostMemoryClaim`.
+    #[getter]
+    fn handle(&self) -> PyResult<String> {
+        self.told
+            .as_ref()
+            .map(|t| t.job().handle.clone())
+            .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
+    /// This told place's numeric `gpu-switch` job ID.
+    #[getter]
+    fn job_id(&self) -> PyResult<u64> {
+        self.told
+            .as_ref()
+            .map(|t| t.job().id)
+            .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
+    /// Report why this told place's preparation waits; an empty reason clears the wait (and any stall flag).
+    #[pyo3(signature = (reason, *, parked=false))]
+    fn preparation_wait(&mut self, py: Python<'_>, reason: &str, parked: bool) -> PyResult<()> {
+        let Some(told) = self.told.as_mut() else {
+            return Err(PyRuntimeError::new_err("this place was already used"));
+        };
+        let reason = reason.to_owned();
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while reporting preparation wait".into())
+                }
+            })
+        };
+        let result = py.detach(|| told.preparation_wait_checked(&reason, parked, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        result.map_err(|error| place_raised(error, interrupted))
     }
 
     /// Non-blocking check for whether gpu-switch revoked this told place (returns the reason string, or None).
@@ -739,7 +892,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=0, group=None, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, shutdown_grace_secs=30.0, watchdog="standard"))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, watchdog="standard"))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -753,12 +906,14 @@ impl PythonPlaceWaiter {
         label: &str,
         priority: i8,
         group: Option<String>,
+        requeued: bool,
         cooperative: bool,
         turn_secs: Option<f64>,
         share: Option<String>,
         idle_only: bool,
         idle_dwell_secs: Option<f64>,
         prepare_lead_secs: Option<f64>,
+        host_memory_bytes: Option<u64>,
         shutdown_grace_secs: f64,
         watchdog: &str,
     ) -> PyResult<Py<PyAny>> {
@@ -802,7 +957,7 @@ impl PythonPlaceWaiter {
             label: Some(label.into()),
             priority,
             group,
-            requeued: false,
+            requeued,
             cooperative,
             turn_secs,
             resume: None,
@@ -812,6 +967,7 @@ impl PythonPlaceWaiter {
             idle_only,
             idle_dwell_secs,
             prepare_lead_secs,
+            host_memory_bytes,
         };
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
@@ -1290,6 +1446,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(place_handover, module)?)?;
     module.add_function(wrap_pyfunction!(transfer_place, module)?)?;
     module.add_function(wrap_pyfunction!(inherited_place, module)?)?;
+    module.add_function(wrap_pyfunction!(acquire_place, module)?)?;
     module.add_function(wrap_pyfunction!(card_snapshot, module)?)?;
     // A package build names its executables; a development build has none to name.
     let executables = pyo3::types::PyDict::new(py);

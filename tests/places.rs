@@ -298,6 +298,7 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         idle_only: false,
         idle_dwell_secs: None,
         prepare_lead_secs: None,
+        host_memory_bytes: None,
     };
 
     let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
@@ -599,6 +600,7 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 idle_only: false,
                 idle_dwell_secs: None,
                 prepare_lead_secs: None,
+                host_memory_bytes: None,
             },
         )
         .unwrap();
@@ -743,4 +745,72 @@ fn shared_wave_packing_and_adaptive_fast_pipelining_on_mock_gpu() {
     for (i, s) in burst.iter_mut().enumerate() {
         s.until(&format!("burst[{i}] prepare"), |line| line["prepare"] == true);
     }
+}
+
+#[test]
+fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
+    let h = Harness::start(
+        "places-stall-autopark",
+        Opts {
+            arbiter: false,
+            switch: json!({
+                "preparation_places": 2,
+                "preparation_max_jobs": 2,
+                "preparation_stall_secs": 0.4
+            }),
+            ..Opts::default()
+        },
+    );
+
+    let place_req = json!({
+        "mode": "exclusive",
+        "vram": 0,
+        "category": "test",
+        "expected_runtime_secs": 30,
+        "prepares": true,
+        "host_memory_bytes": 4u64 << 30,
+        "label": "stalled-place"
+    });
+    let ready_req = json!({
+        "mode": "exclusive",
+        "vram": 0,
+        "category": "test",
+        "expected_runtime_secs": 30,
+        "prepares": false,
+        "label": "ready-behind-stall"
+    });
+
+    let (mut stalled_sess, stalled_reply) = Session::open(&h, &place_req);
+    let stalled_id = stalled_reply["job"]["id"].as_u64().unwrap();
+    stalled_sess.until("place told", |line| line["prepare"] == true);
+    stalled_sess.send(&json!({
+        "op": "preparation_wait",
+        "reason": "waiting for host memory: 4 GiB",
+        "parked": false
+    }));
+
+    let (mut ready_sess, _) = Session::open(&h, &ready_req);
+    // Within ~0.4s, stalled_sess auto-parks without cancellation and ready_sess gets the GPU!
+    ready_sess.until("ready granted after stall", |line| line["granted"] == true);
+    h.wait_status(Who::Host, "place marked stalled in status", |s| {
+        s["jobs"].as_array().unwrap().iter().any(|j| {
+            j["id"] == stalled_id
+                && j["state"] == "queued"
+                && j["preparation"]["stalled"] == true
+        })
+    });
+
+    // Stalled place now finishes preparing and sends Ready; once ready_sess releases, it is granted cleanly.
+    stalled_sess.send(&json!({
+        "op": "ready",
+        "vram": 0,
+        "expected_runtime_secs": 30,
+        "max_runtime_secs": null,
+        "shutdown_grace_secs": 5
+    }));
+    ready_sess.send(&json!({"op": "release"}));
+    drop(ready_sess);
+
+    stalled_sess.until("recovered place granted", |line| line["granted"] == true);
+    stalled_sess.send(&json!({"op": "release"}));
 }

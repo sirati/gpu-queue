@@ -131,6 +131,11 @@ pub struct JobSpec {
     /// None takes gpu-switch's `preparation_lead_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_lead_secs: Option<f64>,
+    /// Declared host RAM required while preparing / waiting for the GPU (bytes).
+    /// Used by `gpu-switch` to budget concurrent place wakeups against host memory; None falls back to
+    /// `preparation_default_host_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
 }
 
 /// The longest share name a client may give.
@@ -466,6 +471,9 @@ pub struct LeaseRequest {
     /// See `JobSpec::prepare_lead_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_lead_secs: Option<f64>,
+    /// See `JobSpec::host_memory_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -570,6 +578,9 @@ pub struct PreparationView {
     pub ready_at: Option<f64>,
     pub waiting: Option<String>,
     pub parked: bool,
+    /// True while auto-parked after blocking runnable ready jobs for `preparation_stall_secs`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
 }
 
 /// What keeps a waiting entry from the GPU.

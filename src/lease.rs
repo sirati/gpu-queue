@@ -871,12 +871,22 @@ impl Told {
 
     /// Why preparation waits; an empty reason ends the wait. Reads nothing, so every line stays unread.
     pub fn preparation_wait(&mut self, reason: &str, parked: bool) -> Result<(), PlaceError> {
+        self.preparation_wait_checked(reason, parked, &|| Ok(()))
+    }
+
+    /// Like [`Told::preparation_wait`], consulting `check` while reattaching across a restart.
+    pub fn preparation_wait_checked(
+        &mut self,
+        reason: &str,
+        parked: bool,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), PlaceError> {
         self.0.waiting = Some((reason.to_owned(), parked));
         let request = Request::PreparationWait {
             reason: reason.to_owned(),
             parked,
         };
-        self.0.send(&request, &|| Ok(()))
+        self.0.send(&request, check)
     }
 
     /// Gives the place to `to_pid`, a live descendant of this process, before its `Ready`. Returns once
@@ -2166,6 +2176,7 @@ mod place_tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            host_memory_bytes: None,
         }
     }
 

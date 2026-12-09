@@ -212,6 +212,7 @@ mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            host_memory_bytes: None,
         };
         let key = Placement { class: 1, ns: 42 };
         let claim = Claim {
@@ -255,6 +256,7 @@ mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            host_memory_bytes: None,
         };
         let key = Placement { class: 1, ns: 42 };
         // The canonical form of gpu-switch 6d54736, which knew no shares.

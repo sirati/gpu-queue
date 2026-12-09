@@ -867,6 +867,25 @@ fn schedule(d: &Daemon, s: &mut State) {
 fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     admit_members(d, s, now);
     let untold = super::preparation::tell(d, s, now);
+    if admit_pass(d, s, now, &untold, true) {
+        admit_pass(d, s, now, &untold, false);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallTick {
+    Preserve,
+    ResetAll,
+    Evaluate,
+}
+
+fn admit_pass(
+    d: &Daemon,
+    s: &mut State,
+    now: Instant,
+    untold: &HashMap<(Side, u64), Blocker>,
+    check_stall: bool,
+) -> bool {
     let line = s.line();
     let switching = s.switch_to_ninfer && s.ninfer.phase == NPhase::Queued;
     let fixed = if s.ninfer_owns() {
@@ -875,6 +894,19 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
         Some("the GPU is switching to NInfer; NOT running until 'gpu-run switch-gpu'")
     } else {
         None
+    };
+    let stall_limit = d.config.preparation_stall_secs;
+    let stall_tick = if !check_stall {
+        StallTick::Preserve
+    } else if fixed.is_some() || matches!(super::card::usable(d, s), super::card::Usable::Lost(_))
+    {
+        StallTick::ResetAll
+    } else if matches!(super::card::usable(d, s), super::card::Usable::Card(_))
+        && s.view.card.fresh_after(s.left_gpu_at)
+    {
+        StallTick::Evaluate
+    } else {
+        StallTick::Preserve
     };
     let ninfer = || Holders::blocker(BlockerKind::Ninfer, &[]);
     let mut reasons: Vec<(Entry, Wait, Option<Blocker>)> = Vec::new();
@@ -886,6 +918,14 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     // Entries blocked by a foreign GPU compute process do not set this, so fitting shared jobs skip them
     // instead of idling the GPU while the unmanaged foreign process runs.
     let mut shared_horizon: Option<Option<Blocker>> = None;
+    let mut ready_exclusive_ahead = false;
+    let mut ready_shared_horizon = false;
+    let mut stalled_ahead = false;
+    let mut prep_blocking_exclusives: Vec<(Side, u64)> = Vec::new();
+    let mut prep_blocking_shared_all: Vec<(Side, u64)> = Vec::new();
+    let mut prep_blocking_shared_vram: Vec<(Side, u64)> = Vec::new();
+    let mut prep_blocking_shared_overflow: Vec<(Side, u64)> = Vec::new();
+    let mut actively_blocking: HashSet<(Side, u64)> = HashSet::new();
     let mut preparing_shared_vram = 0u64;
     let mut preparing_shared_blocker: Option<Blocker> = None;
     let mut preparing_shared_parties: HashSet<Party> = HashSet::new();
@@ -927,35 +967,42 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         reasons.push((*entry, reason, blocker));
                         continue;
                     }
-                    if !job.spec.idle_only && !place.parked {
+                    if place.stalled {
+                        stalled_ahead = true;
+                    } else if !job.spec.idle_only && !place.parked && (place.told() || !stalled_ahead) {
                         match job.mode() {
-                            Mode::Exclusive if exclusive_ahead.is_none() || shared_horizon.is_none() => {
-                                let ahead_blocker = Holders::blocker(
-                                    BlockerKind::ExclusiveAhead,
-                                    &[job.share.clone()],
-                                );
-                                if exclusive_ahead.is_none() {
-                                    exclusive_ahead = Some(ahead_blocker.clone());
+                            Mode::Exclusive => {
+                                let usable_card = if s.view.card.fresh_after(s.left_gpu_at) {
+                                    match super::card::usable(d, s) {
+                                        super::card::Usable::Card(Some(card)) => Some(card),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let foreign_blocked = usable_card.is_some_and(|card| {
+                                    foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
+                                });
+                                if place.told() && !foreign_blocked {
+                                    prep_blocking_exclusives.push((side, id));
                                 }
-                                if shared_horizon.is_none() {
-                                    let usable_card = if s.view.card.fresh_after(s.left_gpu_at) {
-                                        match super::card::usable(d, s) {
-                                            super::card::Usable::Card(Some(card)) => Some(card),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    let foreign_blocked = usable_card.is_some_and(|card| {
-                                        foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
-                                    });
-                                    if !foreign_blocked {
+                                if exclusive_ahead.is_none() || shared_horizon.is_none() {
+                                    let ahead_blocker = Holders::blocker(
+                                        BlockerKind::ExclusiveAhead,
+                                        &[job.share.clone()],
+                                    );
+                                    if exclusive_ahead.is_none() {
+                                        exclusive_ahead = Some(ahead_blocker.clone());
+                                    }
+                                    if shared_horizon.is_none() && !foreign_blocked {
                                         shared_horizon = Some(ahead_blocker);
                                     }
                                 }
                             }
-                            Mode::Exclusive => {}
                             Mode::Shared => {
+                                if place.told() {
+                                    prep_blocking_shared_all.push((side, id));
+                                }
                                 if exclusive_ahead.is_none() {
                                     exclusive_ahead = Some(Holders::blocker(
                                         BlockerKind::PreparingAhead,
@@ -969,17 +1016,26 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                                     }) {
                                         preparing_shared_vram =
                                             preparing_shared_vram.saturating_add(pvram);
+                                        if place.told() {
+                                            prep_blocking_shared_vram.push((side, id));
+                                        }
                                         if preparing_shared_blocker.is_none() {
                                             preparing_shared_blocker = Holders::blocker(
                                                 BlockerKind::PreparingAhead,
                                                 &[job.share.clone()],
                                             );
                                         }
-                                    } else if shared_horizon.is_none() {
-                                        shared_horizon = Some(Holders::blocker(
-                                            BlockerKind::PreparingAhead,
-                                            &[job.share.clone()],
-                                        ));
+                                    } else {
+                                        if place.told() {
+                                            prep_blocking_shared_overflow.push((side, id));
+                                            prep_blocking_shared_vram.push((side, id));
+                                        }
+                                        if shared_horizon.is_none() {
+                                            shared_horizon = Some(Holders::blocker(
+                                                BlockerKind::PreparingAhead,
+                                                &[job.share.clone()],
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -1047,6 +1103,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                             blocked = Some(ninfer());
                         } else if exclusive_ahead.is_none() {
                             exclusive_ahead = Some(ninfer());
+                            ready_exclusive_ahead = true;
                         }
                     }
                     _ => {
@@ -1121,11 +1178,22 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         None,
                         false,
                     )),
-                    Mode::Exclusive if exclusive_ahead.is_some() => Err((
-                        Wait::Event("waiting behind an earlier job".into()),
-                        exclusive_ahead.clone().flatten(),
-                        foreign > 0,
-                    )),
+                    Mode::Exclusive if exclusive_ahead.is_some() => {
+                        if !idle_only
+                            && stall_tick == StallTick::Evaluate
+                            && !ready_exclusive_ahead
+                            && running == 0
+                            && foreign == 0
+                        {
+                            actively_blocking.extend(prep_blocking_exclusives.iter().copied());
+                            actively_blocking.extend(prep_blocking_shared_all.iter().copied());
+                        }
+                        Err((
+                            Wait::Event("waiting behind an earlier job".into()),
+                            exclusive_ahead.clone().flatten(),
+                            foreign > 0,
+                        ))
+                    }
                     Mode::Exclusive if foreign > 0 => Err((
                         Wait::Card(format!(
                             "waiting for {foreign} foreign GPU process(es) to exit"
@@ -1146,6 +1214,15 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         if shared_horizon.is_some()
                             && !super::backfill::fits(&d.config, s, side, id, now) =>
                     {
+                        if !idle_only
+                            && stall_tick == StallTick::Evaluate
+                            && !ready_shared_horizon
+                            && !holders.exclusive
+                            && room_for(s, card, vram, foreign).admitted.is_ok()
+                        {
+                            actively_blocking.extend(prep_blocking_exclusives.iter().copied());
+                            actively_blocking.extend(prep_blocking_shared_overflow.iter().copied());
+                        }
                         let why = if running == 0 {
                             "waiting behind an exclusive job preparing for the GPU"
                         } else {
@@ -1183,6 +1260,13 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                                         preparing_shared_vram,
                                     )
                                     .map_err(|why| {
+                                        if !idle_only
+                                            && stall_tick == StallTick::Evaluate
+                                            && !ready_shared_horizon
+                                        {
+                                            actively_blocking
+                                                .extend(prep_blocking_shared_vram.iter().copied());
+                                        }
                                         (Wait::Event(why), preparing_shared_blocker.clone(), false)
                                     })
                                 } else {
@@ -1211,14 +1295,70 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
                         if exclusive_ahead.is_none() {
                             exclusive_ahead = Some(ahead_blocker.clone());
                         }
+                        if !idle_only {
+                            ready_exclusive_ahead = true;
+                        }
                         if shared_horizon.is_none() && !foreign_blocked && !idle_only {
                             shared_horizon = Some(ahead_blocker);
+                        }
+                        if !foreign_blocked && !idle_only {
+                            ready_shared_horizon = true;
                         }
                         reasons.push((Entry::Job(side, id), why, blocker));
                     }
                 }
             }
         }
+    }
+    let mut newly_stalled = false;
+    match stall_tick {
+        StallTick::Preserve => {}
+        StallTick::ResetAll => {
+            for side_jobs in s.sides.values_mut() {
+                for job in side_jobs.jobs.values_mut() {
+                    if let Some(place) = &mut job.place {
+                        place.blocking_since = None;
+                    }
+                }
+            }
+        }
+        StallTick::Evaluate => {
+            let limit = secs(stall_limit);
+            for side_jobs in s.sides.values_mut() {
+                for job in side_jobs.jobs.values_mut() {
+                    let key = (job.side, job.id);
+                    let Some(place) = &mut job.place else {
+                        continue;
+                    };
+                    if job.state == JobState::Queued
+                        && stall_limit > 0.0
+                        && actively_blocking.contains(&key)
+                        && place.told()
+                        && place.ready.is_none()
+                        && !place.parked
+                        && !place.stalled
+                    {
+                        let since = *place.blocking_since.get_or_insert(now);
+                        let elapsed = now.saturating_duration_since(since);
+                        if elapsed >= limit {
+                            place.stalled = true;
+                            place.blocking_since = None;
+                            newly_stalled = true;
+                            eprintln!(
+                                "gpu-switch: place {} auto-parked after stalling ready waiters for {:.1}s",
+                                job.handle,
+                                elapsed.as_secs_f64()
+                            );
+                        }
+                    } else {
+                        place.blocking_since = None;
+                    }
+                }
+            }
+        }
+    }
+    if newly_stalled {
+        return true;
     }
     if reasons.iter().any(|(_, why, _)| matches!(why, Wait::Card(_))) {
         d.want_sample();
@@ -1230,6 +1370,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
             }
         }
     }
+    false
 }
 
 /// A shared lease whose group already runs joins it at once: the group's room
@@ -3200,6 +3341,319 @@ mod tests {
                 line_coop.job(coop, |j| j.yield_sent),
                 "cooperative shared job must yield at min_hold to a VRAM-blocked shared waiter"
             );
+        }
+
+        #[test]
+        fn host_ram_budget_caps_heavy_places_without_double_counting_ready_places() {
+            const GIB: u64 = 1 << 30;
+            const GIB_KIB: u64 = 1024 * 1024;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": true
+            }));
+            *line.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 30 * GIB_KIB));
+            let observation = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((64 * GIB, 64 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, observation));
+
+            // 10 shared 4 GiB-VRAM places each declaring 4 GiB host RAM.
+            // With 91 GiB total / 30 GiB avail -> max_host=24 GiB, reserve=16 GiB -> 14 GiB preparing headroom.
+            // Must tell 3 (12 GiB <= 14 GiB), holding the 4th (16 GiB > 14 GiB).
+            let mut ids = Vec::new();
+            for _ in 0..10 {
+                ids.push(line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 4 * GIB,
+                        expected_runtime_secs: Some(60),
+                        host_memory_bytes: Some(4 * GIB),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            let t0 = Instant::now();
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(
+                line.told_ids(&ids),
+                ids[..3],
+                "30 GiB avail with 16 GiB reserve allows 3 x 4 GiB preparing places (12 GiB)"
+            );
+
+            // Once those 3 places send Ready, their RSS is already reflected in MemAvailable (e.g. drops to 22 GiB).
+            // Without double-counting Ready places against MemAvailable, total_preparing is 0 so the 4th wakes!
+            for &id in &ids[..3] {
+                line.ready(id).unwrap();
+            }
+            // Start an exclusive holder so the Ready places stay queued while we test telling the 4th.
+            let mut line_ready = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": true
+            }));
+            *line_ready.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 30 * GIB_KIB));
+            let obs2 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((64 * GIB, 64 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line_ready.d.observe(|s| crate::switch::card::observe(&line_ready.d, s, obs2));
+            let holder = line_ready.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(20),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line_ready.d.with(|s| schedule_at(&line_ready.d, s, t0));
+            assert_eq!(line_ready.state(holder), JobState::Running);
+
+            let mut queued = Vec::new();
+            for _ in 0..8 {
+                queued.push(line_ready.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 4 * GIB,
+                        expected_runtime_secs: Some(60),
+                        host_memory_bytes: Some(4 * GIB),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            line_ready.d.with(|s| schedule_at(&line_ready.d, s, t0 + Duration::from_secs(1)));
+            assert_eq!(line_ready.told_ids(&queued), queued[..3]);
+
+            // Mark first 3 Ready and set MemAvailable to 22 GiB (simulating 8 GiB actual RSS allocated).
+            // total_told = 12 GiB, total_preparing = 0 -> 22 - 0 = 22 >= 16 + 4 = 20 -> 4th wakes (16 GiB),
+            // 5th would be 22 - 4 = 18 < 20 -> stays asleep!
+            for &id in &queued[..3] {
+                line_ready.ready(id).unwrap();
+            }
+            *line_ready.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 22 * GIB_KIB));
+            line_ready.d.with(|s| schedule_at(&line_ready.d, s, t0 + Duration::from_secs(2)));
+            assert_eq!(
+                line_ready.told_ids(&queued),
+                queued[..4],
+                "Ready places must not be double-counted against MemAvailable; 4th wakes while 5th stays asleep"
+            );
+
+            // With plenty of MemAvailable (60 GiB), 16 x 4 GiB caps at 6 (24 GiB max_host), while
+            // 16 x 1 GiB pipelines all 16 (16 GiB <= 24 GiB), and a 32 GiB head job still wakes.
+            *line_ready.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 60 * GIB_KIB));
+            line_ready.d.with(|s| schedule_at(&line_ready.d, s, t0 + Duration::from_secs(3)));
+            assert_eq!(
+                line_ready.told_ids(&queued),
+                queued[..6],
+                "24 GiB hard ceiling caps 4 GiB places at 6"
+            );
+
+            let mut line_big = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": true
+            }));
+            *line_big.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 12 * GIB_KIB));
+            let obs3 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((64 * GIB, 64 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line_big.d.observe(|s| crate::switch::card::observe(&line_big.d, s, obs3));
+            let huge_head = line_big.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    host_memory_bytes: Some(32 * GIB),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line_big.d.with(|s| schedule_at(&line_big.d, s, t0));
+            assert!(
+                line_big.told(huge_head),
+                "head job (eff_counted == 0) must still wake even if larger than max_host_bytes"
+            );
+        }
+
+        #[test]
+        fn stalled_places_auto_park_past_untold_and_drain_ready_jobs_without_cancellation() {
+            // Reproduces the exact gdn-layer AB-BA deadlock:
+            // POS 1..4: 4 told exclusive places waiting on host RAM
+            // POS 5:    1 untold exclusive place
+            // POS 6..7: 2 Ready-on-arrival exclusive jobs holding the host RAM
+            let mut line = Line::new(serde_json::json!({
+                "preparation_places": 4,
+                "preparation_max_jobs": 4,
+                "preparation_stall_secs": 60.0
+            }));
+            let short_excl = || JobSpec {
+                expected_runtime_secs: Some(10),
+                ..exclusive("uid-1000")
+            };
+            let p1 = line.enter(short_excl(), true);
+            let p2 = line.enter(short_excl(), true);
+            let p3 = line.enter(short_excl(), true);
+            let p4 = line.enter(short_excl(), true);
+            let p5 = line.enter(short_excl(), true);
+            let r1 = line.enter(short_excl(), false);
+            let r2 = line.enter(short_excl(), false);
+
+            let t0 = Instant::now();
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.told_ids(&[p1, p2, p3, p4, p5]), vec![p1, p2, p3, p4]);
+            assert_eq!(line.state(r1), JobState::Queued);
+
+            // At 30s, clients report non-parked host-RAM waits: must NOT stall yet.
+            for &id in &[p1, p2, p3, p4] {
+                line.wait(id, "waiting for host memory: 2 GiB", false).unwrap();
+            }
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(30)));
+            assert_eq!(line.state(r1), JobState::Queued);
+            assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+
+            // At 60s, ALL FOUR stalled places auto-park simultaneously (no 4x60s cascade),
+            // p5 stays untold while Ready jobs drain, and r1 enters the GPU immediately on the same tick!
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(60)));
+            for &id in &[p1, p2, p3, p4] {
+                assert!(line.job(id, |j| j.place.as_ref().unwrap().stalled), "p{id} must stall");
+                assert_eq!(line.state(id), JobState::Queued, "stalled place must never be cancelled");
+            }
+            assert!(!line.told(p5), "untold p5 must NOT wake while Ready backlog drains");
+            assert_eq!(line.state(r1), JobState::Running, "r1 must bypass stalled p1..p4 and untold p5");
+            assert_eq!(line.state(r2), JobState::Queued);
+
+            // Repeated non-empty preparation_wait while stalled must NOT flap/clear stalled.
+            line.wait(p1, "still waiting for host memory: 2 GiB", false).unwrap();
+            assert!(line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+
+            // Finish r1 -> r2 runs immediately while p1..p4 remain stalled (no new untold flood).
+            line.d.with(|s| finish_run(&line.d, s, SIDE, r1, Some(0), None));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(65)));
+            assert_eq!(line.state(r2), JobState::Running);
+
+            // Host RAM freed! p1 sends Ready (clears stalled), p2 clears its wait (clears stalled).
+            line.ready(p1).unwrap();
+            assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+            line.wait(p2, "", false).unwrap();
+            assert!(!line.job(p2, |j| j.place.as_ref().unwrap().stalled));
+
+            // Finish r2 -> p1 kept POS 1 and runs immediately!
+            line.d.with(|s| finish_run(&line.d, s, SIDE, r2, Some(0), None));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(70)));
+            assert_eq!(line.state(p1), JobState::Running, "p1 must reclaim POS 1 once Ready");
+        }
+
+        #[test]
+        fn stall_timer_ignores_busy_gpu_and_handles_shared_vram_stall() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": false
+            }));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            let t0 = Instant::now();
+            // 1) Running exclusive job occupies GPU for 120s: told place at POS 1 must NOT stall while GPU is busy.
+            let holder = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(20),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            let p1 = line.enter(exclusive("uid-1000"), true);
+            let r1 = line.enter(exclusive("uid-1000"), false);
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
+            assert!(line.told(p1));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(120)));
+            assert!(
+                !line.job(p1, |j| j.place.as_ref().unwrap().stalled),
+                "place must not stall while another job holds the GPU"
+            );
+
+            // Once holder finishes at t=120s, stall timer starts fresh from t=120s (not t=1s).
+            line.d.with(|s| finish_run(&line.d, s, SIDE, holder, Some(0), None));
+            let obs2 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs2));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(120)));
+            assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+            assert_eq!(line.state(r1), JobState::Queued);
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(179)));
+            assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(180)));
+            assert!(line.job(p1, |j| j.place.as_ref().unwrap().stalled));
+            assert_eq!(line.state(r1), JobState::Running);
+
+            // 2) Preparing 24 GiB shared place blocking a Ready 24 GiB shared job on empty 32 GiB GPU stalls at 60s.
+            let mut line_sh = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": false
+            }));
+            let obs_sh = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line_sh.d.observe(|s| crate::switch::card::observe(&line_sh.d, s, obs_sh));
+            let sp = line_sh.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let sr = line_sh.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0));
+            assert!(line_sh.told(sp));
+            assert_eq!(line_sh.state(sr), JobState::Queued);
+            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0 + Duration::from_secs(60)));
+            assert!(line_sh.job(sp, |j| j.place.as_ref().unwrap().stalled));
+            assert_eq!(line_sh.state(sr), JobState::Running);
         }
     }
 

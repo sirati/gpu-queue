@@ -649,13 +649,18 @@ places the claim in the `Class::Gpu` fast-lane.
 `"place_lead_time_protocol": 1`.
 
 `PlaceWaiter(socket=...)` opens one `place_mux` connection to `gpu-switch` and holds
-multiple queued places over that single socket. It exposes `add(client_id, ...)`,
+multiple queued places over that single socket. It exposes `add(client_id, ...)`
+(accepting optional `requeued=False` and `host_memory_bytes=None`),
 `next_event(timeout=None)`, `transfer(client_id, pid)`, `cancel(client_id, reason=...)`,
 `close()`, `inherited_close()`, and `fd`. Calling `transfer(client_id, pid)` transfers a
 told place to a live descendant process and returns a `PlaceHandover` JSON string with
 `fd = -1`. Because no session socket descriptor crosses `exec`, `Told::inherited` (and
 `gpu_queue.inherited_place`) detects `fd = -1`, connects to `handover.socket`, and resumes
-the transferred place using `handover.request.resume`.
+the transferred place using `handover.request.resume`. For direct in-process multi-wave
+re-entry (such as releasing host RAM between waves and re-queuing as a place),
+`gpu_queue.acquire_place(..., requeued=False, host_memory_bytes=None)` blocks until
+`gpu-switch` tells the place to prepare and returns a `Place` exposing `.handle`,
+`.job_id`, `.preparation_wait(reason, parked=False)`, `.lease(...)`, and `.leave(reason)`.
 
 With `"place_lead_time_protocol": 1`, `gpu-switch` gates telling an untold normal place on
 its predicted shadow wait time until GPU entry. On a GPU with known VRAM, shared jobs that fit
@@ -668,9 +673,18 @@ preparation lead times (`max(preparation_lead_secs, 1.35 * p80(ready_at - told_a
 defaulting `preparation_lead_secs = 45.0` or honoring explicit `prepare_lead_secs` /
 `--prepare-lead-secs`). Concurrency is bounded by `preparation_max_jobs` (default `16`,
 automatically throttled down toward `preparation_places` when host `/proc/meminfo` `MemAvailable`
-is tight) and a ready-buffer cap so the GPU stays fed without flooding host RAM. `gpu-run status`
-and `status --live` report total preparation time (pre-GPU `told_at -> ready_at` plus post-grant
-VRAM init) in `PREP` and show queued place states as `preparing`, `ready`, `parked`, or `queued`.
+is tight), a ready-buffer cap, and a dual host-RAM budget (`host_memory_bytes` / `--host-memory`,
+defaulting to `preparation_default_host_bytes = 2 GiB`): total counted queued RAM stays within
+`preparation_max_host_bytes` (default `min(24 GiB, 30% MemTotal)`), and `MemAvailable` minus
+preparing-only (not yet `Ready`) places preserves `preparation_host_reserve_bytes` (default
+`min(16 GiB, 25% MemTotal)`), while always letting Wave 1's head job wake. If any told, unready,
+unparked place continuously blocks runnable `Ready` jobs on a usable GPU for
+`preparation_stall_secs` (default `60.0`; `0.0` disables), `gpu-switch` auto-parks its barrier
+(`stalled = true`) without cancelling it, holds off waking new untold places while `Ready` jobs
+drain, and restores its head-of-line position as soon as it sends `Ready` or clears its wait.
+`gpu-run status` and `status --live` report total preparation time (pre-GPU `told_at -> ready_at`
+plus post-grant VRAM init) in `PREP` and show queued place states as `preparing`, `ready`,
+`parked`, `stalled`, or `queued`.
 
 ### The `gpu-queue-mux` binary
 

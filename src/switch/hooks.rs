@@ -94,6 +94,8 @@ pub struct Hooks {
     pub preparation: Point,
     /// A lease session in its release arm, before the final report's snapshot.
     pub release_arm: Point,
+    /// Synthetic `(MemTotal_KiB, MemAvailable_KiB)` override for deterministic host-RAM telling tests.
+    pub meminfo_kib: Mutex<Option<(u64, u64)>>,
 }
 
 /// A pass the test saw reach a point.

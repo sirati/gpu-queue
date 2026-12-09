@@ -520,8 +520,8 @@ class PythonShutdownTests(unittest.TestCase):
         package.mkdir()
         (package / '__init__.py').write_text(
             'from ._native import (AuthorityUnavailable, CardProcess, CardSample, CardWatcher, '
-            'GpuLeaseInterrupted, Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, card_snapshot, '
-            'inherited_place, place_handover)\n'
+            'GpuLeaseInterrupted, Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, acquire_place, '
+            'card_snapshot, inherited_place, place_handover)\n'
         )
         (package / '_native.so').symlink_to(EXTENSION)
         self.socket = self.directory / 'host.sock'
@@ -1394,6 +1394,44 @@ print(json.dumps(claim.release()), flush=True)
         ''')
         proc = subprocess.run(
             [sys.executable, '-c', driver_script, str(self.socket), str(self.gpu), holder_script],
+            env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_acquire_place_requeued_and_host_memory_bytes(self):
+        driver_script = textwrap.dedent(r'''
+            import sys
+            import gpu_queue
+
+            sock = sys.argv[1]
+            place = gpu_queue.acquire_place(
+                mode='exclusive',
+                expected_runtime_secs=30,
+                requeued=True,
+                host_memory_bytes=4 << 30,
+                socket=sock,
+                label='py-wave-requeue',
+            )
+            assert isinstance(place.handle, str) and place.handle, place.handle
+            assert isinstance(place.job_id, int) and place.job_id > 0, place.job_id
+            place.preparation_wait('waiting for host memory: 4 GiB', parked=False)
+            place.preparation_wait('', parked=False)
+            with place.lease(vram=0, expected_runtime_secs=30):
+                pass
+
+            with gpu_queue.PlaceWaiter(socket=sock) as waiter:
+                added = waiter.add(
+                    'p-hm',
+                    mode='exclusive',
+                    expected_runtime_secs=30,
+                    requeued=True,
+                    host_memory_bytes=2 << 30,
+                )
+                assert added['job_id'] > 0, added
+                waiter.cancel('p-hm', reason='done')
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket)],
             env=self.environment, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)

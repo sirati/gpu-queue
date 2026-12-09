@@ -5,8 +5,8 @@ from ._native import (
     CompilerQueue, DEVICE_LOSS_NONE, EXECUTABLES, FrontEndOutage, HostClaimWaiter, HostExclusivity,
     HostMemoryClaim, HostMemoryProtection,
     GpuLeaseInterrupted, LARGE_REQUEST,
-    Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, card_snapshot, inherited_place, place_handover,
-    transfer_place,
+    Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, acquire_place, card_snapshot, inherited_place,
+    place_handover, transfer_place,
 )
 
 __all__ = [
@@ -15,5 +15,5 @@ __all__ = [
     'CompileStatus', 'CompilerQueue', 'DEVICE_LOSS_NONE', 'EXECUTABLES', 'FrontEndOutage', 'HostClaimWaiter',
     'HostExclusivity', 'HostMemoryClaim', 'HostMemoryProtection',
     'GpuLeaseInterrupted', 'LARGE_REQUEST', 'Lease', 'Place', 'PlaceHandover', 'PlaceLost', 'PlaceWaiter',
-    'card_snapshot', 'inherited_place', 'place_handover', 'transfer_place',
+    'acquire_place', 'card_snapshot', 'inherited_place', 'place_handover', 'transfer_place',
 ]

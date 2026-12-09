@@ -224,9 +224,12 @@ impl Job {
         self.place.as_ref().is_none_or(|place| place.ready.is_some())
     }
 
-    /// It counts towards the places told: it arrived ready, or it is a told place that is not parked.
+    /// It counts towards the places told: it arrived ready, or it is a told place that is neither parked nor
+    /// auto-parked (`stalled`).
     pub fn counted(&self) -> bool {
-        self.place.as_ref().is_none_or(|place| place.told() && !place.parked)
+        self.place
+            .as_ref()
+            .is_none_or(|place| place.told() && !place.parked && !place.stalled)
     }
 
     pub fn is_lease(&self) -> bool {

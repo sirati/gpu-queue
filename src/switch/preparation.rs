@@ -23,6 +23,7 @@ use crate::switch::state::{Entry, Job, NPhase, Party, Side, State};
 const SAMPLE_WINDOW: usize = 16;
 /// Floor on historical GPU duration estimates so instantaneous exits cannot cause runaway pipelining.
 const MIN_OBSERVED_GPU_SECS: f64 = 0.25;
+const GIB: u64 = 1 << 30;
 
 /// A place's preparation, kept with its job and saved with it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +35,13 @@ pub struct Place {
     /// Why its preparation waits, while it does.
     pub waiting: Option<String>,
     pub parked: bool,
+    /// Auto-parked after blocking runnable ready jobs for `preparation_stall_secs`; never persisted across
+    /// restarts so a reattached place gets a fresh grace window.
+    #[serde(skip)]
+    pub stalled: bool,
+    /// Monotonic instant when this told unready place began continuously blocking a runnable ready job.
+    #[serde(skip)]
+    pub blocking_since: Option<Instant>,
 }
 
 impl Place {
@@ -46,15 +54,20 @@ impl Place {
             ready_at: self.ready_at,
             waiting: self.waiting.clone(),
             parked: self.parked,
+            stalled: self.stalled,
         }
     }
     /// Why an unprepared place waits, at its 1-based line position.
     pub fn reason(&self, position: usize) -> String {
-        match (self.told(), &self.waiting, self.parked) {
-            (false, _, _) => format!("placed: position {position}"),
-            (true, Some(waiting), true) => format!("parked: {waiting}"),
-            (true, Some(waiting), false) => format!("preparing: waiting: {waiting}"),
-            (true, None, _) => "preparing".into(),
+        match (self.told(), &self.waiting, self.parked, self.stalled) {
+            (false, _, _, _) => format!("placed: position {position}"),
+            (true, Some(waiting), true, _) => format!("parked: {waiting}"),
+            (true, Some(waiting), false, true) => format!("stalled: {waiting}"),
+            (true, None, _, true) => {
+                "stalled: preparation timed out blocking ready jobs".into()
+            }
+            (true, Some(waiting), false, false) => format!("preparing: waiting: {waiting}"),
+            (true, None, _, false) => "preparing".into(),
         }
     }
 }
@@ -298,6 +311,73 @@ fn read_meminfo_kib() -> Option<(u64, u64)> {
         }
     }
     Some((total?, avail?))
+}
+
+fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if let Some(m) = *d.hooks.meminfo_kib.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(m);
+    }
+    #[cfg(not(test))]
+    let _ = d;
+    read_meminfo_kib()
+}
+
+/// Host-RAM telling guard: enforces a ceiling on total declared host RAM held across all counted
+/// queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
+/// only `Preparing` (not yet `Ready`) jobs so already-allocated `Ready` RSS is never double-counted.
+#[derive(Debug, Clone, Copy)]
+struct HostRamBudget {
+    max_host_bytes: Option<u64>,
+    reserve_bytes: Option<u64>,
+    avail_bytes: Option<u64>,
+}
+
+impl HostRamBudget {
+    fn new(cfg: &SwitchConfig, wave_mode: bool, meminfo_kib: Option<(u64, u64)>) -> Self {
+        let meminfo_bytes = meminfo_kib
+            .map(|(tot, avail)| (tot.saturating_mul(1024), avail.saturating_mul(1024)));
+        let auto_active = wave_mode && cfg.preparation_memory_throttle;
+        let max_host_bytes = cfg.preparation_max_host_bytes.or_else(|| {
+            auto_active
+                .then(|| meminfo_bytes.map(|(tot, _)| (24 * GIB).min((tot / 10).saturating_mul(3))))
+                .flatten()
+        });
+        let reserve_bytes = cfg.preparation_host_reserve_bytes.or_else(|| {
+            auto_active
+                .then(|| meminfo_bytes.map(|(tot, _)| (16 * GIB).min(tot / 4)))
+                .flatten()
+        });
+        Self {
+            max_host_bytes,
+            reserve_bytes,
+            avail_bytes: meminfo_bytes.map(|(_, avail)| avail),
+        }
+    }
+
+    fn allows(
+        &self,
+        eff_counted: usize,
+        next_bytes: u64,
+        total_told_bytes: u64,
+        total_preparing_bytes: u64,
+    ) -> bool {
+        // Wave 1's first job (head of the line) always wakes so a single large job cannot starve.
+        if eff_counted == 0 {
+            return true;
+        }
+        if let Some(max_host) = self.max_host_bytes {
+            if total_told_bytes.saturating_add(next_bytes) > max_host {
+                return false;
+            }
+        }
+        if let (Some(reserve), Some(avail)) = (self.reserve_bytes, self.avail_bytes) {
+            if avail.saturating_sub(total_preparing_bytes) < reserve.saturating_add(next_bytes) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn host_memory_cap_from(
@@ -559,17 +639,50 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         };
 
     let wave_mode = wave_capacity.is_some();
+    let meminfo_kib = current_meminfo_kib(d);
+    let host_budget = HostRamBudget::new(&d.config, wave_mode, meminfo_kib);
     let effective_max_jobs = if wave_mode {
         host_memory_cap_from(
             places,
             d.config.effective_preparation_max_jobs(),
             d.config.preparation_memory_throttle,
-            read_meminfo_kib(),
+            meminfo_kib,
         )
     } else {
         places
     };
     let max_ready_jobs = (effective_max_jobs / 2).max(4);
+
+    let job_host_bytes = |j: &Job| {
+        j.spec
+            .host_memory_bytes
+            .unwrap_or(d.config.preparation_default_host_bytes)
+    };
+    let mut total_told_host_bytes = 0u64;
+    let mut total_preparing_host_bytes = 0u64;
+    let mut any_ready_normal_queued = false;
+    for (_, entry) in s.line() {
+        let Entry::Job(side, id) = entry else {
+            continue;
+        };
+        let Some(j) = s.job(side, id) else {
+            continue;
+        };
+        if j.spec.idle_only {
+            continue;
+        }
+        if j.admissible() {
+            any_ready_normal_queued = true;
+        }
+        if j.counted() {
+            let hb = job_host_bytes(j);
+            total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
+            if !j.admissible() {
+                total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
+            }
+        }
+    }
+    let mut has_stalled_ahead = false;
 
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
@@ -615,8 +728,13 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
         let shared_share_ahead = shared_by_share.get(&job.share).copied().unwrap_or(0);
         let waiting_untold = job.place.as_ref().is_some_and(|place| !place.told());
-        let job_parked = job.place.as_ref().is_some_and(|place| place.parked);
+        let job_stalled = job.place.as_ref().is_some_and(|place| place.stalled);
+        let job_parked = job
+            .place
+            .as_ref()
+            .is_some_and(|place| place.parked || place.stalled);
         let job_ready = job.admissible();
+        let next_host_bytes = job_host_bytes(job);
         let shared_bypass = foreign_active && !job.spec.idle_only && job.mode() == Mode::Shared;
         let (eff_counted, eff_share_ahead) = if shared_bypass {
             (shared_counted, shared_share_ahead)
@@ -801,15 +919,27 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 }
             };
             let cap_ok = eff_counted < effective_max_jobs || eff_share_ahead < per_share;
+            let host_ram_ok = host_budget.allows(
+                eff_counted,
+                next_host_bytes,
+                total_told_host_bytes,
+                total_preparing_host_bytes,
+            );
+            let stalled_drain_hold = has_stalled_ahead && any_ready_normal_queued;
             let ready_brake = wave_mode
                 && !in_wave0
                 && waves_ahead_for_job >= 1
                 && ready_waves_for_job >= 2
                 && ready_jobs_ahead >= max_ready_jobs
                 && eff_share_ahead >= per_share;
-            waiting_untold && cap_ok && proximity_ok && !ready_brake
+            waiting_untold && cap_ok && host_ram_ok && proximity_ok && !ready_brake && !stalled_drain_hold
         };
         if tells {
+            if !job.spec.idle_only {
+                total_told_host_bytes = total_told_host_bytes.saturating_add(next_host_bytes);
+                total_preparing_host_bytes =
+                    total_preparing_host_bytes.saturating_add(next_host_bytes);
+            }
             let shadow_wait_secs = if job.spec.idle_only {
                 None
             } else {
@@ -843,6 +973,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         }
 
         let is_counted_now = tells || job.counted();
+        if job_stalled {
+            has_stalled_ahead = true;
+        }
         if is_counted_now {
             counted += 1;
             *by_share.entry(job.share.clone()).or_default() += 1;
@@ -991,6 +1124,8 @@ pub fn ready(job: &mut Job, figures: ReadyFigures) -> Result<(), String> {
     place.ready_at = Some(now_unix());
     place.waiting = None;
     place.parked = false;
+    place.stalled = false;
+    place.blocking_since = None;
     job.spec = spec;
     job.shutdown_grace_secs = figures.shutdown_grace_secs;
     Ok(())
@@ -1060,6 +1195,10 @@ pub fn wait(job: &mut Job, reason: String, parked: bool) -> Result<(), String> {
     let place = told(job)?;
     let reason: String = reason.lines().next().unwrap_or("").chars().take(200).collect();
     place.parked = parked && !reason.is_empty();
+    if reason.is_empty() {
+        place.stalled = false;
+        place.blocking_since = None;
+    }
     place.waiting = (!reason.is_empty()).then_some(reason);
     Ok(())
 }
@@ -1102,5 +1241,43 @@ mod tests {
         // Last 16 samples contain 6 slow and 10 fast -> median is 1.0s, p80 is 100.0s.
         assert_eq!(percentile(&samples, 0.5), Some(1.0));
         assert_eq!(percentile(&samples, 0.8), Some(100.0));
+    }
+
+    #[test]
+    fn host_ram_budget_enforces_ceiling_and_reserve_without_double_counting_ready() {
+        const GIB_KIB: u64 = 1024 * 1024;
+        let cfg: SwitchConfig = serde_json::from_value(serde_json::json!({"listen": []})).unwrap();
+
+        // 91 GiB host with 30 GiB available -> max_host = min(24G, 30%*91G) = 24G, reserve = min(16G, 25%*91G) = 16G.
+        let b91 = HostRamBudget::new(&cfg, true, Some((91 * GIB_KIB, 30 * GIB_KIB)));
+        assert_eq!(b91.max_host_bytes, Some(24 * GIB));
+        assert_eq!(b91.reserve_bytes, Some(16 * GIB));
+
+        // 40 GiB host -> max_host = 12 GiB (30%), reserve = 10 GiB (25%).
+        let b40 = HostRamBudget::new(&cfg, true, Some((40 * GIB_KIB, 20 * GIB_KIB)));
+        assert_eq!(b40.max_host_bytes, Some(12 * GIB));
+        assert_eq!(b40.reserve_bytes, Some(10 * GIB));
+
+        // Wave 1 head job (eff_counted == 0) always wakes regardless of declared size.
+        assert!(b91.allows(0, 64 * GIB, 0, 0));
+
+        // 30 GiB avail, 16 GiB reserve -> 14 GiB preparing headroom: 12 GiB preparing + 4 GiB next exceeds reserve.
+        assert!(!b91.allows(3, 4 * GIB, 12 * GIB, 12 * GIB));
+        // Once those 12 GiB are Ready (already reflected in Linux MemAvailable), total_preparing is 0:
+        // 12 + 4 = 16 <= 24 max_host AND 30 - 0 >= 16 + 4 = 20 -> allowed!
+        assert!(b91.allows(3, 4 * GIB, 12 * GIB, 0));
+        // Total told ceiling (24 GiB) still blocks when total_told + next > 24 GiB even with 0 preparing.
+        assert!(!b91.allows(6, 4 * GIB, 24 * GIB, 0));
+
+        // With throttle disabled and no explicit overrides, automatic limits stay off.
+        let cfg_off: SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "preparation_memory_throttle": false
+        }))
+        .unwrap();
+        let off = HostRamBudget::new(&cfg_off, true, Some((91 * GIB_KIB, 10 * GIB_KIB)));
+        assert_eq!(off.max_host_bytes, None);
+        assert_eq!(off.reserve_bytes, None);
+        assert!(off.allows(5, 8 * GIB, 40 * GIB, 40 * GIB));
     }
 }

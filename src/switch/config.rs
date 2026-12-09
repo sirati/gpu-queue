@@ -107,6 +107,21 @@ pub struct SwitchConfig {
     /// `/proc/meminfo` `MemAvailable` is tight.
     #[serde(default = "d_memory_throttle")]
     pub preparation_memory_throttle: bool,
+    /// Assumed host RAM (bytes) per counted place/job when `host_memory_bytes` is omitted.
+    #[serde(default = "d_default_host_bytes")]
+    pub preparation_default_host_bytes: u64,
+    /// Hard ceiling (bytes) on total declared host RAM held across simultaneously told/ready queued places.
+    /// None defaults to `min(24 GiB, 30% of MemTotal)` on Linux when wave mode and memory throttling are active.
+    #[serde(default)]
+    pub preparation_max_host_bytes: Option<u64>,
+    /// Minimum free host RAM (bytes) preserved after subtracting preparing-only (not yet Ready) places from
+    /// `/proc/meminfo` `MemAvailable`. None defaults to `min(16 GiB, 25% of MemTotal)` when active.
+    #[serde(default)]
+    pub preparation_host_reserve_bytes: Option<u64>,
+    /// Seconds a told, unready, unparked place may continuously block runnable ready jobs before being
+    /// auto-parked (`stalled = true`) without cancellation; 0.0 disables auto-parking.
+    #[serde(default = "d_stall_secs")]
+    pub preparation_stall_secs: f64,
     /// Default continuous GPU emptiness required before an `--idle-only` job is told to prepare or admitted.
     #[serde(default = "d_idle_only_dwell")]
     pub idle_only_dwell_secs: f64,
@@ -187,6 +202,12 @@ fn d_lead_secs() -> f64 {
 fn d_memory_throttle() -> bool {
     true
 }
+fn d_default_host_bytes() -> u64 {
+    2 * (1 << 30)
+}
+fn d_stall_secs() -> f64 {
+    60.0
+}
 fn d_idle_only_dwell() -> f64 {
     10.0
 }
@@ -258,6 +279,7 @@ impl SwitchConfig {
             ("reattach_grace_secs", self.reattach_grace_secs),
             ("drain_timeout_secs", self.drain_timeout_secs.unwrap_or(0.0)),
             ("preparation_lead_secs", self.preparation_lead_secs),
+            ("preparation_stall_secs", self.preparation_stall_secs),
             ("idle_only_dwell_secs", self.idle_only_dwell_secs),
         ];
         for (name, v) in all {

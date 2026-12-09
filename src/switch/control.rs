@@ -1074,6 +1074,7 @@ async fn lease_session(
         idle_only,
         idle_dwell_secs,
         prepare_lead_secs,
+        host_memory_bytes,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1097,6 +1098,7 @@ async fn lease_session(
         idle_only,
         idle_dwell_secs,
         prepare_lead_secs,
+        host_memory_bytes,
     };
     if let Err(e) = spec.validate() {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
@@ -1466,6 +1468,7 @@ async fn place_mux_session(
                                 idle_only,
                                 idle_dwell_secs,
                                 prepare_lead_secs,
+                                host_memory_bytes,
                             } = request;
                             if shutdown_grace_secs
                                 .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
@@ -1493,6 +1496,7 @@ async fn place_mux_session(
                                 idle_only,
                                 idle_dwell_secs,
                                 prepare_lead_secs,
+                                host_memory_bytes,
                             };
                             if let Err(error) = spec.validate() {
                                 let ev = PlaceMuxEvent::Error { client_id, error };
@@ -1892,6 +1896,7 @@ pub(crate) mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            host_memory_bytes: None,
         }
     }
 

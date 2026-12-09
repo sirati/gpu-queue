@@ -39,7 +39,7 @@ usage: gpu-run [--socket PATH] COMMAND
   place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
         [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N] [--label L]
         [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--prepare-lead-secs L]
-        [--cancel-file PATH] -- ARGV
+        [--host-memory SIZE] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
                                  if PATH appears first, 75 if gpu-switch is unreachable or lacks
@@ -327,6 +327,7 @@ impl SpecFlags {
             idle_only: self.idle_only,
             idle_dwell_secs: self.idle_dwell_secs,
             prepare_lead_secs: None,
+            host_memory_bytes: None,
         };
         spec.validate()?;
         Ok(spec)
@@ -379,8 +380,8 @@ struct PlaceArguments {
 
 fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
     let mut flags = SpecFlags::default();
-    let (mut label, mut max_runtime_secs, mut grace, mut cancel, mut prepare_lead_secs) =
-        (None, None, None, None, None);
+    let (mut label, mut max_runtime_secs, mut grace, mut cancel, mut prepare_lead_secs, mut host_memory_bytes) =
+        (None, None, None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -420,6 +421,12 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
                         })?,
                 );
             }
+            cli::HOST_MEMORY => {
+                let v = value()?;
+                host_memory_bytes = Some(parse_vram(&v).ok_or_else(|| {
+                    format!("not a host memory size: {v:?} (e.g. 2G, 512M, 1.5GiB)")
+                })?);
+            }
             flag if flags.take(flag, &mut value)? => {}
             s => return Err(format!("unknown option {s}")),
         }
@@ -451,6 +458,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             idle_only: spec.idle_only,
             idle_dwell_secs: spec.idle_dwell_secs,
             prepare_lead_secs,
+            host_memory_bytes,
         },
         cancel: CancelFile::new(cancel),
         argv,
@@ -628,6 +636,8 @@ fn print_job(j: &OwnJob, show_command: bool) {
                 "done"
             } else if p.parked {
                 "parked"
+            } else if p.stalled {
+                "stalled"
             } else {
                 "in progress"
             };

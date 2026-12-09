@@ -55,6 +55,9 @@ pub fn display_state(j: &OwnJob) -> &str {
             if prep.parked {
                 return "parked";
             }
+            if prep.stalled {
+                return "stalled";
+            }
             if prep.told_at.is_some() {
                 return "preparing";
             }
@@ -917,6 +920,7 @@ mod tests {
             ready_at: None,
             waiting: None,
             parked: false,
+            stalled: false,
         });
         assert_eq!(display_state(&untold), "queued");
         assert_eq!(prep_seconds(&untold), None);
@@ -929,6 +933,7 @@ mod tests {
             ready_at: None,
             waiting: None,
             parked: false,
+            stalled: false,
         });
         assert_eq!(display_state(&preparing), "preparing");
         let live_prep = prep_seconds(&preparing).unwrap();
@@ -940,8 +945,19 @@ mod tests {
             ready_at: None,
             waiting: Some("large claim".into()),
             parked: true,
+            stalled: false,
         });
         assert_eq!(display_state(&parked), "parked");
+
+        let mut stalled = own(7, JobState::Queued);
+        stalled.preparation = Some(PreparationView {
+            told_at: Some(now - 70.0),
+            ready_at: None,
+            waiting: Some("waiting for host memory".into()),
+            parked: false,
+            stalled: true,
+        });
+        assert_eq!(display_state(&stalled), "stalled");
 
         let mut ready = own(4, JobState::Queued);
         ready.label = Some("ready".into());
@@ -950,6 +966,7 @@ mod tests {
             ready_at: Some(113.2),
             waiting: None,
             parked: false,
+            stalled: false,
         });
         assert_eq!(display_state(&ready), "ready");
         assert!((prep_seconds(&ready).unwrap() - 13.2).abs() < 1e-6);
@@ -961,6 +978,7 @@ mod tests {
             ready_at: Some(113.2),
             waiting: None,
             parked: false,
+            stalled: false,
         });
         done.timing = Some(JobTiming {
             preparation_seconds: 0.2,
