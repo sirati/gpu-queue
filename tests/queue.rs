@@ -80,10 +80,6 @@ fn submit_requires_a_mode() {
             "not a VRAM size",
         ),
         (
-            vec!["submit", "--exclusive", "--cooperative", "--", "true"],
-            "--cooperative needs --shared",
-        ),
-        (
             vec!["submit", "--exclusive", "--priority", "11", "--", "true"],
             "priority",
         ),
@@ -839,6 +835,56 @@ fn a_gpu_run_job_names_its_cooperative_turn() {
     assert!(started.elapsed() >= Duration::from_secs_f64(1.5), "(c) after the turn: {:?}", started.elapsed());
     h.wait_job_state(Who::Cont, c, "running");
     h.run_ok(Who::Cont, &["cancel", &c.to_string()]);
+}
+
+#[test]
+fn cooperative_exclusive_job_yields_to_shared_and_exclusive_waiters_and_requeues() {
+    let h = Harness::start(
+        "coop-excl",
+        Opts {
+            switch: json!({"coop_min_hold_secs": 0.3, "shared_turn_secs": 0.3}),
+            ..Opts::default()
+        },
+    );
+    let coop = h.hold("--sm 50 --mem 100 --exit-on-yield");
+    let c = h.submit(
+        Who::Cont,
+        &["--exclusive", "--cooperative", "--turn-secs", "0.5"],
+        &[
+            "sh",
+            "-c",
+            &format!("echo run >> {}/runs; exec {coop}", h.dir.display()),
+        ],
+    );
+    let running = h.wait_job_state(Who::Cont, c, "running");
+    assert_eq!(running["mode"], "exclusive");
+    assert_eq!(running["cooperative"], true);
+    assert_eq!(running["turn_secs"], 0.5);
+
+    // Waiting shared job causes the cooperative exclusive job to yield and requeue.
+    let s = submit_cmd(&h, Who::Host, &["--shared", "--vram", "1G"], &mark("S", "true"));
+    assert_eq!(h.wait_job(Who::Host, s), 0, "cooperative exclusive yielded to shared waiter");
+    wait_until("second run after shared waiter", Duration::from_secs(10), || {
+        std::fs::read_to_string(h.dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            == 2
+    });
+    h.wait_job_state(Who::Cont, c, "running");
+
+    // Waiting exclusive job also causes it to yield and requeue.
+    let e = submit_cmd(&h, Who::Host, EXCL, &mark("E", "true"));
+    assert_eq!(h.wait_job(Who::Host, e), 0, "cooperative exclusive yielded to exclusive waiter");
+    wait_until("third run after exclusive waiter", Duration::from_secs(10), || {
+        std::fs::read_to_string(h.dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            == 3
+    });
+    h.run_ok(Who::Cont, &["cancel", &c.to_string()]);
+    assert_eq!(order(&h), ["S", "E"]);
 }
 
 /// Finished jobs move to the history on disk: memory keeps the `finished_kept` that finished last, and a job it no

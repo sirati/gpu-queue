@@ -147,9 +147,6 @@ impl JobSpec {
             Mode::Exclusive if self.vram != 0 => {
                 return Err("--vram belongs to --shared only".into())
             }
-            Mode::Exclusive if self.cooperative => {
-                return Err("--cooperative needs --shared".into())
-            }
             _ => {}
         }
         if self.max_runtime_secs == Some(0) {

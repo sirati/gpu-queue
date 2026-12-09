@@ -1,5 +1,5 @@
-//! Shared fairness is accounted by admitted party, not by process count.
-//! Only cooperative shared work participates in the turn/budget policy.
+//! Cooperative fairness is accounted by admitted party, not by process count.
+//! Cooperative shared and exclusive work both participate in the turn/budget policy.
 use super::{config::SwitchConfig, daemon::Daemon, state::State};
 use crate::protocol::{JobSpec, JobState, Mode, RunnerEvent, Sig};
 use std::collections::HashSet;
@@ -9,11 +9,11 @@ use std::time::Instant;
 /// defaults. Its budget then covers the turn and the grace, so the budget never ends a granted turn early.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Turn {
-    /// Held this long, it yields to a waiting exclusive job while every running job is cooperative.
+    /// Held this long, it yields to a waiting entry while every running job is cooperative.
     pub min_hold: f64,
-    /// Held this long as the sole party, it yields to a waiting exclusive job.
+    /// Held this long as the sole party, it yields to a waiting entry.
     pub turn: f64,
-    /// Its weighted shared time and grace reach this, it yields.
+    /// Its weighted GPU time and grace reach this, it yields.
     pub budget: f64,
 }
 
@@ -40,6 +40,7 @@ impl Turn {
 }
 
 fn reason(
+    mode: Mode,
     spent: f64,
     held: f64,
     idle: f64,
@@ -51,11 +52,20 @@ fn reason(
     grace: f64,
 ) -> Option<&'static str> {
     if others == 0 && waiting && held >= turn {
-        Some("shared GPU turn ended with an exclusive job waiting")
+        Some(match mode {
+            Mode::Exclusive => "exclusive GPU turn ended with another job waiting",
+            Mode::Shared => "shared GPU turn ended with an exclusive job waiting",
+        })
     } else if others == 0 && waiting && idle >= idle_limit {
-        Some("shared GPU idle turn ended with an exclusive job waiting")
+        Some(match mode {
+            Mode::Exclusive => "exclusive GPU idle turn ended with another job waiting",
+            Mode::Shared => "shared GPU idle turn ended with an exclusive job waiting",
+        })
     } else if spent + grace >= budget {
-        Some("weighted shared GPU budget exhausted")
+        Some(match mode {
+            Mode::Exclusive => "cooperative exclusive GPU budget exhausted",
+            Mode::Shared => "weighted shared GPU budget exhausted",
+        })
     } else {
         None
     }
@@ -63,12 +73,13 @@ fn reason(
 
 pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
     let parties: HashSet<_> = s.running().map(|j| j.party()).collect();
-    let waiting = s.exclusive_waiting();
+    let exclusive_waiting = s.exclusive_waiting();
+    let any_waiting = s.any_waiting();
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
             if job.state != JobState::Running
-                || job.mode() != Mode::Shared
                 || !job.spec.cooperative
+                || job.retention.is_some()
                 || job.yield_sent
                 || job.kill.is_some()
             {
@@ -76,6 +87,11 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
             }
             let Some(admitted) = job.admitted_at else {
                 continue;
+            };
+            let mode = job.mode();
+            let waiting = match mode {
+                Mode::Exclusive => any_waiting,
+                Mode::Shared => exclusive_waiting,
             };
             let others = parties.len().saturating_sub(1);
             let previous = job.police.shared_sample_at.replace(now).unwrap_or(admitted);
@@ -91,6 +107,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
                 .unwrap_or(d.config.job_kill_grace_secs);
             let turn = Turn::of(&job.spec, &d.config, grace);
             if let Some(reason) = reason(
+                mode,
                 job.police.shared_spent,
                 now.saturating_duration_since(admitted).as_secs_f64(),
                 idle,
@@ -115,7 +132,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
 
 #[cfg(test)]
 mod tests {
-    use super::{reason, Turn};
+    use super::{reason, Mode, Turn};
     use crate::switch::control::tests::spec;
 
     fn config(max: f64) -> super::SwitchConfig {
@@ -153,15 +170,19 @@ mod tests {
 
     #[test]
     fn sole_holder_yields_for_turn_or_idle_only_with_waiter() {
-        assert!(reason(0., 301., 0., 0, true, 600., 300., 60., 30.).is_some());
-        assert!(reason(0., 70., 61., 0, true, 600., 300., 60., 30.).is_some());
-        assert!(reason(0., 301., 61., 0, false, 600., 300., 60., 30.).is_none());
-        assert!(reason(0., 301., 61., 1, true, 600., 300., 60., 30.).is_none());
+        for mode in [Mode::Shared, Mode::Exclusive] {
+            assert!(reason(mode, 0., 301., 0., 0, true, 600., 300., 60., 30.).is_some());
+            assert!(reason(mode, 0., 70., 61., 0, true, 600., 300., 60., 30.).is_some());
+            assert!(reason(mode, 0., 301., 61., 0, false, 600., 300., 60., 30.).is_none());
+            assert!(reason(mode, 0., 301., 61., 1, true, 600., 300., 60., 30.).is_none());
+        }
     }
 
     #[test]
     fn budget_reserves_cleanup_time_without_a_waiter() {
-        assert!(reason(569., 0., 0., 2, false, 600., 300., 60., 30.).is_none());
-        assert!(reason(570., 0., 0., 2, false, 600., 300., 60., 30.).is_some());
+        for mode in [Mode::Shared, Mode::Exclusive] {
+            assert!(reason(mode, 569., 0., 0., 2, false, 600., 300., 60., 30.).is_none());
+            assert!(reason(mode, 570., 0., 0., 2, false, 600., 300., 60., 30.).is_some());
+        }
     }
 }

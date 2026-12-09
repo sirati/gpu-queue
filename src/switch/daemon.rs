@@ -274,6 +274,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     let grace = secs(cfg.reattach_grace_secs);
     // Scheduled signals, yield requests.
     let exclusive_waiting = s.exclusive_waiting();
+    let any_waiting = s.any_waiting();
     let all_cooperative = s.running().all(|j| j.spec.cooperative);
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
@@ -286,22 +287,28 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             for sig in due {
                 super::enforcement::signal(d, job, sig);
             }
-            // tools/gpu_cooperative.py: yield only if that frees the card.
+            // tools/gpu_cooperative.py: yield only if that frees the card for a waiting entry.
             let grace = job.shutdown_grace_secs.unwrap_or(cfg.job_kill_grace_secs);
             let min_hold = secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold);
+            let waiter = match job.mode() {
+                Mode::Exclusive => any_waiting,
+                Mode::Shared => exclusive_waiting,
+            };
             if job.state == JobState::Running
                 && job.spec.cooperative
+                && job.retention.is_none()
                 && !job.yield_sent
-                && exclusive_waiting
+                && waiter
                 && all_cooperative
                 && job.admitted_at.is_some_and(|t| now - t >= min_hold)
             {
                 job.yield_sent = true;
                 if job.shutdown_grace_secs.is_some() {
-                    job.end_reason = Some((
-                        JobState::Cancelled,
-                        "cooperative yield to a waiting exclusive job".into(),
-                    ));
+                    let why = match job.mode() {
+                        Mode::Exclusive => "cooperative yield to a waiting job",
+                        Mode::Shared => "cooperative yield to a waiting exclusive job",
+                    };
+                    job.end_reason = Some((JobState::Cancelled, why.into()));
                     super::enforcement::signal(d, job, Sig::Int);
                 } else {
                     job.runner(RunnerEvent::Yield);
@@ -2544,6 +2551,67 @@ mod tests {
             assert_eq!(line.state(short), JobState::Queued, "unknown-estimate running job never authorizes backfill");
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
             assert!(line.told(excl), "unknown-estimate coop wakes head exclusive 45s before turn end");
+        }
+
+        #[test]
+        fn cooperative_exclusive_holder_wakes_shared_and_exclusive_places_before_turn_and_ignores_idle_only() {
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let running_coop_excl = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(7200),
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..exclusive("uid-1000")
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(running_coop_excl), JobState::Running);
+
+            // An idle-only waiter does not count as any_waiting or any_queued.
+            let idle = line.enter(
+                JobSpec {
+                    idle_only: true,
+                    idle_dwell_secs: Some(0.0),
+                    ..spec(Some("bg"))
+                },
+                false,
+            );
+            assert!(!line.d.with(|s| s.any_waiting()));
+            assert!(!line.d.with(|s| s.any_queued()));
+            assert_eq!(line.state(idle), JobState::Queued);
+
+            // A shared place queued behind the cooperative exclusive holder wakes 45s before turn=600.
+            let shared_place = line.enter(spec(Some("uid-1000")), true);
+            assert!(line.d.with(|s| s.any_queued()));
+            assert!(!line.d.with(|s| s.any_waiting()), "unprepared shared place is not yet admissible");
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(554)));
+            assert!(!line.told(shared_place), "46s until turn end > 45s lead");
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
+            assert!(line.told(shared_place), "45s before coop exclusive turn end wakes waiting shared place");
+            line.ready(shared_place).unwrap();
+            assert!(line.d.with(|s| s.any_waiting()), "ready shared place triggers cooperative exclusive yield");
+
+            // Unknown-estimate cooperative exclusive holder also wakes a waiting exclusive place at turn - 45s.
+            let mut line = Line::new(serde_json::json!({}));
+            let t0 = Instant::now();
+            let unknown_coop_excl = line.enter(
+                JobSpec {
+                    expected_runtime_secs: None,
+                    cooperative: true,
+                    turn_secs: Some(600.0),
+                    ..exclusive("uid-1000")
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(unknown_coop_excl), JobState::Running);
+            let next_excl = line.enter(exclusive("uid-1000"), true);
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(554)));
+            assert!(!line.told(next_excl));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(555)));
+            assert!(line.told(next_excl));
         }
     }
 

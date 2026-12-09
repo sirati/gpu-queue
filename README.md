@@ -399,16 +399,18 @@ The job's environment gets these additions:
   leases on the default lock, so the private lock alone already keeps it
   away.
 - `ML_GPU_LEASE_MODE`, `ML_GPU_VRAM`: the submit's mode and declaration.
-- `--cooperative` only: `ML_GPU_YIELD`, a path that is created when the job
-  should checkpoint and exit 76.
+- `--cooperative` (both `--shared` and `--exclusive`): `ML_GPU_YIELD`, a path
+  that is created when the job should checkpoint and exit 76.
 
 The yield is requested when the job has held the GPU for
-`coop_min_hold_secs`, an exclusive entry waits, and every running job is
-cooperative. Exit 76 re-queues the job right behind the head.
+`coop_min_hold_secs`, an eligible waiter stands in line (an exclusive entry or
+NInfer for a shared holder; any normal queued job or NInfer for an exclusive
+holder), and every running job is cooperative; or when its turn/budget expires.
+Exit 76 re-queues the job right behind the head.
 
-**A job's own turn.** A cooperative job may name its turn when it starts:
-`--turn-secs T` (`gpu-run submit` and `place`), `turn_secs=T` (Python
-`Lease`). It is then asked to yield to a waiting exclusive job only after T
+**A job's own turn.** A cooperative job (shared or exclusive) may name its turn
+when it starts: `--turn-secs T` (`gpu-run submit` and `place`), `turn_secs=T`
+(Python `Lease`). It is then asked to yield to a waiting entry only after T
 seconds, in place of both `coop_min_hold_secs` and `shared_turn_secs`, and its
 weighted budget is at least T plus its shutdown grace, so the budget never ends
 the turn early. gpu-switch grants at most `coop_max_turn_secs` (a longer turn is

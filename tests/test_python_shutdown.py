@@ -57,8 +57,8 @@ def worker(scenario, socket_path, checkpoint, directory):
                             max_runtime_secs=1 if scenario in RUNTIME_LIMITED else None,
                             mode='shared' if scenario in ('restart_shared', 'vram_waiter', 'vram_shared', 'boundary_yield', 'turn') else 'exclusive',
                             vram=(16 << 30) if scenario == 'vram_waiter' else ((31 << 30) if scenario == 'vram_shared' else ((1 << 30) if scenario in ('restart_shared', 'boundary_yield', 'turn') else 0)),
-                            cooperative=scenario in ('boundary_yield', 'turn'),
-                            turn_secs=600 if scenario == 'turn' else None,
+                            cooperative=scenario in ('boundary_yield', 'turn', 'turn_exclusive'),
+                            turn_secs=600 if scenario in ('turn', 'turn_exclusive') else None,
                             yields='boundary' if scenario.startswith('boundary_') else 'interrupt',
                             shutdown_grace_secs=0.5 if scenario == 'slow_handler' else (5 if scenario == 'restart_cleanup' else 2),
                             independent=scenario == 'independent', runtime_dir=str(directory),
@@ -332,17 +332,22 @@ class PythonShutdownTests(unittest.TestCase):
     def test_a_cooperative_lease_names_its_turn_and_only_a_cooperative_one_may(self):
         process, _ = self.run_worker('turn')
         self.assertEqual(process.returncode, 0, process.stderr)
-        self.wait_for(lambda: any(job.get('turn_secs') == 600 and job['cooperative'] and job['state'] == 'done'
-                                  for job in self.status()))
+        self.wait_for(lambda: any(job.get('turn_secs') == 600 and job['cooperative'] and job['mode'] == 'shared'
+                                  and job['state'] == 'done' for job in self.status()))
+        excl, _ = self.run_worker('turn_exclusive')
+        self.assertEqual(excl.returncode, 0, excl.stderr)
+        self.wait_for(lambda: any(job.get('turn_secs') == 600 and job['cooperative'] and job['mode'] == 'exclusive'
+                                  and job['state'] == 'done' for job in self.status()))
         refused = subprocess.run([sys.executable, '-c', textwrap.dedent('''
             import gpu_queue
-            for arguments, word in (({'turn_secs': 600}, 'cooperative'), ({'turn_secs': 0, 'cooperative': True}, 'positive')):
-                try:
-                    gpu_queue.Lease(mode='shared', vram=1 << 30, **arguments)
-                except ValueError as error:
-                    assert word in str(error), error
-                else:
-                    raise AssertionError(arguments)
+            for mode, vram in (('shared', 1 << 30), ('exclusive', 0)):
+                for arguments, word in (({'turn_secs': 600}, 'cooperative'), ({'turn_secs': 0, 'cooperative': True}, 'positive')):
+                    try:
+                        gpu_queue.Lease(mode=mode, vram=vram, **arguments)
+                    except ValueError as error:
+                        assert word in str(error), error
+                    else:
+                        raise AssertionError((mode, arguments))
             ''')], env=self.environment, capture_output=True, text=True, timeout=8)
         self.assertEqual(refused.returncode, 0, refused.stderr)
 

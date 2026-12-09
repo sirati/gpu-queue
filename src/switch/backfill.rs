@@ -12,6 +12,7 @@ pub struct RunningHorizon {
     others: usize,
     all_cooperative: bool,
     exclusive_queued: bool,
+    any_queued: bool,
     now_ns: u64,
 }
 
@@ -21,16 +22,18 @@ impl RunningHorizon {
         let others = parties.len().saturating_sub(1);
         let all_cooperative = s.running().all(|j| j.spec.cooperative);
         let exclusive_queued = s.exclusive_queued();
+        let any_queued = s.any_queued();
         Self {
             others,
             all_cooperative,
             exclusive_queued,
+            any_queued,
             now_ns: super::state::monotonic_ns(),
         }
     }
 
     fn coop_cap(&self, cfg: &SwitchConfig, j: &Job, now: Instant) -> Option<f64> {
-        if !j.spec.cooperative || j.mode() != Mode::Shared || j.retention.is_some() {
+        if !j.spec.cooperative || j.retention.is_some() {
             return None;
         }
         let admitted = j.admitted_at?;
@@ -42,7 +45,11 @@ impl RunningHorizon {
         let spent_now = j.police.shared_spent
             + now.saturating_duration_since(previous).as_secs_f64() / weight;
         let mut cap = ((turn.budget - grace - spent_now).max(0.0)) * weight;
-        if self.exclusive_queued {
+        let waiter_queued = match j.mode() {
+            Mode::Exclusive => self.any_queued,
+            Mode::Shared => self.exclusive_queued,
+        };
+        if waiter_queued {
             cap = cap.min((turn.turn - elapsed).max(0.0));
             if self.all_cooperative {
                 cap = cap.min((turn.min_hold - elapsed).max(0.0));

@@ -506,3 +506,40 @@ fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_befor
     next_excl.until("next exclusive granted", |line| line["granted"] == true);
     next_excl.send(&json!({"op": "release"}));
 }
+
+#[test]
+fn cooperative_exclusive_lease_wakes_waiting_shared_place_before_turn_ends() {
+    let h = Harness::start(
+        "places-coop-excl",
+        Opts {
+            arbiter: false,
+            switch: json!({
+                "preparation_lead_secs": 0.6,
+                "coop_min_hold_secs": 1.2,
+                "shared_turn_secs": 1.2,
+                "shared_budget_secs": 1.5,
+                "job_kill_grace_secs": 0.2
+            }),
+            ..Opts::default()
+        },
+    );
+    let (mut coop_excl, _) = Session::open(
+        &h,
+        &json!({
+            "mode": "exclusive",
+            "expected_runtime_secs": 7200,
+            "cooperative": true,
+            "turn_secs": 1.2,
+            "shutdown_grace_secs": 0.2
+        }),
+    );
+    coop_excl.until("coop exclusive granted", |line| line["granted"] == true);
+
+    let (mut shared_place, _) = Session::open(&h, &place());
+    shared_place.until("shared place prepared before coop exclusive turn ends", |line| line["prepare"] == true);
+    shared_place.send(&ready());
+    coop_excl.until("coop exclusive shutdown yield", |line| line.get("shutdown").is_some());
+    coop_excl.send(&json!({"op": "release"}));
+    shared_place.until("shared place granted after yield", |line| line["granted"] == true);
+    shared_place.send(&json!({"op": "release"}));
+}

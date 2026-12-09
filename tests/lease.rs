@@ -521,6 +521,57 @@ fn the_shared_budget_covers_a_named_turn() {
     shared.release();
 }
 
+#[test]
+fn cooperative_exclusive_lease_yields_to_shared_waiter_after_its_turn_and_at_budget() {
+    let h = Harness::start(
+        "coop-excl-lease",
+        Opts {
+            switch: json!({"coop_min_hold_secs": 0.2, "shared_turn_secs": 0.2, "shared_budget_secs": 0.5, "coop_max_turn_secs": 30}),
+            ..Opts::default()
+        },
+    );
+    // 1) Cooperative exclusive lease yields to a waiting shared lease after its named turn.
+    let mut excl = Client::start(
+        &h,
+        Who::Host,
+        &["--exclusive", "--cooperative", "--shutdown-grace", "0.1", "--turn-secs", "1.2"],
+    );
+    let reply = excl.json(T, "job").expect("exclusive coop lease reply");
+    assert_eq!(reply["job"]["turn_secs"], 1.2, "{reply}");
+    assert!(excl.granted(T));
+    let job = h.job(Who::Host, 1);
+    assert_eq!(job["mode"], "exclusive", "{job}");
+    assert_eq!(job["cooperative"], true, "{job}");
+    assert_eq!(job["turn_secs"], 1.2, "{job}");
+    let granted = Instant::now();
+    let mut waiter = Client::start(&h, Who::Cont, &["--shared", "--vram", "1048576"]);
+    assert!(
+        excl.json(Duration::from_millis(600), "shutdown").is_none(),
+        "must hold its named turn before yielding"
+    );
+    let shutdown = excl.json(T, "shutdown").expect("yield to waiting shared lease");
+    assert!(granted.elapsed() >= Duration::from_secs_f64(1.1), "{:?}", granted.elapsed());
+    assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
+    excl.release();
+    assert!(waiter.granted(T));
+    waiter.release();
+
+    // 2) With no waiter, cooperative exclusive lease still respects its budget.
+    let mut solo = Client::start(
+        &h,
+        Who::Host,
+        &["--exclusive", "--cooperative", "--shutdown-grace", "0.1"],
+    );
+    assert!(solo.granted(T));
+    let shutdown = solo.json(T, "shutdown").expect("budget yield without waiter");
+    assert!(
+        shutdown["shutdown"]["reason"].as_str().unwrap().contains("budget"),
+        "{shutdown}"
+    );
+    assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
+    solo.release();
+}
+
 fn own_jobs(h: &Harness, who: Who) -> Vec<Value> {
     h.status(who)["jobs"].as_array().unwrap().clone()
 }
