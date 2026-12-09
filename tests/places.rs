@@ -543,3 +543,113 @@ fn cooperative_exclusive_lease_wakes_waiting_shared_place_before_turn_ends() {
     shared_place.until("shared place granted after yield", |line| line["granted"] == true);
     shared_place.send(&json!({"op": "release"}));
 }
+
+#[test]
+fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
+    use gpu_arbiter::lease::PlaceMux;
+    use gpu_arbiter::protocol::{Category, LeaseRequest, Mode, PlaceMuxEvent, WatchdogPolicy};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut h = Harness::start(
+        "places-mux-epoll-restart",
+        Opts {
+            arbiter: false,
+            switch: json!({"preparation_lead_secs": 45.0}),
+            ..Opts::default()
+        },
+    );
+    // Hold the GPU with a long exclusive lease so the muxed place stays untold across restart.
+    let (mut holder, holder_reply) =
+        Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 300}));
+    holder.until("holder granted", |line| line["granted"] == true);
+
+    let mut mux = PlaceMux::connect(h.sock(Who::Host)).unwrap();
+    let outer_epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    assert!(outer_epfd >= 0);
+    let outer_epfd = unsafe { OwnedFd::from_raw_fd(outer_epfd) };
+    let mut reg = libc::epoll_event {
+        events: libc::EPOLLIN as u32,
+        u64: 1,
+    };
+    assert_eq!(
+        unsafe { libc::epoll_ctl(std::os::fd::AsRawFd::as_raw_fd(&outer_epfd), libc::EPOLL_CTL_ADD, mux.fd(), &mut reg) },
+        0
+    );
+
+    let added = mux
+        .add(
+            "p-restart".into(),
+            LeaseRequest {
+                category: Category::Other,
+                max_runtime_secs: None,
+                expected_runtime_secs: Some(60),
+                shutdown_grace_secs: Some(5.0),
+                mode: Mode::Exclusive,
+                vram: Some(0),
+                label: Some("mux-epoll-restart".into()),
+                priority: 0,
+                group: None,
+                requeued: false,
+                cooperative: false,
+                turn_secs: None,
+                resume: None,
+                watchdog: WatchdogPolicy::Standard,
+                share: Some("mux-epoll".into()),
+                prepares: true,
+                idle_only: false,
+                idle_dwell_secs: None,
+                prepare_lead_secs: None,
+            },
+        )
+        .unwrap();
+    assert!(!added.told, "place stays untold behind 300s exclusive holder");
+
+    let wait_outer = |timeout_ms: i32| -> i32 {
+        let mut out = [libc::epoll_event { events: 0, u64: 0 }; 4];
+        unsafe {
+            libc::epoll_wait(
+                std::os::fd::AsRawFd::as_raw_fd(&outer_epfd),
+                out.as_mut_ptr(),
+                out.len() as i32,
+                timeout_ms,
+            )
+        }
+    };
+
+    // Drain any initial Waiting event before restart so EOF is the next event on the socket.
+    while let Some(ev) = mux.next_event(Some(Duration::ZERO), &|| Ok(())).unwrap() {
+        assert!(!matches!(ev, PlaceMuxEvent::Prepare { .. }), "must stay untold before release: {ev:?}");
+    }
+
+    // Restart gpu-switch: caller's outer epoll sees EOF, calls non-blocking next_event(0),
+    // which transparently reconnects and re-registers all places without changing mux.fd().
+    restart(&mut h);
+    assert!(wait_outer(5000) > 0, "outer epoll must wake on daemon disconnect");
+    // Drain non-blocking (triggers reconnect_all inside PlaceMux, plus any replayed Waiting event).
+    while let Some(ev) = mux.next_event(Some(Duration::ZERO), &|| Ok(())).unwrap() {
+        assert!(!matches!(ev, PlaceMuxEvent::Prepare { .. }), "must stay untold after restart: {ev:?}");
+    }
+
+    // Reattach holder and release it so gpu-switch tells "p-restart" on the NEW socket.
+    drop(holder);
+    let mut resume_req = json!({"mode": "exclusive", "expected_runtime_secs": 300});
+    resume_req["resume"] = holder_reply["job"]["resume"].clone();
+    let (mut holder, _) = Session::open(&h, &resume_req);
+    holder.send(&json!({"op": "release"}));
+
+    // The caller NEVER re-registered mux.fd() in outer_epfd, yet outer_epfd MUST wake when Prepare arrives!
+    let mut got_prepare = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !got_prepare && Instant::now() < deadline {
+        assert!(
+            wait_outer(2000) > 0,
+            "outer epoll MUST wake for Prepare after PlaceMux reconnect across gpu-switch restart"
+        );
+        while let Some(ev) = mux.next_event(Some(Duration::ZERO), &|| Ok(())).unwrap() {
+            if matches!(ev, PlaceMuxEvent::Prepare { ref client_id, .. } if client_id == "p-restart") {
+                got_prepare = true;
+            }
+        }
+    }
+    assert!(got_prepare, "never received Prepare via caller epoll after gpu-switch restart");
+}

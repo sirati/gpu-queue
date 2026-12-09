@@ -9,7 +9,7 @@ use crate::protocol::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1356,6 +1356,98 @@ fn mux_event_client_id(event: &PlaceMuxEvent) -> &str {
     }
 }
 
+/// Stable Linux `epoll` descriptor wrapping a replaceable socket plus an `eventfd`
+/// for buffered/pending events. Callers register `fd()` once in their own `epoll`/
+/// `select`/`poll` loop and never lose notifications when `reconnect_all()` replaces
+/// the underlying socket via `dup3` or when `BufReader` / `pending_events` already
+/// holds unread events.
+struct ReadyFd {
+    epfd: OwnedFd,
+    wake: OwnedFd,
+    wake_signaled: bool,
+}
+
+impl ReadyFd {
+    fn new(stream_fd: RawFd) -> Result<Self, String> {
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            return Err(format!("epoll_create1: {}", std::io::Error::last_os_error()));
+        }
+        let epfd = unsafe { OwnedFd::from_raw_fd(epfd) };
+        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake < 0 {
+            return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
+        }
+        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+        let ready = Self {
+            epfd,
+            wake,
+            wake_signaled: false,
+        };
+        ready.add_fd(ready.wake.as_raw_fd(), libc::EPOLLIN as u32)?;
+        ready.watch(stream_fd)?;
+        Ok(ready)
+    }
+
+    fn add_fd(&self, fd: RawFd, events: u32) -> Result<(), String> {
+        let mut ev = libc::epoll_event {
+            events,
+            u64: fd as u64,
+        };
+        let rc = unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                let mod_rc = unsafe {
+                    libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev)
+                };
+                if mod_rc == 0 {
+                    return Ok(());
+                }
+            }
+            return Err(format!("epoll_ctl: {err}"));
+        }
+        Ok(())
+    }
+
+    fn watch(&self, stream_fd: RawFd) -> Result<(), String> {
+        self.add_fd(
+            stream_fd,
+            (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32,
+        )
+    }
+
+    fn set_buffered(&mut self, buffered: bool) {
+        if buffered && !self.wake_signaled {
+            let one: u64 = 1;
+            let rc = unsafe {
+                libc::write(
+                    self.wake.as_raw_fd(),
+                    (&one as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc == std::mem::size_of::<u64>() as isize {
+                self.wake_signaled = true;
+            }
+        } else if !buffered && self.wake_signaled {
+            let mut val: u64 = 0;
+            let _ = unsafe {
+                libc::read(
+                    self.wake.as_raw_fd(),
+                    (&mut val as *mut u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            self.wake_signaled = false;
+        }
+    }
+
+    fn as_raw_fd(&self) -> RawFd {
+        self.epfd.as_raw_fd()
+    }
+}
+
 /// Client for gpu-switch's multiplexed place session (`Request::PlaceMux`): holds many queued
 /// places on one Unix socket connection, reattaches across daemon restarts, and transfers told
 /// places to live child processes via `fd = -1` resume handovers.
@@ -1363,6 +1455,7 @@ pub struct PlaceMux {
     socket: PathBuf,
     stream: Arc<UnixStream>,
     reader: BufReader<ReadStream>,
+    ready: ReadyFd,
     tracked: HashMap<String, TrackedPlace>,
     pending_events: VecDeque<PlaceMuxEvent>,
 }
@@ -1370,19 +1463,28 @@ pub struct PlaceMux {
 impl PlaceMux {
     pub fn connect(socket: &Path) -> Result<Self, PlaceError> {
         let (stream, reader) = open_mux(socket, &|| Ok(()))?;
-        Ok(Self {
+        let ready = ReadyFd::new(stream.as_raw_fd()).map_err(PlaceError::Unavailable)?;
+        let mut mux = Self {
             socket: socket.to_owned(),
             stream,
             reader,
+            ready,
             tracked: HashMap::new(),
             pending_events: VecDeque::new(),
-        })
+        };
+        mux.sync_ready();
+        Ok(mux)
     }
 
     fn has_buffered(&self) -> bool {
         !self.reader.buffer().is_empty()
             || (self.reader.get_ref().prefix.position() as usize)
                 < self.reader.get_ref().prefix.get_ref().len()
+    }
+
+    fn sync_ready(&mut self) {
+        let buffered = !self.pending_events.is_empty() || self.has_buffered();
+        self.ready.set_buffered(buffered);
     }
 
     fn note_event(&mut self, event: &PlaceMuxEvent) {
@@ -1449,6 +1551,9 @@ impl PlaceMux {
                 Err(error) => return Err(error.into()),
             };
             replace(&self.stream, &mut self.reader, next, next_reader)
+                .map_err(PlaceError::Unavailable)?;
+            self.ready
+                .watch(self.stream.as_raw_fd())
                 .map_err(PlaceError::Unavailable)?;
 
             let mut entries: Vec<(String, TrackedPlace)> = self.tracked.drain().collect();
@@ -1584,6 +1689,16 @@ impl PlaceMux {
     pub fn add(
         &mut self,
         client_id: String,
+        request: LeaseRequest,
+    ) -> Result<PlaceMuxAdded, PlaceError> {
+        let res = self.add_inner(client_id, request);
+        self.sync_ready();
+        res
+    }
+
+    fn add_inner(
+        &mut self,
+        client_id: String,
         mut request: LeaseRequest,
     ) -> Result<PlaceMuxAdded, PlaceError> {
         request.prepares = true;
@@ -1659,6 +1774,12 @@ impl PlaceMux {
     }
 
     pub fn cancel(&mut self, client_id: &str, reason: &str) -> Result<(), PlaceError> {
+        let res = self.cancel_inner(client_id, reason);
+        self.sync_ready();
+        res
+    }
+
+    fn cancel_inner(&mut self, client_id: &str, reason: &str) -> Result<(), PlaceError> {
         let cmd = PlaceMuxCmd::Cancel {
             client_id: client_id.to_owned(),
             reason: reason.to_owned(),
@@ -1704,6 +1825,16 @@ impl PlaceMux {
     }
 
     pub fn transfer(
+        &mut self,
+        client_id: &str,
+        to_pid: u32,
+    ) -> Result<PlaceHandover, PlaceError> {
+        let res = self.transfer_inner(client_id, to_pid);
+        self.sync_ready();
+        res
+    }
+
+    fn transfer_inner(
         &mut self,
         client_id: &str,
         to_pid: u32,
@@ -1782,6 +1913,16 @@ impl PlaceMux {
         timeout: Option<Duration>,
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Option<PlaceMuxEvent>, PlaceError> {
+        let res = self.next_event_inner(timeout, check);
+        self.sync_ready();
+        res
+    }
+
+    fn next_event_inner(
+        &mut self,
+        timeout: Option<Duration>,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<Option<PlaceMuxEvent>, PlaceError> {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             check().map_err(PlaceError::Interrupted)?;
@@ -1856,20 +1997,24 @@ impl PlaceMux {
     }
 
     pub fn fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
+        self.ready.as_raw_fd()
     }
 
     pub fn close(self) {
         drop(self);
     }
 
-    /// In a forked child only: closes the inherited descriptor without a word to gpu-switch,
+    /// In a forked child only: closes the inherited descriptors without a word to gpu-switch,
     /// so the parent's multiplexed places stay alive.
     pub fn inherited_close(self) {
         let fd = self.stream.as_raw_fd();
+        let epfd = self.ready.epfd.as_raw_fd();
+        let wake = self.ready.wake.as_raw_fd();
         std::mem::forget(self);
         unsafe {
             libc::close(fd);
+            libc::close(epfd);
+            libc::close(wake);
         }
     }
 }
