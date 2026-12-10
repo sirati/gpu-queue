@@ -688,7 +688,10 @@ drain, and restores its head-of-line position as soon as it sends `Ready` or cle
 plus post-grant VRAM init) in `PREP`, show queued place states as `preparing`, `ready`,
 `parked`, `stalled`, or `queued`, and show running leases in bounded VRAM teardown
 (`Lease.begin_teardown(seconds)` / `Lease.retain_vram(seconds)`) as `teardown` while preserving
-the job's original declared `mode` (`exclusive` or `shared`) in status and history.
+the job's original declared `mode` (`exclusive` or `shared`) in status and history. A tearing-down
+job lets head-of-line shared jobs join as VRAM drains, but authorizes `0 s` of EASY backfill (and
+`0 s` predicted remaining time for preparation lookahead) so its cleanup safety deadline never lets
+later shared jobs jump ahead of a waiting exclusive job.
 Shared jobs co-locate freely whenever VRAM allows it; when a co-resident process is actively
 computing and taking most of the GPU utilization (`other_sm >= 50%` or card-wide `utilization >= 75%`),
 intervals where a co-resident job shows no per-PID SM activity are recorded in

@@ -7,14 +7,13 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 /// Remaining-time context for the currently running workload, accounting for
-/// retention deadlines, yielding/stopping states, and cooperative turn/budget limits.
+/// teardown/retention, yielding/stopping states, and cooperative turn/budget limits.
 pub struct RunningHorizon {
     others: usize,
     all_cooperative: bool,
     exclusive_queued: bool,
     shared_vram_queued: bool,
     any_queued: bool,
-    now_ns: u64,
 }
 
 impl RunningHorizon {
@@ -31,7 +30,6 @@ impl RunningHorizon {
             exclusive_queued,
             shared_vram_queued,
             any_queued,
-            now_ns: super::state::monotonic_ns(),
         }
     }
 
@@ -62,14 +60,13 @@ impl RunningHorizon {
     }
 
     /// Remaining horizon this running job authorizes for EASY backfill. Unknown estimates
-    /// still return `None` (never manufacturing backfill room), while yielding/stopping jobs
-    /// return `Some(0.0)` and cooperative jobs are tightened to their yield deadline.
+    /// still return `None` (never manufacturing backfill room), while yielding, stopping,
+    /// departing, and tearing-down (`retention.is_some()`) jobs return `Some(0.0)` because
+    /// a teardown safety deadline (e.g. 300 s) is an upper bound for a ~1-2 s cleanup, not
+    /// guaranteed occupancy behind which later shared jobs may jump an exclusive waiter.
     pub fn backfill_remaining(&self, cfg: &SwitchConfig, j: &Job, now: Instant) -> Option<f64> {
-        if j.yield_sent || j.kill.is_some() || j.departing {
+        if j.yield_sent || j.kill.is_some() || j.departing || j.retention.is_some() {
             return Some(0.0);
-        }
-        if let Some(retention) = &j.retention {
-            return Some(retention.deadline_ns.saturating_sub(self.now_ns) as f64 / 1e9);
         }
         let expected = crate::estimate::seconds(j.spec.expected_runtime_secs)? as f64;
         let elapsed = now.saturating_duration_since(j.admitted_at?).as_secs_f64();
@@ -98,11 +95,8 @@ impl RunningHorizon {
         now: Instant,
         hist_gpu_secs: Option<f64>,
     ) -> Option<f64> {
-        if j.yield_sent || j.kill.is_some() || j.departing {
+        if j.yield_sent || j.kill.is_some() || j.departing || j.retention.is_some() {
             return Some(0.0);
-        }
-        if let Some(retention) = &j.retention {
-            return Some(retention.deadline_ns.saturating_sub(self.now_ns) as f64 / 1e9);
         }
         let elapsed = j
             .admitted_at

@@ -3655,6 +3655,163 @@ mod tests {
             assert!(line_sh.job(sp, |j| j.place.as_ref().unwrap().stalled));
             assert_eq!(line_sh.state(sr), JobState::Running);
         }
+
+        #[test]
+        fn teardown_retention_does_not_authorize_backfill_past_ready_exclusive_while_head_shared_still_joins() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            // Top two ready exclusive jobs at POS 1 and POS 2, with a ready shared job (exp=60s)
+            // and an untold shared place behind them.
+            let e1 = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(392),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let e2 = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(392),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let sh_behind = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let sh_place = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+
+            // Exclusive holder enters a 300s teardown window (cleanup safety deadline).
+            line.d.with(|s| {
+                let job = s.job_mut(SIDE, holder).unwrap();
+                job.retention = Some(
+                    crate::switch::retention::Retention::new(300.0, monotonic_ns(), now_unix())
+                        .unwrap(),
+                );
+                schedule_at(&line.d, s, t0 + Duration::from_secs(5));
+            });
+
+            assert_eq!(line.state(e1), JobState::Queued);
+            assert_eq!(line.state(e2), JobState::Queued);
+            assert_eq!(
+                line.state(sh_behind),
+                JobState::Queued,
+                "300s teardown deadline must not let a later shared job jump ahead of ready exclusive e1/e2"
+            );
+            assert!(
+                !line.told(sh_place),
+                "300s teardown deadline must not wake later shared places for Wave 0 backfill behind e1/e2"
+            );
+
+            // Once teardown finishes 2s later, e1 immediately takes the GPU.
+            line.d.with(|s| {
+                s.job_mut(SIDE, holder).unwrap().state = JobState::Done;
+                schedule_at(&line.d, s, t0 + Duration::from_secs(7));
+            });
+            assert_eq!(line.state(e1), JobState::Running);
+            assert_eq!(line.state(sh_behind), JobState::Queued);
+
+            // Conversely, when a shared job IS at POS 1 (ahead of any exclusive waiter), it still
+            // joins a tearing-down job immediately as intended.
+            let mut line2 = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            let obs2 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line2.d.observe(|s| crate::switch::card::observe(&line2.d, s, obs2));
+            let h2 = line2.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line2.d.with(|s| schedule_at(&line2.d, s, t0));
+            let sh_head = line2.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let e_after = line2.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line2.d.with(|s| {
+                let job = s.job_mut(SIDE, h2).unwrap();
+                job.retention = Some(
+                    crate::switch::retention::Retention::new(300.0, monotonic_ns(), now_unix())
+                        .unwrap(),
+                );
+                schedule_at(&line2.d, s, t0 + Duration::from_secs(5));
+            });
+            assert_eq!(
+                line2.state(sh_head),
+                JobState::Running,
+                "head-of-line shared job (POS 1) must still join a tearing-down exclusive job"
+            );
+            assert_eq!(line2.state(e_after), JobState::Queued);
+        }
     }
 
     /// The gate: every admission path asks the card at its decision (PLAN-L §3.3; T-4, T-9, T-10, T-11, T-16, T-17).
