@@ -593,11 +593,15 @@ fn room_for(
 
 /// Checks whether a ready shared job (`need`) fits on the card while still leaving enough VRAM for
 /// unparked preparing shared places ahead of it (`preparing_vram`). On a cardless host, admits.
+/// When `backfill_fits` is true and the currently running jobs already leave less VRAM than
+/// `preparing_vram` (so the preparing place must wait for the running jobs anyway), EASY backfill
+/// within the running horizon is allowed because it adds zero delay to the preparing place.
 fn fits_beside_preparing_shared(
     s: &State,
     card: Option<&crate::gpu::Sample>,
     need: u64,
     preparing_vram: u64,
+    backfill_fits: bool,
 ) -> Result<(), String> {
     if preparing_vram == 0 {
         return Ok(());
@@ -642,7 +646,9 @@ fn fits_beside_preparing_shared(
     let others: Vec<Holder> = parties.into_values().collect();
     let used = total.saturating_sub(free);
     let avail = room::available(total, used, &others);
-    if avail >= need.saturating_add(preparing_vram) as i128 {
+    if avail >= need.saturating_add(preparing_vram) as i128
+        || (backfill_fits && avail < preparing_vram as i128)
+    {
         Ok(())
     } else {
         Err("waiting behind a shared job preparing for the GPU".into())
@@ -854,11 +860,13 @@ impl Holders {
 
 /// Admit fitting jobs in line order. A blocked waiter does not prevent a later
 /// shared job from using spare capacity within the running workload's remaining
-/// horizon. An admitted exclusive remains exclusive. Unparked places not yet
-/// prepared are told first and cannot be admitted yet, but hold their line
-/// barrier (an unparked exclusive place blocks queue jumps onto an empty GPU
-/// and enforces the backfill horizon; an unparked shared place preserves line
-/// order ahead of later exclusives while still letting ready shared jobs share).
+/// horizon. An admitted exclusive remains exclusive. When the GPU is free
+/// (`running == 0`) and earlier entries in the line are not yet ready, the next
+/// already-ready non-idle entry in line order takes the GPU immediately while the
+/// unready entries keep their places at the head of the line. While the GPU is
+/// already busy (`running > 0`), unparked unready places still enforce line
+/// barriers (an unparked exclusive place enforces the EASY backfill horizon; an
+/// unparked shared place reserves its VRAM against crowding by later shared jobs).
 #[cfg(test)]
 fn schedule(d: &Daemon, s: &mut State) {
     schedule_at(d, s, Instant::now());
@@ -922,7 +930,6 @@ fn admit_pass(
     let mut ready_shared_horizon = false;
     let mut stalled_ahead = false;
     let mut prep_blocking_exclusives: Vec<(Side, u64)> = Vec::new();
-    let mut prep_blocking_shared_all: Vec<(Side, u64)> = Vec::new();
     let mut prep_blocking_shared_vram: Vec<(Side, u64)> = Vec::new();
     let mut prep_blocking_shared_overflow: Vec<(Side, u64)> = Vec::new();
     let mut actively_blocking: HashSet<(Side, u64)> = HashSet::new();
@@ -1000,9 +1007,6 @@ fn admit_pass(
                                 }
                             }
                             Mode::Shared => {
-                                if place.told() {
-                                    prep_blocking_shared_all.push((side, id));
-                                }
                                 if exclusive_ahead.is_none() {
                                     exclusive_ahead = Some(Holders::blocker(
                                         BlockerKind::PreparingAhead,
@@ -1178,16 +1182,10 @@ fn admit_pass(
                         None,
                         false,
                     )),
-                    Mode::Exclusive if exclusive_ahead.is_some() => {
-                        if !idle_only
-                            && stall_tick == StallTick::Evaluate
-                            && !ready_exclusive_ahead
-                            && running == 0
-                            && foreign == 0
-                        {
-                            actively_blocking.extend(prep_blocking_exclusives.iter().copied());
-                            actively_blocking.extend(prep_blocking_shared_all.iter().copied());
-                        }
+                    Mode::Exclusive
+                        if exclusive_ahead.is_some()
+                            && (running > 0 || ready_exclusive_ahead) =>
+                    {
                         Err((
                             Wait::Event("waiting behind an earlier job".into()),
                             exclusive_ahead.clone().flatten(),
@@ -1212,6 +1210,7 @@ fn admit_pass(
                     Mode::Exclusive => Ok(()),
                     Mode::Shared
                         if shared_horizon.is_some()
+                            && (running > 0 || ready_shared_horizon)
                             && !super::backfill::fits(&d.config, s, side, id, now) =>
                     {
                         if !idle_only
@@ -1224,7 +1223,7 @@ fn admit_pass(
                             actively_blocking.extend(prep_blocking_shared_overflow.iter().copied());
                         }
                         let why = if running == 0 {
-                            "waiting behind an exclusive job preparing for the GPU"
+                            "waiting behind an earlier job"
                         } else {
                             "expected runtime does not fit the running jobs' remaining time"
                         };
@@ -1248,16 +1247,16 @@ fn admit_pass(
                                 (Wait::Card(why), blocker, check.blocked_by_foreign)
                             })
                             .and_then(|()| {
-                                if preparing_shared_vram > 0
+                                if holders.count > 0
+                                    && preparing_shared_vram > 0
                                     && !preparing_shared_parties.contains(&party)
-                                    && !(holders.count > 0
-                                        && super::backfill::fits(&d.config, s, side, id, now))
                                 {
                                     fits_beside_preparing_shared(
                                         s,
                                         card,
                                         vram,
                                         preparing_shared_vram,
+                                        super::backfill::fits(&d.config, s, side, id, now),
                                     )
                                     .map_err(|why| {
                                         if !idle_only
@@ -2009,56 +2008,106 @@ mod tests {
         }
 
         #[test]
-        fn a_ready_entry_passes_a_preparing_shared_or_parked_place_but_not_an_unparked_exclusive_place() {
-            // Unparked preparing exclusive place holds the empty GPU against ready entries behind it.
+        fn next_ready_entry_takes_free_gpu_while_busy_gpu_keeps_preparing_barriers() {
+            // 1) GPU free, POS 1 preparing exclusive, POS 2 ready shared (60s), POS 3 ready shared (60s),
+            //    POS 4 ready shared (300s), POS 5 ready exclusive:
+            //    POS 2 takes the free GPU immediately, POS 3 EASY-backfills within POS 2's 60s horizon,
+            //    POS 4 (300s > 60s) and POS 5 (exclusive) wait, and POS 1 keeps its head slot once ready.
             let mut line = Line::new(serde_json::json!({}));
             let excl_place = line.enter(exclusive("a"), true);
-            let ready_shared = line.enter(spec(Some("b")), false);
-            let ready_excl = line.enter(exclusive("c"), false);
+            let ready_shared_1 = line.enter(spec(Some("b")), false);
+            let ready_shared_2 = line.enter(spec(Some("c")), false);
+            let long_shared = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("d"))
+                },
+                false,
+            );
+            let ready_excl = line.enter(exclusive("e"), false);
             line.schedule();
             assert!(line.told(excl_place));
             assert_eq!(line.state(excl_place), JobState::Queued, "an unready place is never admitted");
-            assert_eq!(line.state(ready_shared), JobState::Queued, "ready shared must not steal empty GPU from preparing exclusive");
-            assert_eq!(line.state(ready_excl), JobState::Queued, "ready exclusive must not jump preparing exclusive");
-            assert_eq!(line.job(excl_place, |j| j.reason.clone()).as_deref(), Some("preparing"));
             assert_eq!(
-                line.job(ready_shared, |j| j.reason.clone()).as_deref(),
-                Some("waiting behind an exclusive job preparing for the GPU")
+                line.state(ready_shared_1),
+                JobState::Running,
+                "next ready entry takes the free GPU when POS 1 is not ready"
             );
             assert_eq!(
-                line.job(ready_shared, |j| j.blocker.clone()),
+                line.state(ready_shared_2),
+                JobState::Running,
+                "fitting ready shared job packs within the running horizon"
+            );
+            assert_eq!(
+                line.state(long_shared),
+                JobState::Queued,
+                "once GPU is busy, unparked preparing exclusive still enforces backfill horizon"
+            );
+            assert_eq!(
+                line.job(long_shared, |j| j.blocker.clone()),
                 Some(Blocker { kind: BlockerKind::ExclusiveAhead, shares: vec!["a".into()] })
             );
+            assert_eq!(line.state(ready_excl), JobState::Queued);
+            // Once excl_place is ready and the running jobs finish, excl_place kept POS 1 and runs next.
             line.ready(excl_place).unwrap();
+            line.d.with(|s| {
+                s.job_mut(SIDE, ready_shared_1).unwrap().state = JobState::Done;
+                s.job_mut(SIDE, ready_shared_2).unwrap().state = JobState::Done;
+            });
             line.schedule();
-            assert_eq!(line.state(excl_place), JobState::Running, "once ready, the exclusive immediately takes the GPU");
-            assert_eq!(line.state(ready_shared), JobState::Queued);
+            assert_eq!(line.state(excl_place), JobState::Running, "POS 1 keeps head-of-line priority once ready");
+            assert_eq!(line.state(long_shared), JobState::Queued);
+            assert_eq!(line.state(ready_excl), JobState::Queued);
 
-            // A parked exclusive place does not block a ready shared job behind it.
+            // 2) GPU free, POS 1 preparing exclusive (or shared), POS 2 ready exclusive, POS 3 ready shared:
+            //    POS 2 (next ready in line) takes the free GPU ahead of POS 3.
+            for head_spec in [exclusive("a"), spec(Some("a"))] {
+                let mut line = Line::new(serde_json::json!({}));
+                let head_place = line.enter(head_spec, true);
+                let ready_excl = line.enter(exclusive("b"), false);
+                let ready_shared = line.enter(spec(Some("c")), false);
+                line.schedule();
+                assert!(line.told(head_place));
+                assert_eq!(line.state(head_place), JobState::Queued);
+                assert_eq!(
+                    line.state(ready_excl),
+                    JobState::Running,
+                    "ready exclusive at POS 2 takes free GPU ahead of POS 3 when POS 1 is not ready"
+                );
+                assert_eq!(line.state(ready_shared), JobState::Queued);
+            }
+
+            // 3) GPU busy with a shared job: a parked exclusive place lets a non-fitting ready shared job pass,
+            //    whereas an unparked preparing exclusive blocks it.
             let mut line = Line::new(serde_json::json!({}));
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(20),
+                    ..spec(Some("h"))
+                },
+                false,
+            );
+            line.schedule();
+            assert_eq!(line.state(holder), JobState::Running);
             let parked_excl = line.enter(exclusive("a"), true);
-            let ready_shared = line.enter(spec(Some("b")), false);
+            let long_shared = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..spec(Some("b"))
+                },
+                false,
+            );
             line.schedule();
             assert!(line.told(parked_excl));
-            assert_eq!(line.state(ready_shared), JobState::Queued);
+            assert_eq!(line.state(long_shared), JobState::Queued);
             line.wait(parked_excl, "waiting for host memory: 12884901888 bytes", true).unwrap();
             line.schedule();
-            assert_eq!(line.state(ready_shared), JobState::Running, "parked exclusive lets ready shared pass");
+            assert_eq!(line.state(long_shared), JobState::Running, "parked exclusive lets long shared pass");
 
-            // A ready shared job passes a preparing shared place, and admit_members skips an unready group member.
-            let mut line = Line::new(serde_json::json!({}));
-            let shared_place = line.enter(spec(Some("a")), true);
-            let ready = line.enter(spec(Some("b")), false);
-            line.schedule();
-            assert!(line.told(shared_place));
-            assert_eq!(line.state(shared_place), JobState::Queued);
-            assert_eq!(line.state(ready), JobState::Running, "ready shared passes preparing shared place");
+            // 4) admit_members skips an unready group member.
+            let line = Line::new(serde_json::json!({}));
             let (running, _a) = enter(&line.d, SIDE, spec(Some("g")), false, Some("group"));
             let (member, _b) = enter(&line.d, SIDE, spec(Some("g")), true, Some("group"));
-            line.d.with(|s| {
-                s.job_mut(SIDE, shared_place).unwrap().state = JobState::Cancelled;
-                s.job_mut(SIDE, ready).unwrap().state = JobState::Done;
-            });
             line.schedule();
             assert_eq!(line.state(running), JobState::Running);
             line.schedule();
@@ -3252,9 +3301,61 @@ mod tests {
                 },
             );
 
-            // 1) A 24 GiB shared place is preparing at pos=1 on an empty 32 GiB GPU.
-            //    An 8.5 GiB ready-on-arrival cooperative job (exp=720s) MUST NOT crowd it out,
-            //    while a 6 GiB ready shared job (24 + 6 = 30 <= 32) CAN still coexist alongside it!
+            // 1a) On a FREE 32 GiB GPU, if POS 1 (24 GiB shared place) is still preparing and POS 2
+            //     (9 GiB ready shared) is already ready, POS 2 takes the free GPU immediately.
+            let mut line_empty = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line_empty,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let empty_big = line_empty.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 24 * GIB,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            let empty_ready = line_empty.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 9 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            let t0 = Instant::now();
+            line_empty.d.with(|s| schedule_at(&line_empty.d, s, t0));
+            assert!(line_empty.told(empty_big));
+            assert_eq!(
+                line_empty.state(empty_ready),
+                JobState::Running,
+                "on an empty GPU, ready POS 2 takes the GPU immediately when POS 1 is not ready"
+            );
+
+            // 1b) While the GPU is BUSY with a 6 GiB shared job (leaving 26 GiB free on a 32 GiB card),
+            //     a preparing 24 GiB shared place at POS 1 reserves its 24 GiB against a 9 GiB ready
+            //     cooperative job (6 + 24 + 9 = 39 > 32), while a 2 GiB ready shared job (6 + 24 + 2 = 32)
+            //     still coexists alongside both!
+            let holder = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
             let big_place = line.enter(
                 JobSpec {
                     mode: Mode::Shared,
@@ -3274,16 +3375,15 @@ mod tests {
                 },
                 false,
             );
-            let t0 = Instant::now();
-            line.d.with(|s| schedule_at(&line.d, s, t0));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
             assert!(line.told(big_place));
             assert_eq!(
                 line.state(crowding_coop),
                 JobState::Queued,
-                "9 GiB shared job must not steal empty 32 GiB GPU from preparing 24 GiB shared place"
+                "while GPU is busy, 9 GiB shared job must not crowd out preparing 24 GiB shared place"
             );
 
-            // A 6 GiB ready shared job (behind crowding_coop? no, test directly behind big_place) fits!
+            // A 2 GiB ready shared job (6 + 24 + 2 = 32 <= 32) still fits beside holder and big_place!
             let mut line_fit = Line::new(serde_json::json!({
                 "nvml": mock,
                 "preparation_memory_throttle": false
@@ -3295,6 +3395,17 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let holder_fit = line_fit.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(600),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line_fit.d.with(|s| schedule_at(&line_fit.d, s, t0));
+            assert_eq!(line_fit.state(holder_fit), JobState::Running);
             let big_p = line_fit.enter(
                 JobSpec {
                     mode: Mode::Shared,
@@ -3307,18 +3418,18 @@ mod tests {
             let small_ready = line_fit.enter(
                 JobSpec {
                     mode: Mode::Shared,
-                    vram: 6 * GIB,
+                    vram: 2 * GIB,
                     expected_runtime_secs: Some(60),
                     ..spec(Some("uid-1000"))
                 },
                 false,
             );
-            line_fit.d.with(|s| schedule_at(&line_fit.d, s, t0));
+            line_fit.d.with(|s| schedule_at(&line_fit.d, s, t0 + Duration::from_secs(1)));
             assert!(line_fit.told(big_p));
             assert_eq!(
                 line_fit.state(small_ready),
                 JobState::Running,
-                "6 GiB ready shared job still coexists beside preparing 24 GiB shared place (30 <= 32)"
+                "2 GiB ready shared job still coexists beside 6 GiB holder and preparing 24 GiB shared place (32 <= 32)"
             );
 
             // 2) Cooperative shared job running (10 GiB) with a ready 24 GiB shared waiter blocked on
@@ -3517,11 +3628,10 @@ mod tests {
 
         #[test]
         fn stalled_places_auto_park_past_untold_and_drain_ready_jobs_without_cancellation() {
-            // Reproduces the exact gdn-layer AB-BA deadlock:
-            // POS 1..4: 4 told exclusive places waiting on host RAM
-            // POS 5:    1 untold exclusive place
-            // POS 6..7: 2 Ready-on-arrival exclusive jobs holding the host RAM
-            let mut line = Line::new(serde_json::json!({
+            // 1) Free GPU AB-BA immunity: POS 1..4 preparing exclusives, POS 5 untold, POS 6..7 ready exclusives.
+            //    Because the GPU is free, r1 takes it IMMEDIATELY (0s stall wait), r2 runs next when r1 finishes,
+            //    and p1 reclaims POS 1 as soon as it becomes Ready!
+            let mut free_line = Line::new(serde_json::json!({
                 "preparation_places": 4,
                 "preparation_max_jobs": 4,
                 "preparation_stall_secs": 60.0
@@ -3530,16 +3640,55 @@ mod tests {
                 expected_runtime_secs: Some(10),
                 ..exclusive("uid-1000")
             };
+            let fp1 = free_line.enter(short_excl(), true);
+            let fp2 = free_line.enter(short_excl(), true);
+            let fp3 = free_line.enter(short_excl(), true);
+            let fp4 = free_line.enter(short_excl(), true);
+            let fp5 = free_line.enter(short_excl(), true);
+            let fr1 = free_line.enter(short_excl(), false);
+            let fr2 = free_line.enter(short_excl(), false);
+
+            let t0 = Instant::now();
+            free_line.d.with(|s| schedule_at(&free_line.d, s, t0));
+            assert_eq!(free_line.told_ids(&[fp1, fp2, fp3, fp4, fp5]), vec![fp1, fp2, fp3, fp4]);
+            assert_eq!(free_line.state(fr1), JobState::Running, "fr1 takes free GPU immediately when head is unready");
+            assert_eq!(free_line.state(fr2), JobState::Queued);
+            free_line.d.with(|s| finish_run(&free_line.d, s, SIDE, fr1, Some(0), None));
+            free_line.d.with(|s| schedule_at(&free_line.d, s, t0 + Duration::from_secs(5)));
+            assert_eq!(free_line.state(fr2), JobState::Running, "fr2 takes free GPU while fp1..fp4 are still preparing");
+            free_line.ready(fp1).unwrap();
+            free_line.d.with(|s| finish_run(&free_line.d, s, SIDE, fr2, Some(0), None));
+            free_line.d.with(|s| schedule_at(&free_line.d, s, t0 + Duration::from_secs(10)));
+            assert_eq!(free_line.state(fp1), JobState::Running, "fp1 kept POS 1 and runs immediately once Ready");
+
+            // 2) Busy shared GPU stall backstop: a shared holder runs (`exp=10s`), POS 1..4 are told
+            //    exclusive places stuck waiting on host RAM, POS 5 is untold, POS 6..7 are Ready shared jobs
+            //    (`exp=60s`, exceeding holder's 10s horizon). At 60s, ALL FOUR stalled places auto-park
+            //    simultaneously without cancellation, p5 stays untold while Ready jobs drain, and r1/r2 enter!
+            let mut line = Line::new(serde_json::json!({
+                "preparation_places": 4,
+                "preparation_max_jobs": 4,
+                "preparation_stall_secs": 60.0
+            }));
+            let holder = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(10),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
             let p1 = line.enter(short_excl(), true);
             let p2 = line.enter(short_excl(), true);
             let p3 = line.enter(short_excl(), true);
             let p4 = line.enter(short_excl(), true);
             let p5 = line.enter(short_excl(), true);
-            let r1 = line.enter(short_excl(), false);
-            let r2 = line.enter(short_excl(), false);
+            let r1 = line.enter(spec(Some("uid-1000")), false);
+            let r2 = line.enter(spec(Some("uid-1000")), false);
 
-            let t0 = Instant::now();
-            line.d.with(|s| schedule_at(&line.d, s, t0));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
             assert_eq!(line.told_ids(&[p1, p2, p3, p4, p5]), vec![p1, p2, p3, p4]);
             assert_eq!(line.state(r1), JobState::Queued);
 
@@ -3547,29 +3696,24 @@ mod tests {
             for &id in &[p1, p2, p3, p4] {
                 line.wait(id, "waiting for host memory: 2 GiB", false).unwrap();
             }
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(30)));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(31)));
             assert_eq!(line.state(r1), JobState::Queued);
             assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
 
             // At 60s, ALL FOUR stalled places auto-park simultaneously (no 4x60s cascade),
-            // p5 stays untold while Ready jobs drain, and r1 enters the GPU immediately on the same tick!
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(60)));
+            // p5 stays untold while Ready jobs drain, and r1 + r2 enter beside holder on the same tick!
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(61)));
             for &id in &[p1, p2, p3, p4] {
                 assert!(line.job(id, |j| j.place.as_ref().unwrap().stalled), "p{id} must stall");
                 assert_eq!(line.state(id), JobState::Queued, "stalled place must never be cancelled");
             }
             assert!(!line.told(p5), "untold p5 must NOT wake while Ready backlog drains");
             assert_eq!(line.state(r1), JobState::Running, "r1 must bypass stalled p1..p4 and untold p5");
-            assert_eq!(line.state(r2), JobState::Queued);
+            assert_eq!(line.state(r2), JobState::Running, "r2 also shares beside holder");
 
             // Repeated non-empty preparation_wait while stalled must NOT flap/clear stalled.
             line.wait(p1, "still waiting for host memory: 2 GiB", false).unwrap();
             assert!(line.job(p1, |j| j.place.as_ref().unwrap().stalled));
-
-            // Finish r1 -> r2 runs immediately while p1..p4 remain stalled (no new untold flood).
-            line.d.with(|s| finish_run(&line.d, s, SIDE, r1, Some(0), None));
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(65)));
-            assert_eq!(line.state(r2), JobState::Running);
 
             // Host RAM freed! p1 sends Ready (clears stalled), p2 clears its wait (clears stalled).
             line.ready(p1).unwrap();
@@ -3577,8 +3721,12 @@ mod tests {
             line.wait(p2, "", false).unwrap();
             assert!(!line.job(p2, |j| j.place.as_ref().unwrap().stalled));
 
-            // Finish r2 -> p1 kept POS 1 and runs immediately!
-            line.d.with(|s| finish_run(&line.d, s, SIDE, r2, Some(0), None));
+            // Finish shared jobs -> p1 kept POS 1 and runs immediately!
+            line.d.with(|s| {
+                finish_run(&line.d, s, SIDE, holder, Some(0), None);
+                finish_run(&line.d, s, SIDE, r1, Some(0), None);
+                finish_run(&line.d, s, SIDE, r2, Some(0), None);
+            });
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(70)));
             assert_eq!(line.state(p1), JobState::Running, "p1 must reclaim POS 1 once Ready");
         }
@@ -3602,7 +3750,7 @@ mod tests {
             line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
 
             let t0 = Instant::now();
-            // 1) Running exclusive job occupies GPU for 120s: told place at POS 1 must NOT stall while GPU is busy.
+            // 1) Running exclusive job occupies GPU for 120s: told place at POS 1 must NOT stall while exclusive holds the GPU.
             let holder = line.enter(
                 JobSpec {
                     mode: Mode::Exclusive,
@@ -3622,10 +3770,10 @@ mod tests {
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(120)));
             assert!(
                 !line.job(p1, |j| j.place.as_ref().unwrap().stalled),
-                "place must not stall while another job holds the GPU"
+                "place must not stall while an exclusive job holds the GPU"
             );
 
-            // Once holder finishes at t=120s, stall timer starts fresh from t=120s (not t=1s).
+            // Once holder finishes at t=120s, GPU is free and r1 takes it IMMEDIATELY (no 60s wait, p1 never stalls).
             line.d.with(|s| finish_run(&line.d, s, SIDE, holder, Some(0), None));
             let obs2 = crate::switch::card::tests::sampled(
                 crate::gpu::Sample {
@@ -3637,14 +3785,10 @@ mod tests {
             line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs2));
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(120)));
             assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
-            assert_eq!(line.state(r1), JobState::Queued);
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(179)));
-            assert!(!line.job(p1, |j| j.place.as_ref().unwrap().stalled));
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(180)));
-            assert!(line.job(p1, |j| j.place.as_ref().unwrap().stalled));
-            assert_eq!(line.state(r1), JobState::Running);
+            assert_eq!(line.state(r1), JobState::Running, "r1 immediately takes the free GPU while p1 prepares");
 
-            // 2) Preparing 24 GiB shared place blocking a Ready 24 GiB shared job on empty 32 GiB GPU stalls at 60s.
+            // 2) While a 6 GiB shared holder runs on a 32 GiB GPU, a preparing 24 GiB shared place blocking
+            //    a Ready 24 GiB shared job (`exp=120s > holder 60s`) stalls at 60s and lets sr join!
             let mut line_sh = Line::new(serde_json::json!({
                 "nvml": mock,
                 "preparation_stall_secs": 60.0,
@@ -3658,6 +3802,17 @@ mod tests {
                 Instant::now(),
             );
             line_sh.d.observe(|s| crate::switch::card::observe(&line_sh.d, s, obs_sh));
+            let sh_holder = line_sh.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    expected_runtime_secs: Some(60),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0));
+            assert_eq!(line_sh.state(sh_holder), JobState::Running);
             let sp = line_sh.enter(
                 JobSpec {
                     mode: Mode::Shared,
@@ -3671,15 +3826,18 @@ mod tests {
                 JobSpec {
                     mode: Mode::Shared,
                     vram: 24 * GIB,
-                    expected_runtime_secs: Some(60),
+                    expected_runtime_secs: Some(120),
                     ..spec(Some("uid-1000"))
                 },
                 false,
             );
-            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0));
+            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0 + Duration::from_secs(1)));
             assert!(line_sh.told(sp));
             assert_eq!(line_sh.state(sr), JobState::Queued);
             line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0 + Duration::from_secs(60)));
+            assert!(!line_sh.job(sp, |j| j.place.as_ref().unwrap().stalled));
+            assert_eq!(line_sh.state(sr), JobState::Queued);
+            line_sh.d.with(|s| schedule_at(&line_sh.d, s, t0 + Duration::from_secs(61)));
             assert!(line_sh.job(sp, |j| j.place.as_ref().unwrap().stalled));
             assert_eq!(line_sh.state(sr), JobState::Running);
         }

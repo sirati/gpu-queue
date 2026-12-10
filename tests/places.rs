@@ -451,8 +451,10 @@ fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_befor
             ..Opts::default()
         },
     );
-    // 1) Exclusive holder exits; next exclusive place is told and takes time to prepare;
-    //    a ready-on-arrival cooperative shared lease behind it must NOT steal the empty GPU.
+    // 1) Exclusive holder exits; next exclusive place at POS 1 is not ready yet while a ready-on-arrival
+    //    cooperative shared lease sits at POS 2: coop takes the free GPU immediately, a second coop lease
+    //    behind excl_place does NOT jump in while coop runs, excl_place prepares and sends Ready, coop
+    //    yields at its turn, and excl_place immediately takes the GPU (not starved).
     let (mut first, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 7200}));
     first.until("granted", |line| line["granted"] == true);
     let (mut excl_place, _) = Session::open(
@@ -470,12 +472,24 @@ fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_befor
             "shutdown_grace_secs": 0.2
         }),
     );
+    let (mut coop2, _) = Session::open(
+        &h,
+        &json!({
+            "mode": "shared",
+            "vram": 1 << 30,
+            "expected_runtime_secs": 3961,
+            "cooperative": true,
+            "turn_secs": 1.2,
+            "shutdown_grace_secs": 0.2
+        }),
+    );
     first.send(&json!({"op": "release"}));
     excl_place.until("prepare", |line| line["prepare"] == true);
-    let heard = coop.quiet(Duration::from_millis(500));
+    coop.until("ready POS 2 takes free GPU while POS 1 prepares", |line| line["granted"] == true);
+    let heard = coop2.quiet(Duration::from_millis(300));
     assert!(
         heard.iter().all(|line| line.get("granted").is_none()),
-        "cooperative lease must not steal empty GPU while exclusive place prepares: {heard:?}"
+        "second long coop lease must not pile onto busy GPU behind preparing exclusive: {heard:?}"
     );
     excl_place.send(&json!({
         "op": "ready",
@@ -484,12 +498,14 @@ fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_befor
         "max_runtime_secs": null,
         "shutdown_grace_secs": 5
     }));
-    excl_place.until("exclusive granted first", |line| line["granted"] == true);
+    coop.until("coop yields at turn to ready exclusive POS 1", |line| line.get("shutdown").is_some());
+    coop.send(&json!({"op": "release"}));
+    excl_place.until("exclusive granted immediately after coop yields", |line| line["granted"] == true);
     excl_place.send(&json!({"op": "release"}));
 
-    // 2) Now cooperative lease runs (expected=3961, turn=1.2s); a new exclusive place behind it
-    //    must wake ~0.6s before turn=1.2s (NOT wait 3960s) and cause the cooperative lease to yield.
-    coop.until("coop granted", |line| line["granted"] == true);
+    // 2) Now coop2 runs (expected=3961, turn=1.2s); a new exclusive place behind it
+    //    must wake ~0.6s before turn=1.2s (NOT wait 3960s) and cause coop2 to yield.
+    coop2.until("coop2 granted", |line| line["granted"] == true);
     let (mut next_excl, _) = Session::open(
         &h,
         &json!({"mode": "exclusive", "expected_runtime_secs": 7200, "prepares": true}),
@@ -502,8 +518,8 @@ fn preparing_exclusive_place_is_not_starved_by_cooperative_lease_and_wakes_befor
         "max_runtime_secs": null,
         "shutdown_grace_secs": 5
     }));
-    coop.until("coop shutdown yield", |line| line.get("shutdown").is_some());
-    coop.send(&json!({"op": "release"}));
+    coop2.until("coop2 shutdown yield", |line| line.get("shutdown").is_some());
+    coop2.send(&json!({"op": "release"}));
     next_excl.until("next exclusive granted", |line| line["granted"] == true);
     next_excl.send(&json!({"op": "release"}));
 }
@@ -762,6 +778,22 @@ fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
         },
     );
 
+    // While a shared holder occupies the GPU (`expected=10s`), a preparing exclusive place at POS 1
+    // blocks a longer ready shared lease (`expected=120s`); after `preparation_stall_secs`, it
+    // auto-parks without cancellation, lets the ready shared lease join, and recovers POS 1 on Ready.
+    let (mut holder, _) = Session::open(
+        &h,
+        &json!({
+            "mode": "shared",
+            "vram": 1 << 30,
+            "category": "test",
+            "expected_runtime_secs": 10,
+            "prepares": false,
+            "label": "shared-holder"
+        }),
+    );
+    holder.until("holder granted", |line| line["granted"] == true);
+
     let place_req = json!({
         "mode": "exclusive",
         "vram": 0,
@@ -772,10 +804,10 @@ fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
         "label": "stalled-place"
     });
     let ready_req = json!({
-        "mode": "exclusive",
-        "vram": 0,
+        "mode": "shared",
+        "vram": 1 << 30,
         "category": "test",
-        "expected_runtime_secs": 30,
+        "expected_runtime_secs": 120,
         "prepares": false,
         "label": "ready-behind-stall"
     });
@@ -790,7 +822,7 @@ fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
     }));
 
     let (mut ready_sess, _) = Session::open(&h, &ready_req);
-    // Within ~0.4s, stalled_sess auto-parks without cancellation and ready_sess gets the GPU!
+    // Within ~0.4s, stalled_sess auto-parks without cancellation and ready_sess joins beside holder!
     ready_sess.until("ready granted after stall", |line| line["granted"] == true);
     h.wait_status(Who::Host, "place marked stalled in status", |s| {
         s["jobs"].as_array().unwrap().iter().any(|j| {
@@ -800,7 +832,7 @@ fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
         })
     });
 
-    // Stalled place now finishes preparing and sends Ready; once ready_sess releases, it is granted cleanly.
+    // Stalled place now finishes preparing and sends Ready; once shared holders release, it is granted cleanly.
     stalled_sess.send(&json!({
         "op": "ready",
         "vram": 0,
@@ -808,9 +840,69 @@ fn stalled_place_auto_parks_lets_ready_lease_run_and_recovers_on_ready() {
         "max_runtime_secs": null,
         "shutdown_grace_secs": 5
     }));
+    holder.send(&json!({"op": "release"}));
+    drop(holder);
     ready_sess.send(&json!({"op": "release"}));
     drop(ready_sess);
 
     stalled_sess.until("recovered place granted", |line| line["granted"] == true);
     stalled_sess.send(&json!({"op": "release"}));
+}
+
+#[test]
+fn free_gpu_admits_next_ready_place_in_line_when_head_is_still_preparing() {
+    let h = Harness::start(
+        "places-free-gpu-ready",
+        Opts {
+            arbiter: false,
+            switch: json!({
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0
+            }),
+            ..Opts::default()
+        },
+    );
+
+    let (mut holder, _) = Session::open(&h, &json!({"mode": "exclusive", "expected_runtime_secs": 10}));
+    holder.until("holder granted", |line| line["granted"] == true);
+
+    let excl_place = json!({
+        "mode": "exclusive",
+        "vram": 0,
+        "expected_runtime_secs": 10,
+        "prepares": true
+    });
+    let (mut pos1, _) = Session::open(&h, &excl_place);
+    let (mut pos2, _) = Session::open(&h, &excl_place);
+    let (mut pos3, _) = Session::open(&h, &excl_place);
+    pos1.until("pos1 told", |line| line["prepare"] == true);
+    pos2.until("pos2 told", |line| line["prepare"] == true);
+    pos3.until("pos3 told", |line| line["prepare"] == true);
+
+    // POS 2 and POS 3 finish preparing before POS 1.
+    let ready_msg = json!({
+        "op": "ready",
+        "vram": 0,
+        "expected_runtime_secs": 10,
+        "max_runtime_secs": null,
+        "shutdown_grace_secs": 5
+    });
+    pos2.send(&ready_msg);
+    pos3.send(&ready_msg);
+
+    // Holder finishes -> GPU is free while POS 1 is still preparing -> POS 2 gets the GPU immediately!
+    holder.send(&json!({"op": "release"}));
+    drop(holder);
+    pos2.until("pos2 takes free GPU ahead of preparing pos1", |line| line["granted"] == true);
+
+    // POS 1 finishes preparing while POS 2 runs; once POS 2 releases, POS 1 (head) runs ahead of POS 3!
+    pos1.send(&ready_msg);
+    pos2.send(&json!({"op": "release"}));
+    drop(pos2);
+    pos1.until("pos1 kept POS 1 and runs ahead of pos3", |line| line["granted"] == true);
+    pos1.send(&json!({"op": "release"}));
+    drop(pos1);
+
+    pos3.until("pos3 runs last", |line| line["granted"] == true);
+    pos3.send(&json!({"op": "release"}));
 }
