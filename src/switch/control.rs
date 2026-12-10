@@ -138,6 +138,25 @@ async fn connection(
             } => d.update(|s| {
                 super::retention::settle(&d, s, side, peer_pid, &resume, peak_bytes, headroom_bytes)
             }),
+            Request::Timing { resume } => d.with(|s| {
+                let Some(job) = s.job(side, resume.id) else {
+                    return Reply::error("no such GPU lease");
+                };
+                if !job.lease
+                    || job.runner_pid != peer_pid
+                    || job.token != resume.token
+                    || job.process_started != crate::procs::started(peer_pid)
+                {
+                    return Reply::error("grant timing requires the authenticated lease owner");
+                }
+                let at = crate::switch::state::monotonic_ns();
+                let timing = job
+                    .timing
+                    .as_ref()
+                    .map(|timing| timing.snapshot(at))
+                    .unwrap_or_default();
+                Reply::message(serde_json::to_string(&timing).expect("serializable"))
+            }),
             Request::Release
             | Request::ShutdownStarted { .. }
             | Request::Failed { .. }
@@ -1173,6 +1192,7 @@ async fn lease_session(
                 cancel_protocol: 1,
                 vram_retention_protocol: 2,
                 vram_settle_protocol: 1,
+                timing_protocol: 1,
                 watchdog,
                 device_loss_protocol: 1,
                 turn_secs,
@@ -1311,16 +1331,25 @@ async fn lease_session(
 /// including any whose notice was still queued, and the card as sampled over its grants. The final report's snapshot
 /// ends the grant, so the answer is final.
 async fn answer_release(d: &Daemon, side: Side, id: u64, w: &mut OwnedWriteHalf) {
-    let (violations, device_lost, telemetry) = d.update(|s| {
+    let (violations, device_lost, telemetry, timing) = d.update(|s| {
         s.job_mut(side, id)
             .map(|job| {
                 super::contract::work_ends(d, job);
                 let report = job.final_report();
-                (report.violations, report.device_lost, report.telemetry)
+                (report.violations, report.device_lost, report.telemetry, report.timing)
             })
             .unwrap_or_default()
     });
-    let _ = write_lease(w, &ClientMsg::Violations { violations, device_lost, telemetry }).await;
+    let _ = write_lease(
+        w,
+        &ClientMsg::Violations {
+            violations,
+            device_lost,
+            telemetry,
+            timing,
+        },
+    )
+    .await;
 }
 
 fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
@@ -1333,6 +1362,7 @@ fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
         cancel_protocol: 1,
         vram_retention_protocol: 2,
         vram_settle_protocol: 1,
+        timing_protocol: 1,
         watchdog: job.spec.watchdog,
         device_loss_protocol: 1,
         turn_secs: job.spec.turn_secs,
@@ -2278,6 +2308,38 @@ mod final_report {
         service.ended().await;
         assert_eq!(service.device_lost().len(), 1, "after EOF the open grant is marked");
         assert_eq!(service.journal("card_lost")[0]["marked"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lease_reports_live_and_final_timing_excluding_contended_wait() {
+        let service = Service::start().await;
+        let mut lease = service.lease().await;
+        // Inject a 5s contended interval on the running grant and verify both live current_timing()
+        // and the final release report expose gpu_seconds excluding contended_seconds.
+        const S: u64 = 1_000_000_000;
+        service.d.with(|s| {
+            let job = s.jobs().next().expect("running lease");
+            let id = job.id;
+            let side = job.side;
+            let job = s.job_mut(side, id).unwrap();
+            let start = job.timing.as_ref().unwrap().window().unwrap();
+            let timing = job.timing.as_mut().unwrap();
+            timing.compute_with_contention(start, Some(false), true, 10 * S);
+            timing.compute_with_contention(start + 5 * S, Some(false), true, 10 * S);
+        });
+        let (live, final_timing, after_release) = tokio::task::spawn_blocking(move || {
+            let live = lease.current_timing().unwrap();
+            lease.release();
+            let final_timing = lease.notices.lock().unwrap().timing.clone().unwrap();
+            let after_release = lease.current_timing().unwrap();
+            (live, final_timing, after_release)
+        })
+        .await
+        .unwrap();
+        assert!((live.contended_seconds - 5.0).abs() < 1e-6, "live={live:?}");
+        assert!((final_timing.contended_seconds - 5.0).abs() < 1e-6, "final={final_timing:?}");
+        assert_eq!(after_release.contended_seconds, final_timing.contended_seconds);
+        assert_eq!(after_release.gpu_seconds, final_timing.gpu_seconds);
     }
 }
 

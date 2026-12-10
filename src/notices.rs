@@ -2,7 +2,7 @@
 //! its runs, and whether every gpu-switch it reached could tell it of a loss; and the card as sampled over its
 //! grants, from the final report. A lease and a runner each keep one.
 
-use crate::protocol::{DeviceLossReport, GrantLoss, JobTelemetry, Violation};
+use crate::protocol::{DeviceLossReport, GrantLoss, JobTelemetry, JobTiming, Violation};
 use serde::{Deserialize, Serialize};
 
 /// One notice a holder hears.
@@ -44,6 +44,8 @@ pub struct Notices {
     pub warnings: Vec<String>,
     /// The card as sampled over its grants, as the final report told it.
     pub telemetry: Option<JobTelemetry>,
+    /// The grant's timing snapshot (excluding contended wait seconds from `gpu_seconds`), as the final report told it.
+    pub timing: Option<JobTiming>,
 }
 
 impl Notices {

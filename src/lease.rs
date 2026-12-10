@@ -3,7 +3,7 @@
 //! acknowledgement API. All enforcement remains in the existing daemon engine.
 use crate::notices::{Capability, Notice, Notices};
 use crate::protocol::{
-    ClientMsg, DeviceLossReport, LeaseJob, LeaseRequest, PlaceMuxCmd, PlaceMuxEvent,
+    ClientMsg, DeviceLossReport, JobTiming, LeaseJob, LeaseRequest, PlaceMuxCmd, PlaceMuxEvent,
     ProcessIdentity, ReadyFigures, Request, ShutdownRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ pub struct Lease {
     identity: crate::protocol::Resume,
     retention_supported: bool,
     settle_supported: Arc<AtomicBool>,
+    timing_supported: Arc<AtomicBool>,
     cancel_supported: bool,
     writer_fd: RawFd,
     stream: Arc<UnixStream>,
@@ -516,6 +517,7 @@ impl Session {
         let answers_release = Arc::new(AtomicBool::new(job.contract_protocol == 2));
         let retention_supported = job.vram_retention_protocol == 2;
         let settle_supported = Arc::new(AtomicBool::new(job.vram_settle_protocol == 1));
+        let timing_supported = Arc::new(AtomicBool::new(job.timing_protocol == 1));
         let mut line = String::new();
         request.resume.as_mut().expect("resume token").running = true;
         let identity = request.resume.clone().expect("resume token");
@@ -539,6 +541,7 @@ impl Session {
         let watch_connected = connected.clone();
         let answering = answers_release.clone();
         let settling = settle_supported.clone();
+        let timing_cap = timing_supported.clone();
         let watcher = std::thread::spawn(move || {
             loop {
                 line.clear();
@@ -563,6 +566,7 @@ impl Session {
                             replace(&watch_stream, &mut reader, next, next_reader)?;
                             answering.store(job.contract_protocol == 2, Ordering::Release);
                             settling.store(job.vram_settle_protocol == 1, Ordering::Release);
+                            timing_cap.store(job.timing_protocol == 1, Ordering::Release);
                             heard.lock().unwrap_or_else(|e| e.into_inner()).connected(job.device_loss_protocol);
                             watch_connected.store(true, Ordering::Release);
                             request.resume = Some(job.resume);
@@ -626,12 +630,14 @@ impl Session {
                         hear(&heard, Notice::DeviceLost(device_lost), &holder);
                     }
                     // The final report: what it carries is printed once, also if its notice was heard first.
-                    Ok(ClientMsg::Violations { violations, device_lost, telemetry }) => {
+                    Ok(ClientMsg::Violations { violations, device_lost, telemetry, timing }) => {
                         let notices = violations.into_iter().map(Notice::Violation);
                         for notice in notices.chain(device_lost.map(Notice::DeviceLost)) {
                             hear(&heard, notice, &holder);
                         }
-                        heard.lock().unwrap_or_else(|e| e.into_inner()).telemetry = telemetry;
+                        let mut guard = heard.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.telemetry = telemetry;
+                        guard.timing = timing;
                         return;
                     }
                     _ => {}
@@ -644,6 +650,7 @@ impl Session {
             identity,
             retention_supported,
             settle_supported,
+            timing_supported,
             cancel_supported,
             writer_fd,
             stream,
@@ -1125,6 +1132,31 @@ impl Lease {
             },
             "VRAM settle",
         )
+    }
+
+    /// Query the grant's current timing snapshot (`preparation_seconds`, non-contended `gpu_seconds`,
+    /// `no_vram_seconds`, `no_utilisation_seconds`, `contended_seconds`). After release, returns the
+    /// final timing snapshot if received from the daemon.
+    pub fn current_timing(&self) -> Result<JobTiming, String> {
+        if self.is_released() {
+            if let Some(timing) = self
+                .notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .timing
+                .clone()
+            {
+                return Ok(timing);
+            }
+            return Err("lease released".into());
+        }
+        if !self.timing_supported.load(Ordering::Acquire) {
+            return Err("daemon lacks grant timing query support".into());
+        }
+        let resume = self.identity.clone();
+        let text: String = self.owner_rpc(&Request::Timing { resume }, "grant timing")?;
+        serde_json::from_str::<JobTiming>(&text)
+            .map_err(|e| format!("invalid grant timing reply: {e}"))
     }
 
     fn owner_rpc<T: std::str::FromStr>(&self, request: &Request, what: &str) -> Result<T, String> {

@@ -54,6 +54,12 @@ pub struct ComputeWatchdog {
     /// The span the duty rule covers has ended and was judged.
     #[serde(default)]
     duty_judged: bool,
+    /// Nanoseconds before first observed compute during which a co-resident process saturated the GPU.
+    #[serde(default)]
+    contended_ns: u64,
+    /// Timestamp of the last contended sample, for integrating contiguous startup contention.
+    #[serde(default)]
+    last_contended_at: Option<u64>,
 }
 
 impl ComputeWatchdog {
@@ -78,18 +84,53 @@ impl ComputeWatchdog {
         max_gap: u64,
         limits: &Thresholds,
     ) -> Vec<Rule> {
+        self.observe_with_contention(at, granted, activity, false, working, max_gap, limits)
+    }
+
+    /// Like [`ComputeWatchdog::observe`], additionally accepting `contended`: true when this job showed
+    /// no per-PID SM activity while another process was actively computing and saturating card SM.
+    /// Contended samples cannot prove idleness, do not accrue duty `measured`/`idle` or idle streaks,
+    /// and pause the 3 s `NoInitialCompute` startup clock.
+    pub fn observe_with_contention(
+        &mut self,
+        at: u64,
+        granted: u64,
+        activity: Option<bool>,
+        contended: bool,
+        working: bool,
+        max_gap: u64,
+        limits: &Thresholds,
+    ) -> Vec<Rule> {
         let mut broken = Vec::new();
         if !working {
             // Its shutdown is not its work: no later sample counts for the duty rule.
             broken.extend(self.end_span());
         }
+        if contended {
+            if !self.ever_busy {
+                let prev = match (self.last_contended_at, self.previous.map(|(t, _)| t)) {
+                    (Some(c), _) => Some(c),
+                    (None, Some(u)) => Some(u),
+                    (None, None) => Some(granted),
+                };
+                if let Some(prev) = prev.filter(|&p| at >= p && at - p <= max_gap) {
+                    self.contended_ns = self.contended_ns.saturating_add(at - prev);
+                }
+                self.last_contended_at = Some(at);
+            }
+            self.previous = None;
+            self.busy_since = None;
+            self.idle_since = None;
+            return broken;
+        }
+        self.last_contended_at = None;
         let Some(busy) = activity else {
             self.previous = None;
             self.busy_since = None;
             self.idle_since = None;
             return broken;
         };
-        let started = at.saturating_sub(granted);
+        let started = at.saturating_sub(granted).saturating_sub(self.contended_ns);
         // Compute first seen after the deadline breaks the rule too; the grant goes on and is judged further.
         if !self.ever_busy
             && (started > limits.first_compute || !busy && started >= limits.first_compute)
@@ -410,5 +451,64 @@ mod tests {
             limits.describe(Rule::IdleCompute30),
             "no GPU compute for more than 30 s"
         );
+    }
+
+    #[test]
+    fn contended_samples_pause_startup_clock_and_suppress_duty_and_idle_violations() {
+        let mut w = ComputeWatchdog::default();
+        let limits = limits();
+        // Contended from grant t=0..5s: must pause the 3s startup clock.
+        for t in 0..=5 {
+            assert_eq!(
+                w.observe_with_contention(t * SECOND, 0, Some(false), true, true, 2 * SECOND, &limits),
+                [],
+                "contended startup second {t}"
+            );
+        }
+        // First compute at t=6s -> effective uncontended startup is 1s <= 3s -> no NoInitialCompute.
+        assert_eq!(
+            w.observe_with_contention(6 * SECOND, 0, Some(true), false, true, 2 * SECOND, &limits),
+            []
+        );
+        // 45s contended wait interspersed with brief compute bursts: no IdleCompute30 and no LowComputeDuty.
+        for t in 7..=52 {
+            assert_eq!(
+                w.observe_with_contention(t * SECOND, 0, Some(false), true, true, 2 * SECOND, &limits),
+                [],
+                "contended run second {t}"
+            );
+        }
+        assert_eq!(
+            w.observe_with_contention(53 * SECOND, 0, Some(true), false, true, 2 * SECOND, &limits),
+            []
+        );
+        assert_eq!(w.end_span(), None);
+
+        // Contended startup followed by 3s of uncontended idle STILL trips NoInitialCompute.
+        let mut w2 = ComputeWatchdog::default();
+        for t in 0..=5 {
+            assert_eq!(
+                w2.observe_with_contention(t * SECOND, 0, Some(false), true, true, 2 * SECOND, &limits),
+                []
+            );
+        }
+        assert_eq!(
+            w2.observe_with_contention(6 * SECOND, 0, Some(false), false, true, 2 * SECOND, &limits),
+            []
+        );
+        assert_eq!(
+            w2.observe_with_contention(7 * SECOND, 0, Some(false), false, true, 2 * SECOND, &limits),
+            []
+        );
+        assert_eq!(
+            w2.observe_with_contention(8 * SECOND, 0, Some(false), false, true, 2 * SECOND, &limits),
+            [Rule::NoInitialCompute]
+        );
+
+        // Legacy snapshots missing contended_ns / last_contended_at deserialize cleanly.
+        let mut saved = serde_json::to_value(&w2).unwrap();
+        saved.as_object_mut().unwrap().remove("contended_ns").unwrap();
+        saved.as_object_mut().unwrap().remove("last_contended_at").unwrap();
+        let _: ComputeWatchdog = serde_json::from_value(saved).unwrap();
     }
 }

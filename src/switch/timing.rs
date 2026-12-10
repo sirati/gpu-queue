@@ -42,6 +42,10 @@ pub struct Timing {
     preparation_since: Option<u64>,
     memory: ZeroTime,
     compute: ZeroTime,
+    /// Intervals while holding the grant where this job showed no compute because another
+    /// process was taking most of the GPU utilization.
+    #[serde(default)]
+    contended: ZeroTime,
 }
 
 impl Timing {
@@ -50,6 +54,7 @@ impl Timing {
         self.preparation_since = Some(at);
         self.memory.reset();
         self.compute.reset();
+        self.contended.reset();
     }
 
     pub fn memory(&mut self, at: u64, used: Option<bool>) {
@@ -70,10 +75,28 @@ impl Timing {
     }
 
     pub fn compute(&mut self, at: u64, used: Option<bool>, max_gap: u64) {
+        self.compute_with_contention(at, used, false, max_gap);
+    }
+
+    pub fn compute_with_contention(
+        &mut self,
+        at: u64,
+        used: Option<bool>,
+        contended: bool,
+        max_gap: u64,
+    ) {
         if !self.running_since.is_some_and(|start| at >= start) {
             return;
         }
-        self.compute.observe(at, used, max_gap);
+        if contended {
+            // Contended samples reflect waiting for a saturated co-resident job, not this
+            // job's own GPU time or uncontended idleness.
+            self.compute.observe(at, None, max_gap);
+            self.contended.observe(at, Some(false), max_gap);
+        } else {
+            self.compute.observe(at, used, max_gap);
+            self.contended.observe(at, Some(true), max_gap);
+        }
     }
 
     pub fn stop(&mut self, at: u64) {
@@ -85,22 +108,25 @@ impl Timing {
         }
         self.memory.reset();
         self.compute.reset();
+        self.contended.reset();
     }
 
     pub fn snapshot(&self, at: u64) -> JobTiming {
+        let wall_gpu = self.gpu_seconds
+            + self
+                .running_since
+                .map(|start| seconds(at.saturating_sub(start)))
+                .unwrap_or(0.0);
         JobTiming {
             preparation_seconds: self.preparation_seconds
                 + self
                     .preparation_since
                     .map(|start| seconds(at.saturating_sub(start)))
                     .unwrap_or(0.0),
-            gpu_seconds: self.gpu_seconds
-                + self
-                    .running_since
-                    .map(|start| seconds(at.saturating_sub(start)))
-                    .unwrap_or(0.0),
+            gpu_seconds: (wall_gpu - self.contended.seconds).max(0.0),
             no_vram_seconds: self.memory.seconds,
             no_utilisation_seconds: self.compute.seconds,
+            contended_seconds: self.contended.seconds,
         }
     }
 }
@@ -144,5 +170,47 @@ mod tests {
         restored.stop(22 * S);
         assert_eq!(restored.snapshot(30 * S).gpu_seconds, 11.0);
         assert_eq!(restored.snapshot(30 * S).preparation_seconds, 10.0);
+    }
+
+    #[test]
+    fn contended_intervals_exclude_from_gpu_seconds_and_idle_and_survive_restarts() {
+        let mut timing = Timing::default();
+        timing.begin(0);
+        for t in 0..=2 {
+            timing.compute_with_contention(t * S, Some(true), false, 3 * S);
+        }
+        // 10s spent waiting because another job took most of the GPU utilization.
+        for t in 3..=13 {
+            timing.compute_with_contention(t * S, Some(false), true, 3 * S);
+        }
+        for t in 14..=16 {
+            timing.compute_with_contention(t * S, Some(true), false, 3 * S);
+        }
+        // 2s genuinely idle while uncontended.
+        for t in 17..=19 {
+            timing.compute_with_contention(t * S, Some(false), false, 3 * S);
+        }
+        timing.stop(20 * S);
+        let stats = timing.snapshot(100 * S);
+        assert!((stats.contended_seconds - 10.0).abs() < 1e-6, "contended={}", stats.contended_seconds);
+        assert!((stats.gpu_seconds - 10.0).abs() < 1e-6, "gpu={}", stats.gpu_seconds);
+        assert!((stats.no_utilisation_seconds - 2.0).abs() < 1e-6, "no_util={}", stats.no_utilisation_seconds);
+
+        // Multi-grant accumulation and restart serialization keep contended_seconds intact.
+        let mut restored: Timing =
+            serde_json::from_str(&serde_json::to_string(&timing).unwrap()).unwrap();
+        restored.begin(30 * S);
+        restored.compute_with_contention(31 * S, Some(true), false, 3 * S);
+        restored.stop(35 * S);
+        let after = restored.snapshot(40 * S);
+        assert!((after.contended_seconds - 10.0).abs() < 1e-6);
+        assert!((after.gpu_seconds - 15.0).abs() < 1e-6);
+
+        // Pre-contended snapshots deserialize with contended_seconds = 0.
+        let mut legacy = serde_json::to_value(&timing).unwrap();
+        legacy.as_object_mut().unwrap().remove("contended").unwrap();
+        let legacy: Timing = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.snapshot(100 * S).contended_seconds, 0.0);
+        assert_eq!(legacy.snapshot(100 * S).gpu_seconds, 20.0);
     }
 }

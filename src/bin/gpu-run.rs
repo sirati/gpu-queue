@@ -645,8 +645,13 @@ fn print_job(j: &OwnJob, show_command: bool) {
         }
     }
     if let Some(t) = &j.timing {
-        println!("GPU preparation: {:.3}s, GPU grant time: {:.3}s, without VRAM: {:.3}s, without utilisation: {:.3}s",
-            t.preparation_seconds, t.gpu_seconds, t.no_vram_seconds, t.no_utilisation_seconds);
+        if t.contended_seconds > 0.0 {
+            println!("GPU preparation: {:.3}s, GPU grant time: {:.3}s, without VRAM: {:.3}s, without utilisation: {:.3}s, contended wait: {:.3}s",
+                t.preparation_seconds, t.gpu_seconds, t.no_vram_seconds, t.no_utilisation_seconds, t.contended_seconds);
+        } else {
+            println!("GPU preparation: {:.3}s, GPU grant time: {:.3}s, without VRAM: {:.3}s, without utilisation: {:.3}s",
+                t.preparation_seconds, t.gpu_seconds, t.no_vram_seconds, t.no_utilisation_seconds);
+        }
     }
     if let Some(telemetry) = &j.telemetry {
         println!("{}", telemetry.line());

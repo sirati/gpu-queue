@@ -299,6 +299,10 @@ pub enum Request {
         peak_bytes: Option<u64>,
         headroom_bytes: u64,
     },
+    /// Query the grant's current timing snapshot (preparation, non-contended GPU seconds, idle, and contended wait).
+    Timing {
+        resume: Resume,
+    },
     /// Lease session: give the grant back.
     Release,
     /// Lease session: cleanup has begun for this exact shutdown request.
@@ -831,6 +835,10 @@ pub struct JobTiming {
     pub gpu_seconds: f64,
     pub no_vram_seconds: f64,
     pub no_utilisation_seconds: f64,
+    /// Seconds excluded from `gpu_seconds` and `no_utilisation_seconds` while another process
+    /// was taking most of the GPU utilization.
+    #[serde(default)]
+    pub contended_seconds: f64,
 }
 
 /// A figure over a job's grants: its mean and its 90th percentile over the sampled intervals, each interval
@@ -1333,6 +1341,9 @@ pub enum ClientMsg {
         /// The card as sampled over the job's grants.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         telemetry: Option<JobTelemetry>,
+        /// The grant's timing snapshot (excluding contended wait seconds from `gpu_seconds`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<JobTiming>,
     },
     /// The card was found lost during the grant.
     DeviceLost {
@@ -1420,6 +1431,9 @@ pub struct LeaseJob {
     /// 1: the service supports monotonic VRAM hot-shrinking (`Request::SettleVram`).
     #[serde(default)]
     pub vram_settle_protocol: u64,
+    /// 1: the service supports live grant timing queries (`Request::Timing`) and includes `timing` in release reports.
+    #[serde(default)]
+    pub timing_protocol: u64,
     #[serde(default)]
     pub cancel_protocol: u64,
     /// The policy the client declared, echoed: clients refuse a daemon that cannot echo it. Every grant keeps
@@ -1643,16 +1657,25 @@ mod device_loss_tests {
             violations: Vec::new(),
             device_lost: Some(grant()),
             telemetry: Some(JobTelemetry { samples: 2, ..JobTelemetry::default() }),
+            timing: Some(JobTiming { gpu_seconds: 1.5, contended_seconds: 2.5, ..JobTiming::default() }),
         })
         .unwrap();
         assert!(matches!(
             serde_json::from_str(&report).unwrap(),
-            ClientMsg::Violations { device_lost: Some(_), telemetry: Some(JobTelemetry { samples: 2, .. }), .. }
+            ClientMsg::Violations {
+                device_lost: Some(_),
+                telemetry: Some(JobTelemetry { samples: 2, .. }),
+                timing: Some(JobTiming { .. }),
+                ..
+            }
         ));
         let notice = serde_json::to_string(&ClientMsg::DeviceLost { device_lost: grant() }).unwrap();
         assert!(matches!(serde_json::from_str(&notice).unwrap(), ClientMsg::DeviceLost { .. }));
         let old: ClientMsg = serde_json::from_str(r#"{"violations": []}"#).unwrap();
-        assert!(matches!(old, ClientMsg::Violations { device_lost: None, telemetry: None, .. }), "an old final report");
+        assert!(
+            matches!(old, ClientMsg::Violations { device_lost: None, telemetry: None, timing: None, .. }),
+            "an old final report"
+        );
         let event = serde_json::to_value(RunnerEvent::DeviceLost { device_lost: grant() }).unwrap();
         assert_eq!(event["event"], "device_lost");
     }

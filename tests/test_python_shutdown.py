@@ -1449,6 +1449,40 @@ print(json.dumps(claim.release()), flush=True)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_lease_timing_live_and_final_report(self):
+        driver_script = textwrap.dedent(r'''
+            import sys
+            import time
+            import gpu_queue
+
+            sock = sys.argv[1]
+            lease = gpu_queue.Lease(
+                mode='shared',
+                vram=1 << 20,
+                expected_runtime_secs=30,
+                socket=sock,
+                label='py-lease-timing',
+            )
+            keys = {'preparation_seconds', 'gpu_seconds', 'no_vram_seconds', 'no_utilisation_seconds', 'contended_seconds'}
+            with lease:
+                assert lease.timing is None, lease.timing
+                live1 = lease.current_timing()
+                assert set(live1.keys()) == keys, live1
+                assert live1['contended_seconds'] == 0.0, live1
+                time.sleep(0.15)
+                live2 = lease.current_timing()
+                assert live2['gpu_seconds'] > live1['gpu_seconds'], (live1, live2)
+            final = lease.timing
+            assert final is not None and set(final.keys()) == keys, final
+            assert final['gpu_seconds'] >= live2['gpu_seconds'], (live2, final)
+            assert lease.current_timing() == final
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket)],
+            env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'worker':

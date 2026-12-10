@@ -214,6 +214,31 @@ fn tree_while_root_lives(
     }
 }
 
+/// Co-resident SM utilization (%) or card-wide utilization (%) above which another process is
+/// taking most of the GPU utilization and a co-resident job's missing per-PID compute samples
+/// reflect waiting for GPU execution rather than its own GPU time or idleness.
+const CONTENDED_OTHER_SM_PERCENT: u32 = 50;
+const CONTENDED_CARD_UTIL_PERCENT: u32 = 75;
+
+/// True when another process is actively computing on the card and taking most of the GPU
+/// utilization (`other_sm >= 50%` or card-wide `utilization >= 75%`).
+pub(crate) fn is_contended(sample: &Sample, owned: &HashSet<u32>) -> bool {
+    if !sample.computing.iter().any(|pid| !owned.contains(pid)) {
+        return false;
+    }
+    let other_sm: u32 = sample
+        .utilisation
+        .iter()
+        .filter(|(pid, _)| !owned.contains(pid))
+        .map(|(_, used)| used.sm)
+        .fold(0u32, u32::saturating_add);
+    other_sm >= CONTENDED_OTHER_SM_PERCENT
+        || sample
+            .figures
+            .utilization
+            .is_some_and(|u| u >= CONTENDED_CARD_UTIL_PERCENT)
+}
+
 /// Every running job, including lease clients, keeps the GPU usage contract,
 /// judged on per-grant sampled evidence. A broken rule stays broken for the grant.
 fn police(
@@ -232,9 +257,11 @@ fn police(
             }
             let Some(root) = job.pid_host else { continue };
             let owned = procs::job_tree(root, parents);
-            let use_compute = Some(sample.computes(&owned));
+            let own_compute = sample.computes(&owned);
+            let contended = !own_compute && is_contended(sample, &owned);
+            let use_compute = Some(own_compute);
             if let Some(timing) = &mut job.timing {
-                timing.compute(tick, use_compute, max_gap(cfg));
+                timing.compute_with_contention(tick, use_compute, contended, max_gap(cfg));
             }
             if job.kill.is_some() {
                 continue;
@@ -247,10 +274,11 @@ fn police(
             let limits = Thresholds::of(cfg);
             // An end the queue ordered, or the holder's own failure report, ends the grant's work.
             let working = job.end_reason.is_none();
-            for rule in job.police.compute_watchdog.observe(
+            for rule in job.police.compute_watchdog.observe_with_contention(
                 tick,
                 granted,
                 use_compute,
+                contended,
                 working,
                 max_gap(cfg),
                 &limits,
@@ -261,10 +289,12 @@ fn police(
             if job.end_reason.is_some() || job.retention.is_some() {
                 continue;
             }
-            if use_compute == Some(true) {
+            if own_compute {
                 job.police.used_compute = true;
                 job.police.idle_since = None;
-            } else if use_compute == Some(false) {
+            } else if contended {
+                job.police.idle_since = None;
+            } else {
                 job.police.idle_since.get_or_insert(now);
             }
         }
@@ -285,5 +315,163 @@ mod tests {
         );
         assert!(tree_while_root_lives(100, 4, &parents, &births).is_empty());
         assert!(tree_while_root_lives(300, 5, &parents, &births).is_empty());
+    }
+
+    #[test]
+    fn is_contended_detects_other_process_taking_most_of_gpu_utilization() {
+        use crate::gpu::{Figures, Use};
+
+        let owned = HashSet::from([100u32]);
+        let mut s = Sample::default();
+        assert!(!is_contended(&s, &owned), "empty card is not contended");
+
+        // Own PID computing at 99%: no other process computing.
+        s.computing.insert(100);
+        s.utilisation.insert(100, Use { sm: 99, memory: 50 });
+        s.figures = Figures { utilization: Some(99), ..Figures::default() };
+        assert!(!is_contended(&s, &owned), "own compute alone is not contended");
+
+        // Light co-resident neighbor (25% SM / 35% card): not taking most of the GPU.
+        s.computing.clear();
+        s.computing.insert(200);
+        s.utilisation.clear();
+        s.utilisation.insert(200, Use { sm: 25, memory: 10 });
+        s.figures = Figures { utilization: Some(35), ..Figures::default() };
+        assert!(!is_contended(&s, &owned), "light neighbor must not mask idleness");
+
+        // Co-resident taking >= 50% SM: contended even if card util is 55%.
+        s.utilisation.insert(200, Use { sm: 50, memory: 20 });
+        s.figures = Figures { utilization: Some(55), ..Figures::default() };
+        assert!(is_contended(&s, &owned));
+
+        // Co-resident computing while card util >= 75%: contended even if per-PID sm is lower.
+        s.utilisation.insert(200, Use { sm: 20, memory: 10 });
+        s.figures = Figures { utilization: Some(75), ..Figures::default() };
+        assert!(is_contended(&s, &owned));
+
+        // Multiple other PIDs summing to >= 50% SM: contended.
+        s.computing.insert(201);
+        s.utilisation.insert(200, Use { sm: 30, memory: 10 });
+        s.utilisation.insert(201, Use { sm: 25, memory: 10 });
+        s.figures = Figures { utilization: Some(50), ..Figures::default() };
+        assert!(is_contended(&s, &owned));
+    }
+
+    #[test]
+    fn police_excludes_contended_wait_from_gpu_time_idle_and_violations_while_policing_uncontended() {
+        use crate::gpu::{Figures, Use};
+        use crate::protocol::{JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::Side;
+        use std::time::Duration;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let shared_spec = |vram| JobSpec {
+            mode: Mode::Shared,
+            vram,
+            expected_runtime_secs: Some(60),
+            max_runtime_secs: Some(30),
+            ..spec(Some("uid-1000"))
+        };
+        let (train_id, _rt) = enter(&d, SIDE, shared_spec(4 << 30), false, None);
+        let (acc_id, _ra) = enter(&d, SIDE, shared_spec(4 << 30), false, None);
+        let (idle_id, _ri) = enter(&d, SIDE, shared_spec(4 << 30), false, None);
+
+        let t0 = Instant::now();
+        let tick0 = 100 * S;
+        d.with(|s| {
+            for (id, pid) in [(train_id, 100u32), (acc_id, 200u32), (idle_id, 300u32)] {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.pid_host = Some(pid);
+                job.admitted_at = Some(t0);
+                job.timing.get_or_insert_with(Default::default).begin(tick0);
+            }
+        });
+
+        let parents = HashMap::new();
+        // Phase 1 (60s): train (PID 100) pins 92% SM / 99% card; acc (PID 200) only gets brief bursts at t=5,25,45.
+        for sec in 0..=60u64 {
+            let mut sample = Sample::default();
+            sample.computing.insert(100);
+            sample.utilisation.insert(100, Use { sm: 92, memory: 60 });
+            if matches!(sec, 5 | 25 | 45) {
+                sample.computing.insert(200);
+                sample.utilisation.insert(200, Use { sm: 20, memory: 10 });
+            }
+            sample.figures = Figures { utilization: Some(99), ..Figures::default() };
+            let now = t0 + Duration::from_secs(sec);
+            let tick = tick0 + sec * S;
+            d.with(|s| {
+                // Only keep train + acc running in Phase 1; pause idle_id until Phase 2.
+                s.job_mut(SIDE, idle_id).unwrap().state = JobState::Queued;
+                police(&d, s, &sample, &parents, now, tick);
+            });
+        }
+
+        d.with(|s| {
+            let acc = s.job_mut(SIDE, acc_id).unwrap();
+            crate::switch::contract::work_ends(&d, acc);
+            let snap = acc.timing.as_ref().unwrap().snapshot(tick0 + 60 * S);
+            assert!(
+                acc.violations.is_empty(),
+                "contended co-resident job must suffer zero contract violations: {:?}",
+                acc.violations
+            );
+            assert!(acc.police.idle_since.is_none(), "contended job must not accumulate idle_since");
+            assert!(
+                snap.contended_seconds >= 45.0,
+                "expected >= 45s contended_seconds, got {}",
+                snap.contended_seconds
+            );
+            assert!(
+                snap.gpu_seconds <= 15.0,
+                "non-contended gpu_seconds must exclude contended wait (< 15s, not 60s), got {}",
+                snap.gpu_seconds
+            );
+            assert_eq!(snap.no_utilisation_seconds, 0.0);
+        });
+
+        // Phase 2 (12s): light neighbor (20% SM / 25% card) does NOT mask genuinely idle PID 300.
+        d.with(|s| {
+            s.job_mut(SIDE, train_id).unwrap().state = JobState::Done;
+            s.job_mut(SIDE, acc_id).unwrap().state = JobState::Done;
+            let idle = s.job_mut(SIDE, idle_id).unwrap();
+            idle.state = JobState::Running;
+            idle.admitted_at = Some(t0);
+            idle.timing = Some(Default::default());
+            idle.timing.as_mut().unwrap().begin(tick0);
+        });
+        for sec in 0..=12u64 {
+            let mut sample = Sample::default();
+            sample.computing.insert(100);
+            sample.utilisation.insert(100, Use { sm: 20, memory: 10 });
+            sample.figures = Figures { utilization: Some(25), ..Figures::default() };
+            let now = t0 + Duration::from_secs(sec);
+            let tick = tick0 + sec * S;
+            d.with(|s| police(&d, s, &sample, &parents, now, tick));
+        }
+        d.with(|s| {
+            let idle = s.job_mut(SIDE, idle_id).unwrap();
+            crate::switch::contract::work_ends(&d, idle);
+            let snap = idle.timing.as_ref().unwrap().snapshot(tick0 + 12 * S);
+            assert!(
+                idle.violations.iter().any(|v| v.rule == crate::protocol::Rule::NoInitialCompute),
+                "uncontended idle job must trip NoInitialCompute: {:?}",
+                idle.violations
+            );
+            assert!(
+                idle.violations.iter().any(|v| v.rule == crate::protocol::Rule::LowComputeDuty),
+                "uncontended idle job must trip LowComputeDuty: {:?}",
+                idle.violations
+            );
+            assert_eq!(snap.contended_seconds, 0.0);
+            assert!((snap.gpu_seconds - 12.0).abs() < 1e-6);
+            assert!((snap.no_utilisation_seconds - 12.0).abs() < 1e-6);
+        });
     }
 }

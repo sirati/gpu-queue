@@ -988,6 +988,7 @@ mod tests {
             gpu_seconds: 0.8,
             no_vram_seconds: 0.0,
             no_utilisation_seconds: 0.0,
+            ..JobTiming::default()
         });
         assert_eq!(display_state(&done), "done");
         assert!((prep_seconds(&done).unwrap() - 13.4).abs() < 1e-6);
@@ -998,6 +999,7 @@ mod tests {
             gpu_seconds: 5.0,
             no_vram_seconds: 0.0,
             no_utilisation_seconds: 0.0,
+            ..JobTiming::default()
         });
         assert!((prep_seconds(&plain).unwrap() - 1.5).abs() < 1e-6);
 

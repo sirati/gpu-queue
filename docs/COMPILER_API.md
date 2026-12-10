@@ -689,6 +689,15 @@ plus post-grant VRAM init) in `PREP`, show queued place states as `preparing`, `
 `parked`, `stalled`, or `queued`, and show running leases in bounded VRAM teardown
 (`Lease.begin_teardown(seconds)` / `Lease.retain_vram(seconds)`) as `teardown` while preserving
 the job's original declared `mode` (`exclusive` or `shared`) in status and history.
+Shared jobs co-locate freely whenever VRAM allows it; when a co-resident process is actively
+computing and taking most of the GPU utilization (`other_sm >= 50%` or card-wide `utilization >= 75%`),
+intervals where a co-resident job shows no per-PID SM activity are recorded in
+`JobTiming.contended_seconds` and excluded from `JobTiming.gpu_seconds` (used by `max_runtime_secs`,
+`status`, and observed runtime profiling), `JobTiming.no_utilisation_seconds`, the compute watchdog
+(`NoInitialCompute`, `LowComputeDuty`, `IdleCompute30`, `IdleCompute90`), and
+`shared_idle_yield_secs`. `gpu-switch` advertises `timing_protocol: 1` on `LeaseJob`, includes the
+final `JobTiming` snapshot in release reports (`Lease.timing`), and answers live authenticated
+`Request::Timing` queries (`Lease.current_timing()`).
 
 ### The `gpu-queue-mux` binary
 

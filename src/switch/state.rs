@@ -110,6 +110,7 @@ pub struct FinalReport {
     pub violations: Vec<crate::protocol::Violation>,
     pub device_lost: Option<crate::protocol::GrantLoss>,
     pub telemetry: Option<crate::protocol::JobTelemetry>,
+    pub timing: Option<crate::protocol::JobTiming>,
 }
 
 pub struct Job {
@@ -353,10 +354,12 @@ impl Job {
     pub fn final_report(&mut self) -> FinalReport {
         self.police.reported = true;
         self.police.concluded = true;
+        let at = monotonic_ns();
         FinalReport {
             violations: self.grant_violations(),
             device_lost: self.device_lost.iter().find(|grant| grant.run == self.runs).cloned(),
             telemetry: self.telemetry.summary(),
+            timing: self.timing.as_ref().map(|timing| timing.snapshot(at)),
         }
     }
 

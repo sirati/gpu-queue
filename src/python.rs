@@ -381,6 +381,39 @@ impl PythonLease {
             .transpose()
     }
 
+    /// The grant's timing snapshot (`JobTiming` fields: `preparation_seconds`, `gpu_seconds`,
+    /// `no_vram_seconds`, `no_utilisation_seconds`, `contended_seconds`): set by the final report
+    /// at release, none before it or from a gpu-switch that sends none. `gpu_seconds` excludes
+    /// intervals where this job waited while another process took most of the GPU utilization.
+    #[getter]
+    fn timing<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let timing = self.notices.lock().unwrap_or_else(|e| e.into_inner()).timing.clone();
+        timing
+            .map(|timing| {
+                let text = serde_json::to_string(&timing).expect("serializable");
+                py.import("json")?.call_method1("loads", (text,))
+            })
+            .transpose()
+    }
+
+    /// Query the grant's live timing snapshot (`JobTiming` dict) while active, or return the final
+    /// timing snapshot after release. `gpu_seconds` excludes contended wait seconds.
+    fn current_timing<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let timing = if let Some(native) = self.native.as_ref() {
+            py.detach(|| native.current_timing())
+                .map_err(PyRuntimeError::new_err)?
+        } else {
+            self.notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .timing
+                .clone()
+                .ok_or_else(|| PyRuntimeError::new_err("no active lease"))?
+        };
+        let text = serde_json::to_string(&timing).expect("serializable");
+        py.import("json")?.call_method1("loads", (text,))
+    }
+
     #[getter]
     fn yields(&self) -> &'static str {
         match self.boundary_yields.load(Ordering::Acquire) {
