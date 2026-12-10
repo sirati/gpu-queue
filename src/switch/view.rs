@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use crate::procs::PidNamespace;
 use crate::protocol::{
-    Counts, GpuProcess, JobState, LineEntry, LineKind, OtherJob, OwnJob, ServeStatus, Status,
+    Counts, GpuProcess, HostMemory, JobState, LineEntry, LineKind, OtherJob, OwnJob, ServeStatus,
+    Status,
 };
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{Entry, Job, NPhase, Side, State};
+use crate::switch::state::{Conn, Entry, Job, NPhase, Side, State};
 
 pub fn serve_word(s: &State, now: Instant) -> &'static str {
     match s.ninfer.phase {
@@ -114,6 +115,8 @@ fn viewed_processes(j: &Job, requester: Option<&PidNamespace>) -> Vec<GpuProcess
             Some(GpuProcess {
                 pid: requester?.sees(process.pid, process.birth)?,
                 memory_mib: process.bytes.map(|b| b >> 20),
+                ram_mib: process.ram_bytes.map(|b| b >> 20),
+                cpu_cores: process.cpu_cores,
             })
         })
         .collect()
@@ -138,6 +141,22 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
         state: j.state,
         mode: j.spec.mode,
         vram: j.reserved_vram(),
+        host_memory_bytes: j.spec.host_memory_bytes,
+        host_memory_used_bytes: if j.state.is_terminal() {
+            None
+        } else if j.state == JobState::Queued
+            && j.place.as_ref().is_some_and(|p| p.told())
+            && matches!(j.conn, Conn::MuxClient { .. })
+        {
+            Some(0)
+        } else {
+            j.host_memory_used_bytes
+        },
+        cpu_cores: if j.state.is_terminal() {
+            None
+        } else {
+            j.cpu_cores
+        },
         category: j.spec.category,
         cooperative: j.spec.cooperative,
         turn_secs: j.spec.turn_secs,
@@ -195,6 +214,12 @@ pub fn status(
     let serve = serve_status(d, s, now);
     let next_cache = s.host_cache_next(d.config.host_context_mib);
     let summary = s.view.card.summary(summary(d, s, &serve.phase, &own_counts, &other_counts, now));
+    let host_memory = super::preparation::current_meminfo_kib(d).map(|(total_kib, avail_kib)| {
+        HostMemory {
+            used_mib: total_kib.saturating_sub(avail_kib) / 1024,
+            total_mib: total_kib / 1024,
+        }
+    });
     Status {
         summary,
         serve,
@@ -207,6 +232,7 @@ pub fn status(
         } else {
             None
         },
+        host_memory,
         gpu_processes: s.view.card.processes(),
         card: super::card::telemetry(d, s),
         device_lost: s.view.card.loss().cloned(),

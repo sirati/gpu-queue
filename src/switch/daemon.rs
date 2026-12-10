@@ -2452,7 +2452,7 @@ mod tests {
             assert_eq!(line.state(holder), JobState::Running);
 
             let default_place = line.enter(exclusive("a"), true);
-            let custom_place = line.enter(
+            let custom_behind = line.enter(
                 JobSpec {
                     prepare_lead_secs: Some(120.0),
                     ..exclusive("b")
@@ -2463,27 +2463,55 @@ mod tests {
             // At t0 + 100s (remaining 200s): neither wakes.
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(100)));
             assert!(!line.told(default_place));
-            assert!(!line.told(custom_place));
+            assert!(!line.told(custom_behind));
 
-            // At t0 + 179s (remaining 121s): still neither wakes.
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(179)));
-            assert!(!line.told(default_place));
-            assert!(!line.told(custom_place));
-
-            // At t0 + 180s (remaining 120s): custom 120s lead wakes, default 45s stays asleep.
+            // At t0 + 180s (remaining 120s): default_place (60s) is still ahead and untold,
+            // so custom_behind's true shadow wait is 180s (> 120s) and it must not leapfrog POS 1.
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(180)));
             assert!(!line.told(default_place));
-            assert!(line.told(custom_place));
+            assert!(!line.told(custom_behind));
 
-            // At t0 + 254s (remaining 46s): default 45s still asleep.
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(254)));
+            // At t0 + 239s (remaining 61s): custom_behind's true shadow wait is 61 + 60 = 121s (> 120s),
+            // so both are still asleep.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(239)));
             assert!(!line.told(default_place));
+            assert!(!line.told(custom_behind));
 
-            // At t0 + 255s (remaining 45s): default 45s wakes.
+            // At t0 + 240s (remaining 60s): custom_behind's true shadow wait is 60 + 60 = 120s (<= 120s),
+            // so its explicit `--prepare-lead-secs 120` wakes on schedule while default_place (45s) stays asleep.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(240)));
+            assert!(!line.told(default_place));
+            assert!(line.told(custom_behind));
+
+            // At t0 + 255s (remaining 45s): default 45s wakes on time.
             line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(255)));
             assert!(line.told(default_place));
+            assert!(line.told(custom_behind));
 
-            for record in line.told_records() {
+            // A custom 120s lead place at POS 1 wakes at remaining = 120s (t0 + 180s), not at 121s.
+            let mut line_custom = Line::new(serde_json::json!({}));
+            let h2 = line_custom.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(300),
+                    ..exclusive("holder")
+                },
+                false,
+            );
+            line_custom.d.with(|s| schedule_at(&line_custom.d, s, t0));
+            assert_eq!(line_custom.state(h2), JobState::Running);
+            let custom_head = line_custom.enter(
+                JobSpec {
+                    prepare_lead_secs: Some(120.0),
+                    ..exclusive("b")
+                },
+                true,
+            );
+            line_custom.d.with(|s| schedule_at(&line_custom.d, s, t0 + Duration::from_secs(179)));
+            assert!(!line_custom.told(custom_head));
+            line_custom.d.with(|s| schedule_at(&line_custom.d, s, t0 + Duration::from_secs(180)));
+            assert!(line_custom.told(custom_head));
+
+            for record in line.told_records().into_iter().chain(line_custom.told_records()) {
                 crate::switch::preparation::Telling::obeyed(&record).unwrap();
             }
         }
@@ -3811,6 +3839,123 @@ mod tests {
                 "head-of-line shared job (POS 1) must still join a tearing-down exclusive job"
             );
             assert_eq!(line2.state(e_after), JobState::Queued);
+        }
+
+        #[test]
+        fn untold_heavy_or_distant_places_keep_true_duration_and_block_out_of_order_waking() {
+            const GIB: u64 = 1 << 30;
+            const GIB_KIB: u64 = 1024 * 1024;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_memory_throttle": true
+            }));
+            // 91 GiB host with 61 GiB free (30 GiB used), matching the live incident.
+            *line.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 61 * GIB_KIB));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            let t0 = Instant::now();
+            // Running exclusive job with 10s left (within 45s lead).
+            let running = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(10),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(running), JobState::Running);
+
+            // POS 1: direct ready 10s exclusive (2 GiB default host mem).
+            let pos1_direct = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(10),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            // POS 2: heavy 43 GiB exclusive place (2365s) — exceeds 24 GiB ceiling behind POS 1.
+            let pos2_heavy = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(2365),
+                    host_memory_bytes: Some(43 * GIB),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            // POS 3: small 2 GiB exclusive place (60s) behind POS 2.
+            let pos3_small_excl = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    host_memory_bytes: Some(2 * GIB),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            // POS 4: tiny 1.5 GiB shared place (900s) way behind POS 2.
+            let pos4_small_shared = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: GIB,
+                    expected_runtime_secs: Some(900),
+                    host_memory_bytes: Some(GIB + GIB / 2),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
+            assert_eq!(line.state(pos1_direct), JobState::Queued);
+            assert!(!line.told(pos2_heavy), "43 GiB place behind POS 1 waits for head slot");
+            assert!(
+                !line.told(pos3_small_excl),
+                "POS 3 must never wake out of order ahead of untold POS 2"
+            );
+            assert!(
+                !line.told(pos4_small_shared),
+                "POS 4 must never wake out of order ahead of untold POS 2"
+            );
+
+            // Even if POS 2 had a short duration (5s) and only failed host_ram_ok (26 GiB > 24 GiB),
+            // POS 3 (2 GiB) still must NOT leapfrog and steal POS 2's host RAM budget.
+            line.d.with(|s| {
+                let j = s.job_mut(SIDE, pos2_heavy).unwrap();
+                j.spec.expected_runtime_secs = Some(5);
+                j.spec.host_memory_bytes = Some(26 * GIB);
+                schedule_at(&line.d, s, t0 + Duration::from_secs(2));
+            });
+            assert!(!line.told(pos2_heavy));
+            assert!(
+                !line.told(pos3_small_excl),
+                "small later job must not steal host-RAM budget ahead of host-RAM-blocked POS 2"
+            );
+            assert!(!line.told(pos4_small_shared));
+
+            // Once running finishes and pos1_direct takes the GPU, pos2_heavy becomes POS 1 (eff_counted == 0)
+            // and immediately wakes on the post-admission tell pass via the Wave 1 head exemption!
+            line.d.with(|s| {
+                s.job_mut(SIDE, running).unwrap().state = JobState::Done;
+                schedule_at(&line.d, s, t0 + Duration::from_secs(3));
+                schedule_at(&line.d, s, t0 + Duration::from_secs(3));
+            });
+            assert_eq!(line.state(pos1_direct), JobState::Running);
+            assert!(line.told(pos2_heavy), "heavy job wakes immediately once it reaches POS 1");
+            assert!(!line.told(pos3_small_excl), "POS 3 waits while POS 2 consumes the 24 GiB ceiling");
         }
     }
 

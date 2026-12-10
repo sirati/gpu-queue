@@ -14,7 +14,8 @@ use gpu_arbiter::protocol::{
     PRIORITY_MAX, PRIORITY_MIN,
 };
 use gpu_arbiter::status_view::{
-    self, command_line, display_state, duration, exit_of, profile_line, queued_time, size, what,
+    self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
+    size, what,
 };
 
 const USAGE: &str = "\
@@ -664,9 +665,10 @@ fn print_job(j: &OwnJob, show_command: bool) {
         println!("behind NInfer: NOT running until 'gpu-run switch-gpu'");
     }
     println!(
-        "mode: {}, VRAM: {}, priority: {}, category: {}, cooperative: {}{}{}",
+        "mode: {}, VRAM: {}, RAM: {}, priority: {}, category: {}, cooperative: {}{}{}",
         j.mode.as_str(),
         dash(size(j.vram)),
+        dash(ram_cell(j)),
         j.priority,
         j.category.as_str(),
         j.cooperative,

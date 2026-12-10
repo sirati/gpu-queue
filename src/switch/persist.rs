@@ -406,6 +406,8 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     violations: j.violations,
                     device_lost: j.device_lost,
                     gpu_processes: Vec::new(),
+                    host_memory_used_bytes: None,
+                    cpu_cores: None,
                     id: j.id,
                     handle: j.handle,
                     side: side.side,

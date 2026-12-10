@@ -784,6 +784,15 @@ pub struct OwnJob {
     pub state: JobState,
     pub mode: Mode,
     pub vram: u64,
+    /// Declared host RAM reservation in bytes, if any (for both exclusive and shared jobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
+    /// Live host RAM (RSS) of the job's process tree in bytes while preparing, ready, running, or stopping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_used_bytes: Option<u64>,
+    /// Live CPU core usage of the job's process tree (1.0 = one full core) while active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<f64>,
     pub category: Category,
     pub cooperative: bool,
     /// The turn the daemon grants this cooperative job, if it asked for one.
@@ -1223,6 +1232,13 @@ impl DeviceLossReport {
     }
 }
 
+/// Host RAM figures from `/proc/meminfo` (`MemTotal - MemAvailable`, `MemTotal`), in MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMemory {
+    pub used_mib: u64,
+    pub total_mib: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub summary: String,
@@ -1233,6 +1249,9 @@ pub struct Status {
     pub profiles: Vec<String>,
     pub host_cache_current_mib: Option<u64>,
     pub host_cache_pending_mib: Option<u64>,
+    /// Host RAM usage (`MemTotal - MemAvailable`) and total from `/proc/meminfo`, in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory: Option<HostMemory>,
     pub gpu_processes: usize,
     /// The card, as gpu-switch read it at its last poll.
     #[serde(default)]
@@ -1377,6 +1396,10 @@ impl Rule {
 pub struct GpuProcess {
     pub pid: u32,
     pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<f64>,
 }
 
 /// One broken rule of the GPU usage contract: which rule, in which run of the job (one grant each), its text

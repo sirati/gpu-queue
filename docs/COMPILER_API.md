@@ -685,10 +685,17 @@ unparked place continuously blocks runnable `Ready` jobs on a usable GPU for
 (`stalled = true`) without cancelling it, holds off waking new untold places while `Ready` jobs
 drain, and restores its head-of-line position as soon as it sends `Ready` or clears its wait.
 `gpu-run status` and `status --live` report total preparation time (pre-GPU `told_at -> ready_at`
-plus post-grant VRAM init) in `PREP`, show queued place states as `preparing`, `ready`,
-`parked`, `stalled`, or `queued`, and show running leases in bounded VRAM teardown
-(`Lease.begin_teardown(seconds)` / `Lease.retain_vram(seconds)`) as `teardown` while preserving
-the job's original declared `mode` (`exclusive` or `shared`) in status and history. A tearing-down
+plus post-grant VRAM init) in `PREP`, show host RAM usage (`RAM`) next to `VRAM` in the card bar,
+the active task list (with per-job `CORES`), and the job table (`current/reservation` while active
+or preparing), render non-zero exits directly in `STATE` as `exitNN` (removing the separate `EXIT`
+column), show queued place states as `preparing`, `ready`, `parked`, `stalled`, or `queued` (direct
+non-idle leases ready on arrival also show as `ready`), and show running leases in bounded VRAM
+teardown (`Lease.begin_teardown(seconds)` / `Lease.retain_vram(seconds)`) as `teardown` while
+preserving the job's original declared `mode` (`exclusive` or `shared`) in status and history.
+Untold places retain their true estimated duration when computing later waves' shadow wait, and
+non-Wave-0 telling stays monotonic in queue order so smaller or later jobs never leapfrog an
+earlier untold or host-RAM-blocked place (except explicit per-job `--prepare-lead-secs` overrides
+when not blocked by host RAM). A tearing-down
 job lets head-of-line shared jobs join as VRAM drains, but authorizes `0 s` of EASY backfill (and
 `0 s` predicted remaining time for preparation lookahead) so its cleanup safety deadline never lets
 later shared jobs jump ahead of a waiting exclusive job.

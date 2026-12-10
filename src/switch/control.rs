@@ -683,6 +683,8 @@ fn new_job(
             violations: Vec::new(),
             device_lost: Vec::new(),
             gpu_processes: Vec::new(),
+            host_memory_used_bytes: None,
+            cpu_cores: None,
             archived: false,
             id,
             handle,

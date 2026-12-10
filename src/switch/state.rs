@@ -26,12 +26,14 @@ impl Side {
 }
 
 /// A process on the card, as the host numbers it, with the start time that tells it from a later process
-/// given the same pid, and its memory in bytes (unknown as None).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// given the same pid, its VRAM in bytes (unknown as None), and its host RSS/CPU cores.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JobGpuProcess {
     pub pid: u32,
     pub birth: u64,
     pub bytes: Option<u64>,
+    pub ram_bytes: Option<u64>,
+    pub cpu_cores: Option<f64>,
 }
 
 pub struct SideJobs {
@@ -124,6 +126,10 @@ pub struct Job {
     pub device_lost: Vec<crate::protocol::GrantLoss>,
     /// The GPU processes of the job's tree in the latest card sample (`super::poller`).
     pub gpu_processes: Vec<JobGpuProcess>,
+    /// Live host RAM (RSS) of the job's process tree in bytes (`super::poller`).
+    pub host_memory_used_bytes: Option<u64>,
+    /// Live CPU core usage of the job's process tree (`super::poller`).
+    pub cpu_cores: Option<f64>,
     pub timing: Option<super::timing::Timing>,
     /// The card as sampled while it held its grants (`super::poller`); sealed once it never runs again.
     pub telemetry: super::telemetry::Telemetry,
@@ -456,6 +462,9 @@ pub struct View {
     pub parents: HashMap<u32, u32>,
     /// Start times of the processes read in the same walk as `parents`.
     pub births: HashMap<u32, u64>,
+    /// Previous per-process CPU ticks (`(pid, birth) -> utime + stime`) and monotonic timestamp (ns).
+    pub prev_cpu_ticks: HashMap<(u32, u64), u64>,
+    pub prev_cpu_tick_ns: Option<u64>,
 }
 
 /// One waiting entry of the line.
@@ -518,6 +527,8 @@ impl State {
                 card: super::card::CardState::new(configured),
                 parents: HashMap::new(),
                 births: HashMap::new(),
+                prev_cpu_ticks: HashMap::new(),
+                prev_cpu_tick_ns: None,
             },
             empty_since: None,
             idle_since: None,

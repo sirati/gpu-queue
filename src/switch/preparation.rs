@@ -313,7 +313,7 @@ fn read_meminfo_kib() -> Option<(u64, u64)> {
     Some((total?, avail?))
 }
 
-fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
+pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
     #[cfg(test)]
     if let Some(m) = *d.hooks.meminfo_kib.lock().unwrap_or_else(|e| e.into_inner()) {
         return Some(m);
@@ -422,6 +422,7 @@ struct OpenWave {
     start: Horizon,
     finish: Horizon,
     has_counted: bool,
+    has_untold: bool,
     unparked_jobs: usize,
     ready_jobs: usize,
 }
@@ -430,6 +431,7 @@ fn close_wave(
     open: &mut Option<OpenWave>,
     counted_waves: &mut usize,
     ready_waves: &mut usize,
+    untold_wave_ahead: &mut bool,
     prev_finish: &mut Horizon,
     prev_still_running_vram: &mut u64,
 ) {
@@ -439,6 +441,9 @@ fn close_wave(
         }
         if w.unparked_jobs > 0 && w.ready_jobs == w.unparked_jobs {
             *ready_waves += 1;
+        }
+        if w.has_untold {
+            *untold_wave_ahead = true;
         }
         *prev_finish = w.finish;
         *prev_still_running_vram = w.still_running_vram;
@@ -683,6 +688,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         }
     }
     let mut has_stalled_ahead = false;
+    let mut host_ram_blocked_ahead = false;
+    let mut untold_wave_ahead = false;
 
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
@@ -714,6 +721,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     &mut open_wave,
                     &mut counted_waves_ahead,
                     &mut ready_waves_ahead,
+                    &mut untold_wave_ahead,
                     &mut prev_finish,
                     &mut prev_still_running_vram,
                 );
@@ -918,13 +926,30 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                         }
                 }
             };
-            let cap_ok = eff_counted < effective_max_jobs || eff_share_ahead < per_share;
+            let share_floor = eff_share_ahead < per_share;
+            let cap_ok = eff_counted < effective_max_jobs || share_floor;
             let host_ram_ok = host_budget.allows(
                 eff_counted,
                 next_host_bytes,
                 total_told_host_bytes,
                 total_preparing_host_bytes,
             );
+            let has_untold_wave_before_job = if in_wave0 {
+                false
+            } else if opens_new_wave.is_some() {
+                untold_wave_ahead || open_wave.as_ref().is_some_and(|w| w.has_untold)
+            } else {
+                untold_wave_ahead
+            };
+            // Non-Wave-0 telling stays monotonic in queue order: a later job must not leapfrog
+            // an earlier untold job blocked by host RAM, or wake a later wave ahead of an untold
+            // earlier wave (except Wave 0 EASY backfill, an explicit per-share floor, or an
+            // explicit per-job `--prepare-lead-secs` override whose true shadow wait is within
+            // its longer preparation lead).
+            let explicit_lead_override = job.spec.prepare_lead_secs.is_some();
+            let fifo_order_ok = in_wave0
+                || (!host_ram_blocked_ahead
+                    && (!has_untold_wave_before_job || share_floor || explicit_lead_override));
             let stalled_drain_hold = has_stalled_ahead && any_ready_normal_queued;
             let ready_brake = wave_mode
                 && !in_wave0
@@ -932,7 +957,22 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 && ready_waves_for_job >= 2
                 && ready_jobs_ahead >= max_ready_jobs
                 && eff_share_ahead >= per_share;
-            waiting_untold && cap_ok && host_ram_ok && proximity_ok && !ready_brake && !stalled_drain_hold
+            if waiting_untold
+                && !job_parked
+                && !job_foreign_blocked
+                && !in_wave0
+                && proximity_ok
+                && !host_ram_ok
+            {
+                host_ram_blocked_ahead = true;
+            }
+            waiting_untold
+                && cap_ok
+                && host_ram_ok
+                && proximity_ok
+                && fifo_order_ok
+                && !ready_brake
+                && !stalled_drain_hold
         };
         if tells {
             if !job.spec.idle_only {
@@ -1015,10 +1055,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     if w.parties.insert(party) {
                         w.vram = w.vram.saturating_add(need);
                     }
-                    if is_counted_now {
-                        w.finish = w.finish.max_with(w.start.add(est_gpu));
-                    }
+                    w.finish = w.finish.max_with(w.start.add(est_gpu));
                     w.has_counted |= is_counted_now;
+                    w.has_untold |= !is_counted_now;
                     w.unparked_jobs += 1;
                     if job_ready {
                         w.ready_jobs += 1;
@@ -1029,6 +1068,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     &mut open_wave,
                     &mut counted_waves_ahead,
                     &mut ready_waves_ahead,
+                    &mut untold_wave_ahead,
                     &mut prev_finish,
                     &mut prev_still_running_vram,
                 );
@@ -1039,11 +1079,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 parties.insert(party);
                 let idx = next_wave_index;
                 next_wave_index += 1;
-                let finish = if is_counted_now {
-                    start.add(est_gpu)
-                } else {
-                    start
-                };
+                let finish = start.add(est_gpu);
                 open_wave = Some(OpenWave {
                     index: idx,
                     is_shared,
@@ -1053,6 +1089,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     start,
                     finish,
                     has_counted: is_counted_now,
+                    has_untold: !is_counted_now,
                     unparked_jobs: 1,
                     ready_jobs: usize::from(job_ready),
                 });

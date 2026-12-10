@@ -73,12 +73,28 @@ pub fn parents() -> HashMap<u32, u32> {
     processes().parents
 }
 
-/// Every process's parent and start time, each pair from one read of its stat file, so a process's place in
-/// the tree and the identity it is known by belong to the same process.
+/// Every process's parent, start time, resident memory and CPU ticks, each read from one pass of its stat file,
+/// so a process's place in the tree and its resource counters belong to the same process.
 #[derive(Debug, Default)]
 pub struct Processes {
     pub parents: HashMap<u32, u32>,
     pub births: HashMap<u32, u64>,
+    pub rss_bytes: HashMap<u32, u64>,
+    pub cpu_ticks: HashMap<u32, u64>,
+}
+
+/// System page size in bytes (`_SC_PAGESIZE`).
+pub fn page_size() -> u64 {
+    // SAFETY: sysconf(_SC_PAGESIZE) is thread-safe and returns > 0 on Linux.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if n > 0 { n as u64 } else { 4096 }
+}
+
+/// Kernel scheduler clock ticks per second (`_SC_CLK_TCK`).
+pub fn clk_tck() -> f64 {
+    // SAFETY: sysconf(_SC_CLK_TCK) is thread-safe and returns > 0 on Linux.
+    let n = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if n > 0 { n as f64 } else { 100.0 }
 }
 
 pub fn processes() -> Processes {
@@ -86,15 +102,18 @@ pub fn processes() -> Processes {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
     };
+    let page = page_size();
     let mut path = String::with_capacity(32);
     let mut buffer = Vec::with_capacity(4096);
     for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        if let Ok((ppid, birth)) = stat_into(pid, &mut path, &mut buffer) {
+        if let Ok((ppid, birth, cpu_ticks, rss_pages)) = stat_into(pid, &mut path, &mut buffer) {
             out.parents.insert(pid, ppid);
             out.births.insert(pid, birth);
+            out.cpu_ticks.insert(pid, cpu_ticks);
+            out.rss_bytes.insert(pid, rss_pages.saturating_mul(page));
         }
     }
     out
@@ -136,8 +155,9 @@ pub fn read_whole<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::i
     }
 }
 
-/// The parent and start time of `pid`, reusing caller-owned `path` and `buffer` with no per-PID heap allocations.
-fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64), Unread> {
+/// The parent, start time, CPU ticks (`utime + stime`), and RSS pages of `pid`, reusing caller-owned `path`
+/// and `buffer` with no per-PID heap allocations.
+fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64, u64, u64), Unread> {
     use std::fmt::Write as _;
     path.clear();
     let _ = write!(path, "/proc/{pid}/stat");
@@ -148,11 +168,29 @@ fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, 
         .and_then(|end| stat.get(end + 2..))
         .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
     let mut fields = tail.split_whitespace();
-    let ppid = fields.nth(1).and_then(|v| v.parse().ok());
-    // Index 19 is 18 fields after index 1 (nth(17)).
-    let birth = fields.nth(17).and_then(|v| v.parse().ok());
-    ppid.zip(birth)
-        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))
+    // Fields after `(comm) `: 0=state, 1=ppid, 11=utime, 12=stime, 19=starttime, 21=rss (pages).
+    let ppid: u32 = fields
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let utime: u64 = fields
+        .nth(9)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let stime: u64 = fields
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let birth: u64 = fields
+        .nth(6)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let rss_pages: u64 = fields
+        .nth(1)
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|pages| pages.max(0) as u64)
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    Ok((ppid, birth, utime.saturating_add(stime), rss_pages))
 }
 
 /// What `parse` takes from the fields of `/proc/<pid>/stat` after its command name, its state first, from one read.
@@ -735,6 +773,18 @@ mod tests {
         sleeper.wait().unwrap();
         assert_eq!(recorded.cgroup(), Err(Unread::Gone), "ESRCH from pidfd_open");
         assert_eq!(Process::read(recorded.pid), Err(Unread::Gone), "ENOENT from the stat read");
+    }
+
+    #[test]
+    fn processes_walk_reads_rss_and_cpu_ticks_alongside_parent_and_birth() {
+        let pid = std::process::id();
+        let all = processes();
+        let (expected_ppid, expected_birth) = stat(pid).unwrap();
+        assert_eq!(all.parents.get(&pid), Some(&expected_ppid));
+        assert_eq!(all.births.get(&pid), Some(&expected_birth));
+        let rss = all.rss_bytes.get(&pid).copied().unwrap_or(0);
+        assert!(rss > 0, "current process must have non-zero RSS, got {rss}");
+        assert!(all.cpu_ticks.contains_key(&pid));
     }
 
     #[test]

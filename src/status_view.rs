@@ -3,7 +3,11 @@
 //! whose job rows scroll under the panel and the table's header.
 use crate::cells::{printable, width};
 use crate::live::Page;
-use crate::protocol::{Card, JobState, LineKind, Mode, OwnJob, Status, Telemetry, ThrottleCause};
+use crate::protocol::{
+    Card, HostMemory, JobState, LineKind, Mode, OwnJob, Status, Telemetry, TerminalStatus,
+    ThrottleCause,
+};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 pub fn profile_line(current: Option<&str>, pending: Option<&str>) -> String {
@@ -36,6 +40,44 @@ pub fn size(bytes: u64) -> Option<String> {
     }
 }
 
+fn size_zero(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1}G", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{}M", bytes >> 20)
+    }
+}
+
+pub fn ram_cell(j: &OwnJob) -> Option<String> {
+    let reserved = j.host_memory_bytes.filter(|&b| b > 0);
+    match (j.host_memory_used_bytes, reserved) {
+        (Some(used), Some(res)) => Some(format!("{}/{}", size_zero(used), size_zero(res))),
+        (Some(used), None) => Some(size_zero(used)),
+        (None, Some(res)) => Some(size_zero(res)),
+        (None, None) => None,
+    }
+}
+
+fn ram_panel_cell(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
+}
+
+fn host_ram_cell(hm: &HostMemory) -> String {
+    if hm.total_mib >= 1024 {
+        let total_gib = hm.total_mib as f64 / 1024.0;
+        let used_gib = hm.used_mib as f64 / 1024.0;
+        let total = format!("{total_gib:.1}");
+        format!("{used_gib:>width$.1} / {total} GiB", width = total.len())
+    } else {
+        let total = hm.total_mib.to_string();
+        format!("{:>width$} / {total} MiB", hm.used_mib, width = total.len())
+    }
+}
+
 pub fn what(j: &OwnJob) -> String {
     j.label
         .clone()
@@ -43,30 +85,47 @@ pub fn what(j: &OwnJob) -> String {
         .unwrap_or_else(|| format!("execution-{}", j.handle))
 }
 
-pub fn display_state(j: &OwnJob) -> &str {
+pub fn display_state(j: &OwnJob) -> Cow<'static, str> {
     if let Some(status) = j.terminal_status {
-        return status.as_str();
-    }
-    if j.state == JobState::Running && j.vram_retention_deadline.is_some() {
-        return "teardown";
-    }
-    if j.state == JobState::Queued {
-        if let Some(prep) = &j.preparation {
-            if prep.ready_at.is_some() {
-                return "ready";
-            }
-            if prep.parked {
-                return "parked";
-            }
-            if prep.stalled {
-                return "stalled";
-            }
-            if prep.told_at.is_some() {
-                return "preparing";
+        if status == TerminalStatus::NonZeroExit {
+            if let Some(code) = j.exit_code {
+                return Cow::Owned(format!("exit{code}"));
             }
         }
+        return Cow::Borrowed(status.as_str());
     }
-    j.state.as_str()
+    if j.state == JobState::Failed {
+        if let Some(code) = j.exit_code.filter(|&c| c != 0) {
+            return Cow::Owned(format!("exit{code}"));
+        }
+        if let Some(sig) = j.signal {
+            return Cow::Owned(format!("sig{sig}"));
+        }
+    }
+    if j.state == JobState::Running && j.vram_retention_deadline.is_some() {
+        return Cow::Borrowed("teardown");
+    }
+    if j.state == JobState::Queued {
+        match &j.preparation {
+            Some(prep) => {
+                if prep.ready_at.is_some() {
+                    return Cow::Borrowed("ready");
+                }
+                if prep.parked {
+                    return Cow::Borrowed("parked");
+                }
+                if prep.stalled {
+                    return Cow::Borrowed("stalled");
+                }
+                if prep.told_at.is_some() {
+                    return Cow::Borrowed("preparing");
+                }
+            }
+            None if !j.idle_only => return Cow::Borrowed("ready"),
+            None => {}
+        }
+    }
+    Cow::Borrowed(j.state.as_str())
 }
 
 /// Total preparation duration before GPU execution: for a `Place`, pre-GPU host preparation
@@ -322,10 +381,10 @@ fn job_table(show_command: bool) -> Table {
         ("POS", Right),
         ("MODE", Left),
         ("VRAM", Right),
+        ("RAM", Right),
         ("PRIO", Right),
         ("CATEGORY", Left),
         ("COOP", Left),
-        ("EXIT", Right),
         ("EXPECT", Right),
         ("PREP", Right),
         ("GPU", Right),
@@ -369,6 +428,7 @@ fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
             j.position.map(|p| p.to_string()),
             mode(j.mode),
             size(j.vram),
+            ram_cell(j),
             Some(if j.idle_only {
                 match j.priority {
                     0 => "idle".to_string(),
@@ -379,7 +439,6 @@ fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
             }),
             Some(j.category.as_str().to_string()),
             cooperation(j.cooperative),
-            exit_of(j),
             duration(j.expected_runtime_secs.map(|n| n as f64)),
             duration(prep_seconds(j)),
             duration(timing.map(|t| t.gpu_seconds)),
@@ -413,10 +472,10 @@ pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
                 j.position.map(|p| p.to_string()),
                 mode(j.mode),
                 size(j.vram),
+                None,
                 Some(j.priority.to_string()),
                 None,
                 cooperation(j.cooperative),
-                None,
                 None,
                 None,
                 None,
@@ -447,8 +506,8 @@ pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
                         Some(e.position.to_string()),
                         None,
                         None,
-                        Some(e.priority.to_string()),
                         None,
+                        Some(e.priority.to_string()),
                         None,
                         None,
                         None,
@@ -477,7 +536,7 @@ pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
 
 /// The card as one row under its header, each figure as wide as its largest value, so the columns keep still
 /// while the figures change.
-fn card_table(card: &Card) -> Vec<String> {
+fn card_table(card: &Card, host_memory: Option<&HostMemory>) -> Vec<String> {
     use Align::{Left, Right};
     let figure = |field: &str, text: String| match card.unsupported.iter().any(|name| name == field) {
         true => "n/a".to_string(),
@@ -485,14 +544,14 @@ fn card_table(card: &Card) -> Vec<String> {
     };
     let limit = figure("power_limit", format!("{:.0}", card.power_limit));
     let total = card.memory_total_mib.to_string();
-    let mut table = Table::new(&[
+    let mut cols = vec![
         ("GPU", Left),
         ("POWER", Right),
         ("TEMP", Right),
         ("UTIL", Right),
         ("VRAM", Left),
-    ]);
-    table.row(vec![
+    ];
+    let mut row = vec![
         Some(figure("name", card.name.clone())),
         Some(format!(
             "{:>width$} / {limit} W",
@@ -506,7 +565,13 @@ fn card_table(card: &Card) -> Vec<String> {
             card.memory_used_mib,
             width = total.len()
         )),
-    ]);
+    ];
+    if let Some(hm) = host_memory {
+        cols.push(("RAM", Left));
+        row.push(Some(host_ram_cell(hm)));
+    }
+    let mut table = Table::new(&cols);
+    table.row(row);
     table.lines()
 }
 
@@ -520,8 +585,8 @@ pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
 }
 
 /// The card as gpu-switch read it, and each GPU process of the viewer's running jobs (as the daemon attributes
-/// them, by pids of the viewer's side) with its job's GPU seconds against the requested ones and the job's name
-/// last; every other process is one `other` row.
+/// them, by pids of the viewer's side) with its job's RAM, CPU cores, GPU seconds against the requested ones
+/// and the job's name last; every other process is one `other` row.
 pub fn panel(s: &Status) -> Vec<String> {
     let card = match &s.card {
         Telemetry::Read(card) => card,
@@ -529,11 +594,13 @@ pub fn panel(s: &Status) -> Vec<String> {
             return vec![printable(&format!("GPU: telemetry unavailable: {error}"))]
         }
     };
-    let mut lines = card_table(card);
+    let mut lines = card_table(card, s.host_memory.as_ref());
     use Align::{Left, Right};
     let mut table = Table::new(&[
         ("PID", Right),
         ("VRAM", Right),
+        ("RAM", Right),
+        ("CORES", Right),
         ("GPU / REQUESTED", Right),
         ("NAME", Left),
     ]);
@@ -543,9 +610,16 @@ pub fn panel(s: &Status) -> Vec<String> {
             known += process.memory_mib.unwrap_or(0);
             let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
             let requested = j.expected_runtime_secs.map(|n| n.to_string());
+            let ram = j
+                .host_memory_used_bytes
+                .or_else(|| process.ram_mib.map(|mib| mib << 20))
+                .map(ram_panel_cell);
+            let cores = j.cpu_cores.or(process.cpu_cores).map(|c| format!("{c:.1}"));
             table.row(vec![
                 Some(process.pid.to_string()),
                 process.memory_mib.map(|mib| format!("{mib} MiB")),
+                ram,
+                cores,
                 Some(format!(
                     "{}/{} s",
                     used.unwrap_or_default(),
@@ -561,6 +635,8 @@ pub fn panel(s: &Status) -> Vec<String> {
             "{} MiB",
             card.memory_used_mib.saturating_sub(known)
         )),
+        None,
+        None,
         None,
         None,
     ]);
@@ -718,28 +794,47 @@ mod tests {
             gpu_seconds: 412.4,
             ..JobTiming::default()
         });
+        job.host_memory_used_bytes = Some((42u64 << 30) / 10);
+        job.cpu_cores = Some(1.5);
         job.gpu_processes = vec![
             GpuProcess {
                 pid: 633362,
                 memory_mib: Some(17958),
+                ram_mib: Some(2048),
+                cpu_cores: Some(1.0),
             },
             GpuProcess {
                 pid: 633400,
                 memory_mib: None,
+                ram_mib: None,
+                cpu_cores: None,
             },
         ];
         let mut s = with_card(status(vec![job], Vec::new()));
+        s.host_memory = Some(HostMemory {
+            used_mib: 30 * 1024,
+            total_mib: 91 * 1024,
+        });
         let lines = panel(&s);
         assert_eq!(
             lines[..2],
             [
-                "GPU                            POWER   TEMP   UTIL  VRAM",
-                "NVIDIA GeForce RTX 5090  598 / 600 W   75 C  100 %  18289 / 32607 MiB"
+                "GPU                            POWER   TEMP   UTIL  VRAM               RAM",
+                "NVIDIA GeForce RTX 5090  598 / 600 W   75 C  100 %  18289 / 32607 MiB  30.0 / 91.0 GiB"
             ]
         );
-        assert_eq!(lines[2], "     PID       VRAM  GPU / REQUESTED  NAME");
-        assert_eq!(lines[3], "  633362  17958 MiB        412/600 s  bench (5)");
-        assert_eq!(lines[4], "  633400                   412/600 s  bench (5)");
+        assert_eq!(
+            lines[2],
+            "     PID       VRAM      RAM  CORES  GPU / REQUESTED  NAME"
+        );
+        assert_eq!(
+            lines[3],
+            "  633362  17958 MiB  4.2 GiB    1.5        412/600 s  bench (5)"
+        );
+        assert_eq!(
+            lines[4],
+            "  633400             4.2 GiB    1.5        412/600 s  bench (5)"
+        );
         assert_eq!(lines[5], "   other    331 MiB");
         assert_eq!(lines.len(), 6, "no telemetry, no telemetry table");
         s.card = Telemetry::Unavailable {
@@ -806,11 +901,14 @@ mod tests {
             memory_used_mib: 5,
             ..busy.clone()
         };
-        let rows = [busy, idle].map(|card| card_table(&card));
+        let rows = [
+            card_table(&busy, Some(&HostMemory { used_mib: 65900, total_mib: 94074 })),
+            card_table(&idle, Some(&HostMemory { used_mib: 5120, total_mib: 94074 })),
+        ];
         assert_eq!(rows[0][0], rows[1][0]);
         assert_eq!(
             rows[1][1],
-            "NVIDIA GeForce RTX 5090   36 / 600 W    7 C    0 %      5 / 32607 MiB"
+            "NVIDIA GeForce RTX 5090   36 / 600 W    7 C    0 %      5 / 32607 MiB   5.0 / 91.9 GiB"
         );
         assert_eq!(width(&rows[0][1]), width(&rows[1][1]));
     }
@@ -827,7 +925,7 @@ mod tests {
             ..busy
         };
         assert_eq!(
-            card_table(&unsupported)[1],
+            card_table(&unsupported, None)[1],
             "NVIDIA GeForce RTX 5090  n/a / 600 W  n/a C  100 %  18289 / 32607 MiB"
         );
     }
@@ -1013,6 +1111,11 @@ mod tests {
         assert!(done_row.contains("13.4s"), "done row must show full prep: {done_row}");
         assert!(ready_row.contains("ready") && ready_row.contains("13.2s"), "ready row: {ready_row}");
 
+        let mut plain_queued = own(9, JobState::Queued);
+        assert_eq!(display_state(&plain_queued), "ready");
+        plain_queued.idle_only = true;
+        assert_eq!(display_state(&plain_queued), "queued");
+
         let mut tearing_down = own(8, JobState::Running);
         tearing_down.mode = Mode::Exclusive;
         tearing_down.vram = 0;
@@ -1028,5 +1131,77 @@ mod tests {
         let mut finished_after_td = tearing_down;
         finished_after_td.state = JobState::Done;
         assert_eq!(display_state(&finished_after_td), "done");
+    }
+
+    #[test]
+    fn job_table_shows_ram_right_of_vram_preparing_current_over_reserved_and_exit_in_state() {
+        use crate::protocol::PreparationView;
+
+        let now = crate::protocol::now_unix();
+        let mut preparing = own(1, JobState::Queued);
+        preparing.label = Some("prep-job".into());
+        preparing.mode = Mode::Exclusive;
+        preparing.host_memory_bytes = Some(4 << 30);
+        preparing.host_memory_used_bytes = Some(480 << 20);
+        preparing.preparation = Some(PreparationView {
+            told_at: Some(now - 3.0),
+            ready_at: None,
+            waiting: None,
+            parked: false,
+            stalled: false,
+        });
+
+        let mut queued = own(2, JobState::Queued);
+        queued.label = Some("queued-job".into());
+        queued.mode = Mode::Shared;
+        queued.vram = 2 << 30;
+        queued.host_memory_bytes = Some(8 << 30);
+        queued.preparation = Some(PreparationView {
+            told_at: None,
+            ready_at: None,
+            waiting: None,
+            parked: false,
+            stalled: false,
+        });
+
+        let mut exited = own(3, JobState::Failed);
+        exited.label = Some("bad-exit".into());
+        exited.terminal_status = Some(TerminalStatus::NonZeroExit);
+        exited.exit_code = Some(137);
+        exited.host_memory_bytes = Some(2 << 30);
+
+        let mut signaled = own(4, JobState::Failed);
+        signaled.label = Some("sig-fail".into());
+        signaled.signal = Some(9);
+
+        let mut lease_failed = own(5, JobState::Failed);
+        lease_failed.label = Some("lease-fail".into());
+
+        assert_eq!(display_state(&exited), "exit137");
+        assert_eq!(display_state(&signaled), "sig9");
+        assert_eq!(display_state(&lease_failed), "failed");
+
+        let lines = jobs(
+            &status(vec![preparing, queued, exited, signaled, lease_failed], Vec::new()),
+            false,
+            Listing::Recent,
+        );
+        let header = &lines[0];
+        let vram_col = header.find("VRAM").unwrap();
+        let ram_col = header.find("RAM").unwrap();
+        // Skip "VRAM" substring match by searching for "  RAM  "
+        let ram_col = header.find("  RAM  ").map(|i| i + 2).unwrap_or(ram_col);
+        let prio_col = header.find("PRIO").unwrap();
+        assert!(vram_col < ram_col && ram_col < prio_col, "RAM must sit between VRAM and PRIO: {header}");
+        assert!(!header.contains("EXIT"), "EXIT column must be removed: {header}");
+
+        let prep_row = lines.iter().find(|l| l.contains("prep-job")).unwrap();
+        let queued_row = lines.iter().find(|l| l.contains("queued-job")).unwrap();
+        let exit_row = lines.iter().find(|l| l.contains("bad-exit")).unwrap();
+        let sig_row = lines.iter().find(|l| l.contains("sig-fail")).unwrap();
+        assert!(prep_row.contains("480M/4.0G"), "preparing row must show current/reserved RAM: {prep_row}");
+        assert!(queued_row.contains("2.0G") && queued_row.contains("8.0G"), "queued row: {queued_row}");
+        assert!(exit_row.contains("exit137") && exit_row.contains("2.0G"), "exit row: {exit_row}");
+        assert!(sig_row.contains("sig9"), "signal row: {sig_row}");
     }
 }

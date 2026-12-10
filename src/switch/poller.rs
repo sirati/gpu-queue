@@ -13,7 +13,7 @@ use crate::protocol::JobState;
 use crate::switch::compute_watchdog::Thresholds;
 use crate::switch::config::{secs, SwitchConfig};
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{JobGpuProcess, NPhase, State};
+use crate::switch::state::{Conn, Job, JobGpuProcess, NPhase, State};
 use crate::switch::telemetry::Reading;
 
 /// True while the daemon needs its active sampling cadence: a live viewer or card watcher is connected, a job is
@@ -33,7 +33,27 @@ fn fast_polling(d: &Daemon) -> bool {
         })
 }
 
-/// True when a `/proc` walk is needed to attribute GPU processes, police running grants, or track NInfer.
+/// True when a job owns a live dedicated host process tree whose RAM and CPU usage should be sampled.
+/// Multiplexed place sessions (`Conn::MuxClient`) share one orchestrator PID across many queued places,
+/// so they are never measured until transferred to a dedicated worker process.
+pub(crate) fn job_measures_host(j: &Job) -> bool {
+    if matches!(j.state, JobState::Running | JobState::Stopping) {
+        return true;
+    }
+    if j.state == JobState::Queued {
+        if matches!(j.conn, Conn::MuxClient { .. }) {
+            return false;
+        }
+        return match &j.place {
+            Some(place) => place.told(),
+            None => j.is_lease(),
+        };
+    }
+    false
+}
+
+/// True when a `/proc` walk is needed to attribute GPU processes, measure active/preparing jobs' host
+/// RAM and CPU cores, police running grants, or track NInfer.
 fn needs_process_walk(d: &Daemon, sample: &Option<Observation<Sample>>) -> bool {
     let card_has_procs = matches!(
         sample.as_ref().map(|o| &o.answer),
@@ -41,9 +61,7 @@ fn needs_process_walk(d: &Daemon, sample: &Option<Observation<Sample>>) -> bool 
     );
     card_has_procs
         || d.with(|s| {
-            s.jobs()
-                .any(|j| matches!(j.state, JobState::Running | JobState::Stopping))
-                || s.ninfer.host_pid.is_some()
+            s.jobs().any(job_measures_host) || s.ninfer.host_pid.is_some()
         })
 }
 
@@ -119,6 +137,9 @@ pub async fn run(d: Arc<Daemon>) {
     }
 }
 
+/// Minimum interval between CPU tick baselines (50 ms) so rapid wakeups do not divide by tiny deltas.
+const MIN_CPU_SAMPLE_NS: u64 = 50_000_000;
+
 /// The walk's tree, then the sample: policing and attribution see a sample only when the card's owner applied
 /// it.
 fn apply(
@@ -129,6 +150,54 @@ fn apply(
     now: Instant,
     tick: u64,
 ) {
+    let dt_secs = (!processes.births.is_empty())
+        .then(|| {
+            s.view
+                .prev_cpu_tick_ns
+                .and_then(|prev| tick.checked_sub(prev))
+                .filter(|&ns| ns >= MIN_CPU_SAMPLE_NS)
+                .map(|ns| ns as f64 / 1e9)
+        })
+        .flatten();
+    let mut pid_cores: HashMap<u32, f64> = HashMap::new();
+    if let Some(dt) = dt_secs {
+        let clk_tck = procs::clk_tck();
+        for (&pid, &ticks) in &processes.cpu_ticks {
+            if let Some(&birth) = processes.births.get(&pid) {
+                if let Some(&prev) = s.view.prev_cpu_ticks.get(&(pid, birth)) {
+                    let delta = ticks.saturating_sub(prev) as f64;
+                    pid_cores.insert(pid, delta / (clk_tck * dt));
+                }
+            }
+        }
+    }
+    if processes.births.is_empty() {
+        s.view.prev_cpu_ticks.clear();
+        s.view.prev_cpu_tick_ns = None;
+    } else if s
+        .view
+        .prev_cpu_tick_ns
+        .is_none_or(|prev| tick.saturating_sub(prev) >= MIN_CPU_SAMPLE_NS)
+    {
+        s.view.prev_cpu_ticks.clear();
+        for (&pid, &ticks) in &processes.cpu_ticks {
+            if let Some(&birth) = processes.births.get(&pid) {
+                s.view.prev_cpu_ticks.insert((pid, birth), ticks);
+            }
+        }
+        s.view.prev_cpu_tick_ns = Some(tick);
+    }
+
+    let rss_bytes = processes.rss_bytes;
+    attribute_host(
+        s,
+        &processes.parents,
+        &processes.births,
+        &rss_bytes,
+        &pid_cores,
+        dt_secs.is_some(),
+    );
+
     s.view.parents = processes.parents;
     s.view.births = processes.births;
     let Some(Heard::Read(sample)) = sample.map(|sample| card::observe(d, s, sample)) else {
@@ -137,10 +206,66 @@ fn apply(
     let parents = std::mem::take(&mut s.view.parents);
     let births = std::mem::take(&mut s.view.births);
     police(d, s, &sample, &parents, now, tick);
-    attribute(s, &sample, &parents, &births);
+    attribute(
+        s,
+        &sample,
+        &parents,
+        &births,
+        &rss_bytes,
+        &pid_cores,
+        dt_secs.is_some(),
+    );
     record(s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
     s.view.births = births;
+}
+
+/// Update each active or preparing job's live host RSS and CPU core usage from its process tree.
+fn attribute_host(
+    s: &mut State,
+    parents: &HashMap<u32, u32>,
+    births: &HashMap<u32, u64>,
+    rss_bytes: &HashMap<u32, u64>,
+    pid_cores: &HashMap<u32, f64>,
+    has_cpu_delta: bool,
+) {
+    for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if !job_measures_host(job) {
+            job.host_memory_used_bytes = None;
+            job.cpu_cores = None;
+            continue;
+        }
+        let Some((root, birth)) = job.pid_host.zip(job.process_started) else {
+            job.host_memory_used_bytes = None;
+            job.cpu_cores = None;
+            continue;
+        };
+        let owned = tree_while_root_lives(root, birth, parents, births);
+        if owned.is_empty() {
+            job.host_memory_used_bytes = None;
+            job.cpu_cores = None;
+            continue;
+        }
+        let rss = owned
+            .iter()
+            .filter_map(|pid| rss_bytes.get(pid))
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        job.host_memory_used_bytes = Some(rss);
+        if has_cpu_delta {
+            let mut total = 0.0;
+            let mut any = false;
+            for pid in &owned {
+                if let Some(&cores) = pid_cores.get(pid) {
+                    total += cores;
+                    any = true;
+                }
+            }
+            if any {
+                job.cpu_cores = Some(total);
+            }
+        }
+    }
 }
 
 /// The longest interval between two samples that still counts as observed: three polls.
@@ -177,9 +302,17 @@ fn attribute(
     sample: &Sample,
     parents: &HashMap<u32, u32>,
     births: &HashMap<u32, u64>,
+    rss_bytes: &HashMap<u32, u64>,
+    pid_cores: &HashMap<u32, f64>,
+    has_cpu_delta: bool,
 ) {
     let processes = sample.processes();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        let prev_cores: HashMap<(u32, u64), f64> = job
+            .gpu_processes
+            .iter()
+            .filter_map(|p| Some(((p.pid, p.birth), p.cpu_cores?)))
+            .collect();
         let owned = job
             .pid_host
             .zip(job.process_started)
@@ -190,10 +323,18 @@ fn attribute(
             .iter()
             .filter(|(pid, _)| owned.contains(pid))
             .filter_map(|(pid, bytes)| {
+                let birth = *births.get(pid)?;
+                let cpu_cores = if has_cpu_delta {
+                    pid_cores.get(pid).copied()
+                } else {
+                    prev_cores.get(&(*pid, birth)).copied()
+                };
                 Some(JobGpuProcess {
                     pid: *pid,
-                    birth: *births.get(pid)?,
+                    birth,
                     bytes: *bytes,
+                    ram_bytes: rss_bytes.get(pid).copied(),
+                    cpu_cores,
                 })
             })
             .collect();
@@ -472,6 +613,97 @@ mod tests {
             assert_eq!(snap.contended_seconds, 0.0);
             assert!((snap.gpu_seconds - 12.0).abs() < 1e-6);
             assert!((snap.no_utilisation_seconds - 12.0).abs() < 1e-6);
+        });
+    }
+
+    #[test]
+    fn host_attribution_tracks_running_and_preparing_trees_without_charging_mux_parent() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::{MuxNotice, Side};
+        use tokio::sync::mpsc;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (run_id, _r1) = enter(&d, SIDE, spec(Some("uid-1000")), false, None);
+        let (prep_id, _r2) = enter(&d, SIDE, spec(Some("uid-1000")), true, None);
+        let (mux_id, _r3) = enter(&d, SIDE, spec(Some("uid-1000")), true, None);
+        let (untold_id, _r4) = enter(&d, SIDE, spec(Some("uid-1000")), true, None);
+
+        let now = Instant::now();
+        d.with(|s| {
+            let run = s.job_mut(SIDE, run_id).unwrap();
+            run.state = JobState::Running;
+            run.pid_host = Some(100);
+            run.process_started = Some(1000);
+
+            let prep = s.job_mut(SIDE, prep_id).unwrap();
+            prep.pid_host = Some(200);
+            prep.process_started = Some(2000);
+            prep.place.as_mut().unwrap().told_at = Some(10.0);
+
+            let (tx, _rx) = mpsc::unbounded_channel::<MuxNotice>();
+            let mux = s.job_mut(SIDE, mux_id).unwrap();
+            mux.pid_host = Some(300);
+            mux.process_started = Some(3000);
+            mux.conn = Conn::MuxClient { client_id: "c1".into(), tx };
+            mux.place.as_mut().unwrap().told_at = Some(10.0);
+
+            let untold = s.job_mut(SIDE, untold_id).unwrap();
+            untold.pid_host = Some(400);
+            untold.process_started = Some(4000);
+        });
+
+        let clk = procs::clk_tck() as u64;
+        let walk = |t_run_root: u64, t_run_child: u64, t_prep: u64| procs::Processes {
+            parents: HashMap::from([(100, 1), (101, 100), (200, 1), (300, 1), (400, 1)]),
+            births: HashMap::from([(100, 1000), (101, 1001), (200, 2000), (300, 3000), (400, 4000)]),
+            rss_bytes: HashMap::from([
+                (100, 500 << 20),
+                (101, 700 << 20),
+                (200, 350 << 20),
+                (300, 999 << 20),
+                (400, 888 << 20),
+            ]),
+            cpu_ticks: HashMap::from([
+                (100, t_run_root),
+                (101, t_run_child),
+                (200, t_prep),
+                (300, 1000),
+                (400, 1000),
+            ]),
+        };
+
+        // First poll establishes CPU tick baseline and populates RSS immediately.
+        d.with(|s| apply(&d, s, None, walk(10 * clk, 20 * clk, 5 * clk), now, 10 * S));
+        // Second poll 1.0s later: running tree uses 1.5 cores (1.0 + 0.5), preparing place uses 0.5 cores.
+        d.with(|s| {
+            apply(
+                &d,
+                s,
+                None,
+                walk(11 * clk, 20 * clk + clk / 2, 5 * clk + clk / 2),
+                now + std::time::Duration::from_secs(1),
+                11 * S,
+            );
+            let run = s.job(SIDE, run_id).unwrap();
+            assert_eq!(run.host_memory_used_bytes, Some(1200 << 20));
+            assert!((run.cpu_cores.unwrap() - 1.5).abs() < 0.05, "{:?}", run.cpu_cores);
+
+            let prep = s.job(SIDE, prep_id).unwrap();
+            assert_eq!(prep.host_memory_used_bytes, Some(350 << 20));
+            assert!((prep.cpu_cores.unwrap() - 0.5).abs() < 0.05, "{:?}", prep.cpu_cores);
+
+            let mux = s.job(SIDE, mux_id).unwrap();
+            assert_eq!(mux.host_memory_used_bytes, None, "mux parent RSS must never be attributed");
+            assert_eq!(mux.cpu_cores, None);
+            let mux_view = crate::switch::view::own_job_of(s, SIDE, mux);
+            assert_eq!(mux_view.host_memory_used_bytes, Some(0));
+
+            let untold = s.job(SIDE, untold_id).unwrap();
+            assert_eq!(untold.host_memory_used_bytes, None);
+            assert_eq!(untold.cpu_cores, None);
         });
     }
 }

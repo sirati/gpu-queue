@@ -1375,7 +1375,8 @@ fn status_names_commands_and_nonzero_exit_are_distinct() {
     let table = h.run_ok(Who::Host, &["status"]);
     assert!(table.contains("example execution"));
     assert!(table.contains("QUEUED"));
-    assert!(table.contains("non-zero exit code"));
+    assert!(table.contains("exit7"), "{table}");
+    assert!(!table.contains(" EXIT "), "{table}");
     assert!(!table.contains("private-command-text"));
     let detail = h.run_ok(Who::Host, &["status", &id.to_string()]);
     assert!(!detail.contains("private-command-text"));
@@ -1422,15 +1423,24 @@ fn status_is_one_job_table_beside_the_card_and_each_job_process() {
         },
     );
     let processes = h.job(Who::Host, running)["gpu_processes"].clone();
-    assert_eq!(processes[0], json!({"pid": pid, "memory_mib": 2048}));
+    assert_eq!(processes[0]["pid"], pid, "{processes:#}");
+    assert_eq!(processes[0]["memory_mib"], 2048, "{processes:#}");
+    assert!(processes[0]["ram_mib"].is_u64(), "{processes:#}");
     assert_eq!(processes[1]["memory_mib"], 64, "{processes:#}");
     let helper_pid = processes[1]["pid"].as_u64().unwrap().to_string();
     let out = h.run_ok(Who::Host, &["status"]);
     assert!(
-        out.contains(concat!(
-            "GPU             POWER   TEMP   UTIL  VRAM\n",
-            "Mock GPU  580 / 600 W   75 C  100 %   2112 / 32768 MiB\n"
-        )),
+        out.lines()
+            .any(|line| line.starts_with("GPU             POWER   TEMP   UTIL  VRAM") && line.ends_with("RAM"))
+            && out.lines().any(|line| {
+                line.starts_with("Mock GPU  580 / 600 W   75 C  100 %   2112 / 32768 MiB")
+                    && (line.ends_with("GiB") || line.ends_with("MiB"))
+            }),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|line| line.contains("PID") && line.contains("VRAM") && line.contains("RAM") && line.contains("CORES")),
         "{out}"
     );
     let pid = pid.to_string();
