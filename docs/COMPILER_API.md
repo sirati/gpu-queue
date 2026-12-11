@@ -718,7 +718,7 @@ final `JobTiming` snapshot in release reports (`Lease.timing`), and answers live
 
 `gpu-queue-mux` (also listed in `gpu_queue.EXECUTABLES["gpu-queue-mux"]`) is a standalone
 single-threaded `libc::poll` binary that links only `std`, `libc`, `serde`, `serde_json`,
-and `sha2`. Steady-state RSS stays around 1 to 2 MiB. It provides three subcommands:
+and `sha2`. Steady-state RSS stays around 1 to 2 MiB. It provides four subcommands:
 
 - `gpu-queue-mux serve [--state-dir PATH] [--gpu-socket PATH]`: reads one JSON command per
   line from `stdin` (`claim_register`, `claim_cancel`, `claim_transfer`, `place_add`,
@@ -735,16 +735,28 @@ and `sha2`. Steady-state RSS stays around 1 to 2 MiB. It provides three subcomma
   result string if requested and runs `ARGV` in place via `exec` (exiting 127 if not found
   or 126 on another exec failure), or prints the result JSON to `stdout` when `ARGV` is
   empty.
-- `gpu-queue-mux wait-http --unix-sock PATH (--get URL_PATH | --post URL_PATH
+- `gpu-queue-mux wait-http (--unix-sock PATH | --tcp HOST:PORT) (--get URL_PATH | --post URL_PATH
   [--body-file FILE]) [--cancel-file PATH] [--timeout-secs SECS] [--result-file FILE]
   [-- ARGV...]`: sends an HTTP/1.1 `GET` or `POST` request (`Connection: close`,
-  `Host: localhost`, plus `Content-Type: application/json` and `Content-Length` for `POST`)
-  over a Unix domain socket and polls every 100 ms for `--cancel-file`, `SIGTERM`/`SIGINT`
-  (exit 125), and optional `--timeout-secs` (exit 75). It decodes `Content-Length`,
-  `Transfer-Encoding: chunked`, and read-until-EOF responses, exits 75 on connection errors
-  or HTTP 502/503/504, and exits 1 on other non-2xx responses. On 2xx, it atomically writes
-  the response body to `--result-file` if given, then runs `ARGV` in place via `exec` or
-  writes the body to `stdout`.
+  `Host: localhost` or `HOST:PORT`, plus `Content-Type: application/json` and `Content-Length`
+  for `POST`) over a Unix domain or TCP socket and polls every 100 ms for `--cancel-file`,
+  `SIGTERM`/`SIGINT` (exit 125), and optional `--timeout-secs` (exit 75). It decodes
+  `Content-Length`, `Transfer-Encoding: chunked`, and read-until-EOF responses, exits 75 on
+  connection errors or HTTP 502/503/504, and exits 1 on other non-2xx responses. On 2xx, it
+  atomically writes the response body to `--result-file` if given, then runs `ARGV` in place
+  via `exec` or writes the body to `stdout`.
+- `gpu-queue-mux wait-remote [--rpc-sock PATH] (--job-id ID | --exec-id ID | --submit-job-file FILE
+  | --submit-exec-file FILE | --submit-jobs-file FILE | --submit-execs-file FILE)
+  [--cancel-file PATH] [--timeout-secs SECS] [--result-file FILE] [-- ARGV...]`: connects to
+  `cute-remote-broker`'s NDJSON push-RPC Unix socket (default `$CUTE_REMOTE_RPC_SOCKET`, else
+  `$XDG_RUNTIME_DIR/cute-remote-compile-rpc.sock`), submits one or more compile jobs/execs (or
+  subscribes to existing IDs), and sleeps in `libc::poll` until every ID reaches a terminal push
+  event (`job_done`/`exec_done`). On `--cancel-file`, `SIGTERM`/`SIGINT` (exit 125), or
+  `--timeout-secs` (exit 75), it sends `cancel_job`/`cancel_exec` for all still-pending IDs before
+  exiting. Single-item modes emit the terminal result JSON object directly; batch modes
+  (`--submit-jobs-file`, `--submit-execs-file`, or repeated `--job-id`/`--exec-id`) emit
+  `{"jobs":{id:result,...},"order":[id,...],"missing":[...],"submit_errors":[...]}`. Writes
+  atomically to `--result-file` if given, then `exec`s `ARGV` in place or prints JSON to `stdout`.
 
 These are service generation 17. Memory admission as described above is
 generation 19, which serves `gpu_place` claims as ordinary where generation 18 served

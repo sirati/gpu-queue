@@ -1900,6 +1900,217 @@ os.execv(mux_bin, [mux_bin, 'serve', '--state-dir', state_dir, '--gpu-socket', g
             self.assertEqual(live[0]['purpose'], 'host_only')
             self.assertNotIn('gpu_place_handle', live[0])
 
+    def test_gpu_queue_mux_wait_http_tcp(self):
+        received = {}
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+
+        def _serve():
+            conn, _ = srv.accept()
+            try:
+                raw = b''
+                while b'\r\n\r\n' not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                head, rest = raw.split(b'\r\n\r\n', 1)
+                clen = 0
+                for line in head.decode().split('\r\n')[1:]:
+                    if line.lower().startswith('content-length:'):
+                        clen = int(line.split(':', 1)[1].strip())
+                while len(rest) < clen:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                received['head'] = head.decode()
+                received['body'] = rest.decode()
+                payload = json.dumps({'ok': True, 'echo': json.loads(rest.decode())}).encode()
+                conn.sendall(
+                    f'HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode()
+                    + payload
+                )
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        body_file = self.directory / 'tcp-req.json'
+        result_file = self.directory / 'tcp-resp.json'
+        body_file.write_text(json.dumps({'ping': 7}), encoding='utf-8')
+        proc = subprocess.run(
+            [
+                self.mux_executable(), 'wait-http',
+                '--tcp', f'127.0.0.1:{port}',
+                '--post', '/v1/jobs/wait',
+                '--body-file', str(body_file),
+                '--result-file', str(result_file),
+                '--timeout-secs', '5',
+                '--', sys.executable, '-c', 'import sys; print("EXEC_OK")',
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        t.join(timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), 'EXEC_OK')
+        self.assertIn('POST /v1/jobs/wait HTTP/1.1', received['head'])
+        self.assertEqual(json.loads(result_file.read_text(encoding='utf-8')), {'ok': True, 'echo': {'ping': 7}})
+
+    def test_gpu_queue_mux_wait_remote_batch_single_and_cancel(self):
+        rpc_sock = self.directory / 'mock-broker-rpc.sock'
+        if rpc_sock.exists():
+            rpc_sock.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(rpc_sock))
+        srv.listen(8)
+
+        cancelled_ids = []
+        release_async = threading.Event()
+        submits_seen = threading.Event()
+        stop_srv = threading.Event()
+
+        def _handle(conn):
+            buf = b''
+            try:
+                conn.settimeout(0.1)
+                while not stop_srv.is_set():
+                    try:
+                        chunk = conn.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b'\n' in buf:
+                        line, buf = buf.split(b'\n', 1)
+                        if not line.strip():
+                            continue
+                        req = json.loads(line.decode())
+                        rid = req['req_id']
+                        op = req['op']
+                        if op == 'submit_job':
+                            spec = req['spec']
+                            tag = spec['tag']
+                            jid = f'job-{tag}'
+                            if tag == 'instant':
+                                reply = {'type': 'reply', 'req_id': rid, 'ok': True,
+                                         'data': {'job_id': jid, 'state': 'ok', 'backend': 'hetzner1'}}
+                                conn.sendall((json.dumps(reply) + '\n').encode())
+                            else:
+                                reply = {'type': 'reply', 'req_id': rid, 'ok': True,
+                                         'data': {'job_id': jid, 'state': 'running'}}
+                                conn.sendall((json.dumps(reply) + '\n').encode())
+                                if tag == 'slow2':
+                                    submits_seen.set()
+                                if tag.startswith('slow'):
+                                    def _finish_later(c=conn, j=jid):
+                                        if release_async.wait(timeout=5.0):
+                                            ev = {'type': 'event', 'event': 'job_done',
+                                                  'data': {'job_id': j, 'state': 'ok', 'backend': 'hetzner2'}}
+                                            with contextlib.suppress(OSError):
+                                                c.sendall((json.dumps(ev) + '\n').encode())
+                                    threading.Thread(target=_finish_later, daemon=True).start()
+                        elif op == 'subscribe':
+                            reply = {'type': 'reply', 'req_id': rid, 'ok': True, 'data': {'subscribed': True}}
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+                            for jid in req.get('job_ids', []):
+                                ev = {'type': 'event', 'event': 'job_done',
+                                      'data': {'job_id': jid, 'state': 'ok', 'backend': 'hetzner3'}}
+                                conn.sendall((json.dumps(ev) + '\n').encode())
+                        elif op == 'cancel_job':
+                            cancelled_ids.append(req['job_id'])
+                            reply = {'type': 'reply', 'req_id': rid, 'ok': True,
+                                     'data': {'job_id': req['job_id'], 'state': 'cancelled'}}
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+            finally:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+        def _accept_loop():
+            srv.settimeout(0.1)
+            while not stop_srv.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+        accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+        accept_thread.start()
+        try:
+            # 1. Batch submit + push wait + RSS check + result file + exec
+            specs_file = self.directory / 'batch-specs.json'
+            result_file = self.directory / 'batch-result.json'
+            specs_file.write_text(json.dumps([
+                {'tag': 'instant'},
+                {'tag': 'slow1'},
+                {'tag': 'slow2'},
+            ]), encoding='utf-8')
+            proc = subprocess.Popen(
+                [
+                    self.mux_executable(), 'wait-remote',
+                    '--rpc-sock', str(rpc_sock),
+                    '--submit-jobs-file', str(specs_file),
+                    '--result-file', str(result_file),
+                    '--timeout-secs', '10',
+                    '--', sys.executable, '-c', 'print("BATCH_DONE")',
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertTrue(submits_seen.wait(timeout=5.0))
+            rss_kib = self.vm_rss_kib(proc.pid)
+            print(f'gpu-queue-mux wait-remote VmRSS: {rss_kib} KiB', file=sys.stderr)
+            self.assertLess(rss_kib, 12 * 1024, f'gpu-queue-mux wait-remote VmRSS too high: {rss_kib} KiB')
+            release_async.set()
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertEqual(stdout.strip(), 'BATCH_DONE')
+            out = json.loads(result_file.read_text(encoding='utf-8'))
+            self.assertEqual(out['order'], ['job-instant', 'job-slow1', 'job-slow2'])
+            self.assertEqual(out['missing'], [])
+            self.assertEqual(out['submit_errors'], [])
+            self.assertEqual(out['jobs']['job-slow2']['backend'], 'hetzner2')
+
+            # 2. Single existing --job-id prints terminal result directly
+            single = subprocess.run(
+                [self.mux_executable(), 'wait-remote', '--rpc-sock', str(rpc_sock), '--job-id', 'job-existing'],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(single.returncode, 0, single.stderr)
+            self.assertEqual(json.loads(single.stdout)['backend'], 'hetzner3')
+
+            # 3. Cancel via --cancel-file sends cancel_job and exits 125
+            cancel_file = self.directory / 'remote-cancel'
+            spec_one = self.directory / 'cancel-spec.json'
+            spec_one.write_text(json.dumps({'tag': 'hang'}), encoding='utf-8')
+            cproc = subprocess.Popen(
+                [
+                    self.mux_executable(), 'wait-remote',
+                    '--rpc-sock', str(rpc_sock),
+                    '--submit-job-file', str(spec_one),
+                    '--cancel-file', str(cancel_file),
+                    '--timeout-secs', '10',
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.25)
+            cancel_file.write_text('cancel', encoding='utf-8')
+            _, cstderr = cproc.communicate(timeout=5)
+            self.assertEqual(cproc.returncode, 125, cstderr)
+            self.eventually(lambda: 'job-hang' in cancelled_ids)
+        finally:
+            stop_srv.set()
+            with contextlib.suppress(OSError):
+                srv.close()
+            accept_thread.join(timeout=3)
+
 
 if __name__ == '__main__':
     unittest.main()

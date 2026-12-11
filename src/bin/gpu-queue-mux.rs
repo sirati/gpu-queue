@@ -2,11 +2,12 @@
 //! Links only `std`, `libc`, `serde`, `serde_json`, and `sha2` with a single-threaded `libc::poll` loop
 //! so steady-state RSS stays around 1-2 MiB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
@@ -54,10 +55,18 @@ subcommands:
              [--outage-file PATH] [--result-env VAR] [-- ARGV...]
       Wait for a compile-queue group, then exec ARGV in place (or print result JSON).
 
-  wait-http --unix-sock PATH (--get URL_PATH | --post URL_PATH [--body-file FILE])
+  wait-http (--unix-sock PATH | --tcp HOST:PORT) (--get URL_PATH | --post URL_PATH [--body-file FILE])
             [--cancel-file PATH] [--timeout-secs SECS] [--result-file FILE] [-- ARGV...]
-      Wait for an HTTP/1.1 response over a Unix domain socket, then exec ARGV in place
-      (or write the body to stdout).";
+      Wait for an HTTP/1.1 response over a Unix domain or TCP socket, then exec ARGV in place
+      (or write the body to stdout).
+
+  wait-remote [--rpc-sock PATH]
+              (--job-id ID | --exec-id ID | --submit-job-file FILE | --submit-exec-file FILE
+               | --submit-jobs-file FILE | --submit-execs-file FILE)
+              [--cancel-file PATH] [--timeout-secs SECS] [--result-file FILE] [-- ARGV...]
+      Submit and/or await cute-remote-broker jobs or execs over its push-RPC Unix socket
+      with zero polling (~1.5 MiB RSS), cancel pending remote work on SIGTERM or --cancel-file,
+      write the result JSON, and optionally exec ARGV in place.";
 
 extern "C" fn handle_term_signal(_sig: libc::c_int) {
     TERMINATED.store(true, Ordering::SeqCst);
@@ -1949,8 +1958,61 @@ enum HttpMethod {
     Post(String),
 }
 
+enum HttpTarget {
+    Unix(PathBuf),
+    Tcp(String),
+}
+
+enum ByteStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl ByteStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+}
+
+impl AsRawFd for ByteStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for ByteStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ByteStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
 struct WaitHttpArgs {
-    unix_sock: PathBuf,
+    target: HttpTarget,
     method: HttpMethod,
     body_file: Option<PathBuf>,
     cancel_file: Option<PathBuf>,
@@ -1971,6 +2033,7 @@ fn validate_url_path(path: &str) -> Result<(), String> {
 
 fn parse_wait_http(args: &[OsString]) -> Result<WaitHttpArgs, String> {
     let mut unix_sock: Option<PathBuf> = None;
+    let mut tcp_addr: Option<String> = None;
     let mut get_path: Option<String> = None;
     let mut post_path: Option<String> = None;
     let mut body_file: Option<PathBuf> = None;
@@ -1990,6 +2053,18 @@ fn parse_wait_http(args: &[OsString]) -> Result<WaitHttpArgs, String> {
                 unix_sock = Some(PathBuf::from(
                     args.get(i).ok_or("--unix-sock needs a value")?,
                 ));
+            }
+            "--tcp" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--tcp needs a HOST:PORT value")?
+                    .to_string_lossy()
+                    .into_owned();
+                if val.is_empty() || val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                    return Err(format!("invalid --tcp address: {val:?}"));
+                }
+                tcp_addr = Some(val);
             }
             "--get" => {
                 i += 1;
@@ -2048,8 +2123,11 @@ fn parse_wait_http(args: &[OsString]) -> Result<WaitHttpArgs, String> {
         }
         i += 1;
     }
-    let Some(unix_sock) = unix_sock else {
-        return Err("--unix-sock is required".into());
+    let target = match (unix_sock, tcp_addr) {
+        (Some(p), None) => HttpTarget::Unix(p),
+        (None, Some(a)) => HttpTarget::Tcp(a),
+        (Some(_), Some(_)) => return Err("specify either --unix-sock or --tcp, not both".into()),
+        (None, None) => return Err("specify either --unix-sock PATH or --tcp HOST:PORT".into()),
     };
     let method = match (get_path, post_path) {
         (Some(p), None) => {
@@ -2064,7 +2142,7 @@ fn parse_wait_http(args: &[OsString]) -> Result<WaitHttpArgs, String> {
     };
     let argv = args[i..].to_vec();
     Ok(WaitHttpArgs {
-        unix_sock,
+        target,
         method,
         body_file,
         cancel_file,
@@ -2251,9 +2329,13 @@ fn run_wait_http(args: &[OsString]) -> ExitCode {
         return ExitCode::from(EXIT_CANCELLED);
     }
 
+    let host_header = match &parsed.target {
+        HttpTarget::Unix(_) => "localhost",
+        HttpTarget::Tcp(addr) => addr.as_str(),
+    };
     let req_bytes = match &parsed.method {
         HttpMethod::Get(url_path) => format!(
-            "GET {url_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            "GET {url_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
         )
         .into_bytes(),
         HttpMethod::Post(url_path) => {
@@ -2271,7 +2353,7 @@ fn run_wait_http(args: &[OsString]) -> ExitCode {
                 None => Vec::new(),
             };
             let mut req = format!(
-                "POST {url_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                "POST {url_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             )
             .into_bytes();
@@ -2280,15 +2362,24 @@ fn run_wait_http(args: &[OsString]) -> ExitCode {
         }
     };
 
-    let mut stream = match UnixStream::connect(&parsed.unix_sock) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!(
-                "gpu-queue-mux wait-http: cannot connect to {}: {err}",
-                parsed.unix_sock.display()
-            );
-            return ExitCode::from(EXIT_UNAVAILABLE);
-        }
+    let mut stream = match &parsed.target {
+        HttpTarget::Unix(path) => match UnixStream::connect(path) {
+            Ok(s) => ByteStream::Unix(s),
+            Err(err) => {
+                eprintln!(
+                    "gpu-queue-mux wait-http: cannot connect to {}: {err}",
+                    path.display()
+                );
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        },
+        HttpTarget::Tcp(addr) => match TcpStream::connect(addr) {
+            Ok(s) => ByteStream::Tcp(s),
+            Err(err) => {
+                eprintln!("gpu-queue-mux wait-http: cannot connect to {addr}: {err}");
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        },
     };
     if let Err(err) = stream.set_nonblocking(true) {
         eprintln!("gpu-queue-mux wait-http: set_nonblocking: {err}");
@@ -2447,6 +2538,700 @@ fn run_wait_http(args: &[OsString]) -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------
+// Subcommand 4: wait-remote (cute-remote-broker push-RPC waiter)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteKind {
+    Job,
+    Exec,
+}
+
+enum RemoteWork {
+    WaitExisting {
+        kind: RemoteKind,
+        ids: Vec<String>,
+        single: bool,
+    },
+    SubmitFiles {
+        kind: RemoteKind,
+        specs: Vec<Value>,
+        single: bool,
+    },
+}
+
+struct WaitRemoteArgs {
+    rpc_sock: PathBuf,
+    work: RemoteWork,
+    cancel_file: Option<PathBuf>,
+    timeout: Option<Duration>,
+    result_file: Option<PathBuf>,
+    argv: Vec<OsString>,
+}
+
+fn default_remote_rpc_sock() -> PathBuf {
+    if let Ok(v) = std::env::var("CUTE_REMOTE_RPC_SOCKET") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
+    PathBuf::from(runtime_dir).join("cute-remote-compile-rpc.sock")
+}
+
+fn is_terminal_remote_job(state: &str) -> bool {
+    matches!(
+        state,
+        "ok" | "compiler_diagnostic_error" | "fallback_needed" | "cancelled" | "error"
+    )
+}
+
+fn is_terminal_remote_exec(state: &str) -> bool {
+    matches!(state, "ok" | "failed" | "timeout" | "cancelled" | "error")
+}
+
+fn is_terminal_remote(kind: RemoteKind, state: &str) -> bool {
+    match kind {
+        RemoteKind::Job => is_terminal_remote_job(state),
+        RemoteKind::Exec => is_terminal_remote_exec(state),
+    }
+}
+
+fn read_json_spec_object(path: &Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+    if !val.is_object() {
+        return Err(format!("{} must contain a JSON object", path.display()));
+    }
+    Ok(val)
+}
+
+fn read_json_spec_array(path: &Path) -> Result<Vec<Value>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{} must contain a JSON array of spec objects", path.display()))?;
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!(
+                "{} element {idx} must be a JSON object",
+                path.display()
+            ));
+        }
+    }
+    Ok(arr.clone())
+}
+
+fn parse_wait_remote(args: &[OsString]) -> Result<WaitRemoteArgs, String> {
+    let mut rpc_sock: Option<PathBuf> = None;
+    let mut job_ids: Vec<String> = Vec::new();
+    let mut exec_ids: Vec<String> = Vec::new();
+    let mut submit_job_file: Option<PathBuf> = None;
+    let mut submit_exec_file: Option<PathBuf> = None;
+    let mut submit_jobs_file: Option<PathBuf> = None;
+    let mut submit_execs_file: Option<PathBuf> = None;
+    let mut cancel_file: Option<PathBuf> = None;
+    let mut timeout: Option<Duration> = None;
+    let mut result_file: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].to_string_lossy();
+        match flag.as_ref() {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "--rpc-sock" => {
+                i += 1;
+                rpc_sock = Some(PathBuf::from(
+                    args.get(i).ok_or("--rpc-sock needs a value")?,
+                ));
+            }
+            "--job-id" => {
+                i += 1;
+                let id = args
+                    .get(i)
+                    .ok_or("--job-id needs a value")?
+                    .to_string_lossy()
+                    .into_owned();
+                if id.is_empty() {
+                    return Err("--job-id must not be empty".into());
+                }
+                job_ids.push(id);
+            }
+            "--exec-id" => {
+                i += 1;
+                let id = args
+                    .get(i)
+                    .ok_or("--exec-id needs a value")?
+                    .to_string_lossy()
+                    .into_owned();
+                if id.is_empty() {
+                    return Err("--exec-id must not be empty".into());
+                }
+                exec_ids.push(id);
+            }
+            "--submit-job-file" => {
+                i += 1;
+                submit_job_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--submit-job-file needs a value")?,
+                ));
+            }
+            "--submit-exec-file" => {
+                i += 1;
+                submit_exec_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--submit-exec-file needs a value")?,
+                ));
+            }
+            "--submit-jobs-file" => {
+                i += 1;
+                submit_jobs_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--submit-jobs-file needs a value")?,
+                ));
+            }
+            "--submit-execs-file" => {
+                i += 1;
+                submit_execs_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--submit-execs-file needs a value")?,
+                ));
+            }
+            "--cancel-file" => {
+                i += 1;
+                cancel_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--cancel-file needs a value")?,
+                ));
+            }
+            "--timeout-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--timeout-secs needs a value")?
+                    .to_string_lossy()
+                    .into_owned();
+                let secs: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout-secs: {raw:?}"))?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    return Err("--timeout-secs must be a positive finite number".into());
+                }
+                timeout = Some(Duration::from_secs_f64(secs));
+            }
+            "--result-file" => {
+                i += 1;
+                result_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--result-file needs a value")?,
+                ));
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 1;
+    }
+
+    let modes = usize::from(!job_ids.is_empty())
+        + usize::from(!exec_ids.is_empty())
+        + usize::from(submit_job_file.is_some())
+        + usize::from(submit_exec_file.is_some())
+        + usize::from(submit_jobs_file.is_some())
+        + usize::from(submit_execs_file.is_some());
+    if modes != 1 {
+        return Err(
+            "specify exactly one of --job-id, --exec-id, --submit-job-file, --submit-exec-file, --submit-jobs-file, or --submit-execs-file"
+                .into(),
+        );
+    }
+
+    let work = if !job_ids.is_empty() {
+        let single = job_ids.len() == 1;
+        RemoteWork::WaitExisting {
+            kind: RemoteKind::Job,
+            ids: job_ids,
+            single,
+        }
+    } else if !exec_ids.is_empty() {
+        let single = exec_ids.len() == 1;
+        RemoteWork::WaitExisting {
+            kind: RemoteKind::Exec,
+            ids: exec_ids,
+            single,
+        }
+    } else if let Some(path) = submit_job_file {
+        RemoteWork::SubmitFiles {
+            kind: RemoteKind::Job,
+            specs: vec![read_json_spec_object(&path)?],
+            single: true,
+        }
+    } else if let Some(path) = submit_exec_file {
+        RemoteWork::SubmitFiles {
+            kind: RemoteKind::Exec,
+            specs: vec![read_json_spec_object(&path)?],
+            single: true,
+        }
+    } else if let Some(path) = submit_jobs_file {
+        RemoteWork::SubmitFiles {
+            kind: RemoteKind::Job,
+            specs: read_json_spec_array(&path)?,
+            single: false,
+        }
+    } else {
+        let path = submit_execs_file.unwrap();
+        RemoteWork::SubmitFiles {
+            kind: RemoteKind::Exec,
+            specs: read_json_spec_array(&path)?,
+            single: false,
+        }
+    };
+
+    Ok(WaitRemoteArgs {
+        rpc_sock: rpc_sock.unwrap_or_else(default_remote_rpc_sock),
+        work,
+        cancel_file,
+        timeout,
+        result_file,
+        argv: args[i..].to_vec(),
+    })
+}
+
+fn push_rpc_line(out: &mut VecDeque<u8>, payload: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize RPC: {e}"))?;
+    out.extend(bytes);
+    out.push_back(b'\n');
+    Ok(())
+}
+
+fn flush_remote_cancels(
+    stream: &mut UnixStream,
+    kind: RemoteKind,
+    pending_ids: &HashSet<String>,
+    next_req_id: &mut u64,
+) {
+    if pending_ids.is_empty() {
+        return;
+    }
+    let op = match kind {
+        RemoteKind::Job => "cancel_job",
+        RemoteKind::Exec => "cancel_exec",
+    };
+    let mut out = VecDeque::new();
+    for jid in pending_ids {
+        let req_id = *next_req_id;
+        *next_req_id += 1;
+        let _ = push_rpc_line(&mut out, &json!({"req_id": req_id, "op": op, "job_id": jid}));
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !out.is_empty() && Instant::now() < deadline {
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc <= 0 {
+            continue;
+        }
+        let (front, _) = out.as_slices();
+        match stream.write(front) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn run_wait_remote(args: &[OsString]) -> ExitCode {
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match parse_wait_remote(args) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("gpu-queue-mux wait-remote: {err}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    install_signal_handlers();
+
+    if cancelled(parsed.cancel_file.as_deref()) {
+        return ExitCode::from(EXIT_CANCELLED);
+    }
+
+    let (kind, single) = match &parsed.work {
+        RemoteWork::WaitExisting { kind, single, .. } => (*kind, *single),
+        RemoteWork::SubmitFiles { kind, single, .. } => (*kind, *single),
+    };
+
+    // Fast path for empty batch submission.
+    if let RemoteWork::SubmitFiles { specs, single: false, .. } = &parsed.work {
+        if specs.is_empty() {
+            let empty_body = serde_json::to_vec(&json!({
+                "jobs": {},
+                "order": [],
+                "missing": [],
+                "submit_errors": [],
+            }))
+            .unwrap();
+            return finish_wait_remote(&parsed, &empty_body);
+        }
+    }
+
+    let mut stream = match UnixStream::connect(&parsed.rpc_sock) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "gpu-queue-mux wait-remote: cannot connect to {}: {err}",
+                parsed.rpc_sock.display()
+            );
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
+    if let Err(err) = stream.set_nonblocking(true) {
+        eprintln!("gpu-queue-mux wait-remote: set_nonblocking: {err}");
+        return ExitCode::from(EXIT_UNAVAILABLE);
+    }
+
+    let mut write_buf: VecDeque<u8> = VecDeque::new();
+    let mut read_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut next_req_id: u64 = 1;
+
+    let mut pending_submits: HashMap<u64, usize> = HashMap::new();
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut ordered_ids: Vec<Option<String>> = Vec::new();
+    let mut completed: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut submit_errors: Vec<Value> = Vec::new();
+    let mut waiting_subscribe_req: Option<u64> = None;
+
+    match &parsed.work {
+        RemoteWork::WaitExisting { ids, .. } => {
+            for id in ids {
+                ordered_ids.push(Some(id.clone()));
+                pending_ids.insert(id.clone());
+            }
+            let req_id = next_req_id;
+            next_req_id += 1;
+            waiting_subscribe_req = Some(req_id);
+            let sub = match kind {
+                RemoteKind::Job => json!({
+                    "req_id": req_id,
+                    "op": "subscribe",
+                    "job_ids": ids,
+                    "exec_ids": [],
+                    "all_events": false,
+                    "status_updates": false,
+                }),
+                RemoteKind::Exec => json!({
+                    "req_id": req_id,
+                    "op": "subscribe",
+                    "job_ids": [],
+                    "exec_ids": ids,
+                    "all_events": false,
+                    "status_updates": false,
+                }),
+            };
+            if let Err(err) = push_rpc_line(&mut write_buf, &sub) {
+                eprintln!("gpu-queue-mux wait-remote: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        RemoteWork::SubmitFiles { specs, .. } => {
+            ordered_ids.resize(specs.len(), None);
+            let op = match kind {
+                RemoteKind::Job => "submit_job",
+                RemoteKind::Exec => "submit_exec",
+            };
+            for (idx, spec) in specs.iter().enumerate() {
+                let req_id = next_req_id;
+                next_req_id += 1;
+                pending_submits.insert(req_id, idx);
+                if let Err(err) = push_rpc_line(
+                    &mut write_buf,
+                    &json!({"req_id": req_id, "op": op, "spec": spec}),
+                ) {
+                    eprintln!("gpu-queue-mux wait-remote: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    let done_event = match kind {
+        RemoteKind::Job => "job_done",
+        RemoteKind::Exec => "exec_done",
+    };
+    let missing_event = match kind {
+        RemoteKind::Job => "job_missing",
+        RemoteKind::Exec => "exec_missing",
+    };
+    let deadline = parsed.timeout.map(|d| Instant::now() + d);
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        if pending_submits.is_empty() && waiting_subscribe_req.is_none() && pending_ids.is_empty() {
+            break;
+        }
+        if cancelled(parsed.cancel_file.as_deref()) {
+            flush_remote_cancels(&mut stream, kind, &pending_ids, &mut next_req_id);
+            return ExitCode::from(EXIT_CANCELLED);
+        }
+        let timeout_ms: libc::c_int = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    eprintln!("gpu-queue-mux wait-remote: timed out");
+                    flush_remote_cancels(&mut stream, kind, &pending_ids, &mut next_req_id);
+                    return ExitCode::from(EXIT_UNAVAILABLE);
+                }
+                dl.duration_since(now)
+                    .as_millis()
+                    .min(POLL_INTERVAL_MS as u128)
+                    .max(1) as libc::c_int
+            }
+            None => POLL_INTERVAL_MS,
+        };
+
+        let events = if !write_buf.is_empty() {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("gpu-queue-mux wait-remote: poll failed: {err}");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        if rc == 0 {
+            continue;
+        }
+        if pfd.revents & libc::POLLOUT != 0 {
+            while !write_buf.is_empty() {
+                let (front, _) = write_buf.as_slices();
+                match stream.write(front) {
+                    Ok(0) => {
+                        eprintln!("gpu-queue-mux wait-remote: broker disconnected during write");
+                        return ExitCode::from(EXIT_UNAVAILABLE);
+                    }
+                    Ok(n) => {
+                        write_buf.drain(..n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        eprintln!("gpu-queue-mux wait-remote: write failed: {e}");
+                        return ExitCode::from(EXIT_UNAVAILABLE);
+                    }
+                }
+            }
+        }
+        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut eof = false;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if read_buf.len() + n > HTTP_RESPONSE_LIMIT {
+                            eprintln!("gpu-queue-mux wait-remote: RPC frame exceeds 64 MiB limit");
+                            return ExitCode::from(EXIT_UNAVAILABLE);
+                        }
+                        read_buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        eprintln!("gpu-queue-mux wait-remote: read failed: {e}");
+                        return ExitCode::from(EXIT_UNAVAILABLE);
+                    }
+                }
+            }
+            while let Some(nl) = read_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = read_buf.drain(..=nl).collect();
+                let trimmed = match std::str::from_utf8(&line) {
+                    Ok(s) => s.trim(),
+                    Err(_) => continue,
+                };
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                match msg.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "reply" => {
+                        let req_id = msg.get("req_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if waiting_subscribe_req == Some(req_id) {
+                            waiting_subscribe_req = None;
+                            if !ok {
+                                let err = msg
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("subscribe failed");
+                                eprintln!("gpu-queue-mux wait-remote: {err}");
+                                return ExitCode::from(EXIT_UNAVAILABLE);
+                            }
+                        } else if let Some(idx) = pending_submits.remove(&req_id) {
+                            if ok {
+                                let data = msg.get("data").cloned().unwrap_or(Value::Null);
+                                if let Some(jid) = data.get("job_id").and_then(|v| v.as_str()) {
+                                    let jid_s = jid.to_string();
+                                    ordered_ids[idx] = Some(jid_s.clone());
+                                    let st = data.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                                    if is_terminal_remote(kind, st) {
+                                        completed.insert(jid_s, data);
+                                    } else if !completed.contains_key(&jid_s) {
+                                        pending_ids.insert(jid_s);
+                                    }
+                                } else {
+                                    submit_errors.push(json!({
+                                        "index": idx,
+                                        "error": "broker reply missing job_id",
+                                    }));
+                                }
+                            } else {
+                                let err = msg
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("submit failed");
+                                submit_errors.push(json!({"index": idx, "error": err}));
+                            }
+                        }
+                    }
+                    "event" => {
+                        let ev = msg.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                        let data = msg.get("data").cloned().unwrap_or(Value::Null);
+                        if ev == done_event {
+                            if let Some(jid) = data.get("job_id").and_then(|v| v.as_str()) {
+                                pending_ids.remove(jid);
+                                completed.insert(jid.to_string(), data);
+                            }
+                        } else if ev == missing_event {
+                            if let Some(jid) = data.get("job_id").and_then(|v| v.as_str()) {
+                                if pending_ids.remove(jid) {
+                                    missing.push(jid.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if eof
+                && !(pending_submits.is_empty()
+                    && waiting_subscribe_req.is_none()
+                    && pending_ids.is_empty())
+            {
+                eprintln!("gpu-queue-mux wait-remote: broker disconnected before completion");
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        }
+    }
+
+    drop(stream);
+
+    if cancelled(parsed.cancel_file.as_deref()) {
+        return ExitCode::from(EXIT_CANCELLED);
+    }
+
+    let output_value = if single {
+        if !submit_errors.is_empty() {
+            let err = submit_errors[0]
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("submit failed");
+            eprintln!("gpu-queue-mux wait-remote: {err}");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        if !missing.is_empty() {
+            eprintln!("gpu-queue-mux wait-remote: unknown id {}", missing[0]);
+            return ExitCode::FAILURE;
+        }
+        let Some(Some(jid)) = ordered_ids.first() else {
+            eprintln!("gpu-queue-mux wait-remote: missing job id");
+            return ExitCode::FAILURE;
+        };
+        match completed.remove(jid) {
+            Some(val) => val,
+            None => {
+                eprintln!("gpu-queue-mux wait-remote: missing result for {jid}");
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        }
+    } else {
+        let mut jobs_obj = serde_json::Map::new();
+        for (k, v) in completed {
+            jobs_obj.insert(k, v);
+        }
+        let order: Vec<Value> = ordered_ids
+            .into_iter()
+            .map(|o| o.map(Value::String).unwrap_or(Value::Null))
+            .collect();
+        json!({
+            "jobs": jobs_obj,
+            "order": order,
+            "missing": missing,
+            "submit_errors": submit_errors,
+        })
+    };
+
+    let body = match serde_json::to_vec(&output_value) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("gpu-queue-mux wait-remote: serialize result: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    finish_wait_remote(&parsed, &body)
+}
+
+fn finish_wait_remote(parsed: &WaitRemoteArgs, body: &[u8]) -> ExitCode {
+    if let Some(result_file) = parsed.result_file.as_deref() {
+        if let Err(err) = atomic_write(result_file, body) {
+            eprintln!("gpu-queue-mux wait-remote: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if parsed.argv.is_empty() {
+        let mut stdout = io::stdout().lock();
+        if let Err(err) = stdout
+            .write_all(body)
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+        {
+            eprintln!("gpu-queue-mux wait-remote: stdout write failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    exec_argv(&parsed.argv, &[])
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -2460,6 +3245,7 @@ fn main() -> ExitCode {
         "serve" => run_serve(rest),
         "wait-group" => run_wait_group(rest),
         "wait-http" => run_wait_http(rest),
+        "wait-remote" => run_wait_remote(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
