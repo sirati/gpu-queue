@@ -52,17 +52,28 @@ pub(crate) fn job_measures_host(j: &Job) -> bool {
     false
 }
 
-/// True when a `/proc` walk is needed to attribute GPU processes, measure active/preparing jobs' host
-/// RAM and CPU cores, police running grants, or track NInfer.
-fn needs_process_walk(d: &Daemon, sample: &Option<Observation<Sample>>) -> bool {
-    let card_has_procs = matches!(
-        sample.as_ref().map(|o| &o.answer),
-        Some(Answer::Read(s)) if !s.compute.is_empty() || !s.graphics.is_empty()
-    );
-    card_has_procs
-        || d.with(|s| {
-            s.jobs().any(job_measures_host) || s.ninfer.host_pid.is_some()
-        })
+/// Collects the root PIDs of active/preparing jobs and NInfer plus any GPU PIDs reported by NVML
+/// so the poller can perform a targeted `/proc` walk instead of scanning every process on the host.
+fn process_walk_targets(d: &Daemon, sample: &Option<Observation<Sample>>) -> (Vec<u32>, Vec<u32>) {
+    let mut gpu_pids: Vec<u32> = Vec::new();
+    if let Some(Answer::Read(s)) = sample.as_ref().map(|o| &o.answer) {
+        gpu_pids.extend(s.compute.iter().map(|(pid, _)| *pid));
+        gpu_pids.extend(s.graphics.iter().map(|(pid, _)| *pid));
+        gpu_pids.extend(s.computing.iter().copied());
+        gpu_pids.extend(s.utilisation.keys().copied());
+    }
+    let roots: Vec<u32> = d.with(|s| {
+        let mut out: Vec<u32> = s
+            .jobs()
+            .filter(|j| job_measures_host(j))
+            .filter_map(|j| j.pid_host)
+            .collect();
+        if let Some(pid) = s.ninfer.host_pid {
+            out.push(pid);
+        }
+        out
+    });
+    (roots, gpu_pids)
 }
 
 /// Samples every `gpu_poll_interval_secs` while active or watched, every `gpu_idle_poll_interval_secs` while
@@ -87,8 +98,11 @@ pub async fn run(d: Arc<Daemon>) {
         };
         #[cfg(test)]
         d.hooks.before_walk.pass().await;
-        let processes = match needs_process_walk(&d, &sample) {
-            true => tokio::task::spawn_blocking(procs::processes).await.ok(),
+        let (roots, gpu_pids) = process_walk_targets(&d, &sample);
+        let processes = match !roots.is_empty() || !gpu_pids.is_empty() {
+            true => tokio::task::spawn_blocking(move || procs::processes_for(&roots, &gpu_pids))
+                .await
+                .ok(),
             false => Some(procs::Processes::default()),
         };
         if let Some(processes) = processes {

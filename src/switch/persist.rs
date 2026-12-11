@@ -328,7 +328,8 @@ pub(crate) fn save(d: &Daemon) {
     };
     let target = path(dir);
     let written = Staged::create(dir).and_then(|staged| {
-        let text = d.with(|s| serde_json::to_vec(&saved(s, &d.incarnation.boot_id)).expect("serializable"));
+        let snapshot = d.with(|s| saved(s, &d.incarnation.boot_id));
+        let text = serde_json::to_vec(&snapshot).expect("serializable");
         staged.publish(&text, &target)
     });
     if let Err(e) = written {

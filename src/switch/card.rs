@@ -100,16 +100,20 @@ impl Closure {
 
 /// What a successful read gives the owner: a sample becomes the usable one; a process list changes nothing.
 pub trait Reading: Clone {
+    /// True when a successful read updates `CardState` (waking `WatchCard` subscribers).
+    const UPDATES_CARD: bool;
     fn applied(&self, d: &Daemon, card: &mut CardState, began: Instant, began_unix: f64);
 }
 
 impl Reading for Sample {
+    const UPDATES_CARD: bool = true;
     fn applied(&self, d: &Daemon, card: &mut CardState, began: Instant, began_unix: f64) {
         card.readable(d, self.clone(), began, began_unix);
     }
 }
 
 impl Reading for Processes {
+    const UPDATES_CARD: bool = false;
     fn applied(&self, _: &Daemon, _: &mut CardState, _: Instant, _: f64) {}
 }
 
@@ -450,7 +454,7 @@ pub fn observe<T: Reading>(d: &Daemon, s: &mut State, observation: Observation<T
         true => card.discarded(),
         false => {
             let applied = apply(d, s, &observation);
-            if !matches!(observation.answer, Answer::Unconfigured) {
+            if !matches!(observation.answer, Answer::Unconfigured) && (T::UPDATES_CARD || !succeeded) {
                 d.card_observed();
             }
             applied

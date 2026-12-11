@@ -148,12 +148,17 @@ impl Daemon {
         self.kept.send_modify(|v| *v = v.wrapping_add(1));
     }
 
+    /// Wake the reconcile loop, live status watchers, and the periodic observed-state saver.
+    pub fn notify(&self) {
+        self.bump.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     /// Mutate with what a poll observed and wake the reconcile loop and every waiter; the observation is saved
     /// with the next change worth keeping or by the periodic save (`persist`), so a poll ten times a second does
     /// not write the state as often.
     pub fn observe<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let r = self.with(f);
-        self.bump.send_modify(|v| *v = v.wrapping_add(1));
+        self.notify();
         r
     }
 

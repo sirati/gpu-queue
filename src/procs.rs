@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
+use std::sync::OnceLock;
 
 /// `_IO(0xb7, 0x2)`: a namespace's parent, as a new descriptor (ioctl_ns(2)).
 const NS_GET_PARENT: u64 = 0xb702;
@@ -103,7 +104,7 @@ pub fn processes() -> Processes {
         return out;
     };
     let page = page_size();
-    let mut path = String::with_capacity(32);
+    let mut path = String::with_capacity(48);
     let mut buffer = Vec::with_capacity(4096);
     for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
@@ -117,6 +118,206 @@ pub fn processes() -> Processes {
         }
     }
     out
+}
+
+/// True when the running kernel exposes `/proc/<pid>/task/<tid>/children` (`CONFIG_PROC_CHILDREN`).
+fn proc_children_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: SYS_gettid always returns the current thread ID on Linux.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        if tid <= 0 {
+            return false;
+        }
+        File::open(format!("/proc/self/task/{tid}/children")).is_ok()
+    })
+}
+
+/// Read child PIDs from `/proc/<pid>/task/*/children`, appending to `out`.
+/// Returns `Ok(task_reads)` on success (including `ENOENT`/`ESRCH` for exiting processes),
+/// or `Err(())` if a permission or kernel error prevents targeted traversal (caller falls back
+/// to a full `/proc` walk).
+fn append_children(
+    pid: u32,
+    path: &mut String,
+    buffer: &mut Vec<u8>,
+    out: &mut Vec<u32>,
+    budget: &mut usize,
+) -> Result<(), ()> {
+    use std::fmt::Write as _;
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/task");
+    let dir = match std::fs::read_dir(path.as_str()) {
+        Ok(d) => d,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => return Ok(()),
+        Err(_) => return Err(()),
+    };
+    for entry in dir.flatten() {
+        if *budget == 0 {
+            return Err(());
+        }
+        *budget -= 1;
+        let tid_os = entry.file_name();
+        let Some(tid_str) = tid_os.to_str() else {
+            continue;
+        };
+        path.clear();
+        let _ = write!(path, "/proc/{pid}/task/{tid_str}/children");
+        match read_whole(std::path::Path::new(path.as_str()), buffer) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    for tok in text.split_whitespace() {
+                        if let Ok(child) = tok.parse::<u32>() {
+                            out.push(child);
+                        }
+                    }
+                }
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// Targeted `/proc` snapshot covering:
+/// 1. Every live descendant of every PID in `roots` (plus this daemon's own process tree, so
+///    [`job_tree`] excludes daemon helpers identically to [`processes`]), discovered via
+///    `/proc/<pid>/task/*/children`.
+/// 2. Every PID in `extra_pids` and its parent chain up to PID 1 (for GPU process attribution).
+///
+/// Falls back seamlessly to a full [`processes`] walk if `/proc/*/task/*/children` is unavailable,
+/// unreadable, or exceeds the task-read budget.
+pub fn processes_for(roots: &[u32], extra_pids: &[u32]) -> Processes {
+    if roots.is_empty() && extra_pids.is_empty() {
+        return Processes::default();
+    }
+    if !proc_children_available() {
+        return processes();
+    }
+    let Some(targeted) = try_processes_for(roots, extra_pids) else {
+        return processes();
+    };
+    targeted
+}
+
+fn try_processes_for(roots: &[u32], extra_pids: &[u32]) -> Option<Processes> {
+    const MAX_TASK_READS: usize = 512;
+    const MAX_ANCESTOR_DEPTH: usize = 64;
+
+    let mut out = Processes::default();
+    let page = page_size();
+    let mut path = String::with_capacity(64);
+    let mut buffer = Vec::with_capacity(4096);
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = Vec::with_capacity(roots.len() + 8);
+    let mut children_buf: Vec<u32> = Vec::new();
+    let mut budget = MAX_TASK_READS;
+
+    for &root in roots {
+        if visited.insert(root) {
+            stack.push(root);
+        }
+    }
+    let own = std::process::id();
+    if visited.insert(own) {
+        stack.push(own);
+    }
+
+    while let Some(pid) = stack.pop() {
+        if let Ok((ppid, birth, cpu_ticks, rss_pages)) = stat_into(pid, &mut path, &mut buffer) {
+            out.parents.insert(pid, ppid);
+            out.births.insert(pid, birth);
+            out.cpu_ticks.insert(pid, cpu_ticks);
+            out.rss_bytes.insert(pid, rss_pages.saturating_mul(page));
+            children_buf.clear();
+            append_children(pid, &mut path, &mut buffer, &mut children_buf, &mut budget).ok()?;
+            for &child in &children_buf {
+                if visited.insert(child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
+    for &start_pid in extra_pids {
+        let mut cur = start_pid;
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            if cur == 0 || !visited.insert(cur) {
+                break;
+            }
+            match stat_into(cur, &mut path, &mut buffer) {
+                Ok((ppid, birth, cpu_ticks, rss_pages)) => {
+                    out.parents.insert(cur, ppid);
+                    out.births.insert(cur, birth);
+                    out.cpu_ticks.insert(cur, cpu_ticks);
+                    out.rss_bytes.insert(cur, rss_pages.saturating_mul(page));
+                    if ppid <= 1 || ppid == cur {
+                        break;
+                    }
+                    cur = ppid;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Parent links along the upward ancestor chain of each PID in `pids`, without scanning `/proc`.
+pub fn ancestors_of(pids: &[u32]) -> HashMap<u32, u32> {
+    const MAX_DEPTH: usize = 64;
+    let mut parents = HashMap::with_capacity(pids.len().saturating_mul(4));
+    if pids.is_empty() {
+        return parents;
+    }
+    let mut path = String::with_capacity(48);
+    let mut buffer = Vec::with_capacity(4096);
+    for &start_pid in pids {
+        let mut cur = start_pid;
+        for _ in 0..MAX_DEPTH {
+            if cur == 0 || parents.contains_key(&cur) {
+                break;
+            }
+            match stat_into(cur, &mut path, &mut buffer) {
+                Ok((ppid, _, _, _)) => {
+                    parents.insert(cur, ppid);
+                    if ppid <= 1 || ppid == cur {
+                        break;
+                    }
+                    cur = ppid;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    parents
+}
+
+/// True when `pid` is `root` or a descendant of `root` in `parents`, and is NOT in `exclude`'s
+/// process tree. Equivalent to `job_tree(root, full_parents).contains(&pid)` when `parents`
+/// contains the ancestor chain of `pid` (as returned by [`ancestors_of`]).
+pub fn is_job_descendant(pid: u32, root: u32, exclude: u32, parents: &HashMap<u32, u32>) -> bool {
+    const MAX_DEPTH: usize = 64;
+    let mut cur = pid;
+    let mut saw_root = false;
+    for _ in 0..MAX_DEPTH {
+        if cur == exclude {
+            return false;
+        }
+        if cur == root {
+            saw_root = true;
+        }
+        let Some(&ppid) = parents.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    saw_root
 }
 
 /// Why a process's fact could not be read.
@@ -155,13 +356,42 @@ pub fn read_whole<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::i
     }
 }
 
+/// Single-read fast path for single-line `/proc/<pid>/stat` files: Linux `single_open` returns the
+/// complete line ending in `\n` in one `read(2)` when the buffer is large enough, halving syscall
+/// overhead compared to probing for EOF. Falls back to reading until EOF if the line fills the
+/// buffer or does not end in `\n`.
+fn read_proc_line<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+    use std::io::Read;
+    if buffer.len() < 4096 {
+        buffer.resize(4096, 0);
+    }
+    let mut file = File::open(path)?;
+    let mut filled = 0;
+    loop {
+        if filled == buffer.len() {
+            buffer.resize(2 * buffer.len(), 0);
+        }
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => return Ok(&buffer[..filled]),
+            Ok(read) => {
+                filled += read;
+                if filled < buffer.len() && buffer[filled - 1] == b'\n' {
+                    return Ok(&buffer[..filled]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The parent, start time, CPU ticks (`utime + stime`), and RSS pages of `pid`, reusing caller-owned `path`
 /// and `buffer` with no per-PID heap allocations.
 fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64, u64, u64), Unread> {
     use std::fmt::Write as _;
     path.clear();
     let _ = write!(path, "/proc/{pid}/stat");
-    let read = read_whole(std::path::Path::new(path.as_str()), buffer).map_err(|error| unread(path, error))?;
+    let read = read_proc_line(std::path::Path::new(path.as_str()), buffer).map_err(|error| unread(path, error))?;
     let stat = std::str::from_utf8(read).map_err(|error| Unread::Failed(format!("{path}: {error}")))?;
     let tail = stat
         .rfind(')')
@@ -785,6 +1015,43 @@ mod tests {
         let rss = all.rss_bytes.get(&pid).copied().unwrap_or(0);
         assert!(rss > 0, "current process must have non-zero RSS, got {rss}");
         assert!(all.cpu_ticks.contains_key(&pid));
+    }
+
+    #[test]
+    fn targeted_processes_for_and_ancestors_of_match_full_walk_for_child_tree() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        let child_pid = child.id();
+
+        let targeted = processes_for(&[child_pid], &[grandchild]);
+        assert!(targeted.parents.contains_key(&child_pid));
+        assert_eq!(targeted.parents.get(&grandchild), Some(&child_pid));
+        assert!(targeted.births.contains_key(&child_pid));
+        assert!(targeted.births.contains_key(&grandchild));
+        assert!(targeted.rss_bytes.get(&child_pid).copied().unwrap_or(0) > 0);
+        assert!(targeted.cpu_ticks.contains_key(&grandchild));
+
+        let ancestors = ancestors_of(&[grandchild]);
+        assert_eq!(ancestors.get(&grandchild), Some(&child_pid));
+        // Synthetic exclude PID not in the chain (0 is never a real process).
+        assert!(is_job_descendant(grandchild, child_pid, 0, &ancestors));
+        assert!(is_job_descendant(child_pid, child_pid, 0, &ancestors));
+        assert!(!is_job_descendant(grandchild, 999_999_999, 0, &ancestors));
+        // Excluding `child_pid` itself or our test process excludes `grandchild`.
+        assert!(!is_job_descendant(grandchild, child_pid, child_pid, &ancestors));
+        assert!(!is_job_descendant(grandchild, child_pid, std::process::id(), &ancestors));
+
+        // SAFETY: killing the test's own spawned grandchild and shell immediately so cleanup is instant.
+        unsafe { libc::kill(grandchild as libc::c_int, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

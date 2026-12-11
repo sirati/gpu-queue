@@ -146,8 +146,9 @@ async fn settled(d: &Arc<Daemon>, side: Side, id: u64) {
     let mut recorded = false;
     loop {
         if procs::started(root) == Some(birth) {
+            let parents = procs::processes_for(&[root], &[]).parents;
             identities.extend(
-                procs::job_tree(root, &procs::parents())
+                procs::job_tree(root, &parents)
                     .into_iter()
                     .filter_map(|pid| procs::started(pid).map(|at| (pid, at))),
             );

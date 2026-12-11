@@ -6,7 +6,7 @@
 //! bounded by `preparation_max_jobs`, host `/proc/meminfo` pressure, and a ready-buffer cap.
 //! Telling is never taken back.
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -296,8 +296,26 @@ impl RuntimeProfile {
     }
 }
 
+/// Minimum age before re-reading `/proc/meminfo` (avoids repeated reads on back-to-back reconcile/status ticks).
+const MEMINFO_CACHE_TTL: Duration = Duration::from_millis(250);
+
 fn read_meminfo_kib() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    use std::io::Read;
+    use std::sync::Mutex;
+
+    static CACHE: Mutex<Option<(Instant, (u64, u64))>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Some((at, cached)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if now.saturating_duration_since(at) < MEMINFO_CACHE_TTL {
+            return Some(cached);
+        }
+    }
+    // `MemTotal`, `MemFree`, and `MemAvailable` are the first 3 lines (~90 bytes) of `/proc/meminfo`.
+    // Reading into a stack buffer performs a single `read(2)` syscall with zero heap allocations.
+    let mut file = std::fs::File::open("/proc/meminfo").ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
     let mut total = None;
     let mut avail = None;
     for line in text.lines() {
@@ -310,7 +328,9 @@ fn read_meminfo_kib() -> Option<(u64, u64)> {
             break;
         }
     }
-    Some((total?, avail?))
+    let parsed = (total?, avail?);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, parsed));
+    Some(parsed)
 }
 
 pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
