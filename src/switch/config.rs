@@ -82,9 +82,15 @@ pub struct SwitchConfig {
     /// The finished jobs memory keeps per side, those that finished last; the history keeps every one.
     #[serde(default = "d_finished_kept")]
     pub finished_kept: usize,
-    /// Where the line survives a restart; else `$STATE_DIRECTORY` (systemd).
+    /// Where the persistent state (`secret`, `prefs.json`, `history/`, `failures.jsonl`) lives; else `$STATE_DIRECTORY` (systemd).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// Where same-boot ephemeral checkpoints (`state.json`) live (e.g. a tmpfs directory such as
+    /// `/run/gpu-switch-state` with systemd `RuntimeDirectoryPreserve=yes`) so live queue updates do
+    /// not write continuously to the SSD. When unset, `state.json` is kept in `state_dir` (or
+    /// `$RUNTIME_DIRECTORY` if `state_dir` is also omitted from config).
+    #[serde(default)]
+    pub runtime_dir: Option<PathBuf>,
     /// After a restart, or a dropped arbiter link: how long a job's client,
     /// or the arbiter, has to come back.
     #[serde(default = "d_reattach")]

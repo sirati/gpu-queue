@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,33 @@ use crate::switch::state::*;
 
 const VERSION: u32 = 1;
 const FILE: &str = "state.json";
+const PREFS_FILE: &str = "prefs.json";
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(100);
-/// How long what the polls observed may wait for a save.
-const OBSERVED: Duration = Duration::from_secs(5);
+
+/// Reboot-persistent preferences stored in `state_dir/prefs.json` when live checkpoints are split into
+/// a tmpfs `runtime_dir`. Written only when one of these fields actually changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedPrefs {
+    version: u32,
+    serve_wanted: bool,
+    profile_override: Option<String>,
+    host_cache_override: Option<u64>,
+    profile_current: Option<String>,
+    host_cache_current: Option<u64>,
+}
+
+impl SavedPrefs {
+    fn from_saved(saved: &Saved) -> SavedPrefs {
+        SavedPrefs {
+            version: VERSION,
+            serve_wanted: saved.serve_wanted,
+            profile_override: saved.profile_override.clone(),
+            host_cache_override: saved.host_cache_override,
+            profile_current: saved.profile_current.clone(),
+            host_cache_current: saved.host_cache_current,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -185,6 +209,10 @@ pub fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
+pub fn prefs_path(dir: &Path) -> PathBuf {
+    dir.join(PREFS_FILE)
+}
+
 /// What `d`'s state saves, in the boot of its incarnation.
 fn saved(s: &State, boot_id: &str) -> Saved {
     let clock = Clock::new();
@@ -305,12 +333,13 @@ impl Staged {
         Ok(Staged { file, path })
     }
 
-    /// Writes `bytes` through this save's own file, syncs it and renames it over `target`. A failure removes the file.
-    fn publish(mut self, bytes: &[u8], target: &Path) -> std::io::Result<()> {
+    /// Writes `bytes` through this save's own file, optionally syncs it, and renames it over `target`.
+    /// A failure removes the temporary file.
+    fn publish(mut self, bytes: &[u8], target: &Path, sync: bool) -> std::io::Result<()> {
         let published = self
             .file
             .write_all(bytes)
-            .and_then(|()| self.file.sync_all())
+            .and_then(|()| if sync { self.file.sync_all() } else { Ok(()) })
             .and_then(|()| std::fs::rename(&self.path, target));
         published.inspect_err(|_| {
             let _ = std::fs::remove_file(&self.path);
@@ -318,45 +347,135 @@ impl Staged {
     }
 }
 
+/// Atomically persist `prefs` to `state_dir/prefs.json` only when they differ from the last written
+/// snapshot on disk.
+fn save_prefs_if_changed(d: &Daemon, state_dir: &Path, prefs: SavedPrefs) {
+    let mut guard = d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref() == Some(&prefs) {
+        return;
+    }
+    let target = prefs_path(state_dir);
+    let text = serde_json::to_vec(&prefs).expect("serializable");
+    let written = Staged::create(state_dir).and_then(|staged| staged.publish(&text, &target, true));
+    match written {
+        Ok(()) => *guard = Some(prefs),
+        Err(e) => eprintln!("gpu-switch: saving {}: {e}", target.display()),
+    }
+}
+
 /// Atomically, so a crash mid-write leaves the previous state. Through a file of this save's own, claimed before the
 /// state is read, so every save in flight holds a name in the directory.
+/// When `runtime_dir` is distinct from `state_dir`, live same-boot checkpoints go to `runtime_dir/state.json`
+/// (in RAM tmpfs, no SSD writes) and only changed reboot-persistent preferences go to `state_dir/prefs.json`.
 pub(crate) fn save(d: &Daemon) {
     #[cfg(test)]
     super::service::shutdown::save_entry(d);
-    let Some(dir) = d.state_dir() else {
+    let Some(dir) = d.checkpoint_dir() else {
         return;
     };
+    let split = d.split_persistence();
     let target = path(dir);
+    let mut prefs_to_save: Option<SavedPrefs> = None;
     let written = Staged::create(dir).and_then(|staged| {
         let snapshot = d.with(|s| saved(s, &d.incarnation.boot_id));
+        if split {
+            prefs_to_save = Some(SavedPrefs::from_saved(&snapshot));
+        }
         let text = serde_json::to_vec(&snapshot).expect("serializable");
-        staged.publish(&text, &target)
+        staged.publish(&text, &target, !split)
     });
     if let Err(e) = written {
         eprintln!("gpu-switch: saving {}: {e}", target.display());
     }
+    if let (Some(state_dir), Some(prefs)) = (d.state_dir().filter(|_| split), prefs_to_save) {
+        save_prefs_if_changed(d, state_dir, prefs);
+    }
 }
 
-/// Restore what an earlier gpu-switch of this boot saved. A saved state that cannot be read, does not decode or names
-/// another version refuses the start, before gpu-switch serves or saves anything; the file stays as it is.
+/// Restore what an earlier gpu-switch of this boot saved (or reboot-persistent preferences after a reboot).
+/// A saved state that cannot be read, does not decode or names another version refuses the start, before
+/// gpu-switch serves or saves anything; the file stays as it is.
 pub fn restore(d: &Daemon) -> Result<(), String> {
-    let Some(dir) = d.state_dir() else {
+    let grace = secs(d.config.reattach_grace_secs);
+    if !d.split_persistence() {
+        let Some(dir) = d.checkpoint_dir() else {
+            return Ok(());
+        };
+        let file = path(dir);
+        let saved = match saved_file::read(&file).decode(&file, decoded) {
+            Optional::Present(saved) => saved,
+            Optional::Absent => {
+                eprintln!("gpu-switch: no saved state at {}; starting empty", file.display());
+                return Ok(());
+            }
+            Optional::Failed(error) => return Err(error),
+        };
+        let same_boot = saved.boot_id == d.incarnation.boot_id;
+        d.with(|s| apply(s, saved, same_boot, grace));
+        eprintln!("gpu-switch: state restored from {}", file.display());
         return Ok(());
-    };
-    let file = path(dir);
-    let saved = match saved_file::read(&file).decode(&file, decoded) {
-        Optional::Present(saved) => saved,
-        Optional::Absent => {
-            eprintln!("gpu-switch: no saved state at {}; starting empty", file.display());
+    }
+
+    let runtime_dir = d.runtime_dir().expect("split persistence has runtime_dir");
+    let state_dir = d.state_dir().expect("split persistence has state_dir");
+    let runtime_file = path(runtime_dir);
+    let legacy_file = path(state_dir);
+    let prefs_file = prefs_path(state_dir);
+
+    // 1. Primary path: live same-boot checkpoint in tmpfs `runtime_dir/state.json`.
+    match saved_file::read(&runtime_file).decode(&runtime_file, decoded) {
+        Optional::Present(saved) => {
+            let same_boot = saved.boot_id == d.incarnation.boot_id;
+            d.with(|s| apply(s, saved, same_boot, grace));
+            // Seed `last_prefs` from disk if `prefs.json` already exists so we do not rewrite it unless changed.
+            if let Optional::Present(disk_prefs) = saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
+                *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_prefs);
+            }
+            eprintln!("gpu-switch: state restored from {}", runtime_file.display());
             return Ok(());
         }
         Optional::Failed(error) => return Err(error),
-    };
-    let grace = secs(d.config.reattach_grace_secs);
-    let same_boot = saved.boot_id == d.incarnation.boot_id;
-    d.update(|s| apply(s, saved, same_boot, grace));
-    eprintln!("gpu-switch: state restored from {}", file.display());
-    Ok(())
+        Optional::Absent => {}
+    }
+
+    // 2. Seamless one-time upgrade migration from legacy `state_dir/state.json`.
+    match saved_file::read(&legacy_file).decode(&legacy_file, decoded) {
+        Optional::Present(saved) => {
+            let same_boot = saved.boot_id == d.incarnation.boot_id;
+            d.with(|s| apply(s, saved, same_boot, grace));
+            save(d);
+            if runtime_file.exists() && prefs_file.exists() {
+                let _ = std::fs::remove_file(&legacy_file);
+            }
+            eprintln!(
+                "gpu-switch: state migrated from {} to {}",
+                legacy_file.display(),
+                runtime_file.display()
+            );
+            return Ok(());
+        }
+        Optional::Failed(error) => return Err(error),
+        Optional::Absent => {}
+    }
+
+    // 3. Normal post-reboot start (empty tmpfs `runtime_dir`): restore reboot-persistent prefs from `state_dir/prefs.json`.
+    match saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
+        Optional::Present(prefs) => {
+            d.with(|s| apply_prefs(s, &prefs));
+            *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+            eprintln!("gpu-switch: preferences restored from {}", prefs_file.display());
+            Ok(())
+        }
+        Optional::Failed(error) => Err(error),
+        Optional::Absent => {
+            eprintln!(
+                "gpu-switch: no saved state at {} or {}; starting empty",
+                runtime_file.display(),
+                prefs_file.display()
+            );
+            Ok(())
+        }
+    }
 }
 
 /// The saved state, in the version this build writes.
@@ -366,6 +485,23 @@ fn decoded(bytes: Vec<u8>) -> Result<Saved, String> {
         VERSION => Ok(saved),
         other => Err(format!("version {other}; this gpu-switch reads version {VERSION}")),
     }
+}
+
+/// The reboot-persistent preferences, in the version this build writes.
+fn decoded_prefs(bytes: Vec<u8>) -> Result<SavedPrefs, String> {
+    let prefs: SavedPrefs = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    match prefs.version {
+        VERSION => Ok(prefs),
+        other => Err(format!("version {other}; this gpu-switch reads version {VERSION}")),
+    }
+}
+
+fn apply_prefs(s: &mut State, prefs: &SavedPrefs) {
+    s.serve_wanted = prefs.serve_wanted;
+    s.profile_override = prefs.profile_override.clone();
+    s.host_cache_override = prefs.host_cache_override;
+    s.profile_current = prefs.profile_current.clone();
+    s.host_cache_current = prefs.host_cache_current;
 }
 
 fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
@@ -494,12 +630,19 @@ pub(crate) struct Saves {
     unanswered: watch::Receiver<u64>,
     /// The requests that the last ended save covered.
     ended: watch::Sender<u64>,
+    /// Last reboot-persistent preferences persisted to `state_dir/prefs.json` in split mode.
+    last_prefs: Mutex<Option<SavedPrefs>>,
 }
 
 impl Saves {
     pub(crate) fn new() -> Saves {
         let (asked, unanswered) = watch::channel(0);
-        Saves { asked, unanswered, ended: watch::channel(0).0 }
+        Saves {
+            asked,
+            unanswered,
+            ended: watch::channel(0).0,
+            last_prefs: Mutex::new(None),
+        }
     }
 }
 
@@ -544,25 +687,23 @@ fn save_covering(d: &Daemon) {
     d.saves.ended.send_replace(covered);
 }
 
-/// Saves at most every [`DEBOUNCE`] while the state changes.
-/// Saves a change worth keeping `DEBOUNCE` after it, what the polls observed at most `OBSERVED` after it, and at once
-/// when asked, until stopped. It starts from receivers kept since the daemon was built, so a change or a request made
-/// before its first poll is seen at that poll. The stop is seen only between saves.
+/// Saves at most every [`DEBOUNCE`] on durable state transitions (`kept`) and at once when asked (`durable`),
+/// until stopped (when [`Saver::finish`] writes the final checkpoint covering all accumulated observations).
+/// Routine poller observations (`d.observe`) stay in memory and do not trigger periodic background disk writes.
 pub(crate) async fn run(d: Arc<Daemon>, mut stopped: oneshot::Receiver<()>) {
-    let ((mut kept, mut any), mut asked) = (d.unsaved(), d.saves.unanswered.clone());
+    let ((mut kept, _any), mut asked) = (d.unsaved(), d.saves.unanswered.clone());
     loop {
         let first = tokio::select! {
             biased;
             _ = &mut stopped => return,
             changed = asked.changed() => changed.map(|()| Duration::ZERO),
             changed = kept.changed() => changed.map(|()| DEBOUNCE),
-            changed = any.changed() => changed.map(|()| OBSERVED),
         };
         let Ok(wait) = first else {
             return;
         };
         let mut due = tokio::time::Instant::now() + wait;
-        // A change worth keeping while observations wait brings the save forward; a request brings it to now.
+        // A durable request while debouncing brings the save to now.
         loop {
             tokio::select! {
                 biased;
@@ -572,15 +713,10 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stopped: oneshot::Receiver<()>) {
                     Ok(()) => due = tokio::time::Instant::now(),
                     Err(_) => return,
                 },
-                changed = kept.changed() => match changed {
-                    Ok(()) => due = due.min(tokio::time::Instant::now() + DEBOUNCE),
-                    Err(_) => return,
-                },
             }
         }
         asked.borrow_and_update();
         kept.borrow_and_update();
-        any.borrow_and_update();
         save_covering(&d);
     }
 }
@@ -702,9 +838,9 @@ mod tests {
         let target = path(dir.path());
         let p = Staged::create(dir.path()).expect("1. p claims its file");
         let q = Staged::create(dir.path()).expect("1. q claims its file");
-        q.publish(&newer, &target).expect("2. q publishes");
+        q.publish(&newer, &target, true).expect("2. q publishes");
         assert_eq!(std::fs::read(&target).unwrap(), newer, "2. q's snapshot is published");
-        let p_published = p.publish(&older, &target);
+        let p_published = p.publish(&older, &target, true);
         let published = std::fs::read(&target).unwrap();
         assert!(
             published == older || published == newer,
@@ -867,5 +1003,105 @@ mod tests {
         let (c, _c) = successor();
         assert_eq!(restore(&c), Ok(()), "3 (c). an absent state starts empty");
         assert_eq!(jobs(&c), Vec::new(), "3 (c). nothing to restore");
+    }
+
+    #[test]
+    fn split_persistence_keeps_live_checkpoints_in_runtime_dir_and_only_writes_changed_prefs_to_state_dir() {
+        let (_base, root) = daemon(json!({}));
+        let state_dir = root.path().join("state");
+        let runtime_dir = root.path().join("runtime");
+        let fresh_runtime = root.path().join("runtime-reboot");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&fresh_runtime).unwrap();
+
+        let (d, _unused) = daemon(json!({
+            "state_dir": &state_dir,
+            "runtime_dir": &runtime_dir,
+        }));
+        d.update(|s| {
+            s.serve_wanted = true;
+            s.profile_override = Some("dflash2".into());
+        });
+        register(&d, Side::Host(1000), spec(None));
+        save(&d);
+
+        assert!(path(&runtime_dir).exists(), "live checkpoint lives in runtime_dir");
+        assert!(!path(&state_dir).exists(), "state_dir must not get live state.json writes");
+        assert!(prefs_path(&state_dir).exists(), "reboot-persistent prefs live in state_dir");
+        let prefs_mtime_1 = std::fs::metadata(prefs_path(&state_dir)).unwrap().modified().unwrap();
+
+        // Adding more jobs updates runtime_dir/state.json without rewriting state_dir/prefs.json.
+        std::thread::sleep(Duration::from_millis(20));
+        register(&d, Side::Host(1000), spec(Some("kernel-b")));
+        save(&d);
+        let prefs_mtime_2 = std::fs::metadata(prefs_path(&state_dir)).unwrap().modified().unwrap();
+        assert_eq!(prefs_mtime_1, prefs_mtime_2, "unchanged prefs must not rewrite prefs.json on SSD");
+
+        // Same-boot restart restores all jobs and prefs from runtime_dir/state.json.
+        let (same_boot, _u2) = daemon(json!({
+            "state_dir": &state_dir,
+            "runtime_dir": &runtime_dir,
+        }));
+        assert_eq!(restore(&same_boot), Ok(()));
+        assert_eq!(jobs(&same_boot), jobs(&d));
+        assert!(same_boot.with(|s| s.serve_wanted && s.profile_override.as_deref() == Some("dflash2")));
+
+        // Post-reboot start (empty tmpfs runtime_dir): restores prefs from state_dir/prefs.json.
+        let (after_reboot, _u3) = daemon(json!({
+            "state_dir": &state_dir,
+            "runtime_dir": &fresh_runtime,
+        }));
+        assert_eq!(restore(&after_reboot), Ok(()));
+        assert_eq!(jobs(&after_reboot), Vec::new());
+        assert!(after_reboot.with(|s| s.serve_wanted && s.profile_override.as_deref() == Some("dflash2")));
+    }
+
+    #[test]
+    fn split_persistence_migrates_legacy_state_json_on_first_upgrade() {
+        let (_base, root) = daemon(json!({}));
+        let state_dir = root.path().join("state");
+        let runtime_dir = root.path().join("runtime");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        // Simulate pre-upgrade daemon writing state_dir/state.json.
+        let (old, _u1) = daemon(json!({ "state_dir": &state_dir }));
+        old.update(|s| s.serve_wanted = true);
+        register(&old, Side::Host(1000), spec(None));
+        save(&old);
+        assert!(path(&state_dir).exists());
+
+        // Upgraded daemon with runtime_dir migrates seamlessly on same-boot restart.
+        let (new_d, _u2) = daemon(json!({
+            "state_dir": &state_dir,
+            "runtime_dir": &runtime_dir,
+        }));
+        assert_eq!(restore(&new_d), Ok(()));
+        assert_eq!(jobs(&new_d), jobs(&old), "same-boot upgrade preserves every job");
+        assert!(new_d.with(|s| s.serve_wanted));
+        assert!(path(&runtime_dir).exists(), "checkpoint moved to runtime_dir");
+        assert!(prefs_path(&state_dir).exists(), "prefs written to state_dir");
+        assert!(!path(&state_dir).exists(), "obsolete legacy state.json removed from state_dir");
+    }
+
+    #[test]
+    fn saver_does_not_write_on_poller_observations_alone() {
+        let (d, dir) = daemon(json!({}));
+        let rt = runtime();
+        let saver = {
+            let _entered = rt.enter();
+            Saver::spawn(d.clone())
+        };
+        for _ in 0..5 {
+            d.observe(|_| {});
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !path(dir.path()).exists(),
+            "routine d.observe() poller ticks must never trigger background state.json writes"
+        );
+        rt.block_on(saver.finish(&d));
+        assert!(path(dir.path()).exists(), "graceful shutdown finish() writes the final snapshot");
     }
 }

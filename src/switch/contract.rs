@@ -25,6 +25,7 @@ pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
         eprintln!("gpu-queue: journal of a contract violation failed: {error}; {}", job.handle);
     }
     job.violation_notice(violation);
+    d.keep();
 }
 
 /// The grant's working phase ends: its run ends, it releases its lease or it begins VRAM retention. The rules

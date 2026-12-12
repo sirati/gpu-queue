@@ -25,6 +25,7 @@ pub struct Daemon {
     pub config_path: PathBuf,
     pub secret: Secret,
     state_dir: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
     state: Mutex<State>,
     bump: watch::Sender<u64>,
     /// Bumped whenever a card observation is applied, so `WatchCard` subscribers wake only on fresh card reads.
@@ -77,6 +78,14 @@ impl Daemon {
         let state_dir = config.state_dir.clone().or_else(|| {
             std::env::var_os("STATE_DIRECTORY").and_then(|dirs| std::env::split_paths(&dirs).next())
         });
+        let runtime_dir = config.runtime_dir.clone().or_else(|| {
+            if config.state_dir.is_none() {
+                std::env::var_os("RUNTIME_DIRECTORY")
+                    .and_then(|dirs| std::env::split_paths(&dirs).next())
+            } else {
+                None
+            }
+        });
         let secret = Secret::load_or_create(state_dir.as_deref())?;
         let journal_dir = state_dir.clone().unwrap_or_else(|| {
             config_path
@@ -98,6 +107,7 @@ impl Daemon {
             config_path,
             secret,
             state_dir,
+            runtime_dir,
             state: Mutex::new(State::new(backoff, card.configured())),
             bump,
             card_bump,
@@ -119,6 +129,25 @@ impl Daemon {
 
     pub fn state_dir(&self) -> Option<&std::path::Path> {
         self.state_dir.as_deref()
+    }
+
+    pub fn runtime_dir(&self) -> Option<&std::path::Path> {
+        self.runtime_dir.as_deref()
+    }
+
+    /// Directory where same-boot live checkpoints (`state.json`) are written (`runtime_dir` when set,
+    /// otherwise `state_dir`).
+    pub fn checkpoint_dir(&self) -> Option<&std::path::Path> {
+        self.runtime_dir.as_deref().or(self.state_dir.as_deref())
+    }
+
+    /// True when same-boot checkpoints live in a separate `runtime_dir` (e.g. tmpfs) from persistent
+    /// `state_dir`, so SSD writes happen only for `prefs.json` changes, `history/`, and `failures.jsonl`.
+    pub fn split_persistence(&self) -> bool {
+        match (self.runtime_dir.as_deref(), self.state_dir.as_deref()) {
+            (Some(rt), Some(st)) => rt != st,
+            _ => false,
+        }
     }
 
     /// A decision waits on a card sample newer than the last one.
@@ -262,6 +291,7 @@ fn abandon_detached(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             job.departing = true;
             job.end_reason.get_or_insert((end, why.into()));
             super::enforcement::signal(d, job, Sig::Term);
+            d.keep();
             let d = d.clone();
             tokio::spawn(async move {
                 super::departure::settle(&d, side, id).await;
@@ -319,6 +349,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 } else {
                     job.runner(RunnerEvent::Yield);
                 }
+                d.keep();
             }
         }
     }
@@ -351,12 +382,14 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 };
                 s.ninfer.phase = NPhase::Queued;
                 s.skip_linger = false;
+                d.keep();
                 eprintln!("gpu-switch: NInfer queued");
             }
         }
         NPhase::Queued => {
             if !s.serve_wanted || s.arbiter.is_none() {
                 s.ninfer.phase = NPhase::Idle;
+                d.keep();
             }
         }
         NPhase::Starting | NPhase::Serving => {
@@ -366,6 +399,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 s.ninfer.phase = NPhase::Releasing;
                 s.ninfer.stopped_at = Some(now);
                 s.ninfer.restart = false;
+                d.keep();
             } else if stop && s.arbiter.is_some() {
                 s.ninfer.restart = s.restart_requested && s.serve_wanted && !s.switch_requested;
                 s.switch_requested = false;
@@ -377,6 +411,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                         drain_timeout_secs: cfg.drain_timeout_secs,
                     });
                 }
+                d.keep();
                 eprintln!("gpu-switch: stopping NInfer");
             }
         }
@@ -385,6 +420,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 s.ninfer.phase = NPhase::Releasing;
                 s.ninfer.stopped_at = Some(now);
                 s.ninfer.restart = false;
+                d.keep();
             }
         }
         NPhase::Releasing => {
@@ -405,6 +441,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                             s.ninfer.phase = NPhase::Idle;
                             s.ninfer.failed = false;
                             s.left_gpu_at = Some(now);
+                            d.keep();
                             eprintln!("gpu-switch: NInfer off the GPU, it belongs to the line");
                         }
                     }
@@ -443,6 +480,7 @@ fn start_ninfer(d: &Daemon, s: &mut State) {
             host_context_mib: host_cache,
         });
     }
+    d.keep();
     eprintln!("gpu-switch: NInfer admitted, start sent");
 }
 
@@ -804,7 +842,7 @@ fn revoke_idle_places(d: &Daemon, s: &mut State, reason: String) -> bool {
     true
 }
 
-fn admit(s: &mut State, side: Side, id: u64, now: Instant) {
+fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
     s.idle_since = None;
     let Some(job) = s.job_mut(side, id) else {
         return;
@@ -826,6 +864,7 @@ fn admit(s: &mut State, side: Side, id: u64, now: Instant) {
     job.blocker = None;
     job.requeued = false;
     job.go();
+    d.keep();
     eprintln!("gpu-switch: job {} admitted", job.handle);
 }
 
@@ -1281,7 +1320,7 @@ fn admit_pass(
                 });
                 match verdict {
                     Ok(()) => {
-                        admit(s, side, id, now);
+                        admit(d, s, side, id, now);
                         holders = Holders::of(s);
                         if mode == Mode::Exclusive {
                             blocked = Some(Holders::blocker(BlockerKind::ExclusiveRunning, &[share]));
@@ -1400,7 +1439,7 @@ fn admit_members(d: &Daemon, s: &mut State, now: Instant) {
         .collect();
     for (side, id) in members {
         match super::card::usable(d, s) {
-            super::card::Usable::Card(_) => admit(s, side, id, now),
+            super::card::Usable::Card(_) => admit(d, s, side, id, now),
             super::card::Usable::Unanswered(_) | super::card::Usable::Lost(_) => {}
         }
     }
@@ -1694,6 +1733,7 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
     if was_running {
         s.left_gpu_at = Some(Instant::now());
     }
+    d.keep();
 }
 
 #[cfg(test)]

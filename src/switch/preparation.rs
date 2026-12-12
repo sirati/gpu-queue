@@ -1120,6 +1120,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     for (side, id, telling) in &told {
         let job = s.job_mut(*side, *id).expect("waiting job");
         job.place.as_mut().expect("a place").told_at = Some(now_unix());
+        d.keep();
         records.push(super::journal::Journal::told_entry(job, telling));
     }
     // The pass's decisions are durable before any place hears them.

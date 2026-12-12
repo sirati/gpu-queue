@@ -126,6 +126,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
                 } else {
                     job.runner(RunnerEvent::Yield);
                 }
+                d.keep();
             }
         }
     }

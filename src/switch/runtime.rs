@@ -30,6 +30,7 @@ pub fn reconcile(d: &Daemon, s: &mut State) {
                     ),
                 ));
                 super::enforcement::signal(d, job, Sig::Int);
+                d.keep();
             }
         }
     }
