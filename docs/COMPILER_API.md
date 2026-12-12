@@ -704,7 +704,51 @@ when not blocked by host RAM). A tearing-down
 job lets head-of-line shared jobs join as VRAM drains, but authorizes `0 s` of EASY backfill (and
 `0 s` predicted remaining time for preparation lookahead) so its cleanup safety deadline never lets
 later shared jobs jump ahead of a waiting exclusive job.
-Shared jobs co-locate freely whenever VRAM allows it; when a co-resident process is actively
+### Shared GPU startup for exclusive leases
+
+Finish host preparation before requesting the GPU. An exclusive lease can opt
+into a shared first grant by declaring all three figures at registration.
+The same keywords work on `Lease`, `acquire_place` and `PlaceWaiter.add`.
+Transferred places keep the declaration. Call `place.lease(vram=0, ...)` as
+usual. The authenticated lease owner controls the transitions.
+
+```python
+GiB = 1 << 30
+with gpu_queue.Lease(mode="exclusive", vram=0, expected_runtime_secs=60,
+                     startup_secs=6, startup_vram=2*GiB, exclusive_vram=16*GiB) as lease:
+    upload_inputs()
+    lease.reserve_startup_vram(3*GiB)  # total, including the original 2 GiB
+    bind_workspace()
+    lease.begin_exclusive()
+    measure()
+    lease.begin_teardown(30)
+    release_allocations()
+```
+
+All sizes are positive bytes. Startup seconds estimate GPU work, starting at
+grant, excluding blocked gates. The estimate never triggers promotion. A
+starter may share with ordinary shared jobs or draining teardown allocations.
+Only one starter can hold a grant. Cooperative shared work cannot overlap
+startup in either direction. A later shared job must have a positive runtime
+estimate and satisfy `remaining_startup <= shared_seconds / 2`. For example,
+with 10 s remaining a 20 s job passes and a 19 s job waits. The job must also
+fit beside the larger of the current startup reservation and exclusive peak,
+accounting for existing reservations, measured usage and teardown memory.
+
+Request a larger total before allocating it. Equal totals are idempotent.
+A blocked request shows `waitVRAM`. Promotion shows `waitEXCL` until the
+other jobs, including teardown, have departed and a fresh sample permits
+exclusive access. Neither gate admits new neighbors. Both waits count as
+contention and pause the GPU hold clock. Startup work itself counts toward
+the grant and remains subject to GPU usage rules. Promotion is irreversible.
+A lease can still fail, cancel or release while starting. Teardown never
+returns to startup. The declared mode stays exclusive. Owner JSON reports
+`gpu_phase`, `startup`, `vram` and a pending `requested_vram`. The client
+requires `startup_protocol=1` for this opt-in feature.
+
+### Shared GPU accounting
+
+Outside GPU startup, shared jobs co-locate when VRAM and queue order allow it; when a co-resident process is actively
 computing and taking most of the GPU utilization (`other_sm >= 50%` or card-wide `utilization >= 75%`),
 intervals where a co-resident job shows no per-PID SM activity are recorded in
 `JobTiming.contended_seconds` and excluded from `JobTiming.gpu_seconds` (used by `max_runtime_secs`,

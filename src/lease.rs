@@ -218,6 +218,9 @@ fn open(
     }
     let job: LeaseJob = serde_json::from_value(reply["job"].clone())
         .map_err(|error| SessionError::Refused(format!("invalid lease reply: {error}")))?;
+    if request.startup.is_some() && job.startup_protocol != 1 {
+        return Err(SessionError::Refused("gpu-switch lacks shared GPU startup".into()));
+    }
     Ok((stream, reader, job, reply))
 }
 
@@ -967,6 +970,9 @@ impl Told {
         if let Some(reason) = session.poll_revoked() {
             return Err(PlaceError::Revoked(reason));
         }
+        if session.request.startup.is_some() && session.job.startup_protocol != 1 {
+            return Err(PlaceError::Unavailable("gpu-switch lacks shared GPU startup".into()));
+        }
         if session.request.prepares {
             session.ready = Some(ready.clone());
             session.send(&Request::Ready(ready), check)?;
@@ -1097,6 +1103,25 @@ impl Lease {
             ready: None,
             revoked: None,
         }))
+    }
+
+    /// Wait for an absolute reservation. Idempotent across lost acknowledgements.
+    pub fn reserve_startup_vram(&self, total_bytes: u64) -> Result<(), String> {
+        self.startup_gate(Some(total_bytes), || Ok(()))
+    }
+
+    pub fn begin_exclusive(&self) -> Result<(), String> {
+        self.startup_gate(None, || Ok(()))
+    }
+
+    pub(crate) fn startup_gate(&self, target: Option<u64>, mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+        let request = Request::StartupGate { resume: self.identity.clone(), target };
+        loop {
+            check()?;
+            if self.owner_rpc::<bool>(&request, "GPU startup")? {
+                return Ok(());
+            }
+        }
     }
 
     /// Begin bounded no-compute VRAM teardown: releases exclusivity for admission so fitting shared
@@ -1803,6 +1828,9 @@ impl PlaceMux {
                     if let Some(warning) = warning {
                         eprintln!("gpu-queue: warning: {warning}");
                     }
+                    if request.startup.is_some() && job.startup_protocol != 1 {
+                        return Err(PlaceError::Unavailable("gpu-switch lacks shared GPU startup".into()));
+                    }
                     crate::protocol::idle_echoed(request.idle_only, job.idle_only)
                         .map_err(PlaceError::Unavailable)?;
                     if job.watchdog != request.watchdog {
@@ -2216,6 +2244,7 @@ mod place_tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         }
     }

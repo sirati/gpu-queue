@@ -1649,6 +1649,7 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
         idle_only: false,
         idle_dwell_secs: None,
         prepare_lead_secs: None,
+        startup: None,
         host_memory_bytes: None,
     };
 

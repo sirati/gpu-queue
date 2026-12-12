@@ -64,6 +64,25 @@ def worker(scenario, socket_path, checkpoint, directory):
                             independent=scenario == 'independent', runtime_dir=str(directory),
                             daemon_executable=str(BINS / 'gpu-switch'), nvml=str(NVML),
                             watchdog='lenient' if scenario == 'watchdog_lenient' else 'standard')
+    if scenario == 'gpu_start':
+        with gpu_queue.Lease(socket=socket_path, mode='exclusive', expected_runtime_secs=60,
+                             startup_secs=6, startup_vram=2 << 30, exclusive_vram=20 << 30) as lease:
+            claim = Path(os.environ['NINFER_MOCK_GPU_DIR']) / str(os.getpid())
+            claim.write_text('mem=1024 sm=50 type=C')
+            (directory / 'ready').touch()
+            while not (directory / 'grow').exists():
+                time.sleep(.02)
+            lease.reserve_startup_vram(16 << 30)
+            lease.reserve_startup_vram(16 << 30)
+            (directory / 'grown').touch()
+            lease.begin_exclusive()
+            lease.begin_exclusive()
+            (directory / 'sole').touch()
+            while not (directory / 'finish').exists():
+                time.sleep(.02)
+            lease.begin_teardown(30)
+            claim.unlink()
+        return
     if scenario == 'collected':
         import gc
         def cyclic_lease():
@@ -392,6 +411,38 @@ class PythonShutdownTests(unittest.TestCase):
                 assert lease.settle_vram(peak_bytes=1 << 30) == 0
             ''')], env=self.environment, capture_output=True, text=True, timeout=8)
         self.assertEqual(excl.returncode, 0, excl.stderr)
+
+    def test_startup_grows_during_teardown_then_promotes_after_restart(self):
+        old, teardown = self.start_worker('vram_retain', 'teardown')
+        self.wait_for(lambda: (teardown / 'ready').exists())
+        owner, startup = self.start_worker('gpu_start', 'startup')
+        self.wait_for(lambda: (startup / 'ready').exists())
+
+        def row():
+            return next(job for job in self.status() if job['runner_pid'] == owner.pid)
+
+        initial = row()
+        self.assertEqual((initial['gpu_phase'], initial['mode'], initial['vram']),
+                         ('starting', 'exclusive', 2 << 30))
+        (startup / 'grow').touch()
+        self.wait_for(lambda: row().get('gpu_phase') == 'waitVRAM')
+        self.assertEqual(row()['requested_vram'], 16 << 30)
+        self.assertFalse((startup / 'grown').exists())
+        (teardown / 'shrink').touch()
+        self.wait_for(lambda: row().get('gpu_phase') == 'waitEXCL')
+        self.assertEqual(row()['vram'], 16 << 30)
+        before = row()['timing']['gpu_seconds']
+        self.restart_daemon()
+        self.wait_for(lambda: row().get('gpu_phase') == 'waitEXCL')
+        self.assertEqual(row()['id'], initial['id'])
+        self.assertAlmostEqual(row()['timing']['gpu_seconds'], before, places=4)
+        self.assertFalse((startup / 'sole').exists())
+        (teardown / 'finish').touch()
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.wait_for(lambda: (startup / 'sole').exists())
+        self.assertEqual((row()['state'], row().get('gpu_phase')), ('running', None))
+        (startup / 'finish').touch()
+        self.assertEqual(owner.wait(timeout=5), 0)
 
     def test_vram_retention_releases_exclusivity_and_admits_by_actual_free_memory(self):
         retained, directory = self.start_worker('vram_retain', 'retainer')
@@ -1197,6 +1248,30 @@ print(json.dumps(claim.release()), flush=True)
             env=self.environment, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(direct_proc.returncode, 0, direct_proc.stderr)
+
+    def test_gpu_startup_survives_place_waiter_transfer(self):
+        child = textwrap.dedent('''
+            import gpu_queue, sys
+            place = gpu_queue.inherited_place(gpu_queue.PlaceHandover.from_json(sys.stdin.readline()))
+            with place.lease(vram=0, expected_runtime_secs=30) as lease:
+                lease.reserve_startup_vram(3 << 30)
+                lease.begin_exclusive()
+        ''')
+        parent = textwrap.dedent('''
+            import gpu_queue, subprocess, sys
+            with gpu_queue.PlaceWaiter(socket=sys.argv[1]) as waiter:
+                waiter.add("start", mode="exclusive", expected_runtime_secs=30,
+                           startup_secs=5, startup_vram=2 << 30, exclusive_vram=12 << 30)
+                while waiter.next_event(timeout=5)["event"] != "prepare":
+                    pass
+                with subprocess.Popen([sys.executable, "-c", sys.argv[2]],
+                                      stdin=subprocess.PIPE, text=True) as worker:
+                    worker.communicate(waiter.transfer("start", worker.pid), timeout=5)
+                    assert worker.returncode == 0
+        ''')
+        proc = subprocess.run([sys.executable, '-c', parent, str(self.socket), child],
+                              env=self.environment, capture_output=True, text=True, timeout=12)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_place_waiter_transfer_zero_fds_cancel_and_fork(self):
         child_script = textwrap.dedent(r'''

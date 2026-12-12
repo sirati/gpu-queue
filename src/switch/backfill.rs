@@ -65,6 +65,8 @@ impl RunningHorizon {
     /// a teardown safety deadline (e.g. 300 s) is an upper bound for a ~1-2 s cleanup, not
     /// guaranteed occupancy behind which later shared jobs may jump an exclusive waiter.
     pub fn backfill_remaining(&self, cfg: &SwitchConfig, j: &Job, now: Instant) -> Option<f64> {
+        // Exclusive execution after startup cannot provide shared backfill time.
+        if j.starting() { return Some(0.0); }
         if j.yield_sent || j.kill.is_some() || j.departing || j.retention.is_some() {
             return Some(0.0);
         }

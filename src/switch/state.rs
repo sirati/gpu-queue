@@ -116,6 +116,7 @@ pub struct FinalReport {
 }
 
 pub struct Job {
+    pub(super) gpu_start: Option<super::gpu_start::Phase>,
     pub retention: Option<super::retention::Retention>,
     /// Monotonically shrunk VRAM reservation after `Request::SettleVram` on a running shared lease.
     pub settled_vram: Option<u64>,
@@ -207,6 +208,7 @@ impl Job {
     pub fn mode(&self) -> Mode {
         match self.retention {
             Some(_) => Mode::Shared,
+            None if self.starting() => Mode::Shared,
             None => self.spec.mode,
         }
     }
@@ -214,6 +216,7 @@ impl Job {
     pub fn reserved_vram(&self) -> u64 {
         match self.retention {
             Some(_) => 0,
+            None if self.starting() => self.gpu_start.unwrap().reserved,
             None => self.settled_vram.unwrap_or(self.spec.vram),
         }
     }

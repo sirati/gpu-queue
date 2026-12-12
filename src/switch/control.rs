@@ -94,6 +94,14 @@ async fn write_lease<T: serde::Serialize>(w: &mut OwnedWriteHalf, v: &T) -> std:
     write_line(w, &v).await
 }
 
+fn validate_lease(spec: &JobSpec, group: &Option<String>) -> Result<(), String> {
+    spec.validate()?;
+    if spec.startup.is_some() && group.is_some() {
+        return Err("GPU startup cannot join a shared group".into());
+    }
+    Ok(())
+}
+
 async fn connection(
     d: Arc<Daemon>,
     stream: UnixStream,
@@ -128,6 +136,9 @@ async fn connection(
                 census: Some(d.with(|s| census(s, side, group.as_deref()))),
                 ..Reply::ok()
             },
+            Request::StartupGate { resume, target } => {
+                super::gpu_start::gate(&d, side, peer_pid, &resume, target).await
+            }
             Request::RetainVram { resume, seconds } => {
                 d.update(|s| super::retention::request(&d, s, side, peer_pid, &resume, seconds))
             }
@@ -677,6 +688,7 @@ fn new_job(
     sj.jobs.insert(
         id,
         Job {
+            gpu_start: None,
             retention: None,
             settled_vram: None,
             terminal_status: None,
@@ -773,6 +785,9 @@ fn resume_job(
         .job_mut(side, resume.id)
         .filter(|j| j.token == resume.token)
     {
+        if new.spec.startup != job.spec.startup {
+            return Err("cannot change GPU startup on resume".into());
+        }
         if let Some(owner) = super::preparation::transferred_from(job, peer_pid) {
             return Ok(Resumed {
                 id: job.id,
@@ -891,6 +906,10 @@ async fn runner_session(
         log_dir,
         resume,
     } = request;
+    if spec.startup.is_some() {
+        let _ = write_line(&mut w, &Reply::error("GPU startup requires a native lease")).await;
+        return;
+    }
     if cmd.is_empty() {
         let _ = write_line(&mut w, &Reply::error("empty command")).await;
         return;
@@ -1095,6 +1114,7 @@ async fn lease_session(
         idle_only,
         idle_dwell_secs,
         prepare_lead_secs,
+        startup,
         host_memory_bytes,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
@@ -1119,9 +1139,10 @@ async fn lease_session(
         idle_only,
         idle_dwell_secs,
         prepare_lead_secs,
+        startup,
         host_memory_bytes,
     };
-    if let Err(e) = spec.validate() {
+    if let Err(e) = validate_lease(&spec, &group) {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
         return;
     }
@@ -1192,6 +1213,7 @@ async fn lease_session(
                 resume,
                 contract_protocol: 2,
                 cancel_protocol: 1,
+                startup_protocol: 1,
                 vram_retention_protocol: 2,
                 vram_settle_protocol: 1,
                 timing_protocol: 1,
@@ -1362,6 +1384,7 @@ fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
         resume: resume_of(s, side, id).expect("inserted"),
         contract_protocol: 2,
         cancel_protocol: 1,
+        startup_protocol: 1,
         vram_retention_protocol: 2,
         vram_settle_protocol: 1,
         timing_protocol: 1,
@@ -1500,6 +1523,7 @@ async fn place_mux_session(
                                 idle_only,
                                 idle_dwell_secs,
                                 prepare_lead_secs,
+                                startup,
                                 host_memory_bytes,
                             } = request;
                             if shutdown_grace_secs
@@ -1528,9 +1552,10 @@ async fn place_mux_session(
                                 idle_only,
                                 idle_dwell_secs,
                                 prepare_lead_secs,
+                                startup,
                                 host_memory_bytes,
                             };
-                            if let Err(error) = spec.validate() {
+                            if let Err(error) = validate_lease(&spec, &group) {
                                 let ev = PlaceMuxEvent::Error { client_id, error };
                                 if write_line(&mut w, &ev).await.is_err() {
                                     break;
@@ -1928,6 +1953,7 @@ pub(crate) mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         }
     }

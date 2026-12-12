@@ -94,9 +94,31 @@ impl WatchdogPolicy {
     }
 }
 
+/// An exclusive lease may first run a shared GPU startup phase.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuStartup {
+    pub seconds: f64,
+    pub vram: u64,
+    pub exclusive_vram: u64,
+}
+
+impl GpuStartup {
+    pub fn validate(self, mode: Mode, cooperative: bool) -> Result<(), String> {
+        if mode != Mode::Exclusive || cooperative {
+            return Err("GPU startup requires a non-cooperative exclusive lease".into());
+        }
+        if !self.seconds.is_finite() || self.seconds <= 0.0 || self.vram == 0 || self.exclusive_vram == 0 {
+            return Err("GPU startup needs positive seconds, startup VRAM and exclusive VRAM".into());
+        }
+        Ok(())
+    }
+}
+
 /// What a submit declares; shared by the CLI, the runner and the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<GpuStartup>,
     pub mode: Mode,
     /// Declared peak VRAM in bytes; 0 for exclusive.
     pub vram: u64,
@@ -143,6 +165,9 @@ pub const SHARE_MAX: usize = 128;
 
 impl JobSpec {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(startup) = self.startup {
+            startup.validate(self.mode, self.cooperative)?;
+        }
         match self.mode {
             Mode::Shared if self.vram == 0 => {
                 return Err(
@@ -287,6 +312,8 @@ pub enum Request {
         #[serde(default)]
         group: Option<String>,
     },
+    /// Absolute target, or None to request exclusive execution.
+    StartupGate { resume: Resume, target: Option<u64> },
     /// Irreversibly release exclusivity for bounded VRAM-only retention.
     RetainVram {
         resume: Resume,
@@ -426,6 +453,8 @@ pub struct Resume {
 /// What a lease client asks for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<GpuStartup>,
     #[serde(default)]
     pub category: Category,
     #[serde(default)]
@@ -756,6 +785,12 @@ impl OwnJob {
 /// A job of the viewer's own side: everything.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OwnJob {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<GpuStartup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_vram: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_retention_deadline: Option<f64>,
     #[serde(default)]
@@ -1444,6 +1479,8 @@ pub struct ShutdownRequest {
 /// The job a lease reply names, and how to resume it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseJob {
+    #[serde(default)]
+    pub startup_protocol: u64,
     /// 2: the service tells the holder of a GPU usage contract breach instead of ending the grant, and answers
     /// the end of a session (release or cancellation) with every rule the grant broke; a failure report does not
     /// end the session.

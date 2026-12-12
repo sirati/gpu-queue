@@ -89,6 +89,9 @@ impl Claim<'_> {
         if let Some(share) = &self.spec.share {
             canonical.push_str(&format!("|share={share}"));
         }
+        if let Some(start) = self.spec.startup {
+            canonical.push_str(&format!("|startup={}:{}:{}", start.seconds.to_bits(), start.vram, start.exclusive_vram));
+        }
         if self.spec.idle_only {
             canonical.push_str("|idle_only");
         }
@@ -212,6 +215,7 @@ mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         };
         let key = Placement { class: 1, ns: 42 };
@@ -256,6 +260,7 @@ mod tests {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         };
         let key = Placement { class: 1, ns: 42 };

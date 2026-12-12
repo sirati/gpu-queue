@@ -298,6 +298,7 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         idle_only: false,
         idle_dwell_secs: None,
         prepare_lead_secs: None,
+        startup: None,
         host_memory_bytes: None,
     };
 
@@ -616,6 +617,7 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 idle_only: false,
                 idle_dwell_secs: None,
                 prepare_lead_secs: None,
+                startup: None,
                 host_memory_bytes: None,
             },
         )

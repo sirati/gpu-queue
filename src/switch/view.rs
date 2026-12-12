@@ -124,6 +124,9 @@ fn viewed_processes(j: &Job, requester: Option<&PidNamespace>) -> Vec<GpuProcess
 
 fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
     OwnJob {
+        startup: j.spec.startup,
+        gpu_phase: j.gpu_start.filter(|_| j.starting()).map(|p| p.label().into()),
+        requested_vram: j.gpu_start.filter(|_| j.starting()).and_then(|p| p.target()),
         vram_retention_deadline: j.retention.as_ref().map(|r| r.deadline),
         watchdog: j.spec.watchdog,
         terminal_status: j.terminal_status,

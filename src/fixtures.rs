@@ -5,6 +5,9 @@ use crate::protocol::{
 
 pub fn own(id: u64, state: JobState) -> OwnJob {
     OwnJob {
+        startup: None,
+        gpu_phase: None,
+        requested_vram: None,
         vram_retention_deadline: None,
         watchdog: Default::default(),
         terminal_status: None,

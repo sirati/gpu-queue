@@ -328,6 +328,7 @@ impl SpecFlags {
             idle_only: self.idle_only,
             idle_dwell_secs: self.idle_dwell_secs,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         };
         spec.validate()?;
@@ -459,6 +460,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             idle_only: spec.idle_only,
             idle_dwell_secs: spec.idle_dwell_secs,
             prepare_lead_secs,
+            startup: None,
             host_memory_bytes,
         },
         cancel: CancelFile::new(cancel),

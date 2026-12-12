@@ -98,6 +98,7 @@ fn run() -> Result<i32, String> {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
             shutdown_grace_secs: None,
             watchdog,

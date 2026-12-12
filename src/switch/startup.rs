@@ -19,6 +19,7 @@ fn awaiting_allocation(job: &Job) -> bool {
     job.state == JobState::Stopping
         || (job.state == JobState::Running
             && job.retention.is_none()
+            && (!job.gate_waiting() || job.shutdown.is_some())
             && (job.kill.is_none() || job.shutdown.is_some()))
 }
 
@@ -142,7 +143,8 @@ pub async fn run(d: Arc<Daemon>) {
                                 }
                             } else if awaiting_allocation(job) {
                                 let limit = secs(Thresholds::of(&d.config).vram);
-                                observe(&d, job, allocated, observed_at, admitted, limit);
+                                let start = admitted + Duration::from_nanos(job.gate_delay());
+                                observe(&d, job, allocated, observed_at, start.min(observed_at), limit);
                             }
                             if job.state != prev_state
                                 || job.police.allocated != prev_allocated

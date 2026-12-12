@@ -402,6 +402,7 @@ impl Server {
             idle_only: false,
             idle_dwell_secs: None,
             prepare_lead_secs: None,
+            startup: None,
             host_memory_bytes: None,
         };
         spec.validate()?;

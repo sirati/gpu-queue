@@ -591,7 +591,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     declared: 0,
                     actual: Some(0),
                 });
-                holder.declared = holder.declared.max(j.reserved_vram());
+                holder.declared = holder.declared.max(j.join_reservation());
                 if unverified {
                     holder.actual = None;
                 } else {
@@ -637,8 +637,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 }
                 declared_by_party
                     .entry(j.party())
-                    .and_modify(|d| *d = (*d).max(j.reserved_vram()))
-                    .or_insert(j.reserved_vram());
+                    .and_modify(|d| *d = (*d).max(j.join_reservation()))
+                    .or_insert(j.join_reservation());
             }
             let running_declared: u64 = declared_by_party
                 .values()
@@ -770,7 +770,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             (counted, share_ahead)
         };
         let job_foreign_blocked = foreign_card.is_some_and(|card| {
-            job.mode() == Mode::Exclusive
+            job.mode() == Mode::Exclusive && job.spec.startup.is_none()
                 && super::daemon::foreign_busy(s, Some(card), &s.tree(job.pid_host)) > 0
         });
         let declared_expected = crate::estimate::seconds(job.spec.expected_runtime_secs).map(|s| s as f64);
@@ -804,7 +804,16 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .map_or(prev_finish, |w| w.finish)
                 .max_with(running_all_finish);
             wave_index = next_wave_index;
-        } else if same_running_group {
+        } else if job.spec.startup.is_some_and(|plan| {
+            !exclusive_barrier && open_wave.is_none() && !running_exclusive
+                && !s.running().any(|holder| holder.starting() || holder.spec.cooperative)
+                && backfill_avail.is_none_or(|avail| avail >= plan.vram as i128)
+        }) {
+            // Prepare for the shared grant now, while preserving the exclusive wave behind it.
+            shadow_wait = Horizon::Secs(0.0);
+            wave_index = next_wave_index;
+            opens_new_wave = Some((false, shadow_wait, wave_capacity.unwrap_or(0), 0));
+        } else if same_running_group && s.running().all(|holder| holder.allows_join(job, now)) {
             in_wave0 = true;
             wave_index = 0;
             shadow_wait = Horizon::Secs(0.0);
@@ -821,7 +830,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let fits_backfill_vram = backfill_avail.is_none_or(|avail| avail >= extra0 as i128);
             let fits_backfill_time = !exclusive_barrier
                 || declared_expected.is_some_and(|exp| exp <= backfill_window);
-            if running_count > 0 && !running_exclusive && fits_backfill_vram && fits_backfill_time {
+            if running_count > 0 && !running_exclusive && fits_backfill_vram && fits_backfill_time
+                && s.running().all(|holder| holder.allows_join(job, now)) {
                 in_wave0 = true;
                 wave_index = 0;
                 wave0_extra_vram = extra0;

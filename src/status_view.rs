@@ -105,6 +105,11 @@ pub fn display_state(j: &OwnJob) -> Cow<'static, str> {
     if j.state == JobState::Running && j.vram_retention_deadline.is_some() {
         return Cow::Borrowed("teardown");
     }
+    if j.state == JobState::Running {
+        if let Some(phase) = &j.gpu_phase {
+            return Cow::Owned(phase.clone());
+        }
+    }
     if j.state == JobState::Queued {
         match &j.preparation {
             Some(prep) => {

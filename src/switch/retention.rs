@@ -59,6 +59,9 @@ fn begin(
             false => Err("VRAM retention is irreversible and cannot be renewed".into()),
         };
     }
+    if job.gate_waiting() {
+        return Err("finish the pending GPU startup gate before teardown".into());
+    }
     let retention = Retention::new(seconds, monotonic_ns(), now_unix())?;
     let deadline = retention.deadline;
     super::contract::work_ends(d, job);
@@ -98,7 +101,7 @@ fn settle_inner(
         let job = s.owned_lease(side, peer_pid, resume, "VRAM settle")?;
         (
             job.pid_host,
-            job.mode(),
+            job.spec.mode,
             job.retention.is_some(),
             job.reserved_vram(),
             job.telemetry.vram_peak_bytes().unwrap_or(0),

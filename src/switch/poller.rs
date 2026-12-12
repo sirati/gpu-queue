@@ -413,6 +413,9 @@ fn police(
             let Some(root) = job.pid_host else { continue };
             let owned = procs::job_tree(root, parents);
             let own_compute = sample.computes(&owned);
+            if job.gate_waiting() {
+                continue;
+            }
             let contended = !own_compute && is_contended(sample, &owned);
             let use_compute = Some(own_compute);
             if let Some(timing) = &mut job.timing {
@@ -431,7 +434,7 @@ fn police(
             let working = job.end_reason.is_none();
             for rule in job.police.compute_watchdog.observe_with_contention(
                 tick,
-                granted,
+                granted.saturating_add(job.gate_delay()),
                 use_compute,
                 contended,
                 working,

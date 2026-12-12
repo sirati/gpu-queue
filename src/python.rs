@@ -42,6 +42,18 @@ fn place_raised(error: PlaceError, interruption: Option<PyErr>) -> PyErr {
 type Pending = Arc<Mutex<Option<ShutdownRequest>>>;
 static ACTIVE: Mutex<Option<Pending>> = Mutex::new(None);
 
+fn startup_figures(mode: Mode, cooperative: bool, seconds: Option<f64>, initial: Option<u64>, peak: Option<u64>) -> PyResult<Option<crate::protocol::GpuStartup>> {
+    match (seconds, initial, peak) {
+        (None, None, None) => Ok(None),
+        (Some(seconds), Some(vram), Some(exclusive_vram)) => {
+            let plan = crate::protocol::GpuStartup { seconds, vram, exclusive_vram };
+            plan.validate(mode, cooperative).map_err(PyValueError::new_err)?;
+            Ok(Some(plan))
+        }
+        _ => Err(PyValueError::new_err("declare startup_secs, startup_vram and exclusive_vram together")),
+    }
+}
+
 fn yields_at_boundaries(yields: &str) -> PyResult<bool> {
     match yields {
         "interrupt" => Ok(false),
@@ -91,6 +103,20 @@ struct PythonLease {
     place: Option<(Told, ReadyFigures)>,
 }
 
+impl PythonLease {
+    fn wait_startup_gate(&self, py: Python<'_>, target: Option<u64>) -> PyResult<()> {
+        let native = self.native.as_ref().ok_or_else(|| PyRuntimeError::new_err("no active lease"))?;
+        let mut interruption = None;
+        let result = py.detach(|| native.startup_gate(target, || {
+            Python::attach(|py| py.check_signals()).map_err(|error| {
+                interruption = Some(error);
+                "GPU startup interrupted".to_owned()
+            })
+        }));
+        result.map_err(|error| interruption.unwrap_or_else(|| PyRuntimeError::new_err(error)))
+    }
+}
+
 #[pymethods]
 impl PythonLease {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -103,7 +129,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -122,6 +148,9 @@ impl PythonLease {
         idle_only: bool,
         idle_dwell_secs: Option<f64>,
         host_memory_bytes: Option<u64>,
+        startup_secs: Option<f64>,
+        startup_vram: Option<u64>,
+        exclusive_vram: Option<u64>,
         shutdown_grace_secs: f64,
         shutdown_handler: Option<Py<PyAny>>,
         independent: bool,
@@ -182,6 +211,7 @@ impl PythonLease {
                     idle_dwell_secs,
                     prepare_lead_secs: None,
                     host_memory_bytes,
+                    startup: startup_figures(mode, cooperative, startup_secs, startup_vram, exclusive_vram)?,
                     watchdog,
                 },
                 native: None,
@@ -293,6 +323,16 @@ impl PythonLease {
     ) -> PyResult<PyRefMut<'py, Self>> {
         slf.acquire(py)?;
         Ok(slf)
+    }
+
+    /// Wait for the new total startup reservation in bytes before allocating more.
+    fn reserve_startup_vram(&self, py: Python<'_>, total_bytes: u64) -> PyResult<()> {
+        self.wait_startup_gate(py, Some(total_bytes))
+    }
+
+    /// Wait for sole GPU ownership before exclusive work.
+    fn begin_exclusive(&self, py: Python<'_>) -> PyResult<()> {
+        self.wait_startup_gate(py, None)
     }
 
     /// Begin bounded no-compute teardown: releases GPU exclusivity so fitting shared jobs can already
@@ -658,7 +698,7 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
 /// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
 /// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
 #[pyfunction]
-#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, watchdog="standard"))]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn acquire_place(
     py: Python<'_>,
@@ -679,6 +719,9 @@ fn acquire_place(
     idle_dwell_secs: Option<f64>,
     prepare_lead_secs: Option<f64>,
     host_memory_bytes: Option<u64>,
+    startup_secs: Option<f64>,
+    startup_vram: Option<u64>,
+    exclusive_vram: Option<u64>,
     shutdown_grace_secs: f64,
     watchdog: &str,
 ) -> PyResult<Py<PythonPlace>> {
@@ -730,6 +773,7 @@ fn acquire_place(
         idle_dwell_secs,
         prepare_lead_secs,
         host_memory_bytes,
+        startup: startup_figures(mode, cooperative, startup_secs, startup_vram, exclusive_vram)?,
     };
     let path = PathBuf::from(socket);
     let interruption = Arc::new(Mutex::new(None));
@@ -932,7 +976,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, shutdown_grace_secs=30.0, watchdog="standard"))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=0, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard"))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -954,6 +998,9 @@ impl PythonPlaceWaiter {
         idle_dwell_secs: Option<f64>,
         prepare_lead_secs: Option<f64>,
         host_memory_bytes: Option<u64>,
+        startup_secs: Option<f64>,
+        startup_vram: Option<u64>,
+        exclusive_vram: Option<u64>,
         shutdown_grace_secs: f64,
         watchdog: &str,
     ) -> PyResult<Py<PyAny>> {
@@ -1008,6 +1055,7 @@ impl PythonPlaceWaiter {
             idle_dwell_secs,
             prepare_lead_secs,
             host_memory_bytes,
+            startup: startup_figures(mode, cooperative, startup_secs, startup_vram, exclusive_vram)?,
         };
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));

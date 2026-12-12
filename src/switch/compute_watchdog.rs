@@ -63,6 +63,13 @@ pub struct ComputeWatchdog {
 }
 
 impl ComputeWatchdog {
+    pub(super) fn pause_for_gate(&mut self) {
+        self.previous = None;
+        self.last_contended_at = None;
+        self.idle_since = None;
+        self.busy_since = None;
+    }
+
     /// Old checkpoints cannot prove historic duty or a continuous-compute streak.
     /// Preserve their old 90-second idle policy until the next grant.
     pub fn legacy() -> Self {

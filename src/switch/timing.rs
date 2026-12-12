@@ -39,6 +39,8 @@ pub struct Timing {
     gpu_seconds: f64,
     preparation_seconds: f64,
     running_since: Option<u64>,
+    #[serde(default)]
+    gate_since: Option<u64>,
     preparation_since: Option<u64>,
     memory: ZeroTime,
     compute: ZeroTime,
@@ -61,6 +63,7 @@ impl Timing {
         if !self.running_since.is_some_and(|start| at >= start) {
             return;
         }
+        if self.gate_since.is_some() { return; }
         self.memory.observe(at, used, 2_000_000_000);
         if used == Some(true) {
             if let Some(start) = self.preparation_since.take() {
@@ -78,6 +81,18 @@ impl Timing {
         self.compute_with_contention(at, used, false, max_gap);
     }
 
+    /// Queue-imposed waits are exact intervals, independent of the NVML cadence.
+    pub fn gate(&mut self, at: u64, waiting: bool) {
+        self.memory.reset();
+        self.compute.reset();
+        self.contended.reset();
+        if waiting {
+            self.gate_since.get_or_insert(at);
+        } else if let Some(start) = self.gate_since.take() {
+            self.contended.seconds += seconds(at.saturating_sub(start));
+        }
+    }
+
     pub fn compute_with_contention(
         &mut self,
         at: u64,
@@ -86,6 +101,9 @@ impl Timing {
         max_gap: u64,
     ) {
         if !self.running_since.is_some_and(|start| at >= start) {
+            return;
+        }
+        if self.gate_since.is_some() {
             return;
         }
         if contended {
@@ -100,6 +118,7 @@ impl Timing {
     }
 
     pub fn stop(&mut self, at: u64) {
+        self.gate(at, false);
         if let Some(start) = self.running_since.take() {
             self.gpu_seconds += seconds(at.saturating_sub(start));
         }
@@ -117,16 +136,18 @@ impl Timing {
                 .running_since
                 .map(|start| seconds(at.saturating_sub(start)))
                 .unwrap_or(0.0);
+        let contention = self.contended.seconds
+            + self.gate_since.map_or(0.0, |start| seconds(at.saturating_sub(start)));
         JobTiming {
             preparation_seconds: self.preparation_seconds
                 + self
                     .preparation_since
                     .map(|start| seconds(at.saturating_sub(start)))
                     .unwrap_or(0.0),
-            gpu_seconds: (wall_gpu - self.contended.seconds).max(0.0),
+            gpu_seconds: (wall_gpu - contention).max(0.0),
             no_vram_seconds: self.memory.seconds,
             no_utilisation_seconds: self.compute.seconds,
-            contended_seconds: self.contended.seconds,
+            contended_seconds: contention,
         }
     }
 }
@@ -135,6 +156,19 @@ impl Timing {
 mod tests {
     use super::*;
     const S: u64 = 1_000_000_000;
+
+    #[test]
+    fn gate_wait_is_excluded_even_between_samples_and_across_restore() {
+        let mut t = Timing::default();
+        t.begin(S);
+        t.gate(2 * S, true);
+        let mut restored: Timing = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(restored.snapshot(12 * S).gpu_seconds, 1.0);
+        restored.gate(13 * S, false);
+        restored.stop(15 * S);
+        assert_eq!(restored.snapshot(20 * S).gpu_seconds, 3.0);
+        assert_eq!(restored.snapshot(20 * S).contended_seconds, 11.0);
+    }
 
     #[test]
     fn preparation_runtime_and_idle_are_independent_and_freeze_on_departure() {

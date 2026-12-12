@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod departure;
 pub mod enforcement;
 pub mod fairness;
+mod gpu_start;
 pub mod history;
 #[cfg(test)]
 pub mod hooks;

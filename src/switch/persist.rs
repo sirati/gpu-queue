@@ -110,6 +110,8 @@ struct SavedPolice {
 #[derive(Serialize, Deserialize)]
 struct SavedJob {
     #[serde(default)]
+    gpu_start: Option<super::gpu_start::Phase>,
+    #[serde(default)]
     retention: Option<super::retention::Retention>,
     #[serde(default)]
     settled_vram: Option<u64>,
@@ -248,6 +250,7 @@ fn saved(s: &State, boot_id: &str) -> Saved {
                     .jobs
                     .values()
                     .map(|j| SavedJob {
+                        gpu_start: j.gpu_start,
                         retention: j.retention.clone(),
                         settled_vram: j.settled_vram,
                         terminal_status: j.terminal_status,
@@ -537,6 +540,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
             .into_iter()
             .map(|j| {
                 let job = Job {
+                    gpu_start: j.gpu_start,
                     retention: j.retention,
                     settled_vram: j.settled_vram,
                     terminal_status: j.terminal_status,

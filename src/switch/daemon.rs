@@ -536,11 +536,19 @@ fn room_for(
     foreign: usize,
 ) -> RoomCheck {
     if s.running().next().is_none() && foreign == 0 {
-        return RoomCheck {
-            admitted: Ok(()),
-            blocked_by_foreign: false,
-        };
+        return RoomCheck { admitted: Ok(()), blocked_by_foreign: false };
     }
+    check_room(s, card, need, foreign, None)
+}
+
+pub(super) fn replacement_fits(s: &State, card: Option<&crate::gpu::Sample>, party: Party, bytes: u64) -> bool {
+    check_room(s, card, 0, 0, Some((party, bytes))).admitted.is_ok()
+}
+
+fn check_room(
+    s: &State, card: Option<&crate::gpu::Sample>, need: u64, foreign: usize,
+    replacement: Option<(Party, u64)>,
+) -> RoomCheck {
     let Some(g) = card else {
         return RoomCheck {
             admitted: Ok(()),
@@ -586,13 +594,17 @@ fn room_for(
             declared: 0,
             actual: Some(0),
         });
-        holder.declared = holder.declared.max(j.reserved_vram());
+        let reservation = match &replacement {
+            Some((party, bytes)) if *party == j.party() => *bytes,
+            _ => j.join_reservation(),
+        };
+        holder.declared = holder.declared.max(reservation);
         holder.actual = holder.actual.map(|a| a + actual);
     }
     let others: Vec<Holder> = parties.into_values().collect();
     let used = total.saturating_sub(free);
     let avail_signed = room::available(total, used, &others);
-    let fits = if foreign > 0 {
+    let fits = if foreign > 0 || others.is_empty() {
         avail_signed >= need as i128
     } else {
         room::admits(total, used, &others, false, need)
@@ -683,7 +695,7 @@ fn fits_beside_preparing_shared(
             declared: 0,
             actual: Some(0),
         });
-        holder.declared = holder.declared.max(j.reserved_vram());
+        holder.declared = holder.declared.max(j.join_reservation());
         holder.actual = holder.actual.map(|a| a + actual);
     }
     let others: Vec<Holder> = parties.into_values().collect();
@@ -856,6 +868,7 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
         .begin(monotonic_ns());
     job.police = Police::default();
     job.settled_vram = None;
+    job.gpu_start = job.spec.startup.map(|plan| super::gpu_start::Phase::new(plan.vram));
     job.gpu_processes = Vec::new();
     job.terminal_status = None;
     job.shutdown = None;
@@ -1218,6 +1231,8 @@ fn admit_pass(
                 } else {
                     Ok(())
                 };
+                let candidate = s.job(side, id).unwrap();
+                let startup = candidate.spec.startup;
                 let verdict = idle_check.and_then(|()| match mode {
                     _ if detached => Err((
                         Wait::Event(
@@ -1236,6 +1251,13 @@ fn admit_pass(
                             foreign > 0,
                         ))
                     }
+                    Mode::Exclusive if startup.is_some() && !holders.exclusive
+                        && !s.running().any(|j| j.starting() || j.spec.cooperative) =>
+                    {
+                        let plan = startup.unwrap();
+                        check_room(s, card, plan.vram, foreign, None).admitted
+                            .map_err(|why| (Wait::Card(why), room, false))
+                    }
                     Mode::Exclusive if foreign > 0 => Err((
                         Wait::Card(format!(
                             "waiting for {foreign} foreign GPU process(es) to exit"
@@ -1252,6 +1274,9 @@ fn admit_pass(
                         false,
                     )),
                     Mode::Exclusive => Ok(()),
+                    Mode::Shared if !s.running().all(|j| j.allows_join(candidate, now)) => Err((
+                        Wait::Event("waiting for exclusive GPU startup".into()), room, false,
+                    )),
                     Mode::Shared
                         if shared_horizon.is_some()
                             && (running > 0 || ready_shared_horizon)
@@ -1322,7 +1347,7 @@ fn admit_pass(
                     Ok(()) => {
                         admit(d, s, side, id, now);
                         holders = Holders::of(s);
-                        if mode == Mode::Exclusive {
+                        if mode == Mode::Exclusive && startup.is_none() {
                             blocked = Some(Holders::blocker(BlockerKind::ExclusiveRunning, &[share]));
                         }
                     }
@@ -1434,6 +1459,7 @@ fn admit_members(d: &Daemon, s: &mut State, now: Instant) {
                 && j.admissible()
                 && j.detached().is_none()
                 && running.contains(&j.party())
+                && s.running().all(|holder| holder.allows_join(j, now))
         })
         .map(|j| (j.side, j.id))
         .collect();
@@ -2031,6 +2057,52 @@ mod tests {
         }
         fn exclusive(share: &str) -> JobSpec {
             JobSpec { mode: Mode::Exclusive, vram: 0, ..spec(Some(share)) }
+        }
+
+        fn starter() -> JobSpec {
+            JobSpec {
+                startup: Some(crate::protocol::GpuStartup {
+                    seconds: 10.0, vram: 2 << 30, exclusive_vram: 20 << 30,
+                }),
+                ..exclusive("a")
+            }
+        }
+
+        #[test]
+        fn shared_startup_join_bounds_and_cooperative_exclusion() {
+            for (seconds, gib, cooperative, allowed) in [
+                (Some(20), 8, false, true),
+                (Some(19), 8, false, false),
+                (Some(21), 9, false, false),
+                (None, 1, false, false),
+                (Some(60), 1, true, false),
+            ] {
+                let mut line = Line::new(serde_json::json!({"nvml": crate::roles::nvml_mock()}));
+                let obs = crate::switch::card::tests::sampled(
+                    crate::gpu::Sample {
+                        memory: Some((32 << 30, 28 << 30)),
+                        ..Default::default()
+                    }, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+                let a = line.enter(starter(), false);
+                let b = line.enter(JobSpec {
+                    expected_runtime_secs: seconds, vram: gib << 30, cooperative,
+                    ..spec(Some("a"))
+                }, false);
+                line.schedule();
+                assert!(line.job(a, Job::starting));
+                assert_eq!(line.state(b) == JobState::Running, allowed, "{seconds:?}, {gib}, {cooperative}");
+            }
+            for cooperative in [true, false] {
+                let mut line = Line::new(serde_json::json!({}));
+                line.enter(JobSpec { cooperative, ..spec(Some("a")) }, false);
+                line.schedule();
+                let a = line.enter(starter(), false);
+                let b = line.enter(starter(), false);
+                line.schedule();
+                assert_eq!(line.job(a, Job::starting), !cooperative);
+                assert_eq!(line.state(b), JobState::Queued);
+            }
         }
 
         #[test]
