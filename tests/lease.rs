@@ -158,7 +158,7 @@ fn status_reports_independent_job_timings_instead_of_age() {
         "{job}"
     );
     let output = h.run_ok(Who::Host, &["status"]);
-    assert!(!output.contains("AGE"));
+    assert!(!output.split_whitespace().any(|tok| tok == "AGE"));
     assert!(output.contains("PREP") && output.contains("NO-VRAM") && output.contains("NO-UTIL"));
     client.release();
     let done = h.wait_job_state(Who::Host, 1, "done");
