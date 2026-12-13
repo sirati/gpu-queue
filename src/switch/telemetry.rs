@@ -151,7 +151,10 @@ impl<S: Step> Weighted<S> {
     fn figure(&self) -> Option<Figure> {
         self.peak.map(|peak| Figure {
             mean: (self.seconds > 0.0).then(|| self.integral / self.seconds),
+            p10: self.percentile(0.1),
+            median: self.percentile(0.5),
             p90: self.percentile(0.9),
+            p99: self.percentile(0.99),
             peak,
         })
     }
@@ -459,13 +462,37 @@ mod tests {
         assert_eq!((summary.samples, summary.seconds), (3, 4.0));
         assert_eq!(
             summary.power_watts,
-            Some(Figure { mean: Some((500.0 + 3.0 * 100.0) / 4.0), p90: Some(500.0), peak: 500.0 })
+            Some(Figure {
+                mean: Some((500.0 + 3.0 * 100.0) / 4.0),
+                p10: Some(100.0),
+                median: Some(100.0),
+                p90: Some(500.0),
+                p99: Some(500.0),
+                peak: 500.0,
+            })
         );
         assert_eq!(
             summary.process_sm_utilization,
-            Some(Figure { mean: Some((80.0 + 3.0 * 20.0) / 4.0), p90: Some(80.0), peak: 80.0 })
+            Some(Figure {
+                mean: Some((80.0 + 3.0 * 20.0) / 4.0),
+                p10: Some(20.0),
+                median: Some(20.0),
+                p90: Some(80.0),
+                p99: Some(80.0),
+                peak: 80.0,
+            })
         );
-        assert_eq!(summary.vram_mib, Some(Figure { mean: Some(2048.0), p90: Some(2048.0), peak: 2048.0 }));
+        assert_eq!(
+            summary.vram_mib,
+            Some(Figure {
+                mean: Some(2048.0),
+                p10: Some(2048.0),
+                median: Some(2048.0),
+                p90: Some(2048.0),
+                p99: Some(2048.0),
+                peak: 2048.0,
+            })
+        );
         assert_eq!(summary.throttle_seconds, BTreeMap::from([("gpu_idle".into(), 3.0), ("sw_power_cap".into(), 1.0)]));
         assert_eq!(summary.throttle_cause_seconds, BTreeMap::from([("idle".into(), 3.0), ("power".into(), 1.0)]));
         assert_eq!(summary.shared_seconds, 3.0);
@@ -501,7 +528,17 @@ mod tests {
         record.observe(5 * S, 5 * S + 1, &reading(&figures, 99, false), GAP);
         let summary = record.summary().unwrap();
         assert_eq!(summary.samples, 1);
-        assert_eq!(summary.power_watts, Some(Figure { mean: None, p90: None, peak: 300.0 }));
+        assert_eq!(
+            summary.power_watts,
+            Some(Figure {
+                mean: None,
+                p10: None,
+                median: None,
+                p90: None,
+                p99: None,
+                peak: 300.0,
+            })
+        );
         assert_eq!((summary.sm_clock_mhz, summary.energy, summary.gpu_utilization), (None, None, None));
         assert!(summary.throttle_seconds.is_empty());
     }

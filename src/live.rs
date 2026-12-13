@@ -27,7 +27,7 @@ use ratatui::Terminal;
 use crate::cells;
 use crate::live_config::{default_columns, ColId, ColumnPref, LivePrefs};
 use crate::protocol::Status;
-use crate::status_view::{self, LiveFrame};
+use crate::status_view::{self, LiveFrame, Tooltip};
 
 /// Columns one horizontal arrow press moves.
 const COLUMN_STEP: usize = 8;
@@ -93,6 +93,7 @@ pub enum Key {
     ConfirmNo,
     MouseDown { col: u16, row: u16 },
     MouseDrag { col: u16, row: u16 },
+    MouseMove { col: u16, row: u16 },
     MouseUp { col: u16, row: u16 },
 }
 
@@ -227,10 +228,11 @@ fn parse_sgr_mouse(sgr: &[u8], last: u8) -> Option<Key> {
         return None;
     }
     if cb & 32 != 0 {
-        if cb & 3 == 0 {
-            return Some(Key::MouseDrag { col, row });
-        }
-        return None;
+        return match cb & 3 {
+            0 => Some(Key::MouseDrag { col, row }),
+            3 => Some(Key::MouseMove { col, row }),
+            _ => None,
+        };
     }
     if cb & 3 == 0 {
         return Some(Key::MouseDown { col, row });
@@ -555,6 +557,8 @@ pub struct LiveState {
     /// In-memory session snapshots (`(label, columns)`), oldest first; never written to disk unless saved by name.
     pub session_snapshots: Vec<(String, Vec<ColumnPref>)>,
     next_unnamed_id: usize,
+    pub hover: Option<(u16, u16)>,
+    pub active_tooltip: Option<(u16, u16, Tooltip)>,
     pub toast: Option<(String, Instant)>,
 }
 
@@ -580,6 +584,8 @@ impl LiveState {
             menu_open_columns: None,
             session_snapshots: vec![("Startup".into(), initial)],
             next_unnamed_id: 1,
+            hover: None,
+            active_tooltip: None,
             toast: None,
         }
     }
@@ -787,14 +793,19 @@ impl LiveState {
                 return (false, false, true);
             }
             Key::MouseDown { col, row } => {
+                self.hover = Some((col, row));
                 if layout.header_rows > 0 && usize::from(row) == layout.header_y {
                     let x = usize::from(col) + self.window.left;
                     self.drag_col = frame.column_at(x);
+                    if self.drag_col.is_some() {
+                        self.active_tooltip = None;
+                    }
                     return (false, false, self.drag_col.is_some());
                 }
                 return (false, false, false);
             }
-            Key::MouseDrag { col, .. } => {
+            Key::MouseDrag { col, row } => {
+                self.hover = Some((col, row));
                 if let Some(dragged) = self.drag_col {
                     let x = usize::from(col) + self.window.left;
                     if let Some(target) = frame.column_at(x) {
@@ -805,7 +816,12 @@ impl LiveState {
                 }
                 return (false, false, false);
             }
-            Key::MouseUp { .. } => {
+            Key::MouseMove { col, row } => {
+                self.hover = Some((col, row));
+                return (false, false, false);
+            }
+            Key::MouseUp { col, row } => {
+                self.hover = Some((col, row));
                 let was = self.drag_col.take().is_some();
                 return (false, false, was);
             }
@@ -1378,8 +1394,10 @@ impl Screen {
         if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &raw) } != 0 {
             return Err(format!("terminal: {}", std::io::Error::last_os_error()));
         }
-        // Enable alternate screen, hide cursor, disable autowrap, SGR mouse click + button-drag (1000+1002+1006).
-        written(Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h"))?;
+        // Enable alternate screen, hide cursor, disable autowrap, SGR mouse click + drag + hover (1000+1002+1003+1006).
+        written(
+            Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"),
+        )?;
         Ok(screen)
     }
 
@@ -1631,6 +1649,27 @@ impl Screen {
                     }
                 }
                 f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            } else if state.drag_col.is_none() {
+                // 7. Hover tooltip box directly below the mouse pointer.
+                if let Some((mx, my, tip)) = &state.active_tooltip {
+                    if let Some((rect, wrapped)) =
+                        prepare_tooltip_box(tip, *mx, *my, rows, cols)
+                    {
+                        f.render_widget(Clear, rect);
+                        let mut block = Block::default().borders(Borders::ALL);
+                        if let Some(title) = &tip.title {
+                            block = block.title(format!(" {title} "));
+                        }
+                        let inner = block.inner(rect);
+                        f.render_widget(block, rect);
+                        let body = Text::from_iter(
+                            wrapped
+                                .into_iter()
+                                .map(|l| Line::raw(cells::printable(&l))),
+                        );
+                        f.render_widget(Paragraph::new(body), inner);
+                    }
+                }
             }
         });
         written(drawn.map(|_| ()))
@@ -1664,7 +1703,7 @@ impl Drop for Screen {
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open("/proc/self/fd/1");
         let _ = terminal.and_then(|mut terminal| {
-            terminal.write(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l")
+            terminal.write(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l")
         });
     }
 }
@@ -1683,6 +1722,163 @@ pub fn stream(
 ) -> Result<(), String> {
     let updates = Updates::stream(produce)?;
     drive(wake_poll, show_command, updates)
+}
+
+/// Wraps one string to fit within `max_width` display columns, preferring breaks at whitespace or `/` / `-` / `_`.
+fn wrap_text_line(line: &str, max_width: usize) -> Vec<String> {
+    let clean = cells::printable(line);
+    if max_width == 0 || cells::width(&clean) <= max_width {
+        return vec![clean];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    let mut last_break: Option<usize> = None;
+    for ch in clean.chars() {
+        if ch == ' ' && current.is_empty() && !out.is_empty() {
+            continue;
+        }
+        let cw = cells::width(&ch.to_string()).max(1);
+        if cur_w + cw > max_width && !current.is_empty() {
+            if let Some(brk) = last_break {
+                let tail = current.split_off(brk);
+                out.push(current.trim_end().to_string());
+                current = tail.trim_start().to_string();
+                cur_w = cells::width(&current);
+                last_break = None;
+                // Re-scan break in tail if any.
+                for (bi, bc) in current.char_indices() {
+                    if matches!(bc, ' ' | '/' | '-' | '_') {
+                        last_break = Some(bi + bc.len_utf8());
+                    }
+                }
+            } else {
+                out.push(std::mem::take(&mut current));
+                cur_w = 0;
+                last_break = None;
+            }
+        }
+        current.push(ch);
+        cur_w += cw;
+        if matches!(ch, ' ' | '/' | '-' | '_') {
+            last_break = Some(current.len());
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Computes the tooltip box `Rect` directly below `(mouse_col, mouse_row)` and its display lines.
+/// Only wraps lines when `tooltip.wrap == true` and they would otherwise overflow the screen width.
+pub fn prepare_tooltip_box(
+    tooltip: &Tooltip,
+    mouse_col: u16,
+    mouse_row: u16,
+    screen_rows: usize,
+    screen_cols: usize,
+) -> Option<(Rect, Vec<String>)> {
+    let inner_max = screen_cols.saturating_sub(2);
+    if inner_max < 4 || screen_rows < 4 {
+        return None;
+    }
+    let lines: Vec<String> = if tooltip.wrap {
+        tooltip
+            .lines
+            .iter()
+            .flat_map(|l| wrap_text_line(l, inner_max))
+            .collect()
+    } else {
+        tooltip.lines.iter().map(|l| cells::printable(l)).collect()
+    };
+    if lines.is_empty() {
+        return None;
+    }
+    let title_w = tooltip
+        .title
+        .as_deref()
+        .map(|t| cells::width(t) + 2)
+        .unwrap_or(0);
+    let content_w = lines
+        .iter()
+        .map(|l| cells::width(l))
+        .max()
+        .unwrap_or(0)
+        .max(title_w);
+    let box_w = (content_w + 2).min(screen_cols).max(4);
+    let usable_h = screen_rows.saturating_sub(1); // keep bottom status bar visible
+    let box_h = (lines.len() + 2).min(usable_h).max(3);
+
+    let x = usize::from(mouse_col).min(screen_cols.saturating_sub(box_w));
+    let below_y = usize::from(mouse_row) + 1;
+    let y = if below_y + box_h <= usable_h {
+        below_y
+    } else if usize::from(mouse_row) >= box_h {
+        usize::from(mouse_row) - box_h
+    } else {
+        usable_h.saturating_sub(box_h)
+    };
+    Some((
+        Rect::new(x as u16, y as u16, box_w as u16, box_h as u16),
+        lines,
+    ))
+}
+
+/// Resolves the hovered table cell (header, pinned running row, or scrolled body row) to a `Tooltip`.
+pub fn resolve_hover_tooltip(
+    status: &Status,
+    show_command: bool,
+    prefs: &LivePrefs,
+    frame: &LiveFrame,
+    window: Window,
+    rows: usize,
+    col: u16,
+    row: u16,
+) -> Option<Tooltip> {
+    let layout = LiveLayout::compute(frame, rows);
+    let x = usize::from(col) + window.left;
+    let col_id = frame.strict_column_at(x)?;
+    let y = usize::from(row);
+    if layout.header_rows > 0 && y == layout.header_y {
+        let col_pref = prefs.columns.iter().find(|c| c.id == col_id)?;
+        return status_view::header_tooltip(col_pref);
+    }
+    let usable_end = rows.saturating_sub(1);
+    if y >= usable_end {
+        return None;
+    }
+    let table_start = layout.header_y + layout.header_rows;
+    if y < table_start {
+        return None;
+    }
+    let row_key = if layout.pin_running {
+        let run_end = table_start + frame.running_rows.len();
+        if y < run_end {
+            frame.running_keys.get(y - table_start)?
+        } else {
+            let body_start = table_start + layout.pinned_rows;
+            if y < body_start {
+                return None; // dashed separator
+            }
+            frame.body_keys.get(window.top + (y - body_start))?
+        }
+    } else {
+        let combined_idx = window.top + (y - table_start);
+        let run_len = frame.running_rows.len();
+        let sep_len = usize::from(!frame.separator.is_empty());
+        if combined_idx < run_len {
+            frame.running_keys.get(combined_idx)?
+        } else if sep_len > 0 && combined_idx == run_len {
+            return None; // dashed separator
+        } else {
+            frame.body_keys.get(combined_idx - run_len - sep_len)?
+        }
+    };
+    status_view::cell_tooltip(status, show_command, prefs, row_key, col_id)
 }
 
 fn render_update(
@@ -1723,6 +1919,31 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
         );
         if bounded != state.window {
             state.window = bounded;
+            dirty = true;
+        }
+        let next_tooltip = if !state.dialog_open() && state.drag_col.is_none() {
+            state.hover.and_then(|(mx, my)| {
+                let status = match last_update.as_ref() {
+                    Some(LiveUpdate::Status(s)) => s.as_ref(),
+                    _ => return None,
+                };
+                resolve_hover_tooltip(
+                    status,
+                    show_command,
+                    &state.prefs,
+                    &frame,
+                    state.window,
+                    rows,
+                    mx,
+                    my,
+                )
+                .map(|tip| (mx, my, tip))
+            })
+        } else {
+            None
+        };
+        if next_tooltip != state.active_tooltip {
+            state.active_tooltip = next_tooltip;
             dirty = true;
         }
         if dirty {
@@ -2119,6 +2340,7 @@ mod tests {
             running_rows: vec!["1  running  a".into(), "2  running  b".into()],
             separator: "-".repeat(80),
             body_rows: (3..20).map(|i| format!("{i}  queued   q")).collect(),
+            ..LiveFrame::default()
         };
         // 4 panel + 1 header + 2 running + 1 sep + 8 scrolled + 1 bar = 17 rows minimum to pin
         let pinned = LiveLayout::compute(&frame, 17);
@@ -2148,6 +2370,7 @@ mod tests {
             running_rows: Vec::new(),
             separator: String::new(),
             body_rows: Vec::new(),
+            ..LiveFrame::default()
         };
         let mut st = LiveState::default();
         // Header is at row 1 (after 1-line panel). Drag STATE (col 13) onto ID (col 1).
@@ -2233,5 +2456,165 @@ mod tests {
         let (_, changed, _) = st.handle_key(Key::Enter, &frame, 24, 90);
         assert!(changed);
         assert_eq!(st.prefs.columns, custom_cols);
+    }
+
+    #[test]
+    fn mouse_hover_sgr_motion_is_parsed() {
+        // SGR 1006 any-event motion (1003h): cb=35 (32 motion + 3 no button), 1-based col=12, row=6.
+        assert_eq!(
+            keys(b"\x1b[<35;12;6M"),
+            (vec![Key::MouseMove { col: 11, row: 5 }], &[][..])
+        );
+        // Drag with button 0 held (cb=32) stays MouseDrag, not MouseMove.
+        assert_eq!(
+            keys(b"\x1b[<32;12;6M"),
+            (vec![Key::MouseDrag { col: 11, row: 5 }], &[][..])
+        );
+    }
+
+    #[test]
+    fn tooltip_box_positions_below_pointer_wraps_text_only_and_flips_near_bottom() {
+        // Normal text tooltip placed directly below mouse pointer (row 3 -> y = 4).
+        let text_tip = Tooltip {
+            title: Some("NAME".into()),
+            lines: vec!["alpha-beta-gamma-delta-epsilon-zeta-eta-theta".into()],
+            wrap: true,
+        };
+        let (rect, lines) = prepare_tooltip_box(&text_tip, 10, 3, 20, 60).unwrap();
+        assert_eq!(rect.x, 10);
+        assert_eq!(rect.y, 4);
+        assert_eq!(lines.len(), 1);
+        assert!(rect.x + rect.width <= 60);
+
+        // Narrow terminal: text tooltip wraps to stay within screen width.
+        let (narrow_rect, narrow_lines) = prepare_tooltip_box(&text_tip, 15, 3, 20, 24).unwrap();
+        assert!(narrow_lines.len() >= 2, "expected wrapped lines, got {narrow_lines:?}");
+        assert!(narrow_lines.iter().all(|l| cells::width(l) <= 22));
+        assert!(narrow_rect.x + narrow_rect.width <= 24);
+        assert_eq!(narrow_rect.y, 4);
+
+        // Structured metric tooltip (wrap: false) does NOT wrap even on narrow terminal.
+        let metric_tip = Tooltip {
+            title: Some("POWER".into()),
+            lines: vec![
+                "mean:   310.0 W".into(),
+                "p10:    180.0 W".into(),
+                "median: 320.0 W".into(),
+                "p90:    460.0 W".into(),
+                "p99:    510.0 W".into(),
+                "peak:   525.0 W".into(),
+            ],
+            wrap: false,
+        };
+        let (m_rect, m_lines) = prepare_tooltip_box(&metric_tip, 50, 2, 20, 60).unwrap();
+        assert_eq!(m_lines.len(), 6);
+        assert_eq!(m_rect.y, 3);
+        assert!(m_rect.x + m_rect.width <= 60);
+        // Narrower than line length: still 6 unbroken lines, never wrapped.
+        let (_, m_narrow_lines) = prepare_tooltip_box(&metric_tip, 5, 2, 20, 12).unwrap();
+        assert_eq!(m_narrow_lines.len(), 6);
+
+        // Near bottom edge (row 17 on 20-row screen, usable_h = 19): flips above pointer.
+        let (flip_rect, _) = prepare_tooltip_box(&metric_tip, 10, 17, 20, 60).unwrap();
+        assert_eq!(flip_rect.height, 8);
+        assert_eq!(flip_rect.y, 17 - 8);
+    }
+
+    #[test]
+    fn resolve_hover_tooltip_maps_header_running_and_scrolled_body() {
+        use crate::fixtures::{own, status};
+        use crate::protocol::{Figure, JobState, JobTelemetry};
+
+        let mut running_job = own(1, JobState::Running);
+        running_job.label = Some("very-long-running-job-name-that-gets-abbreviated-in-short-mode".into());
+        running_job.telemetry = Some(JobTelemetry {
+            seconds: 60.0,
+            samples: 600,
+            power_watts: Some(Figure {
+                mean: Some(350.0),
+                p10: Some(200.0),
+                median: Some(360.0),
+                p90: Some(480.0),
+                p99: Some(510.0),
+                peak: 525.0,
+            }),
+            ..JobTelemetry::default()
+        });
+
+        let mut queued_job = own(2, JobState::Queued);
+        queued_job.label = Some("queued-job-with-an-extremely-long-name-that-gets-truncated-here".into());
+
+        let s = status(vec![running_job, queued_job], Vec::new());
+
+        let mut prefs = LivePrefs::default();
+        prefs.toggle_all_short();
+        if let Some(c) = prefs.columns.iter_mut().find(|c| c.id == ColId::Power) {
+            c.enabled = true;
+        }
+        let frame = status_view::live_frame(&s, false, &prefs);
+        let rows = 30;
+        let layout = LiveLayout::compute(&frame, rows);
+
+        // 1. Hover abbreviated header (Power -> short header "PWR").
+        let (_, pwr_start, _) = frame
+            .column_spans
+            .iter()
+            .find(|(id, _, _)| *id == ColId::Power)
+            .copied()
+            .unwrap();
+        let hdr_tip = resolve_hover_tooltip(
+            &s,
+            false,
+            &prefs,
+            &frame,
+            Window::default(),
+            rows,
+            pwr_start as u16,
+            layout.header_y as u16,
+        )
+        .expect("short header should show tooltip");
+        assert!(hdr_tip.lines[0].contains("POWER"));
+
+        // 2. Hover Power cell on pinned running row -> shows p10 / median / p90 / p99 / peak.
+        let run_y = (layout.header_y + layout.header_rows) as u16;
+        let pwr_tip = resolve_hover_tooltip(
+            &s,
+            false,
+            &prefs,
+            &frame,
+            Window::default(),
+            rows,
+            pwr_start as u16,
+            run_y,
+        )
+        .expect("power cell should show percentile tooltip");
+        assert!(!pwr_tip.wrap);
+        let joined = pwr_tip.lines.join("\n");
+        assert!(joined.contains("p10:") && joined.contains("median:") && joined.contains("p99:"));
+
+        // 3. Hover truncated Name cell on body row -> shows full unwrapped text with wrap: true.
+        let (_, name_start, _) = frame
+            .column_spans
+            .iter()
+            .find(|(id, _, _)| *id == ColId::Name)
+            .copied()
+            .unwrap();
+        let body_y = (layout.header_y + layout.header_rows + layout.pinned_rows) as u16;
+        let name_tip = resolve_hover_tooltip(
+            &s,
+            false,
+            &prefs,
+            &frame,
+            Window::default(),
+            rows,
+            name_start as u16,
+            body_y,
+        )
+        .expect("truncated name should show full text tooltip");
+        assert!(name_tip.wrap);
+        assert!(name_tip
+            .lines
+            .iter()
+            .any(|l| l.contains("queued-job-with-an-extremely-long-name-that-gets-truncated-here")));
     }
 }

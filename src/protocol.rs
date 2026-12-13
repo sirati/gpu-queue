@@ -1203,7 +1203,13 @@ pub struct Figure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99: Option<f64>,
     pub peak: f64,
 }
 
@@ -2047,7 +2053,16 @@ mod device_loss_tests {
 
     #[test]
     fn a_grants_telemetry_reads_as_one_line_without_the_figures_the_card_did_not_report() {
-        let figure = |mean, p90, peak| Some(Figure { mean: Some(mean), p90: Some(p90), peak });
+        let figure = |mean, p90, peak| {
+            Some(Figure {
+                mean: Some(mean),
+                p10: None,
+                median: None,
+                p90: Some(p90),
+                p99: None,
+                peak,
+            })
+        };
         let telemetry = JobTelemetry {
             seconds: 812.4,
             samples: 815,
@@ -2057,7 +2072,14 @@ mod device_loss_tests {
             gpu_utilization: figure(93.1, 99.0, 100.0),
             memory_utilization: figure(61.0, 80.0, 88.0),
             temperature_celsius: figure(71.4, 74.0, 76.0),
-            sm_clock_mhz: Some(Figure { mean: None, p90: None, peak: 2850.0 }),
+            sm_clock_mhz: Some(Figure {
+                mean: None,
+                p10: None,
+                median: None,
+                p90: None,
+                p99: None,
+                peak: 2850.0,
+            }),
             process_sm_utilization: figure(92.0, 99.0, 100.0),
             process_memory_utilization: figure(60.0, 79.0, 87.0),
             vram_mib: figure(29_404.0, 30_096.0, 30_112.0),
@@ -2079,7 +2101,18 @@ mod device_loss_tests {
         let older: JobTelemetry =
             serde_json::from_str(r#"{"seconds": 1.0, "samples": 2, "power_watts": {"mean": 5.0, "peak": 6.0}, "shared_seconds": 0.0}"#)
                 .unwrap();
-        assert_eq!(older.power_watts, Some(Figure { mean: Some(5.0), p90: None, peak: 6.0 }), "a report from before p90");
+        assert_eq!(
+            older.power_watts,
+            Some(Figure {
+                mean: Some(5.0),
+                p10: None,
+                median: None,
+                p90: None,
+                p99: None,
+                peak: 6.0
+            }),
+            "a report from before p90"
+        );
     }
 
     #[test]

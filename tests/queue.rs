@@ -1640,7 +1640,7 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     let entered = shown_until(&terminal, Duration::from_secs(20), drawn);
     assert!(drawn(&entered));
     assert!(
-        entered.contains("\x1b[?1000h\x1b[?1002h\x1b[?1006h"),
+        entered.contains("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"),
         "live view did not enable SGR mouse tracking: {entered:?}"
     );
     (&terminal).write_all(b"\x1b").unwrap();
@@ -1669,7 +1669,7 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     assert!(cooked(&terminal), "SIGTERM left the terminal raw");
     let left = shown_until(&terminal, Duration::from_secs(2), |seen| seen.contains("\x1b[?1049l"));
     assert!(
-        left.contains("\x1b[?1006l\x1b[?1002l\x1b[?1000l") && left.contains("\x1b[?1049l"),
+        left.contains("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l") && left.contains("\x1b[?1049l"),
         "SIGTERM left mouse tracking or alternate screen up: {left:?}"
     );
 }

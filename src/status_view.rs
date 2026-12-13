@@ -767,29 +767,52 @@ fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
         .collect()
 }
 
-/// Builds the job table using `prefs`, returning `(lines, column_spans, running_count)`.
+/// Identifies what a rendered table row represents so hover tooltips can look up full data lazily.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKey {
+    Own(u64),
+    Other(String),
+    Ninfer(usize),
+    Warning,
+}
+
+/// Hover tooltip content shown in a bordered box below the mouse pointer in `status --live`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tooltip {
+    pub title: Option<String>,
+    pub lines: Vec<String>,
+    /// True for prose/text fields (may wrap onto multiple lines if wider than the screen);
+    /// false for structured metric key/value rows.
+    pub wrap: bool,
+}
+
+/// Builds the job table using `prefs`, returning `(lines, column_spans, running_count, row_keys)`.
 fn build_jobs_table(
     s: &Status,
     show_command: bool,
     listing: Listing,
     prefs: &LivePrefs,
-) -> (Vec<String>, Vec<(ColId, usize, usize)>, usize) {
+) -> (Vec<String>, Vec<(ColId, usize, usize)>, usize, Vec<RowKey>) {
     let cols = prefs.enabled_columns();
     let specs: Vec<(&'static str, Align)> = cols
         .iter()
         .map(|c| (col_header(c, show_command), col_align(c.id)))
         .collect();
     let mut table = Table::new(&specs);
-    let mut rows: Vec<(Place, Vec<Option<String>>)> = listed(s, listing)
+    let mut rows: Vec<(Place, RowKey, Vec<Option<String>>)> = listed(s, listing)
         .into_iter()
         .map(|j| {
             let cells = cols.iter().map(|c| own_cell(j, c, show_command)).collect();
-            (own_place(j), cells)
+            (own_place(j), RowKey::Own(j.id), cells)
         })
         .collect();
     rows.extend(s.other_jobs.iter().enumerate().map(|(order, j)| {
         let cells = cols.iter().map(|c| other_cell(j, c)).collect();
-        (place(j.state, j.position, order as u64, None), cells)
+        (
+            place(j.state, j.position, order as u64, None),
+            RowKey::Other(j.handle.clone()),
+            cells,
+        )
     }));
     rows.extend(
         s.line
@@ -800,12 +823,14 @@ fn build_jobs_table(
                     .iter()
                     .map(|c| ninfer_cell(e.position, e.priority, e.max_priority, c))
                     .collect();
-                (Place::Waiting(e.position), cells)
+                (Place::Waiting(e.position), RowKey::Ninfer(e.position), cells)
             }),
     );
     rows.sort_by(|a, b| listing.order(&a.0, &b.0));
-    let running_count = rows.iter().take_while(|(p, _)| p.is_running()).count();
-    for (_, cells) in rows {
+    let running_count = rows.iter().take_while(|(p, _, _)| p.is_running()).count();
+    let mut row_keys = Vec::with_capacity(rows.len());
+    for (_, key, cells) in rows {
+        row_keys.push(key);
         table.row(cells);
     }
     let widths = table.widths();
@@ -819,7 +844,7 @@ fn build_jobs_table(
             cursor += 2; // "  " column gap
         }
     }
-    (table.lines(), spans, running_count)
+    (table.lines(), spans, running_count, row_keys)
 }
 
 /// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
@@ -975,14 +1000,18 @@ pub struct LiveFrame {
     pub panel: Vec<String>,
     /// Inverted table header line (scrolls horizontally with the table).
     pub header: String,
-    /// Display-column spans `(ColId, start_col, end_col)` in `header` for mouse drag-reordering.
+    /// Display-column spans `(ColId, start_col, end_col)` in `header` for mouse drag-reordering and hover.
     pub column_spans: Vec<(ColId, usize, usize)>,
     /// Currently running/stopping job rows (pinned above `separator` when >= 8 scrolled rows fit).
     pub running_rows: Vec<String>,
+    /// Row keys matching `running_rows` 1:1.
+    pub running_keys: Vec<RowKey>,
     /// Dashed line separating running rows from non-running rows (empty if `running_rows` is empty).
     pub separator: String,
     /// Queued and finished job rows plus contract warnings.
     pub body_rows: Vec<String>,
+    /// Row keys matching `body_rows` 1:1.
+    pub body_keys: Vec<RowKey>,
 }
 
 impl LiveFrame {
@@ -996,7 +1025,7 @@ impl LiveFrame {
             .unwrap_or(0)
     }
 
-    /// Resolves a table-relative display column `x` (i.e. `screen_col + left`) to the column under it.
+    /// Resolves a table-relative display column `x` (i.e. `screen_col + left`) to the nearest column (used for drag).
     pub fn column_at(&self, x: usize) -> Option<ColId> {
         if self.column_spans.is_empty() {
             return None;
@@ -1011,6 +1040,16 @@ impl LiveFrame {
         }
         self.column_spans.last().map(|(id, _, _)| *id)
     }
+
+    /// Resolves `x` to the exact column span containing it (returns `None` on trailing empty space).
+    pub fn strict_column_at(&self, x: usize) -> Option<ColId> {
+        for &(id, start, end) in &self.column_spans {
+            if x >= start && x < end {
+                return Some(id);
+            }
+        }
+        None
+    }
 }
 
 /// Builds a `LiveFrame` for `gpu-run status --live` using `prefs`.
@@ -1020,16 +1059,21 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
         false => Vec::new(),
     };
     panel_lines.extend(panel(s));
-    let (mut table_lines, column_spans, running_count) =
+    let (mut table_lines, column_spans, running_count, mut row_keys) =
         build_jobs_table(s, show_command, Listing::Whole, prefs);
     let header = if table_lines.is_empty() {
         String::new()
     } else {
         table_lines.remove(0)
     };
-    let running_rows: Vec<String> = table_lines.drain(..running_count.min(table_lines.len())).collect();
+    let split = running_count.min(table_lines.len());
+    let running_rows: Vec<String> = table_lines.drain(..split).collect();
+    let running_keys: Vec<RowKey> = row_keys.drain(..split.min(row_keys.len())).collect();
     let mut body_rows = table_lines;
-    body_rows.extend(warnings(s, Listing::Whole));
+    let mut body_keys = row_keys;
+    let warn_lines = warnings(s, Listing::Whole);
+    body_keys.extend(std::iter::repeat_n(RowKey::Warning, warn_lines.len()));
+    body_rows.extend(warn_lines);
     let table_w = std::iter::once(&header)
         .chain(&running_rows)
         .chain(&body_rows)
@@ -1046,9 +1090,508 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
         header,
         column_spans,
         running_rows,
+        running_keys,
         separator,
         body_rows,
+        body_keys,
     }
+}
+
+/// Tooltip when hovering an abbreviated column header in short mode.
+pub fn header_tooltip(col: &ColumnPref) -> Option<Tooltip> {
+    if !col.short {
+        return None;
+    }
+    let full = col.id.display_label();
+    let short = col.id.short_title();
+    if full == short {
+        return None;
+    }
+    Some(Tooltip {
+        title: None,
+        lines: vec![full.to_string()],
+        wrap: false,
+    })
+}
+
+fn figure_lines(fig: &crate::protocol::Figure, unit: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let fmt = |v: f64| format!("{v:.1}{unit}");
+    if let Some(m) = fig.mean {
+        lines.push(format!("mean:   {}", fmt(m)));
+    }
+    if let Some(p10) = fig.p10 {
+        lines.push(format!("p10:    {}", fmt(p10)));
+    }
+    if let Some(med) = fig.median {
+        lines.push(format!("median: {}", fmt(med)));
+    }
+    if let Some(p90) = fig.p90 {
+        lines.push(format!("p90:    {}", fmt(p90)));
+    }
+    if let Some(p99) = fig.p99 {
+        lines.push(format!("p99:    {}", fmt(p99)));
+    }
+    lines.push(format!("peak:   {}", fmt(fig.peak)));
+    lines
+}
+
+fn format_bytes_exact(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!(
+            "{:.2} GiB ({} MiB)",
+            bytes as f64 / (1u64 << 30) as f64,
+            bytes >> 20
+        )
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
+}
+
+/// Computes a hover tooltip for the cell at `(row, col_id)` in `status`, or `None` when nothing extra is needed.
+pub fn cell_tooltip(
+    s: &Status,
+    show_command: bool,
+    prefs: &LivePrefs,
+    row: &RowKey,
+    col_id: ColId,
+) -> Option<Tooltip> {
+    let col = prefs.columns.iter().find(|c| c.id == col_id)?;
+    let short = col.short;
+    match row {
+        RowKey::Warning => None,
+        RowKey::Ninfer(_) => match col_id {
+            ColId::Name if short => Some(Tooltip {
+                title: Some("NAME".into()),
+                lines: vec!["NInfer (local model)".into()],
+                wrap: true,
+            }),
+            ColId::State if short => Some(Tooltip {
+                title: Some("STATE".into()),
+                lines: vec!["waiting (NInfer local model)".into()],
+                wrap: false,
+            }),
+            _ => None,
+        },
+        RowKey::Other(handle) => {
+            let j = s.other_jobs.iter().find(|o| &o.handle == handle)?;
+            match col_id {
+                ColId::State if short => {
+                    let full = j.state.as_str();
+                    (state_short(full) != full).then(|| Tooltip {
+                        title: Some("STATE".into()),
+                        lines: vec![full.to_string()],
+                        wrap: false,
+                    })
+                }
+                ColId::Mode if short => Some(Tooltip {
+                    title: Some("MODE".into()),
+                    lines: vec![j.mode.as_str().to_string()],
+                    wrap: false,
+                }),
+                ColId::Coop if short => Some(Tooltip {
+                    title: Some("COOP".into()),
+                    lines: vec![if j.cooperative { "yes" } else { "no" }.into()],
+                    wrap: false,
+                }),
+                ColId::Vram if j.vram > 0 => Some(Tooltip {
+                    title: Some("VRAM".into()),
+                    lines: vec![format!("reserved: {}", format_bytes_exact(j.vram))],
+                    wrap: false,
+                }),
+                _ => None,
+            }
+        }
+        RowKey::Own(id) => {
+            let j = s.jobs.iter().find(|o| o.id == *id)?;
+            own_cell_tooltip(j, col, show_command)
+        }
+    }
+}
+
+fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<Tooltip> {
+    let short = col.short;
+    let displayed = own_cell(j, col, show_command)?;
+    match col.id {
+        ColId::Name => {
+            let base = j
+                .identity
+                .as_ref()
+                .map(|id| id.main_name.clone())
+                .unwrap_or_else(|| what(j));
+            let full = if show_command {
+                format!("{base} / {}", command_line(&j.cmd, usize::MAX))
+            } else {
+                base.clone()
+            };
+            let mut lines = Vec::new();
+            let abbreviated = full != displayed;
+            if abbreviated {
+                lines.push(full);
+            }
+            if let Some(lbl) = j.label.as_deref().filter(|l| !l.trim().is_empty()) {
+                if lbl != base && !lines.iter().any(|l| l == lbl) && (abbreviated || j.identity.is_some()) {
+                    lines.push(format!("label: {lbl}"));
+                }
+            }
+            if !show_command && !j.cmd.is_empty() && abbreviated {
+                lines.push(format!("cmd: {}", j.cmd.join(" ")));
+            }
+            if let Some(cluster) = j.cluster.as_deref() {
+                if !lines.is_empty() {
+                    lines.push(format!("cluster: {cluster}"));
+                }
+            }
+            (!lines.is_empty()).then(|| Tooltip {
+                title: Some("NAME".into()),
+                lines,
+                wrap: true,
+            })
+        }
+        ColId::Subname => {
+            let full = j.identity.as_ref()?.sub_name.as_deref()?;
+            (full != displayed).then(|| Tooltip {
+                title: Some("CELL / ITER".into()),
+                lines: vec![full.to_string()],
+                wrap: true,
+            })
+        }
+        ColId::GitCommit => {
+            let full = j.identity.as_ref()?.git_commit.as_deref()?;
+            (full != displayed).then(|| Tooltip {
+                title: Some("GIT COMMIT".into()),
+                lines: vec![full.to_string()],
+                wrap: true,
+            })
+        }
+        ColId::GitBranch => {
+            let full = j.identity.as_ref()?.git_branch.as_deref()?;
+            (full != displayed).then(|| Tooltip {
+                title: Some("GIT BRANCH".into()),
+                lines: vec![full.to_string()],
+                wrap: true,
+            })
+        }
+        ColId::Agent => {
+            let full = j
+                .parent_agent_name
+                .as_deref()
+                .or(j.agent_name.as_deref())
+                .or_else(|| {
+                    j.agent_id
+                        .as_deref()
+                        .filter(|id| id.starts_with(crate::agent_detect::T3_PREFIX))
+                })?;
+            let mut lines = Vec::new();
+            if full != displayed {
+                lines.push(full.to_string());
+            } else if j.agent_id.is_some() {
+                lines.push(full.to_string());
+            }
+            if let Some(sub) = j.parent_agent_name.as_ref().and(j.agent_name.as_deref()) {
+                lines.push(format!("subagent: {sub}"));
+            }
+            if let Some(aid) = j.agent_id.as_deref() {
+                if aid != full {
+                    lines.push(format!("id: {aid}"));
+                }
+            }
+            (!lines.is_empty() && (full != displayed || lines.len() > 1)).then(|| Tooltip {
+                title: Some("AGENT".into()),
+                lines,
+                wrap: true,
+            })
+        }
+        ColId::Subagent => {
+            let full = j.parent_agent_name.as_ref().and(j.agent_name.as_deref())?;
+            let mut lines = vec![full.to_string()];
+            if let Some(parent) = j.parent_agent_name.as_deref() {
+                lines.push(format!("parent: {parent}"));
+            }
+            if let Some(aid) = j.agent_id.as_deref() {
+                lines.push(format!("id: {aid}"));
+            }
+            Some(Tooltip {
+                title: Some("SUBAGENT".into()),
+                lines,
+                wrap: true,
+            })
+        }
+        ColId::Kind => {
+            let full = j.identity.as_ref()?.kind.as_str();
+            (full != displayed).then(|| Tooltip {
+                title: Some("KIND".into()),
+                lines: vec![full.to_string()],
+                wrap: false,
+            })
+        }
+        ColId::State => {
+            let full = if j.behind_ninfer {
+                Cow::Borrowed("waiting (behind NInfer)")
+            } else {
+                display_state(j)
+            };
+            let mut lines = Vec::new();
+            if full.as_ref() != displayed {
+                lines.push(format!("state: {full}"));
+            }
+            if let Some(prep) = &j.preparation {
+                if let Some(waiting) = prep.waiting.as_deref().filter(|w| !w.is_empty()) {
+                    lines.push(format!("waiting: {waiting}"));
+                }
+            }
+            if let Some(reason) = j.reason.as_deref().filter(|r| !r.is_empty()) {
+                lines.push(format!("reason: {reason}"));
+            }
+            if let Some(blocker) = &j.blocker {
+                let kind = match blocker.kind {
+                    crate::protocol::BlockerKind::Ninfer => "NInfer",
+                    crate::protocol::BlockerKind::ExclusiveRunning => "exclusive job running",
+                    crate::protocol::BlockerKind::ExclusiveAhead => "exclusive job ahead",
+                    crate::protocol::BlockerKind::VramRoom => "VRAM full",
+                    crate::protocol::BlockerKind::PreparingAhead => "preparing jobs ahead",
+                };
+                if blocker.shares.is_empty() {
+                    lines.push(format!("blocker: {kind}"));
+                } else {
+                    lines.push(format!("blocker: {kind} ({})", blocker.shares.join(", ")));
+                }
+            }
+            if let Some(err) = j.error.as_deref().filter(|e| !e.is_empty()) {
+                lines.push(format!("error: {err}"));
+            }
+            if let Some(code) = j.exit_code.filter(|&c| c != 0) {
+                lines.push(format!("exit code: {code}"));
+            }
+            if let Some(sig) = j.signal {
+                lines.push(format!("signal: {sig}"));
+            }
+            (!lines.is_empty()).then(|| Tooltip {
+                title: Some("STATE".into()),
+                lines,
+                wrap: true,
+            })
+        }
+        ColId::Mode if short => Some(Tooltip {
+            title: Some("MODE".into()),
+            lines: vec![match j.mode {
+                Mode::Exclusive => "exclusive (sole GPU ownership)".into(),
+                Mode::Shared => "shared (co-scheduled by VRAM)".into(),
+            }],
+            wrap: false,
+        }),
+        ColId::Coop if short => Some(Tooltip {
+            title: Some("COOPERATIVE".into()),
+            lines: vec![match (j.cooperative, j.turn_secs) {
+                (true, Some(t)) => format!("yes (turn: {t:.0} s)"),
+                (true, None) => "yes (cooperative)".into(),
+                (false, _) => "no".into(),
+            }],
+            wrap: false,
+        }),
+        ColId::Category if short => {
+            let full = j.category.as_str();
+            (full != displayed).then(|| Tooltip {
+                title: Some("CATEGORY".into()),
+                lines: vec![full.to_string()],
+                wrap: false,
+            })
+        }
+        ColId::Queued if short => queued_time(j.submitted_at).map(|full| Tooltip {
+            title: Some("QUEUED".into()),
+            lines: vec![full],
+            wrap: false,
+        }),
+        ColId::Vram => {
+            let mut lines = Vec::new();
+            if j.vram > 0 {
+                lines.push(format!("reserved: {}", format_bytes_exact(j.vram)));
+            }
+            if let Some(vram_fig) = j.telemetry.as_ref().and_then(|t| t.vram_mib) {
+                lines.push("observed VRAM:".into());
+                lines.extend(figure_lines(&vram_fig, " MiB"));
+            }
+            (!lines.is_empty()).then(|| Tooltip {
+                title: Some("VRAM".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::Ram => {
+            let mut lines = Vec::new();
+            if let Some(used) = j.host_memory_used_bytes {
+                lines.push(format!("used:     {}", format_bytes_exact(used)));
+            }
+            if let Some(res) = j.host_memory_bytes.filter(|&b| b > 0) {
+                lines.push(format!("reserved: {}", format_bytes_exact(res)));
+            }
+            if let Some(cores) = j.cpu_cores {
+                lines.push(format!("cpu:      {cores:.2} cores"));
+            }
+            (!lines.is_empty() && (short || lines.len() > 1)).then(|| Tooltip {
+                title: Some("HOST RAM".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::Expect if short => j.expected_runtime_secs.map(|s| Tooltip {
+            title: Some("EXPECTED RUNTIME".into()),
+            lines: vec![format!("{s} s")],
+            wrap: false,
+        }),
+        ColId::Prep => {
+            let total = prep_seconds(j)?;
+            let mut lines = vec![format!("total prep: {total:.2} s")];
+            if let Some(p) = &j.preparation {
+                if let Some(told) = p.told_at {
+                    let end = p
+                        .ready_at
+                        .or(j.finished_at)
+                        .unwrap_or_else(crate::protocol::now_unix);
+                    lines.push(format!("host prep:  {:.2} s", (end - told).max(0.0)));
+                }
+            }
+            if let Some(t) = &j.timing {
+                if t.preparation_seconds > 0.0 {
+                    lines.push(format!("gpu init:   {:.2} s", t.preparation_seconds));
+                }
+            }
+            (short || lines.len() > 1).then(|| Tooltip {
+                title: Some("PREPARATION".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::Gpu => {
+            let t = j.timing.as_ref()?;
+            let mut lines = vec![format!("gpu grant:   {:.2} s", t.gpu_seconds)];
+            if t.contended_seconds > 0.0 {
+                lines.push(format!("contended:   {:.2} s", t.contended_seconds));
+            }
+            if let Some(tel) = &j.telemetry {
+                lines.push(format!(
+                    "sampled:     {:.1} s ({} samples)",
+                    tel.seconds, tel.samples
+                ));
+            }
+            (short || lines.len() > 1).then(|| Tooltip {
+                title: Some("GPU TIME".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::NoVram if short => j.timing.as_ref().map(|t| Tooltip {
+            title: Some("NO-VRAM".into()),
+            lines: vec![format!("{:.2} s without VRAM", t.no_vram_seconds)],
+            wrap: false,
+        }),
+        ColId::NoUtil if short => j.timing.as_ref().map(|t| Tooltip {
+            title: Some("NO-UTIL".into()),
+            lines: vec![format!("{:.2} s without utilisation", t.no_utilisation_seconds)],
+            wrap: false,
+        }),
+        ColId::Util => {
+            let tel = j.telemetry.as_ref()?;
+            let fig = tel.process_sm_utilization?;
+            let mut lines = figure_lines(&fig, " %");
+            if let Some(card_sm) = tel.gpu_utilization.and_then(|f| f.mean) {
+                lines.push(format!("card SM mean: {card_sm:.1} %"));
+            }
+            if let Some(clk) = tel.sm_clock_mhz.and_then(|f| f.mean) {
+                lines.push(format!("SM clock:     {clk:.0} MHz"));
+            }
+            lines.push(format!(
+                "samples:      {} ({:.1} s)",
+                tel.samples, tel.seconds
+            ));
+            Some(Tooltip {
+                title: Some("SM UTILISATION".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::Power => {
+            let tel = j.telemetry.as_ref()?;
+            let fig = tel.power_watts?;
+            let mut lines = figure_lines(&fig, " W");
+            if let Some(cap) = tel.power_limit_watts.and_then(|f| f.mean) {
+                lines.push(format!("cap:    {cap:.0} W"));
+            }
+            if let Some(e) = tel.energy {
+                lines.push(format!("energy: {:.1} kJ", e.joules / 1000.0));
+            }
+            if let Some(temp) = tel.temperature_celsius {
+                if let Some(m) = temp.mean {
+                    lines.push(format!("temp:   {m:.0} C (peak {:.0} C)", temp.peak));
+                }
+            }
+            Some(Tooltip {
+                title: Some("POWER".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::MemCtrl => {
+            let tel = j.telemetry.as_ref()?;
+            let fig = tel.process_memory_utilization?;
+            let mut lines = figure_lines(&fig, " %");
+            if let Some(card_mem) = tel.memory_utilization.and_then(|f| f.mean) {
+                lines.push(format!("card mem mean: {card_mem:.1} %"));
+            }
+            Some(Tooltip {
+                title: Some("MEMORY CONTROLLER".into()),
+                lines,
+                wrap: false,
+            })
+        }
+        ColId::PowerLimited => throttle_tooltip(j, ThrottleCause::Power, "POWER-LIMITED"),
+        ColId::HeatLimited => throttle_tooltip(j, ThrottleCause::Heat, "HEAT-LIMITED"),
+        ColId::HwSlowdown => throttle_tooltip(j, ThrottleCause::Hardware, "HW-SLOWDOWN"),
+        ColId::Shared => {
+            let tel = j.telemetry.as_ref()?;
+            let pct = if tel.seconds > 0.0 {
+                100.0 * tel.shared_seconds / tel.seconds
+            } else {
+                0.0
+            };
+            Some(Tooltip {
+                title: Some("SHARED TIME".into()),
+                lines: vec![
+                    format!("shared: {:.1} s / {:.1} s ({pct:.1} %)", tel.shared_seconds, tel.seconds),
+                    "time another GPU process computed alongside this job".into(),
+                ],
+                wrap: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn throttle_tooltip(j: &OwnJob, cause: ThrottleCause, title: &str) -> Option<Tooltip> {
+    let tel = j.telemetry.as_ref()?;
+    if tel.seconds <= 0.0 {
+        return None;
+    }
+    let secs = tel.throttled(cause);
+    let pct = 100.0 * secs / tel.seconds;
+    let mut lines = vec![format!("{pct:.1} % ({secs:.1} s / {:.1} s)", tel.seconds)];
+    if cause == ThrottleCause::Heat {
+        if let Some(temp) = tel.temperature_celsius {
+            if let Some(m) = temp.mean {
+                lines.push(format!("temp mean: {m:.1} C, peak: {:.0} C", temp.peak));
+            }
+        }
+    }
+    for (reason, r_secs) in &tel.throttle_seconds {
+        if *r_secs > 0.0 {
+            lines.push(format!("{reason}: {r_secs:.1} s"));
+        }
+    }
+    Some(Tooltip {
+        title: Some(title.into()),
+        lines,
+        wrap: false,
+    })
 }
 
 /// Compatibility helper returning a flat `Page` (used by unit tests).
@@ -1230,7 +1773,16 @@ mod tests {
 
     #[test]
     fn each_job_row_carries_its_own_telemetry_use_and_power_before_its_name_the_rest_after() {
-        let figure = |mean, p90, peak| Some(Figure { mean: Some(mean), p90: Some(p90), peak });
+        let figure = |mean, p90, peak| {
+            Some(Figure {
+                mean: Some(mean),
+                p10: None,
+                median: None,
+                p90: Some(p90),
+                p99: None,
+                peak,
+            })
+        };
         let mut running = own(5, JobState::Running);
         running.label = Some("teacher".into());
         running.telemetry = Some(JobTelemetry {
@@ -1583,7 +2135,16 @@ mod tests {
 
     #[test]
     fn shorthand_mode_applies_all_minimal_formatting_rules_and_split_columns() {
-        let figure = |mean, p90, peak| Some(Figure { mean: Some(mean), p90: Some(p90), peak });
+        let figure = |mean, p90, peak| {
+            Some(Figure {
+                mean: Some(mean),
+                p10: None,
+                median: None,
+                p90: Some(p90),
+                p99: None,
+                peak,
+            })
+        };
         let mut job = own(7, JobState::Running);
         job.mode = Mode::Shared;
         job.vram = 512 << 20;
@@ -1694,5 +2255,67 @@ mod tests {
             "{}",
             frame.body_rows[0]
         );
+    }
+
+    #[test]
+    fn hover_tooltips_expand_abbreviated_text_and_detail_percentiles() {
+        let mut job = own(7, JobState::Running);
+        job.identity = Some(JobIdentity {
+            kind: JobKind::Kernel,
+            main_name: "very_long_kernel_name_exceeding_16".into(),
+            sub_name: Some("cell_measurement_exceeding_16".into()),
+            git_commit: Some("0123456789abcdef9999".into()),
+            git_branch: Some("unqualified/very-long-branch-name".into()),
+        });
+        job.telemetry = Some(JobTelemetry {
+            seconds: 120.0,
+            samples: 1200,
+            power_watts: Some(Figure {
+                mean: Some(487.2),
+                p10: Some(410.0),
+                median: Some(495.0),
+                p90: Some(561.0),
+                p99: Some(572.0),
+                peak: 575.0,
+            }),
+            process_sm_utilization: Some(Figure {
+                mean: Some(92.4),
+                p10: Some(70.0),
+                median: Some(95.0),
+                p90: Some(99.0),
+                p99: Some(100.0),
+                peak: 100.0,
+            }),
+            ..JobTelemetry::default()
+        });
+        let s = with_card(status(vec![job], Vec::new()));
+        let mut prefs = LivePrefs::default();
+        prefs.toggle_all_short();
+
+        let name_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(7), ColId::Name).unwrap();
+        assert!(name_tip.wrap);
+        assert!(name_tip.lines[0].contains("very_long_kernel_name_exceeding_16"));
+
+        let branch_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(7), ColId::GitBranch).unwrap();
+        assert!(branch_tip.wrap);
+        assert_eq!(branch_tip.lines, vec!["unqualified/very-long-branch-name"]);
+
+        let util_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(7), ColId::Util).unwrap();
+        assert!(!util_tip.wrap);
+        let util_joined = util_tip.lines.join("\n");
+        assert!(util_joined.contains("mean:") && util_joined.contains("92.4 %"), "{util_joined}");
+        assert!(util_joined.contains("p10:") && util_joined.contains("70.0 %"), "{util_joined}");
+        assert!(util_joined.contains("median:") && util_joined.contains("95.0 %"), "{util_joined}");
+        assert!(util_joined.contains("p90:") && util_joined.contains("99.0 %"), "{util_joined}");
+        assert!(util_joined.contains("p99:") && util_joined.contains("100.0 %"), "{util_joined}");
+        assert!(util_joined.contains("peak:") && util_joined.contains("100.0 %"), "{util_joined}");
+
+        let power_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(7), ColId::Power).unwrap();
+        assert!(!power_tip.wrap);
+        let power_joined = power_tip.lines.join("\n");
+        assert!(power_joined.contains("487.2 W") && power_joined.contains("495.0 W"), "{power_joined}");
+
+        let hdr_tip = header_tooltip(&prefs.columns.iter().find(|c| c.id == ColId::Mode).unwrap()).unwrap();
+        assert_eq!(hdr_tip.lines, vec!["MODE"]);
     }
 }
