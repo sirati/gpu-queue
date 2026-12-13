@@ -95,6 +95,7 @@ pub enum NotifyTask {
 pub struct T3Notifier {
     tx: Option<mpsc::UnboundedSender<NotifyTask>>,
     titles: Arc<Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>>,
+    inflight_fetches: Mutex<HashMap<String, Instant>>,
     clusters: Mutex<HashMap<String, ClusterState>>,
     #[cfg(test)]
     pub sent_log: Arc<Mutex<Vec<(String, String, String)>>>,
@@ -105,6 +106,7 @@ impl T3Notifier {
         Self {
             tx: None,
             titles: Arc::new(Mutex::new(HashMap::new())),
+            inflight_fetches: Mutex::new(HashMap::new()),
             clusters: Mutex::new(HashMap::new()),
             #[cfg(test)]
             sent_log: Arc::new(Mutex::new(Vec::new())),
@@ -114,6 +116,7 @@ impl T3Notifier {
     pub fn spawn(base_url: Option<String>, token_file: Option<PathBuf>) -> Self {
         let titles: Arc<Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let inflight_fetches = Mutex::new(HashMap::new());
         let clusters = Mutex::new(HashMap::new());
         #[cfg(test)]
         let sent_log = Arc::new(Mutex::new(Vec::new()));
@@ -122,6 +125,7 @@ impl T3Notifier {
             return Self {
                 tx: None,
                 titles,
+                inflight_fetches,
                 clusters,
                 #[cfg(test)]
                 sent_log,
@@ -178,6 +182,7 @@ impl T3Notifier {
         Self {
             tx: Some(tx),
             titles,
+            inflight_fetches,
             clusters,
             #[cfg(test)]
             sent_log,
@@ -252,22 +257,41 @@ impl T3Notifier {
         *self.clusters.lock().unwrap_or_else(|e| e.into_inner()) = restored;
     }
 
-    /// Returns cached title info for `agent_id` (triggering a background fetch on cache miss).
+    /// Returns cached title info for `agent_id` (stale-while-revalidate; triggers at most one
+    /// background fetch per 15s on cache miss or expiry so 10 Hz live views never spam T3).
     pub fn cached_title(&self, agent_id: Option<&str>) -> Option<ThreadTitleInfo> {
         let tid = agent_id.and_then(t3_thread_id)?;
-        let guard = self.titles.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, info)) = guard.get(tid) {
-            if at.elapsed() < TITLE_CACHE_TTL {
-                return Some(info.clone());
+        let stale_or_cached = {
+            let guard = self.titles.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(tid)
+                .map(|(at, info)| (at.elapsed() < TITLE_CACHE_TTL, info.clone()))
+        };
+        if let Some((true, info)) = stale_or_cached {
+            return Some(info);
+        }
+        let should_fetch = {
+            let mut inflight = self
+                .inflight_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            match inflight.get(tid) {
+                Some(&prev) if now.duration_since(prev) < Duration::from_secs(15) => false,
+                _ => {
+                    inflight.insert(tid.to_string(), now);
+                    true
+                }
+            }
+        };
+        if should_fetch {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(NotifyTask::ResolveTitle {
+                    thread_id: tid.to_string(),
+                });
             }
         }
-        drop(guard);
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(NotifyTask::ResolveTitle {
-                thread_id: tid.to_string(),
-            });
-        }
-        None
+        stale_or_cached.map(|(_, info)| info)
     }
 
     /// Pre-warms the title cache for a newly submitted agent job.

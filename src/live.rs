@@ -25,7 +25,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Terminal;
 
 use crate::cells;
-use crate::live_config::{ColId, LivePrefs};
+use crate::live_config::{default_columns, ColId, ColumnPref, LivePrefs};
 use crate::protocol::Status;
 use crate::status_view::{self, LiveFrame};
 
@@ -82,10 +82,15 @@ pub enum Key {
     ToggleAllShort,
     ToggleShort,
     SaveConfig,
+    SaveAs,
+    LoadLayout,
     ResetConfig,
+    DeleteItem,
     MoveUp,
     MoveDown,
     Enter,
+    ConfirmYes,
+    ConfirmNo,
     MouseDown { col: u16, row: u16 },
     MouseDrag { col: u16, row: u16 },
     MouseUp { col: u16, row: u16 },
@@ -121,10 +126,15 @@ fn token(bytes: &[u8]) -> Token {
         [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
         [b't' | b'T' | b'\t', ..] => Token::Read(Some(Key::ToggleShort), 1),
         [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
+        [b'a' | b'A', ..] => Token::Read(Some(Key::SaveAs), 1),
+        [b'o' | b'O', ..] => Token::Read(Some(Key::LoadLayout), 1),
         [b'r' | b'R', ..] => Token::Read(Some(Key::ResetConfig), 1),
+        [0x7f | 0x08, ..] => Token::Read(Some(Key::DeleteItem), 1),
         [b'[' | b'u' | b'<', ..] => Token::Read(Some(Key::MoveUp), 1),
         [b']' | b'd' | b'>', ..] => Token::Read(Some(Key::MoveDown), 1),
         [b'\r' | b'\n', ..] => Token::Read(Some(Key::Enter), 1),
+        [b'y' | b'Y', ..] => Token::Read(Some(Key::ConfirmYes), 1),
+        [b'n' | b'N', ..] => Token::Read(Some(Key::ConfirmNo), 1),
         [_, ..] => Token::Read(None, 1),
     }
 }
@@ -259,6 +269,7 @@ fn control_key(parameters: &[u8], last: u8) -> Option<Key> {
         b'H' => Some(Key::Home),
         b'F' => Some(Key::End),
         b'~' => match parse_u32_prefix(first) {
+            Some(3) => Some(Key::DeleteItem),
             Some(5) => Some(Key::PageUp),
             Some(6) => Some(Key::PageDown),
             Some(1 | 7) => Some(Key::Home),
@@ -493,14 +504,57 @@ impl Window {
 }
 
 /// Interactive state for the live TUI (column prefs, drag-reorder state, modal column dialog, toast message).
+/// Sub-mode of the Column Configuration modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialogMode {
+    #[default]
+    Closed,
+    Columns,
+    ConfirmReset,
+    SaveAs,
+    LoadLayout,
+}
+
+/// One entry listed in the Load Layout picker (either a persisted named layout or an in-memory session snapshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutChoice {
+    Named { name: String, columns: Vec<ColumnPref> },
+    Session { label: String, columns: Vec<ColumnPref> },
+}
+
+impl LayoutChoice {
+    pub fn display_row(&self) -> String {
+        match self {
+            LayoutChoice::Named { name, .. } => format!(" [saved]    {name}"),
+            LayoutChoice::Session { label, .. } => format!(" [session]  {label}"),
+        }
+    }
+}
+
+fn now_hhmmss() -> String {
+    crate::local_time::at(crate::protocol::now_unix())
+        .map(|t| format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second))
+        .unwrap_or_else(|| "session".into())
+}
+
+/// Interactive state for the live TUI (column prefs, drag-reorder state, modal column dialog,
+/// named layouts, unnamed session snapshots auto-saved on menu close, and toast message).
 #[derive(Debug, Clone)]
 pub struct LiveState {
     pub prefs: LivePrefs,
     pub window: Window,
     pub drag_col: Option<ColId>,
-    pub dialog_open: bool,
+    pub dialog_mode: DialogMode,
     pub dialog_cursor: usize,
     pub dialog_scroll: usize,
+    pub load_cursor: usize,
+    pub load_scroll: usize,
+    pub save_as_input: String,
+    /// Columns at the moment the dialog was opened; used to auto-save an unnamed snapshot on close only if changed.
+    menu_open_columns: Option<Vec<ColumnPref>>,
+    /// In-memory session snapshots (`(label, columns)`), oldest first; never written to disk unless saved by name.
+    pub session_snapshots: Vec<(String, Vec<ColumnPref>)>,
+    next_unnamed_id: usize,
     pub toast: Option<(String, Instant)>,
 }
 
@@ -512,15 +566,95 @@ impl Default for LiveState {
 
 impl LiveState {
     pub fn new(prefs: LivePrefs) -> Self {
+        let initial = prefs.columns.clone();
         Self {
             prefs,
             window: Window::default(),
             drag_col: None,
-            dialog_open: false,
+            dialog_mode: DialogMode::Closed,
             dialog_cursor: 0,
             dialog_scroll: 0,
+            load_cursor: 0,
+            load_scroll: 0,
+            save_as_input: String::new(),
+            menu_open_columns: None,
+            session_snapshots: vec![("Startup".into(), initial)],
+            next_unnamed_id: 1,
             toast: None,
         }
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.dialog_mode != DialogMode::Closed
+    }
+
+    pub fn is_text_input(&self) -> bool {
+        self.dialog_mode == DialogMode::SaveAs
+    }
+
+    fn record_unnamed_snapshot(&mut self, columns: Vec<ColumnPref>) {
+        if self
+            .session_snapshots
+            .last()
+            .is_some_and(|(_, last)| last == &columns)
+        {
+            return;
+        }
+        let id = self.next_unnamed_id;
+        self.next_unnamed_id += 1;
+        self.session_snapshots
+            .push((format!("Unsaved #{id} ({})", now_hhmmss()), columns));
+    }
+
+    pub fn open_dialog(&mut self, mode: DialogMode) {
+        if self.dialog_mode == DialogMode::Closed {
+            // Preserve any outside-menu tweaks (e.g. header mouse drag or `m`) before editing.
+            if self
+                .session_snapshots
+                .last()
+                .is_none_or(|(_, last)| last != &self.prefs.columns)
+            {
+                self.record_unnamed_snapshot(self.prefs.columns.clone());
+            }
+            self.menu_open_columns = Some(self.prefs.columns.clone());
+        }
+        self.drag_col = None;
+        self.dialog_mode = mode;
+        if mode == DialogMode::LoadLayout {
+            self.load_cursor = 0;
+            self.load_scroll = 0;
+        } else if mode == DialogMode::SaveAs {
+            self.save_as_input.clear();
+        }
+    }
+
+    /// Closes the dialog; if the column config changed since opening, auto-saves an unnamed session snapshot.
+    pub fn close_dialog(&mut self) {
+        if let Some(opened_with) = self.menu_open_columns.take() {
+            if self.prefs.columns != opened_with {
+                self.record_unnamed_snapshot(self.prefs.columns.clone());
+            }
+        }
+        self.dialog_mode = DialogMode::Closed;
+        self.save_as_input.clear();
+    }
+
+    /// Lists all loadable layouts: saved named layouts (alphabetical) followed by in-memory session snapshots (newest first).
+    pub fn layout_choices(&self) -> Vec<LayoutChoice> {
+        let mut out = Vec::with_capacity(self.prefs.layouts.len() + self.session_snapshots.len());
+        for (name, cols) in &self.prefs.layouts {
+            out.push(LayoutChoice::Named {
+                name: name.clone(),
+                columns: cols.clone(),
+            });
+        }
+        for (label, cols) in self.session_snapshots.iter().rev() {
+            out.push(LayoutChoice::Session {
+                label: label.clone(),
+                columns: cols.clone(),
+            });
+        }
+        out
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -536,11 +670,78 @@ impl LiveState {
 
     /// Computes the centered dialog rect for a screen of `(rows, cols)`.
     pub fn dialog_rect(rows: usize, cols: usize) -> Rect {
-        let width = cols.min(72).max(20) as u16;
-        let height = rows.min(34).max(10) as u16;
+        let width = cols.min(90).max(20) as u16;
+        let height = rows.min(36).max(12) as u16;
         let x = ((cols as u16).saturating_sub(width)) / 2;
         let y = ((rows as u16).saturating_sub(height)) / 2;
         Rect::new(x, y, width, height)
+    }
+
+    /// Header lines inside the dialog above the scrollable column list.
+    const DIALOG_HEADER_LINES: usize = 3;
+
+    /// Visible list rows inside the dialog (`inner.height - header(3) - footer(2)`).
+    fn dialog_list_height(rect: Rect) -> usize {
+        let inner_h = usize::from(rect.height.saturating_sub(2));
+        inner_h
+            .saturating_sub(Self::DIALOG_HEADER_LINES + 2)
+            .max(1)
+    }
+
+    /// Handles raw terminal bytes while typing a layout name in `DialogMode::SaveAs`.
+    /// Returns `(prefs_changed, dirty)`.
+    pub fn handle_save_as_bytes(&mut self, bytes: &[u8]) -> (bool, bool) {
+        let mut dirty = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                0x1b => {
+                    // Escape or escape sequence cancels SaveAs and returns to Columns menu.
+                    self.dialog_mode = DialogMode::Columns;
+                    self.save_as_input.clear();
+                    return (false, true);
+                }
+                0x03 => {
+                    self.dialog_mode = DialogMode::Columns;
+                    self.save_as_input.clear();
+                    return (false, true);
+                }
+                b'\r' | b'\n' => {
+                    let name = self.save_as_input.trim().to_string();
+                    match self.prefs.save_named_layout(&name) {
+                        Ok(saved_name) => {
+                            match self.prefs.save() {
+                                Ok(_) => self.set_toast(format!("Saved layout '{saved_name}'")),
+                                Err(e) => self.set_toast(format!(
+                                    "Saved layout '{saved_name}' in memory (disk write failed: {e})"
+                                )),
+                            }
+                            self.dialog_mode = DialogMode::Columns;
+                            self.save_as_input.clear();
+                        }
+                        Err(e) => {
+                            self.set_toast(e);
+                        }
+                    }
+                    return (false, true);
+                }
+                0x7f | 0x08 => {
+                    if self.save_as_input.pop().is_some() {
+                        dirty = true;
+                    }
+                }
+                0x20..=0x7e => {
+                    if self.save_as_input.len() < 48 {
+                        self.save_as_input.push(b as char);
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        (false, dirty)
     }
 
     /// Handles one input key/mouse event; returns `(quit, prefs_changed, dirty)`.
@@ -551,15 +752,22 @@ impl LiveState {
         rows: usize,
         cols: usize,
     ) -> (bool, bool, bool) {
-        if self.dialog_open {
+        if self.dialog_open() {
             return self.handle_dialog_key(key, rows, cols);
         }
         let layout = LiveLayout::compute(frame, rows);
         match key {
             Key::Quit => return (true, false, false),
             Key::OpenConfig => {
-                self.dialog_open = true;
-                self.drag_col = None;
+                self.open_dialog(DialogMode::Columns);
+                return (false, false, true);
+            }
+            Key::LoadLayout => {
+                self.open_dialog(DialogMode::LoadLayout);
+                return (false, false, true);
+            }
+            Key::SaveAs => {
+                self.open_dialog(DialogMode::SaveAs);
                 return (false, false, true);
             }
             Key::ToggleAllShort => {
@@ -619,10 +827,174 @@ impl LiveState {
     fn handle_dialog_key(&mut self, key: Key, rows: usize, cols: usize) -> (bool, bool, bool) {
         let len = self.prefs.columns.len();
         let rect = Self::dialog_rect(rows, cols);
-        let list_height = usize::from(rect.height.saturating_sub(5)).max(1);
+        let list_height = Self::dialog_list_height(rect);
+        let button_y = rect.height.saturating_sub(3);
+
+        match self.dialog_mode {
+            DialogMode::Closed => return (false, false, false),
+            DialogMode::ConfirmReset => {
+                match key {
+                    Key::ConfirmYes => {
+                        self.dialog_mode = DialogMode::Columns;
+                        self.prefs.columns = default_columns();
+                        self.set_toast("Reset columns to defaults (previous layout still in Load)");
+                        return (false, true, true);
+                    }
+                    Key::MouseDown { col, row } => {
+                        if col >= rect.x
+                            && col < rect.x + rect.width
+                            && row >= rect.y
+                            && row < rect.y + rect.height
+                        {
+                            let inner_y = row.saturating_sub(rect.y + 1);
+                            let inner_x = col.saturating_sub(rect.x + 1);
+                            // Footer: " Reset ALL column settings?  [ Confirm Reset (Y) ]  [ Cancel (N) ]"
+                            if inner_y == button_y && (29..=49).contains(&inner_x) {
+                                self.dialog_mode = DialogMode::Columns;
+                                self.prefs.columns = default_columns();
+                                self.set_toast(
+                                    "Reset columns to defaults (previous layout still in Load)",
+                                );
+                                return (false, true, true);
+                            }
+                        }
+                        self.dialog_mode = DialogMode::Columns;
+                        return (false, false, true);
+                    }
+                    _ => {
+                        self.dialog_mode = DialogMode::Columns;
+                        return (false, false, true);
+                    }
+                }
+            }
+            DialogMode::SaveAs => {
+                // Fallback if keys arrive via handle_key (e.g. Esc/Enter in tests).
+                return match key {
+                    Key::Quit => {
+                        self.dialog_mode = DialogMode::Columns;
+                        self.save_as_input.clear();
+                        (false, false, true)
+                    }
+                    Key::Enter => {
+                        let (pc, d) = self.handle_save_as_bytes(b"\n");
+                        (false, pc, d)
+                    }
+                    _ => (false, false, false),
+                };
+            }
+            DialogMode::LoadLayout => {
+                let choices = self.layout_choices();
+                let count = choices.len();
+                if self.load_cursor >= count && count > 0 {
+                    self.load_cursor = count - 1;
+                }
+                match key {
+                    Key::Quit | Key::OpenConfig | Key::LoadLayout => {
+                        self.dialog_mode = DialogMode::Columns;
+                        return (false, false, true);
+                    }
+                    Key::Up | Key::ScrollUp => {
+                        self.load_cursor = self.load_cursor.saturating_sub(1);
+                        if self.load_cursor < self.load_scroll {
+                            self.load_scroll = self.load_cursor;
+                        }
+                        return (false, false, true);
+                    }
+                    Key::Down | Key::ScrollDown => {
+                        if self.load_cursor + 1 < count {
+                            self.load_cursor += 1;
+                        }
+                        if self.load_cursor >= self.load_scroll + list_height {
+                            self.load_scroll = self.load_cursor + 1 - list_height;
+                        }
+                        return (false, false, true);
+                    }
+                    Key::Home => {
+                        self.load_cursor = 0;
+                        self.load_scroll = 0;
+                        return (false, false, true);
+                    }
+                    Key::End => {
+                        self.load_cursor = count.saturating_sub(1);
+                        self.load_scroll = count.saturating_sub(list_height);
+                        return (false, false, true);
+                    }
+                    Key::Enter => {
+                        if let Some(choice) = choices.get(self.load_cursor) {
+                            match choice {
+                                LayoutChoice::Named { name, columns } => {
+                                    self.prefs.columns = columns.clone();
+                                    self.prefs.reconcile();
+                                    self.set_toast(format!("Loaded layout '{name}'"));
+                                }
+                                LayoutChoice::Session { label, columns } => {
+                                    self.prefs.columns = columns.clone();
+                                    self.prefs.reconcile();
+                                    self.set_toast(format!("Restored '{label}'"));
+                                }
+                            }
+                            self.dialog_mode = DialogMode::Columns;
+                            return (false, true, true);
+                        }
+                        return (false, false, false);
+                    }
+                    Key::DeleteItem => {
+                        if let Some(LayoutChoice::Named { name, .. }) = choices.get(self.load_cursor)
+                        {
+                            if self.prefs.delete_named_layout(name) {
+                                let _ = self.prefs.save();
+                                self.set_toast(format!("Deleted saved layout '{name}'"));
+                                return (false, false, true);
+                            }
+                        }
+                        return (false, false, false);
+                    }
+                    Key::MouseDown { col, row } => {
+                        if col < rect.x
+                            || col >= rect.x + rect.width
+                            || row < rect.y
+                            || row >= rect.y + rect.height
+                        {
+                            self.close_dialog();
+                            return (false, false, true);
+                        }
+                        let inner_y = row.saturating_sub(rect.y + 1);
+                        let inner_x = col.saturating_sub(rect.x + 1);
+                        if inner_y == button_y {
+                            // Footer: " [ Load (Enter) ]  [ Delete Saved (Del) ]  [ Back (Esc) ]"
+                            if (1..=16).contains(&inner_x) {
+                                return self.handle_dialog_key(Key::Enter, rows, cols);
+                            } else if (19..=40).contains(&inner_x) {
+                                return self.handle_dialog_key(Key::DeleteItem, rows, cols);
+                            } else if (43..=56).contains(&inner_x) {
+                                self.dialog_mode = DialogMode::Columns;
+                                return (false, false, true);
+                            }
+                        } else if usize::from(inner_y) >= Self::DIALOG_HEADER_LINES
+                            && usize::from(inner_y) < Self::DIALOG_HEADER_LINES + list_height
+                        {
+                            let idx = self.load_scroll
+                                + (usize::from(inner_y) - Self::DIALOG_HEADER_LINES);
+                            if idx < count {
+                                let already = self.load_cursor == idx;
+                                self.load_cursor = idx;
+                                if already {
+                                    return self.handle_dialog_key(Key::Enter, rows, cols);
+                                }
+                                return (false, false, true);
+                            }
+                        }
+                        return (false, false, false);
+                    }
+                    _ => return (false, false, false),
+                }
+            }
+            DialogMode::Columns => {}
+        }
+
         match key {
             Key::Quit | Key::OpenConfig => {
-                self.dialog_open = false;
+                self.close_dialog();
                 (false, false, true)
             }
             Key::Up | Key::ScrollUp => {
@@ -651,11 +1023,11 @@ impl LiveState {
                 self.dialog_scroll = len.saturating_sub(list_height);
                 (false, false, true)
             }
-            Key::Enter | Key::PageDown => {
+            Key::PageDown => {
                 self.prefs.toggle_enabled(self.dialog_cursor);
                 (false, true, true)
             }
-            Key::ToggleShort => {
+            Key::ToggleShort | Key::Enter => {
                 self.prefs.toggle_short(self.dialog_cursor);
                 (false, true, true)
             }
@@ -690,9 +1062,19 @@ impl LiveState {
                 }
             }
             Key::ResetConfig => {
-                self.prefs = LivePrefs::default();
-                self.set_toast("Reset columns to defaults");
-                (false, true, true)
+                self.dialog_mode = DialogMode::ConfirmReset;
+                (false, false, true)
+            }
+            Key::SaveAs => {
+                self.dialog_mode = DialogMode::SaveAs;
+                self.save_as_input.clear();
+                (false, false, true)
+            }
+            Key::LoadLayout => {
+                self.dialog_mode = DialogMode::LoadLayout;
+                self.load_cursor = 0;
+                self.load_scroll = 0;
+                (false, false, true)
             }
             Key::SaveConfig => {
                 match self.prefs.save() {
@@ -707,39 +1089,50 @@ impl LiveState {
                     || row < rect.y
                     || row >= rect.y + rect.height
                 {
-                    self.dialog_open = false;
+                    self.close_dialog();
                     return (false, false, true);
                 }
                 let inner_y = row.saturating_sub(rect.y + 1);
                 let inner_x = col.saturating_sub(rect.x + 1);
-                let button_y = rect.height.saturating_sub(3);
                 if inner_y == button_y {
-                    // Buttons line: " [ Save (S) ]  [ All Short (M) ]  [ Reset (R) ]  [ Close (Esc) ]"
+                    // Buttons line:
+                    // " [ Save (S) ]  [ Save As (A) ]  [ Load (O) ]  [ All Short (M) ]  [ Reset (R) ]  [ Esc ]"
                     if (1..=12).contains(&inner_x) {
                         match self.prefs.save() {
                             Ok(p) => self.set_toast(format!("Saved {}", p.display())),
                             Err(e) => self.set_toast(format!("Save failed: {e}")),
                         }
                         return (false, false, true);
-                    } else if (15..=31).contains(&inner_x) {
+                    } else if (15..=29).contains(&inner_x) {
+                        self.dialog_mode = DialogMode::SaveAs;
+                        self.save_as_input.clear();
+                        return (false, false, true);
+                    } else if (32..=43).contains(&inner_x) {
+                        self.dialog_mode = DialogMode::LoadLayout;
+                        self.load_cursor = 0;
+                        self.load_scroll = 0;
+                        return (false, false, true);
+                    } else if (46..=62).contains(&inner_x) {
                         self.prefs.toggle_all_short();
                         return (false, true, true);
-                    } else if (34..=46).contains(&inner_x) {
-                        self.prefs = LivePrefs::default();
-                        self.set_toast("Reset columns to defaults");
-                        return (false, true, true);
-                    } else if (49..=63).contains(&inner_x) {
-                        self.dialog_open = false;
+                    } else if (65..=77).contains(&inner_x) {
+                        self.dialog_mode = DialogMode::ConfirmReset;
+                        return (false, false, true);
+                    } else if (80..=86).contains(&inner_x) {
+                        self.close_dialog();
                         return (false, false, true);
                     }
-                } else if usize::from(inner_y) < list_height {
-                    let idx = self.dialog_scroll + usize::from(inner_y);
+                } else if usize::from(inner_y) >= Self::DIALOG_HEADER_LINES
+                    && usize::from(inner_y) < Self::DIALOG_HEADER_LINES + list_height
+                {
+                    let idx = self.dialog_scroll + (usize::from(inner_y) - Self::DIALOG_HEADER_LINES);
                     if idx < len {
+                        let already_selected = self.dialog_cursor == idx;
                         self.dialog_cursor = idx;
-                        if (1..=5).contains(&inner_x) {
+                        if inner_x <= 4 {
                             self.prefs.toggle_enabled(idx);
                             return (false, true, true);
-                        } else if (7..=15).contains(&inner_x) {
+                        } else if (5..=14).contains(&inner_x) || already_selected {
                             self.prefs.toggle_short(idx);
                             return (false, true, true);
                         }
@@ -1120,54 +1513,123 @@ impl Screen {
                 bar_area,
             );
 
-            // 6. Optional Column Configuration modal dialog
-            if state.dialog_open {
+            // 6. Optional Column Configuration / Load Layout modal dialog
+            if state.dialog_open() {
                 let rect = LiveState::dialog_rect(rows, cols);
                 f.render_widget(Clear, rect);
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Columns: Space show/hide | t short | [/] move | m all short | s save | Esc close ");
+                let title = match state.dialog_mode {
+                    DialogMode::LoadLayout => " Load Layout (saved + session unnamed saves) ",
+                    DialogMode::SaveAs => " Save Layout By Name ",
+                    _ => " Column Configuration ",
+                };
+                let block = Block::default().borders(Borders::ALL).title(title);
                 let inner = block.inner(rect);
                 f.render_widget(block, rect);
 
-                let list_h = usize::from(inner.height.saturating_sub(2)).max(1);
-                let mut lines: Vec<Line<'static>> = Vec::with_capacity(list_h + 2);
-                let end = (state.dialog_scroll + list_h).min(state.prefs.columns.len());
-                for idx in state.dialog_scroll..end {
-                    let col = &state.prefs.columns[idx];
-                    let check = if col.enabled { "[x]" } else { "[ ]" };
-                    let mode = if col.short { "[short]" } else { "[full] " };
-                    let label = format!(
-                        " {check}  {mode}  {:<18}  (short: {})",
-                        col.id.display_label(),
-                        col.id.short_title()
-                    );
-                    let style = if idx == state.dialog_cursor {
-                        Style::new().reversed()
-                    } else {
-                        Style::default()
-                    };
-                    lines.push(Line::styled(label, style));
-                }
-                while lines.len() < list_h {
-                    lines.push(Line::raw(""));
-                }
-                lines.push(Line::raw("-".repeat(usize::from(inner.width))));
-                let all_lbl = if state.prefs.all_short() {
-                    "[ All Full (M)  ]"
+                let list_h = LiveState::dialog_list_height(rect);
+                let mut lines: Vec<Line<'static>> = Vec::with_capacity(list_h + 5);
+
+                if state.dialog_mode == DialogMode::LoadLayout {
+                    lines.push(Line::raw(
+                        " Up/Down select  |  Enter or double-click load  |  Del/Backspace delete [saved]",
+                    ));
+                    lines.push(Line::raw(
+                        " [session] entries auto-save each time you close the Columns menu after edits",
+                    ));
+                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    let choices = state.layout_choices();
+                    let end = (state.load_scroll + list_h).min(choices.len());
+                    for idx in state.load_scroll..end {
+                        let style = if idx == state.load_cursor {
+                            Style::new().reversed()
+                        } else {
+                            Style::default()
+                        };
+                        lines.push(Line::styled(choices[idx].display_row(), style));
+                    }
+                    while lines.len() < LiveState::DIALOG_HEADER_LINES + list_h {
+                        lines.push(Line::raw(""));
+                    }
+                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    lines.push(Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled("[ Load (Enter) ]", Style::new().reversed()),
+                        Span::raw("  "),
+                        Span::styled("[ Delete Saved (Del) ]", Style::new().reversed()),
+                        Span::raw("  "),
+                        Span::styled("[ Back (Esc) ]", Style::new().reversed()),
+                    ]));
                 } else {
-                    "[ All Short (M) ]"
-                };
-                lines.push(Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled("[ Save (S) ]", Style::new().reversed()),
-                    Span::raw("  "),
-                    Span::styled(all_lbl, Style::new().reversed()),
-                    Span::raw("  "),
-                    Span::styled("[ Reset (R) ]", Style::new().reversed()),
-                    Span::raw("  "),
-                    Span::styled("[ Close (Esc) ]", Style::new().reversed()),
-                ]));
+                    lines.push(Line::raw(
+                        " Show/Hide: click [x] or Space  |  This col short/full: click [full]/[short] or t / Enter",
+                    ));
+                    lines.push(Line::raw(
+                        " Reorder: Left/Right or [/]  |  Save As: a  |  Load: o  |  All short: m  |  Close: Esc",
+                    ));
+                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    let end = (state.dialog_scroll + list_h).min(state.prefs.columns.len());
+                    for idx in state.dialog_scroll..end {
+                        let col = &state.prefs.columns[idx];
+                        let check = if col.enabled { "[x]" } else { "[ ]" };
+                        let mode = if col.short { "[short]" } else { "[full] " };
+                        let label = format!(
+                            " {check}  {mode}  {:<18}  (short: {})",
+                            col.id.display_label(),
+                            col.id.short_title()
+                        );
+                        let style = if idx == state.dialog_cursor {
+                            Style::new().reversed()
+                        } else {
+                            Style::default()
+                        };
+                        lines.push(Line::styled(label, style));
+                    }
+                    while lines.len() < LiveState::DIALOG_HEADER_LINES + list_h {
+                        lines.push(Line::raw(""));
+                    }
+                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    match state.dialog_mode {
+                        DialogMode::ConfirmReset => {
+                            lines.push(Line::from(vec![
+                                Span::raw(" Reset ALL column settings?  "),
+                                Span::styled("[ Confirm Reset (Y) ]", Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled("[ Cancel (N) ]", Style::new().reversed()),
+                            ]));
+                        }
+                        DialogMode::SaveAs => {
+                            lines.push(Line::from(vec![
+                                Span::raw(" Save layout as: "),
+                                Span::styled(
+                                    format!("{}_", state.save_as_input),
+                                    Style::new().reversed(),
+                                ),
+                                Span::raw("   (Enter save, Esc cancel)"),
+                            ]));
+                        }
+                        _ => {
+                            let all_lbl = if state.prefs.all_short() {
+                                "[ All Full (M)  ]"
+                            } else {
+                                "[ All Short (M) ]"
+                            };
+                            lines.push(Line::from(vec![
+                                Span::raw(" "),
+                                Span::styled("[ Save (S) ]", Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled("[ Save As (A) ]", Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled("[ Load (O) ]", Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled(all_lbl, Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled("[ Reset (R) ]", Style::new().reversed()),
+                                Span::raw("  "),
+                                Span::styled("[ Esc ]", Style::new().reversed()),
+                            ]));
+                        }
+                    }
+                }
                 f.render_widget(Paragraph::new(Text::from(lines)), inner);
             }
         });
@@ -1273,7 +1735,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                 };
                 let short_hint = if state.prefs.all_short() { "full" } else { "short" };
                 format!(
-                    " q quit  c cols  m {short_hint}  s save  drag hdr  rows {}-{} of {}, col {}{drag_hint}",
+                    " q quit  c cols  o load  m {short_hint}  s save  drag hdr  rows {}-{} of {}, col {}{drag_hint}",
                     if layout.scroll_total == 0 {
                         0
                     } else {
@@ -1293,10 +1755,22 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
         };
         let pressed = match (screen.read(wait, &updates.woken)?, pending.is_empty()) {
             (Input::Bytes(bytes), _) => {
-                pending.extend(bytes);
-                let (pressed, rest) = keys(&pending);
-                pending = rest.to_vec();
-                pressed
+                if state.is_text_input() {
+                    pending.clear();
+                    let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&bytes);
+                    if prefs_changed {
+                        frame = render_update(last_update.as_ref(), show_command, &state.prefs);
+                        dirty = true;
+                    } else if text_dirty {
+                        dirty = true;
+                    }
+                    Vec::new()
+                } else {
+                    pending.extend(bytes);
+                    let (pressed, rest) = keys(&pending);
+                    pending = rest.to_vec();
+                    pressed
+                }
             }
             (Input::Refreshed, _) => {
                 if let Some(next) = updates.newest()? {
@@ -1686,12 +2160,78 @@ mod tests {
         st.handle_key(Key::MouseUp { col: 1, row: 1 }, &frame, 24, 80);
         assert_eq!(st.drag_col, None);
 
-        // Open dialog, toggle short on row 0, toggle all short, close dialog without quitting.
-        st.handle_key(Key::OpenConfig, &frame, 24, 80);
-        assert!(st.dialog_open);
-        let (_, changed, _) = st.handle_key(Key::ToggleShort, &frame, 24, 80);
-        assert!(changed && st.prefs.columns[0].short);
-        let (quit, _, _) = st.handle_key(Key::Quit, &frame, 24, 80);
-        assert!(!quit && !st.dialog_open);
+        // Open dialog, toggle short on row 0 only (not all), test reset confirmation, named saves & unnamed session auto-save on menu close.
+        st.handle_key(Key::OpenConfig, &frame, 24, 90);
+        assert!(st.dialog_open());
+        let (_, changed, _) = st.handle_key(Key::Enter, &frame, 24, 90);
+        assert!(changed && st.prefs.columns[0].short && !st.prefs.columns[1].short);
+
+        // Clicking [full]/[short] badge on row 1 toggles only row 1.
+        let rect = LiveState::dialog_rect(24, 90);
+        let row1_y = rect.y + 1 + LiveState::DIALOG_HEADER_LINES as u16 + 1;
+        let (_, changed, _) = st.handle_key(
+            Key::MouseDown {
+                col: rect.x + 1 + 6,
+                row: row1_y,
+            },
+            &frame,
+            24,
+            90,
+        );
+        assert!(changed && st.prefs.columns[1].short && !st.prefs.columns[2].short);
+
+        // Tinkering inside the menu has NOT auto-saved an unnamed snapshot yet.
+        let count_before_close = st.session_snapshots.len();
+        let custom_cols = st.prefs.columns.clone();
+
+        // Save layout by name ("my-view") inside SaveAs mode.
+        st.handle_key(Key::SaveAs, &frame, 24, 90);
+        assert!(st.is_text_input());
+        st.handle_save_as_bytes(b"my-view\n");
+        assert_eq!(st.dialog_mode, DialogMode::Columns);
+        assert!(st.prefs.layouts.contains_key("my-view"));
+
+        // Closing the menu auto-saves an unnamed snapshot of the new configuration.
+        let (quit, _, _) = st.handle_key(Key::Quit, &frame, 24, 90);
+        assert!(!quit && !st.dialog_open());
+        assert_eq!(st.session_snapshots.len(), count_before_close + 1);
+        assert_eq!(st.session_snapshots.last().unwrap().1, custom_cols);
+
+        // Re-open menu: pressing Reset asks for confirmation and does NOT reset immediately.
+        st.handle_key(Key::OpenConfig, &frame, 24, 90);
+        let (_, changed, _) = st.handle_key(Key::ResetConfig, &frame, 24, 90);
+        assert!(!changed && st.dialog_mode == DialogMode::ConfirmReset);
+        assert_eq!(st.prefs.columns[0].id, ColId::State);
+        // Pressing N cancels reset without wiping settings.
+        let (_, changed, _) = st.handle_key(Key::ConfirmNo, &frame, 24, 90);
+        assert!(!changed && st.dialog_mode == DialogMode::Columns);
+        assert_eq!(st.prefs.columns[0].id, ColId::State);
+        // Pressing Reset then Y resets columns to defaults (while keeping named layouts intact!).
+        st.handle_key(Key::ResetConfig, &frame, 24, 90);
+        let (_, changed, _) = st.handle_key(Key::ConfirmYes, &frame, 24, 90);
+        assert!(changed && st.dialog_mode == DialogMode::Columns);
+        assert_eq!(st.prefs.columns, default_columns());
+        assert!(st.prefs.layouts.contains_key("my-view"));
+
+        // Close menu after reset -> auto-saves the reset layout too; previous unnamed save is still loadable!
+        st.handle_key(Key::Quit, &frame, 24, 90);
+        let choices = st.layout_choices();
+        assert!(choices.iter().any(|c| matches!(c, LayoutChoice::Named { name, .. } if name == "my-view")));
+        assert!(choices.iter().any(|c| matches!(c, LayoutChoice::Session { columns, .. } if *columns == custom_cols)));
+
+        // Load back the previous unnamed session save via LoadLayout modal.
+        st.handle_key(Key::LoadLayout, &frame, 24, 90);
+        assert_eq!(st.dialog_mode, DialogMode::LoadLayout);
+        let idx = st
+            .layout_choices()
+            .iter()
+            .position(|c| matches!(c, LayoutChoice::Session { columns, .. } if *columns == custom_cols))
+            .unwrap();
+        for _ in 0..idx {
+            st.handle_key(Key::Down, &frame, 24, 90);
+        }
+        let (_, changed, _) = st.handle_key(Key::Enter, &frame, 24, 90);
+        assert!(changed);
+        assert_eq!(st.prefs.columns, custom_cols);
     }
 }

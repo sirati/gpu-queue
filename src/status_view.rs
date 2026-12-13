@@ -401,7 +401,9 @@ fn col_align(id: ColId) -> Align {
         | ColId::Name
         | ColId::Subname
         | ColId::GitCommit
-        | ColId::GitBranch => Align::Left,
+        | ColId::GitBranch
+        | ColId::Agent
+        | ColId::Subagent => Align::Left,
         _ => Align::Right,
     }
 }
@@ -563,6 +565,25 @@ fn own_cell(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<String> 
                     s.to_string()
                 }
             }),
+        ColId::Agent => {
+            let raw = j
+                .parent_agent_name
+                .as_deref()
+                .or(j.agent_name.as_deref())
+                .or_else(|| {
+                    j.agent_id
+                        .as_deref()
+                        .filter(|id| id.starts_with(crate::agent_detect::T3_PREFIX))
+                });
+            raw.map(|s| if short { trunc_16(s) } else { s.to_string() })
+        }
+        ColId::Subagent => {
+            let raw = j
+                .parent_agent_name
+                .as_ref()
+                .and(j.agent_name.as_deref());
+            raw.map(|s| if short { trunc_16(s) } else { s.to_string() })
+        }
         ColId::MemCtrl => j
             .telemetry
             .as_ref()
@@ -1649,5 +1670,29 @@ mod tests {
         ] {
             assert!(state_short(s).chars().count() <= 5, "state_short({s}) too long");
         }
+    }
+
+    #[test]
+    fn agent_and_subagent_columns_show_in_live_and_status_views() {
+        let mut top = own(1, JobState::Running);
+        top.agent_id = Some("T3-aaa".into());
+        top.agent_name = Some("Symbolic Engram".into());
+        top.label = Some("top-job".into());
+
+        let mut sub = own(2, JobState::Queued);
+        sub.agent_id = Some("T3-bbb".into());
+        sub.parent_agent_name = Some("Unified Kernel Testing".into());
+        sub.agent_name = Some("GeistAttn Track A".into());
+        sub.label = Some("sub-job".into());
+
+        let frame = live_frame(&with_card(status(vec![top, sub], Vec::new())), false, &LivePrefs::default());
+        assert!(frame.header.contains("AGENT") && frame.header.contains("SUBAGENT"), "{}", frame.header);
+        assert!(frame.running_rows[0].contains("Symbolic Engram"), "{}", frame.running_rows[0]);
+        assert!(
+            frame.body_rows[0].contains("Unified Kernel Testing")
+                && frame.body_rows[0].contains("GeistAttn Track A"),
+            "{}",
+            frame.body_rows[0]
+        );
     }
 }

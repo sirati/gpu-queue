@@ -1412,6 +1412,9 @@ fn status_is_one_job_table_beside_the_card_and_each_job_process() {
     );
     h.wait_job_state(Who::Host, running, "running");
     let waiting = h.submit(Who::Host, EXCL, &["true"]);
+    wait_until("running job reports pid", Duration::from_secs(10), || {
+        h.job(Who::Host, running)["pid"].is_u64()
+    });
     let pid = h.job(Who::Host, running)["pid"].as_u64().unwrap();
     wait_until(
         "the daemon's sample of the job's processes",
@@ -1453,7 +1456,8 @@ fn status_is_one_job_table_beside_the_card_and_each_job_process() {
     assert!(
         out.lines().any(|line| line.trim_start().starts_with("ID ")
             && line.contains("UTIL MEAN/P90  POWER MEAN/P90  KIND  NAME")
-            && line.contains("CELL/ITER  GIT  BRANCH")
+            && line.contains("CELL/ITER  GIT  BRANCH  AGENT")
+            && line.contains("SUBAGENT")
             && line.contains("MEM-CTRL MEAN/P90  POWER-LIMITED  HEAT-LIMITED  HW-SLOWDOWN  SHARED")),
         "the job table carries each job's telemetry: {out}"
     );

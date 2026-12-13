@@ -2,6 +2,7 @@
 //! per-column minimal/shorthand formatting. Stored as JSON in `$XDG_CONFIG_HOME/gpu-queue/live.json`
 //! (fallback `$HOME/.config/gpu-queue/live.json`).
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub enum ColId {
     Subname,
     GitCommit,
     GitBranch,
+    Agent,
+    Subagent,
     MemCtrl,
     PowerLimited,
     HeatLimited,
@@ -60,6 +63,8 @@ impl ColId {
         ColId::Subname,
         ColId::GitCommit,
         ColId::GitBranch,
+        ColId::Agent,
+        ColId::Subagent,
         ColId::MemCtrl,
         ColId::PowerLimited,
         ColId::HeatLimited,
@@ -91,6 +96,8 @@ impl ColId {
             ColId::Subname => "CELL/ITER",
             ColId::GitCommit => "GIT",
             ColId::GitBranch => "BRANCH",
+            ColId::Agent => "AGENT",
+            ColId::Subagent => "SUBAGENT",
             ColId::MemCtrl => "MEM-CTRL MEAN/P90",
             ColId::PowerLimited => "POWER-LIMITED",
             ColId::HeatLimited => "HEAT-LIMITED",
@@ -123,6 +130,8 @@ impl ColId {
             ColId::Subname => "CELL",
             ColId::GitCommit => "GIT",
             ColId::GitBranch => "BRANCH",
+            ColId::Agent => "AGENT",
+            ColId::Subagent => "SUBAG",
             ColId::MemCtrl => "memctl",
             ColId::PowerLimited => "P-lim",
             ColId::HeatLimited => "H-lim",
@@ -148,19 +157,46 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivePrefs {
     pub columns: Vec<ColumnPref>,
+    /// User-saved named column layouts persisted in `live.json`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layouts: BTreeMap<String, Vec<ColumnPref>>,
 }
 
 impl Default for LivePrefs {
     fn default() -> Self {
         Self {
-            columns: ColId::ALL
-                .iter()
-                .map(|&id| ColumnPref {
-                    id,
-                    enabled: true,
-                    short: false,
-                })
-                .collect(),
+            columns: default_columns(),
+            layouts: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn default_columns() -> Vec<ColumnPref> {
+    ColId::ALL
+        .iter()
+        .map(|&id| ColumnPref {
+            id,
+            enabled: true,
+            short: false,
+        })
+        .collect()
+}
+
+pub fn reconcile_columns(columns: &mut Vec<ColumnPref>) {
+    let mut seen = std::collections::HashSet::new();
+    columns.retain(|c| seen.insert(c.id));
+    for &id in ColId::ALL {
+        if seen.insert(id) {
+            columns.push(ColumnPref {
+                id,
+                enabled: true,
+                short: false,
+            });
+        }
+    }
+    if !columns.iter().any(|c| c.enabled) {
+        if let Some(first) = columns.first_mut() {
+            first.enabled = true;
         }
     }
 }
@@ -210,22 +246,37 @@ impl LivePrefs {
 
     /// Deduplicates columns and appends any newly introduced `ColId` variants at the end.
     pub fn reconcile(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        self.columns.retain(|c| seen.insert(c.id));
-        for &id in ColId::ALL {
-            if seen.insert(id) {
-                self.columns.push(ColumnPref {
-                    id,
-                    enabled: true,
-                    short: false,
-                });
-            }
+        reconcile_columns(&mut self.columns);
+        for cols in self.layouts.values_mut() {
+            reconcile_columns(cols);
         }
-        if !self.columns.iter().any(|c| c.enabled) {
-            if let Some(first) = self.columns.first_mut() {
-                first.enabled = true;
-            }
+    }
+
+    /// Saves the current column configuration under `name` (in memory, caller may persist with `save()`).
+    pub fn save_named_layout(&mut self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("layout name must not be empty".into());
         }
+        let mut cols = self.columns.clone();
+        reconcile_columns(&mut cols);
+        self.layouts.insert(trimmed.to_string(), cols);
+        Ok(trimmed.to_string())
+    }
+
+    /// Loads a saved named layout into `self.columns`.
+    pub fn load_named_layout(&mut self, name: &str) -> bool {
+        let Some(mut cols) = self.layouts.get(name).cloned() else {
+            return false;
+        };
+        reconcile_columns(&mut cols);
+        self.columns = cols;
+        true
+    }
+
+    /// Deletes a saved named layout.
+    pub fn delete_named_layout(&mut self, name: &str) -> bool {
+        self.layouts.remove(name).is_some()
     }
 
     pub fn enabled_columns(&self) -> Vec<&ColumnPref> {
@@ -337,10 +388,32 @@ mod tests {
                 enabled: true,
                 short: true,
             }],
+            layouts: BTreeMap::new(),
         };
         prefs.reconcile();
         assert_eq!(prefs.columns.len(), ColId::ALL.len());
         assert_eq!(prefs.columns[0].id, ColId::State);
         assert!(prefs.columns[0].short);
+    }
+
+    #[test]
+    fn named_layouts_persist_and_load_independently_of_reset() {
+        let dir = std::env::temp_dir().join(format!("gpu-queue-layouts-{}", std::process::id()));
+        let path = dir.join("live.json");
+        let mut prefs = LivePrefs::default();
+        prefs.toggle_all_short();
+        prefs.move_col_to(ColId::Agent, ColId::Id);
+        prefs.save_named_layout("compact-agents").unwrap();
+        prefs.save_to(&path).unwrap();
+
+        let mut loaded = LivePrefs::load_from(&path).unwrap();
+        loaded.columns = default_columns();
+        assert_eq!(loaded.columns[0].id, ColId::Id);
+        assert!(loaded.load_named_layout("compact-agents"));
+        assert_eq!(loaded.columns[0].id, ColId::Agent);
+        assert!(loaded.all_short());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
