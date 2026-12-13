@@ -131,6 +131,21 @@ pub struct SwitchConfig {
     /// Default continuous GPU emptiness required before an `--idle-only` job is told to prepare or admitted.
     #[serde(default = "d_idle_only_dwell")]
     pub idle_only_dwell_secs: f64,
+    /// Enforce `--agent` and structured job identity rules for jobs started inside agent scopes or systemd
+    /// service units. Defaults to `false` unless enabled in service configuration so standalone / test daemons
+    /// remain ergonomic.
+    #[serde(default)]
+    pub require_agent_identity: bool,
+    /// Optional base URL of the local T3 Code server (e.g. `http://127.0.0.1:3773`) used to look up agent
+    /// titles (`threads:read-title`) and steer agents on alerts/violations (`threads:notify`).
+    #[serde(default)]
+    pub t3_url: Option<String>,
+    /// Optional path to a file containing the scoped T3 bearer token (`threads:notify` + `threads:read-title`).
+    #[serde(default)]
+    pub t3_token_file: Option<PathBuf>,
+    /// Cluster alert rate-limit window in seconds (default 1800 = 30 minutes).
+    #[serde(default = "d_cluster_alert_cooldown")]
+    pub cluster_alert_cooldown_secs: f64,
 }
 
 fn d_linger() -> f64 {
@@ -217,6 +232,9 @@ fn d_stall_secs() -> f64 {
 fn d_idle_only_dwell() -> f64 {
     10.0
 }
+fn d_cluster_alert_cooldown() -> f64 {
+    1800.0
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -287,6 +305,7 @@ impl SwitchConfig {
             ("preparation_lead_secs", self.preparation_lead_secs),
             ("preparation_stall_secs", self.preparation_stall_secs),
             ("idle_only_dwell_secs", self.idle_only_dwell_secs),
+            ("cluster_alert_cooldown_secs", self.cluster_alert_cooldown_secs),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {

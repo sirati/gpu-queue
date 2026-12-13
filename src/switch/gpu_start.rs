@@ -1,5 +1,5 @@
-//! Shared GPU startup belongs to one admitted exclusive lease. The owner asks
-//! for absolute reservations, so a replay after lost acknowledgement is safe.
+//! GPU startup phase for exclusive and shared leases (`starting` -> `waitVRAM`/`waitEXCL` -> `running`).
+//! The owner asks for absolute reservations, so a replay after lost acknowledgement is safe.
 use super::{
     card,
     daemon::{self, Daemon},
@@ -14,7 +14,8 @@ enum Stage {
     Starting,
     Memory(u64),
     ExclusiveWait,
-    Exclusive,
+    #[serde(alias = "Exclusive")]
+    Running,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -39,7 +40,7 @@ impl Phase {
             Stage::Starting => "starting",
             Stage::Memory(_) => "waitVRAM",
             Stage::ExclusiveWait => "waitEXCL",
-            Stage::Exclusive => "running",
+            Stage::Running => "running",
         }
     }
     pub fn target(self) -> Option<u64> {
@@ -59,13 +60,17 @@ impl Phase {
         self.since = now;
         self.stage = stage;
     }
+    #[cfg(test)]
+    pub(crate) fn set_running_for_test(&mut self) {
+        self.transition(Stage::Running);
+    }
 }
 
 impl Job {
     pub(super) fn starting(&self) -> bool {
         self.state == JobState::Running
             && self.retention.is_none()
-            && self.gpu_start.is_some_and(|p| p.stage != Stage::Exclusive)
+            && self.gpu_start.is_some_and(|p| p.stage != Stage::Running)
     }
     pub(super) fn gate_waiting(&self) -> bool {
         self.starting() && self.gpu_start.is_some_and(Phase::waiting)
@@ -74,7 +79,8 @@ impl Job {
         self.gpu_start.map_or(0, |p| p.paused)
     }
     pub(super) fn allows_join(&self, candidate: &Job, now: std::time::Instant) -> bool {
-        if !self.starting() {
+        // Shared jobs in their startup phase never block other shared jobs from joining.
+        if !self.starting() || self.spec.mode == Mode::Shared {
             return true;
         }
         if self.gate_waiting() || candidate.spec.cooperative || candidate.spec.mode != Mode::Shared
@@ -114,13 +120,20 @@ fn step(
     if job.retention.is_some() {
         return Err("teardown is irreversible".into());
     }
-    let mut phase = job.gpu_start.ok_or("lease has no shared GPU startup")?;
-    let request = target.map_or(Stage::ExclusiveWait, Stage::Memory);
-    if phase.stage == Stage::Exclusive {
+    let mut phase = job.gpu_start.ok_or("lease has no GPU startup")?;
+    let plan = job.spec.startup.ok_or("missing GPU startup declaration")?;
+    let is_shared = job.spec.mode == Mode::Shared;
+    let required = target.unwrap_or(plan.exclusive_vram);
+    let request = match target {
+        Some(bytes) => Stage::Memory(bytes),
+        None if is_shared => Stage::Memory(required),
+        None => Stage::ExclusiveWait,
+    };
+    if phase.stage == Stage::Running {
         return target
             .is_none()
             .then_some(true)
-            .ok_or("already exclusive".into());
+            .ok_or("already in running phase".into());
     }
     if phase.waiting() && phase.stage != request {
         return Err("another startup gate is pending".into());
@@ -133,8 +146,6 @@ fn step(
             return Ok(true);
         }
     }
-    let plan = job.spec.startup.ok_or("missing GPU startup declaration")?;
-    let required = target.unwrap_or(plan.exclusive_vram);
     let party = job.party();
     let mut ready = false;
     if let card::Usable::Card(sample) = card::usable(d, s) {
@@ -144,12 +155,14 @@ fn step(
         {
             return Err("VRAM request exceeds GPU capacity".into());
         }
-        let alone = s.running().count() == 1
-            && !s.ninfer_owns()
-            && !s.jobs().any(|j| j.state == JobState::Stopping)
-            && daemon::foreign_busy(s, sample, &Default::default()) == 0;
+        let need_alone = target.is_none() && !is_shared;
+        let alone = !need_alone
+            || (s.running().count() == 1
+                && !s.ninfer_owns()
+                && !s.jobs().any(|j| j.state == JobState::Stopping)
+                && daemon::foreign_busy(s, sample, &Default::default()) == 0);
         ready = s.view.card.fresh_after(s.left_gpu_at)
-            && (target.is_some() || alone)
+            && alone
             && daemon::replacement_fits(s, sample, party, required);
     }
     if ready || !phase.waiting() {
@@ -166,7 +179,7 @@ fn step(
             phase.transition(if target.is_some() {
                 Stage::Starting
             } else {
-                Stage::Exclusive
+                Stage::Running
             });
         } else {
             phase.transition(request);
@@ -202,5 +215,74 @@ pub(super) async fn gate(
         ) {
             return Reply::message("false");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{GpuStartup, JobSpec, JobState, Mode};
+    use crate::switch::control::tests::{daemon, enter, spec};
+    use crate::switch::state::Side;
+
+    #[test]
+    fn shared_job_supports_starting_and_allows_other_shared_to_join() {
+        const SIDE: Side = Side::Host(1000);
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let shared_start = JobSpec {
+            mode: Mode::Shared,
+            vram: 4 << 30,
+            startup: Some(GpuStartup {
+                seconds: 20.0,
+                vram: 1 << 30,
+                exclusive_vram: 4 << 30,
+            }),
+            ..spec(Some("uid-1000"))
+        };
+        shared_start.validate().expect("shared startup spec must validate");
+        let (id, _rx) = enter(&d, SIDE, shared_start, false, None);
+        let (other_id, _rx2) = enter(&d, SIDE, spec(Some("uid-1000")), false, None);
+        let now = std::time::Instant::now();
+        d.with(|s| {
+            {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.gpu_start = Some(Phase::new(1 << 30));
+            }
+            {
+                let job = s.job(SIDE, id).unwrap();
+                let candidate = s.job(SIDE, other_id).unwrap();
+                assert!(job.starting());
+                assert_eq!(job.gpu_start.unwrap().label(), "starting");
+                assert!(
+                    job.allows_join(candidate, now),
+                    "a starting shared job must not block other shared jobs from joining"
+                );
+            }
+            s.job_mut(SIDE, id)
+                .unwrap()
+                .gpu_start
+                .as_mut()
+                .unwrap()
+                .transition(Stage::Memory(4 << 30));
+            {
+                let job = s.job(SIDE, id).unwrap();
+                let candidate = s.job(SIDE, other_id).unwrap();
+                assert_eq!(job.gpu_start.unwrap().label(), "waitVRAM");
+                assert!(
+                    job.allows_join(candidate, now),
+                    "a waitVRAM shared job must not block other shared jobs from joining"
+                );
+            }
+            s.job_mut(SIDE, id)
+                .unwrap()
+                .gpu_start
+                .as_mut()
+                .unwrap()
+                .transition(Stage::Running);
+            let job = s.job(SIDE, id).unwrap();
+            assert!(!job.starting());
+            assert_eq!(job.gpu_start.unwrap().label(), "running");
+        });
     }
 }

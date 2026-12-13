@@ -61,6 +61,18 @@ pub const MAX_RUNTIME: &str = "--max-runtime-secs";
 pub const SHUTDOWN_GRACE: &str = "--shutdown-grace-secs";
 pub const LABEL: &str = "--label";
 pub const CANCEL_FILE: &str = "--cancel-file";
+pub const AGENT: &str = "--agent";
+pub const KERNEL_NAME: &str = "--kernel-name";
+pub const MEASUREMENT_CELL: &str = "--measurement-cell";
+pub const EXPERIMENT_NAME: &str = "--experiment-name";
+pub const ITERATION_NAME: &str = "--iteration-name";
+pub const MODEL_NAME: &str = "--model-name";
+pub const PURPOSE: &str = "--purpose";
+pub const GIT_VERSION: &str = "--git-version";
+pub const GIT_BRANCH: &str = "--git-branch";
+pub const CLUSTER: &str = "--cluster";
+pub const MEAN_POWER_ALERT: &str = "--mean-power-alert";
+pub const MEAN_USAGE_ALERT: &str = "--mean-usage-alert";
 pub const END: &str = "--";
 pub const MODES: &[&str] = &[EXCLUSIVE, SHARED];
 pub const SUBMIT_FLAGS: &[&str] = &[
@@ -78,11 +90,44 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     IDLE_ONLY,
     IDLE_DWELL,
     NAME,
+    AGENT,
+    KERNEL_NAME,
+    MEASUREMENT_CELL,
+    EXPERIMENT_NAME,
+    ITERATION_NAME,
+    MODEL_NAME,
+    PURPOSE,
+    GIT_VERSION,
+    GIT_BRANCH,
+    CLUSTER,
+    MEAN_POWER_ALERT,
+    MEAN_USAGE_ALERT,
     END,
 ];
 /// Flags followed by a value.
 pub const VALUED: &[&str] = &[
-    VRAM, CATEGORY, TURN, PRIORITY, TIMEOUT, EXPECTED, WATCHDOG, SHARE, IDLE_DWELL, NAME,
+    VRAM,
+    CATEGORY,
+    TURN,
+    PRIORITY,
+    TIMEOUT,
+    EXPECTED,
+    WATCHDOG,
+    SHARE,
+    IDLE_DWELL,
+    NAME,
+    AGENT,
+    KERNEL_NAME,
+    MEASUREMENT_CELL,
+    EXPERIMENT_NAME,
+    ITERATION_NAME,
+    MODEL_NAME,
+    PURPOSE,
+    GIT_VERSION,
+    GIT_BRANCH,
+    CLUSTER,
+    MEAN_POWER_ALERT,
+    MEAN_USAGE_ALERT,
 ];
 
 pub const APPLY_NOW: &str = "--apply-now";
@@ -95,25 +140,31 @@ pub const STATUS_FLAGS: [&str; 3] = [JSON, COMMAND, LIVE];
 pub const LIMIT: &str = "--limit";
 pub const HISTORY_FLAGS: [&str; 2] = [LIMIT, JSON];
 
-/// A word of `status`: one of its flags, or the id of an own job.
+/// A word of `status`: one of its flags, an agent UUID (`T3-...`), or the id of an own job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusWord {
     Flag(&'static str),
     Id,
+    Agent,
 }
 
-/// Words `status` never takes together: the live view shows every job, as text.
-const STATUS_EXCLUSIVE: [(StatusWord, StatusWord); 2] = [
+/// Words `status` never takes together: `--live` shows text (optionally filtered to one agent), not
+/// a single job or JSON, and a single job id does not combine with an agent filter.
+const STATUS_EXCLUSIVE: [(StatusWord, StatusWord); 3] = [
     (StatusWord::Flag(LIVE), StatusWord::Id),
     (StatusWord::Flag(LIVE), StatusWord::Flag(JSON)),
+    (StatusWord::Id, StatusWord::Agent),
 ];
 
 impl StatusWord {
     pub fn of(word: &str) -> StatusWord {
-        STATUS_FLAGS
-            .iter()
-            .find(|flag| **flag == word)
-            .map_or(StatusWord::Id, |flag| StatusWord::Flag(flag))
+        if let Some(flag) = STATUS_FLAGS.iter().find(|flag| **flag == word) {
+            return StatusWord::Flag(flag);
+        }
+        if word.starts_with(crate::agent_detect::T3_PREFIX) {
+            return StatusWord::Agent;
+        }
+        StatusWord::Id
     }
 
     pub fn excludes(self, other: StatusWord) -> bool {
@@ -218,7 +269,10 @@ pub fn complete(
                     .iter()
                     .map(|c| c.as_str().to_string())
                     .collect(),
-                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME => Vec::new(),
+                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME
+                | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME | ITERATION_NAME
+                | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER | MEAN_POWER_ALERT
+                | MEAN_USAGE_ALERT => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     SUBMIT_FLAGS
@@ -319,6 +373,7 @@ mod tests {
                 vram: 1,
                 cooperative: false,
                 priority: 0,
+                max_priority: None,
             }],
         ))
     }
@@ -341,7 +396,7 @@ mod tests {
     fn submit_flags() {
         assert_eq!(
             at_end("gpu-run submit --e", &down),
-            ["--exclusive", "--expected-secs"]
+            ["--exclusive", "--expected-secs", "--experiment-name"]
         );
         let after_mode = at_end("gpu-run submit --shared ", &down);
         assert!(
@@ -432,6 +487,10 @@ mod tests {
         );
         assert_eq!(status_exclusive(&words("--live --command")), None);
         assert_eq!(status_exclusive(&words("7 --json --command")), None);
+        // Agent filter (T3-...) is allowed with --live, --json, and --command, but not with a numeric job ID.
+        assert_eq!(status_exclusive(&words("T3-abc --live")), None);
+        assert_eq!(status_exclusive(&words("T3-abc --json")), None);
+        assert_eq!(status_exclusive(&words("7 T3-abc")), Some(("7", "T3-abc")));
     }
 
     #[test]

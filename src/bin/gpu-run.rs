@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use gpu_arbiter::agent_detect;
 use gpu_arbiter::cli;
 use gpu_arbiter::client::{self, checked, find_job, get_status, request};
+use gpu_arbiter::git_meta;
 use gpu_arbiter::live;
 use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
-    parse_vram, Category, JobSpec, JobState, LeaseRequest, Mode, OwnJob, Request, WatchdogPolicy,
-    PRIORITY_MAX, PRIORITY_MIN,
+    build_identity, format_priority, parse_priority_arg, parse_vram, Category, JobSpec, JobState,
+    LeaseRequest, Mode, OwnJob, PriorityArg, Request, Status, WatchdogPolicy,
 };
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
@@ -21,12 +23,15 @@ use gpu_arbiter::status_view::{
 const USAGE: &str = "\
 usage: gpu-run [--socket PATH] COMMAND
   submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]]
-         [--name NAME] [--priority N] [--timeout SECS] [--expected-secs SECS] [--share S]
-         [--idle-only [--idle-dwell-secs D]] [--] CMD...
+         [--name NAME] [--priority N|maxN] [--timeout SECS] [--expected-secs SECS] [--share S]
+         [--idle-only [--idle-dwell-secs D]] [--agent T3-UUID|I_AM_NOT_AN_AGENT]
+         [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
+          | --model-name M --purpose P] [--git-version SHA] [--git-branch BR] [--cluster ID]
+         [--mean-power-alert W] [--mean-usage-alert PCT] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
                                  C: train benchmark accuracy test eval inference other.
-                                 N: -10..10, default 0
+                                 N: -10..10 or max<N> (e.g. max0, max10), default 0
                                  SECS: SIGTERM the job after this long running, SIGKILL
                                  10 s later (default: no limit)
                                  S: the share whose turn it takes in the line (default:
@@ -38,16 +43,20 @@ usage: gpu-run [--socket PATH] COMMAND
                                  starts only after the GPU stays continuously empty for D s
                                  (default: gpu-switch's idle_only_dwell_secs)
   place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
-        [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N] [--label L]
+        [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N|maxN] [--label L]
         [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--prepare-lead-secs L]
-        [--host-memory SIZE] [--cancel-file PATH] -- ARGV
+        [--host-memory SIZE] [--agent T3-UUID|I_AM_NOT_AN_AGENT] [--cluster ID]
+        [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
+         | --model-name M --purpose P] [--git-version SHA] [--git-branch BR]
+        [--mean-power-alert W] [--mean-usage-alert PCT] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
                                  if PATH appears first, 75 if gpu-switch is unreachable or lacks
                                  a needed capability, 74 if a told place was lost or revoked,
                                  2 on a usage error
-  status [ID] [--json] [--command] [--live]  serving state, the card, every job; --live redraws it
-                                 (ID: also a job finished long ago, from the history on disk)
+  status [ID|T3-UUID] [--json] [--command] [--live]  serving state, the card, every job; --live redraws it
+                                 (ID: also a job finished long ago, from the history on disk;
+                                  T3-UUID: filter status to jobs scheduled by that agent)
   history [--limit N] [--json]   your finished jobs on disk, the last finished first (N: 50); --json
                                  prints one job per line, as status ID --json does
   switch-gpu                     stop NInfer and hand the GPU to the queued work
@@ -244,11 +253,24 @@ struct SpecFlags {
     cooperative: bool,
     turn_secs: Option<f64>,
     priority: i8,
+    max_priority: Option<i64>,
     expected_runtime_secs: Option<i64>,
     watchdog: WatchdogPolicy,
     share: Option<String>,
     idle_only: bool,
     idle_dwell_secs: Option<f64>,
+    agent_id: Option<String>,
+    kernel_name: Option<String>,
+    measurement_cell: Option<String>,
+    experiment_name: Option<String>,
+    iteration_name: Option<String>,
+    model_name: Option<String>,
+    purpose: Option<String>,
+    git_commit: Option<String>,
+    git_branch: Option<String>,
+    cluster: Option<String>,
+    mean_power_alert_watts: Option<f64>,
+    mean_usage_alert_percent: Option<f64>,
 }
 
 impl SpecFlags {
@@ -282,11 +304,16 @@ impl SpecFlags {
             }
             cli::PRIORITY => {
                 let v = value()?;
-                self.priority = v
-                    .parse()
-                    .ok()
-                    .filter(|p| (PRIORITY_MIN..=PRIORITY_MAX).contains(p))
-                    .ok_or_else(|| format!("priority must be {PRIORITY_MIN}..{PRIORITY_MAX}"))?;
+                match parse_priority_arg(&v)? {
+                    PriorityArg::Normal(p) => {
+                        self.priority = p;
+                        self.max_priority = None;
+                    }
+                    PriorityArg::Max(m) => {
+                        self.priority = 0;
+                        self.max_priority = Some(m);
+                    }
+                }
             }
             cli::EXPECTED => {
                 let v = value()?;
@@ -305,6 +332,30 @@ impl SpecFlags {
                         .map_err(|_| format!("--idle-dwell-secs needs seconds, not {v:?}"))?,
                 );
             }
+            cli::AGENT => self.agent_id = Some(value()?),
+            cli::KERNEL_NAME => self.kernel_name = Some(value()?),
+            cli::MEASUREMENT_CELL => self.measurement_cell = Some(value()?),
+            cli::EXPERIMENT_NAME => self.experiment_name = Some(value()?),
+            cli::ITERATION_NAME => self.iteration_name = Some(value()?),
+            cli::MODEL_NAME => self.model_name = Some(value()?),
+            cli::PURPOSE => self.purpose = Some(value()?),
+            cli::GIT_VERSION => self.git_commit = Some(value()?),
+            cli::GIT_BRANCH => self.git_branch = Some(value()?),
+            cli::CLUSTER => self.cluster = Some(value()?),
+            cli::MEAN_POWER_ALERT => {
+                let v = value()?;
+                self.mean_power_alert_watts = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("--mean-power-alert needs watts, not {v:?}"))?,
+                );
+            }
+            cli::MEAN_USAGE_ALERT => {
+                let v = value()?;
+                self.mean_usage_alert_percent = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("--mean-usage-alert needs percent 0..100, not {v:?}"))?,
+                );
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -314,12 +365,38 @@ impl SpecFlags {
         let mode = self
             .mode
             .ok_or("every submit names its mode: --exclusive or --shared --vram SIZE")?;
+        let mut identity = build_identity(
+            self.kernel_name,
+            self.measurement_cell,
+            self.experiment_name,
+            self.iteration_name,
+            self.model_name,
+            self.purpose,
+            self.git_commit,
+            self.git_branch,
+            self.category,
+        )?;
+        if let Some(id) = identity.as_mut() {
+            if id.git_commit.is_none() || id.git_branch.is_none() {
+                if let Ok(cwd) = std::env::current_dir() {
+                    let meta = git_meta::detect(&cwd);
+                    if id.git_commit.is_none() {
+                        id.git_commit = meta.commit;
+                    }
+                    if id.git_branch.is_none() {
+                        id.git_branch = meta.branch;
+                    }
+                }
+            }
+        }
+        let agent_id = self.agent_id.or_else(agent_detect::detect_client_agent_id);
         let spec = JobSpec {
             mode,
             vram: self.vram.unwrap_or(0),
             category: self.category,
             cooperative: self.cooperative,
             priority: self.priority,
+            max_priority: self.max_priority,
             max_runtime_secs,
             expected_runtime_secs: self.expected_runtime_secs,
             watchdog: self.watchdog,
@@ -330,6 +407,11 @@ impl SpecFlags {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            agent_id,
+            identity,
+            cluster: self.cluster,
+            mean_power_alert_watts: self.mean_power_alert_watts,
+            mean_usage_alert_percent: self.mean_usage_alert_percent,
         };
         spec.validate()?;
         Ok(spec)
@@ -439,6 +521,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
         return Err("a command is required after --".into());
     }
     let spec = flags.spec(max_runtime_secs)?;
+    let label = label.or_else(|| spec.identity.as_ref().map(|i| i.default_label()));
     Ok(PlaceArguments {
         request: LeaseRequest {
             category: spec.category,
@@ -449,6 +532,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             vram: Some(spec.vram),
             label,
             priority: spec.priority,
+            max_priority: spec.max_priority,
             group: None,
             requeued: false,
             cooperative: spec.cooperative,
@@ -462,6 +546,11 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             prepare_lead_secs,
             startup: None,
             host_memory_bytes,
+            agent_id: spec.agent_id,
+            identity: spec.identity,
+            cluster: spec.cluster,
+            mean_power_alert_watts: spec.mean_power_alert_watts,
+            mean_usage_alert_percent: spec.mean_usage_alert_percent,
         },
         cancel: CancelFile::new(cancel),
         argv,
@@ -521,29 +610,61 @@ fn submit(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn filter_status_by_agent(s: &mut Status, agent_id: &str) {
+    let ids: std::collections::HashSet<String> = s
+        .jobs
+        .iter()
+        .filter(|j| j.agent_id.as_deref() == Some(agent_id))
+        .map(|j| j.id.to_string())
+        .collect();
+    s.jobs.retain(|j| j.agent_id.as_deref() == Some(agent_id));
+    s.other_jobs.clear();
+    s.line.retain(|e| {
+        e.kind == gpu_arbiter::protocol::LineKind::Own
+            && e.job.as_deref().is_some_and(|id| ids.contains(id))
+    });
+    let mut own = gpu_arbiter::protocol::Counts::default();
+    for j in &s.jobs {
+        match j.state {
+            JobState::Running | JobState::Stopping => own.running += 1,
+            JobState::Queued if j.behind_ninfer => own.waiting += 1,
+            JobState::Queued => own.queued += 1,
+            _ => {}
+        }
+    }
+    s.own = own;
+}
+
 fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     let json = args.iter().any(|a| a == cli::JSON);
     let show_command = args.iter().any(|a| a == cli::COMMAND);
     let live = args.iter().any(|a| a == cli::LIVE);
     if let Some((first, second)) = cli::status_exclusive(args) {
         return Err(format!(
-            "status takes {first} or {second}, not both: --live shows every job, as text"
+            "status takes {first} or {second}, not both: --live shows text, not a single job or JSON"
         ));
     }
-    let ids: Vec<&String> = args
+    let pos: Vec<&String> = args
         .iter()
         .filter(|a| *a != cli::JSON && *a != cli::COMMAND && *a != cli::LIVE)
         .collect();
-    let id = match ids.as_slice() {
-        [] => None,
-        [id] => Some(
-            id.parse::<u64>()
-                .map_err(|_| "status takes your own job id")?,
+    let (id, agent_filter) = match pos.as_slice() {
+        [] => (None, None),
+        [arg] if arg.starts_with(agent_detect::T3_PREFIX) => {
+            agent_detect::validate_agent_id(arg)?;
+            (None, Some((*arg).clone()))
+        }
+        [id] => (
+            Some(
+                id.parse::<u64>()
+                    .map_err(|_| "status takes your own job id or a T3-<uuid> agent id")?,
+            ),
+            None,
         ),
         _ => return Ok(usage()),
     };
     if live {
-        return live_status(socket, show_command);
+        return live_status(socket, show_command, agent_filter);
     }
     if let Some(id) = id {
         let j = find_job(socket, id)?;
@@ -554,7 +675,10 @@ fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let s = get_status(socket)?;
+    let mut s = get_status(socket)?;
+    if let Some(agent) = agent_filter.as_deref() {
+        filter_status_by_agent(&mut s, agent);
+    }
     if json {
         println!(
             "{}",
@@ -605,19 +729,25 @@ fn history(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
 const LIVE_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The queue and the card streamed over one persistent connection to gpu-switch, until the viewer quits.
-fn live_status(socket: &Path, show_command: bool) -> Result<ExitCode, String> {
+fn live_status(
+    socket: &Path,
+    show_command: bool,
+    agent_filter: Option<String>,
+) -> Result<ExitCode, String> {
     let socket = socket.to_path_buf();
     let refresh = Duration::from_millis(100);
-    live::stream(refresh, move |sink| {
+    live::stream(refresh, show_command, move |sink| {
         client::watch_status(&socket, LIVE_STATUS_TIMEOUT, refresh, |frame| {
-            let page = match frame {
-                Ok(s) => status_view::live(&s, show_command),
-                Err(error) => live::Page {
-                    fixed: vec![format!("gpu-switch unreachable: {error}")],
-                    scrolled: Vec::new(),
-                },
+            let msg = match frame {
+                Ok(mut s) => {
+                    if let Some(agent) = agent_filter.as_deref() {
+                        filter_status_by_agent(&mut s, agent);
+                    }
+                    live::LiveUpdate::Status(Box::new(s))
+                }
+                Err(error) => live::LiveUpdate::Error(format!("gpu-switch unreachable: {error}")),
             };
-            sink.send(page)
+            sink.send(msg)
         });
     })?;
     Ok(ExitCode::SUCCESS)
@@ -671,7 +801,7 @@ fn print_job(j: &OwnJob, show_command: bool) {
         j.mode.as_str(),
         dash(size(j.vram)),
         dash(ram_cell(j)),
-        j.priority,
+        format_priority(j.priority, j.max_priority, j.idle_only),
         j.category.as_str(),
         j.cooperative,
         j.turn_secs.map(|turn| format!(", turn: {turn} s")).unwrap_or_default(),
@@ -683,6 +813,38 @@ fn print_job(j: &OwnJob, show_command: bool) {
             String::new()
         }
     );
+    if let Some(agent) = &j.agent_id {
+        let resolved = match (j.parent_agent_name.as_deref(), j.agent_name.as_deref()) {
+            (Some(p), Some(a)) => format!(" ({p} / {a})"),
+            (None, Some(a)) => format!(" ({a})"),
+            _ => String::new(),
+        };
+        println!("agent: {agent}{resolved}");
+    }
+    if let Some(id) = &j.identity {
+        println!(
+            "identity: kind={}, name={}, sub={}, git={}, branch={}",
+            id.kind.as_str(),
+            id.main_name,
+            id.sub_name.as_deref().unwrap_or("NONE"),
+            id.git_commit.as_deref().unwrap_or("-"),
+            id.git_branch.as_deref().unwrap_or("-"),
+        );
+    }
+    if let Some(cluster) = &j.cluster {
+        println!("cluster: {cluster}");
+    }
+    if j.mean_power_alert_watts.is_some() || j.mean_usage_alert_percent.is_some() {
+        println!(
+            "alerts: mean_power<{}, mean_usage<{}",
+            j.mean_power_alert_watts
+                .map(|w| format!("{w:.1}W"))
+                .unwrap_or_else(|| "-".into()),
+            j.mean_usage_alert_percent
+                .map(|u| format!("{u:.1}%"))
+                .unwrap_or_else(|| "-".into()),
+        );
+    }
     println!("name: {}", what(j));
     println!("queued: {}", dash(queued_time(j.submitted_at)));
     if show_command {

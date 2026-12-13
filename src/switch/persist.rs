@@ -64,6 +64,9 @@ struct Saved {
     /// What the card's owner keeps across a restart; none from a gpu-switch before card losses.
     #[serde(default)]
     card: Option<super::card::SavedCard>,
+    /// Cluster alert rate-limiting / suppressed-alert state across smooth handovers.
+    #[serde(default)]
+    clusters: std::collections::HashMap<String, super::t3_notify::ClusterState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,6 +122,10 @@ struct SavedJob {
     terminal_status: Option<crate::protocol::TerminalStatus>,
     #[serde(default)]
     violations: Vec<crate::protocol::Violation>,
+    #[serde(default)]
+    alerts: Vec<crate::protocol::JobAlert>,
+    #[serde(default)]
+    alerts_fired: std::collections::HashSet<crate::protocol::AlertKind>,
     #[serde(default)]
     device_lost: Vec<crate::protocol::GrantLoss>,
     #[serde(default)]
@@ -216,7 +223,7 @@ pub fn prefs_path(dir: &Path) -> PathBuf {
 }
 
 /// What `d`'s state saves, in the boot of its incarnation.
-fn saved(s: &State, boot_id: &str) -> Saved {
+fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, super::t3_notify::ClusterState>) -> Saved {
     let clock = Clock::new();
     let ns = |at: Option<Instant>| at.map(|i| clock.ns(i));
     Saved {
@@ -255,6 +262,8 @@ fn saved(s: &State, boot_id: &str) -> Saved {
                         settled_vram: j.settled_vram,
                         terminal_status: j.terminal_status,
                         violations: j.violations.clone(),
+                        alerts: j.alerts.clone(),
+                        alerts_fired: j.alerts_fired.clone(),
                         device_lost: j.device_lost.clone(),
                         id: j.id,
                         handle: j.handle.clone(),
@@ -315,6 +324,7 @@ fn saved(s: &State, boot_id: &str) -> Saved {
             })
             .collect(),
         card: s.view.card.saved(),
+        clusters,
     }
 }
 
@@ -380,7 +390,8 @@ pub(crate) fn save(d: &Daemon) {
     let target = path(dir);
     let mut prefs_to_save: Option<SavedPrefs> = None;
     let written = Staged::create(dir).and_then(|staged| {
-        let snapshot = d.with(|s| saved(s, &d.incarnation.boot_id));
+        let clusters = d.t3.snapshot_clusters();
+        let snapshot = d.with(|s| saved(s, &d.incarnation.boot_id, clusters));
         if split {
             prefs_to_save = Some(SavedPrefs::from_saved(&snapshot));
         }
@@ -414,6 +425,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             Optional::Failed(error) => return Err(error),
         };
         let same_boot = saved.boot_id == d.incarnation.boot_id;
+        if same_boot {
+            d.t3.restore_clusters(saved.clusters.clone());
+        }
         d.with(|s| apply(s, saved, same_boot, grace));
         eprintln!("gpu-switch: state restored from {}", file.display());
         return Ok(());
@@ -429,6 +443,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
     match saved_file::read(&runtime_file).decode(&runtime_file, decoded) {
         Optional::Present(saved) => {
             let same_boot = saved.boot_id == d.incarnation.boot_id;
+            if same_boot {
+                d.t3.restore_clusters(saved.clusters.clone());
+            }
             d.with(|s| apply(s, saved, same_boot, grace));
             // Seed `last_prefs` from disk if `prefs.json` already exists so we do not rewrite it unless changed.
             if let Optional::Present(disk_prefs) = saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
@@ -445,6 +462,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
     match saved_file::read(&legacy_file).decode(&legacy_file, decoded) {
         Optional::Present(saved) => {
             let same_boot = saved.boot_id == d.incarnation.boot_id;
+            if same_boot {
+                d.t3.restore_clusters(saved.clusters.clone());
+            }
             d.with(|s| apply(s, saved, same_boot, grace));
             save(d);
             if runtime_file.exists() && prefs_file.exists() {
@@ -545,6 +565,9 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     settled_vram: j.settled_vram,
                     terminal_status: j.terminal_status,
                     violations: j.violations,
+                    alerts: j.alerts,
+                    alerts_fired: j.alerts_fired,
+                    boosted_nice: std::collections::HashMap::new(),
                     device_lost: j.device_lost,
                     gpu_processes: Vec::new(),
                     host_memory_used_bytes: None,
@@ -835,9 +858,9 @@ mod tests {
     fn a_save_never_writes_through_a_file_another_save_published() {
         let (d, dir) = daemon(json!({}));
         register(&d, Side::Host(1000), spec(None));
-        let older = d.with(|s| serde_json::to_vec(&saved(s, &d.incarnation.boot_id)).unwrap());
+        let older = d.with(|s| serde_json::to_vec(&saved(s, &d.incarnation.boot_id, d.t3.snapshot_clusters())).unwrap());
         register(&d, Side::Host(1000), spec(Some("kernel-a")));
-        let newer = d.with(|s| serde_json::to_vec(&saved(s, &d.incarnation.boot_id)).unwrap());
+        let newer = d.with(|s| serde_json::to_vec(&saved(s, &d.incarnation.boot_id, d.t3.snapshot_clusters())).unwrap());
         assert!(newer.len() > older.len(), "the newer snapshot is the longer one");
         let target = path(dir.path());
         let p = Staged::create(dir.path()).expect("1. p claims its file");

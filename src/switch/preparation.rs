@@ -888,7 +888,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             Some(r) => finish_window = finish_window.max(r),
             None => any_running_unknown = true,
         }
-        let is_excl = j.mode() == Mode::Exclusive || j.starting();
+        let is_excl = j.mode() == Mode::Exclusive || j.exclusive_starting();
         let is_ret = j.retention.is_some();
         let elapsed = j
             .admitted_at
@@ -1279,13 +1279,17 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         } else if job_foreign_blocked {
             shadow_wait = shadow.all_finish().max_with(running_all_finish);
             wave_index = next_wave_index;
-        } else if job.spec.startup.is_some_and(|plan| {
-            !exclusive_barrier
-                && open_wave.is_none()
-                && !running_exclusive
-                && !s.running().any(|holder| holder.starting() || holder.spec.cooperative)
-                && backfill_avail.is_none_or(|avail| avail >= plan.vram as i128)
-        }) {
+        } else if job.spec.mode == Mode::Exclusive
+            && job.spec.startup.is_some_and(|plan| {
+                !exclusive_barrier
+                    && open_wave.is_none()
+                    && !running_exclusive
+                    && !s
+                        .running()
+                        .any(|holder| holder.exclusive_starting() || holder.spec.cooperative)
+                    && backfill_avail.is_none_or(|avail| avail >= plan.vram as i128)
+            })
+        {
             // Prepare for the shared grant now, while preserving the exclusive wave behind it.
             shadow_wait = Horizon::Secs(0.0);
             wave_index = next_wave_index;

@@ -1,11 +1,12 @@
-//! A refreshing, scrollable full-screen view of a page of text lines: fixed lines that stay in view over scrolled
-//! lines that fill the rest of the screen. The caller supplies the page; this module owns the terminal: raw input,
-//! the alternate screen, no autowrap, all restored on every way out. Each line stays one row (cut at the window,
-//! never wrapped); up/down scroll the scrolled lines by a row, PgUp/PgDn by a screenful, Home/End jump to their
-//! start or end, left/right scroll every line by a few columns; q, Esc or Ctrl-C quits, and so do SIGTERM, SIGHUP
-//! and SIGINT. The page is made on a thread of its own every `refresh`, so a slow source never holds up keys or
-//! signals; a key only redraws it. ratatui paints each frame, writing only the cells that changed since the last.
-//! A terminal that hangs up or fails a read or a write ends the view with an error.
+//! A refreshing, scrollable full-screen view of `gpu-run status --live`.
+//!
+//! Layout:
+//! - Top `panel` (serving lines when serving + GPU card + active processes): pinned, NEVER scrolls horizontally.
+//! - Column `header` row: inverted background/foreground colors, scrolls horizontally, draggable with mouse to reorder columns.
+//! - Running tasks + dashed separator (`---...---`): pinned under `header` while scrolling vertically when at least 8
+//!   scrolled rows fit underneath; on shorter screens they scroll vertically along with the rest of the table.
+//! - Column configuration modal (`c`): reorder, show/hide, per-column or all-column shorthand toggle, and Save button (`s`/`S`)
+//!   persisting to `~/.config/gpu-queue/live.json`.
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
@@ -17,13 +18,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Style;
-use ratatui::text::{Line, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Terminal;
 
 use crate::cells;
+use crate::live_config::{ColId, LivePrefs};
+use crate::protocol::Status;
+use crate::status_view::{self, LiveFrame};
 
 /// Columns one horizontal arrow press moves.
 const COLUMN_STEP: usize = 8;
@@ -33,6 +37,10 @@ const SCROLL_ROWS: usize = 3;
 
 /// Columns one horizontal mouse/touchpad wheel tick moves.
 const SCROLL_COLUMNS: usize = 4;
+
+/// Minimum number of scrollable rows that must fit below pinned running tasks + dashed separator;
+/// if fewer than this fit, running tasks and separator scroll vertically with the rest of the table.
+pub const MIN_SCROLLED_ROWS_FOR_PIN: usize = 8;
 
 /// Bytes an escape sequence may take before it counts as garbled.
 const SEQUENCE_MAX: usize = 32;
@@ -55,7 +63,7 @@ fn handlers() -> [(libc::c_int, libc::sighandler_t); 4] {
 /// Set by a stopping signal; the view checks it after every wait.
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Up,
     Down,
@@ -70,6 +78,17 @@ pub enum Key {
     Home,
     End,
     Quit,
+    OpenConfig,
+    ToggleAllShort,
+    ToggleShort,
+    SaveConfig,
+    ResetConfig,
+    MoveUp,
+    MoveDown,
+    Enter,
+    MouseDown { col: u16, row: u16 },
+    MouseDrag { col: u16, row: u16 },
+    MouseUp { col: u16, row: u16 },
 }
 
 /// The front of the terminal's bytes: a key or ignored bytes and their length, or the rest, which starts no
@@ -98,6 +117,14 @@ fn token(bytes: &[u8]) -> Token {
         [b'J' | b' ' | 0x04 | 0x06, ..] => Token::Read(Some(Key::PageDown), 1),
         [b'g' | b'H', ..] => Token::Read(Some(Key::Home), 1),
         [b'G' | b'L', ..] => Token::Read(Some(Key::End), 1),
+        [b'c' | b'C', ..] => Token::Read(Some(Key::OpenConfig), 1),
+        [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
+        [b't' | b'T' | b'\t', ..] => Token::Read(Some(Key::ToggleShort), 1),
+        [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
+        [b'r' | b'R', ..] => Token::Read(Some(Key::ResetConfig), 1),
+        [b'[' | b'u' | b'<', ..] => Token::Read(Some(Key::MoveUp), 1),
+        [b']' | b'd' | b'>', ..] => Token::Read(Some(Key::MoveDown), 1),
+        [b'\r' | b'\n', ..] => Token::Read(Some(Key::Enter), 1),
         [_, ..] => Token::Read(None, 1),
     }
 }
@@ -171,19 +198,44 @@ fn mouse_wheel(cb: u8) -> Option<Key> {
     }
 }
 
-fn control_key(parameters: &[u8], last: u8) -> Option<Key> {
-    // SGR 1006 extended mouse reporting: `ESC [ < Cb ; Cx ; Cy M` (press/wheel) / `m` (release).
-    if let Some(sgr) = parameters.strip_prefix(b"<") {
-        if last != b'M' {
-            return None;
+/// Parses SGR 1006 extended mouse coordinates (`Cb;Cx;Cy` with final `M` or `m`).
+fn parse_sgr_mouse(sgr: &[u8], last: u8) -> Option<Key> {
+    let text = std::str::from_utf8(sgr).ok()?;
+    let mut parts = text.split(';');
+    let cb: u8 = parts.next()?.parse().ok()?;
+    let cx: u16 = parts.next()?.parse().ok()?;
+    let cy: u16 = parts.next()?.parse().ok()?;
+    let col = cx.saturating_sub(1);
+    let row = cy.saturating_sub(1);
+    if cb & 64 != 0 {
+        return if last == b'M' { mouse_wheel(cb) } else { None };
+    }
+    if last == b'm' {
+        return Some(Key::MouseUp { col, row });
+    }
+    if last != b'M' {
+        return None;
+    }
+    if cb & 32 != 0 {
+        if cb & 3 == 0 {
+            return Some(Key::MouseDrag { col, row });
         }
-        let cb = parse_u32_prefix(sgr)?;
-        return u8::try_from(cb).ok().and_then(mouse_wheel);
+        return None;
+    }
+    if cb & 3 == 0 {
+        return Some(Key::MouseDown { col, row });
+    }
+    None
+}
+
+fn control_key(parameters: &[u8], last: u8) -> Option<Key> {
+    // SGR 1006 extended mouse reporting: `ESC [ < Cb ; Cx ; Cy M` (press/wheel/drag) / `m` (release).
+    if let Some(sgr) = parameters.strip_prefix(b"<") {
+        return parse_sgr_mouse(sgr, last);
     }
     if parameters.is_empty() {
         return cursor(last).or_else(|| rxvt_modified_cursor(last));
     }
-    // Check modifier parameter (`1;<mod>`, `<n>;<mod>`, or single `<mod>` before arrow/Home/End).
     let (first, second) = match parameters.iter().position(|&b| b == b';') {
         Some(semi) => (&parameters[..semi], Some(&parameters[semi + 1..])),
         None => (parameters, None),
@@ -267,7 +319,7 @@ pub fn keys(bytes: &[u8]) -> (Vec<Key>, &[u8]) {
     (found, rest)
 }
 
-/// What the view shows: `fixed` lines that stay in view, over `scrolled` lines under them.
+/// Flat page retained for compatibility with existing callers/tests.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub fixed: Vec<String>,
@@ -287,6 +339,7 @@ impl Page {
 
     /// The rows the fixed lines take of a screen of `rows` (the status line takes one), and the rows left for
     /// the scrolled lines.
+    #[cfg(test)]
     fn rows(&self, rows: usize) -> (usize, usize) {
         let body = rows.saturating_sub(1);
         let fixed = self.fixed.len().min(body);
@@ -294,7 +347,58 @@ impl Page {
     }
 }
 
-/// The part of the page in view: the first scrolled row shown, and the first column of every line.
+/// Computed vertical geometry of a `LiveFrame` on a terminal of `screen_rows` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveLayout {
+    pub panel_rows: usize,
+    pub header_rows: usize,
+    pub header_y: usize,
+    pub pin_running: bool,
+    pub pinned_rows: usize,
+    pub scroll_height: usize,
+    pub scroll_total: usize,
+}
+
+impl LiveLayout {
+    pub fn compute(frame: &LiveFrame, screen_rows: usize) -> Self {
+        let usable = screen_rows.saturating_sub(1); // 1 row reserved for bottom status bar
+        let panel_rows = frame.panel.len().min(usable);
+        let after_panel = usable - panel_rows;
+        let header_rows = usize::from(!frame.header.is_empty() && after_panel > 0);
+        let header_y = panel_rows;
+        let after_header = after_panel - header_rows;
+        let pinned_needed = if frame.running_rows.is_empty() {
+            0
+        } else {
+            frame.running_rows.len() + 1 // running rows + dashed separator
+        };
+        let pin_running =
+            pinned_needed > 0 && after_header >= pinned_needed + MIN_SCROLLED_ROWS_FOR_PIN;
+        let (pinned_rows, scroll_height, scroll_total) = if pin_running {
+            (
+                pinned_needed,
+                after_header - pinned_needed,
+                frame.body_rows.len(),
+            )
+        } else {
+            let total = frame.running_rows.len()
+                + usize::from(!frame.separator.is_empty())
+                + frame.body_rows.len();
+            (0, after_header, total)
+        };
+        Self {
+            panel_rows,
+            header_rows,
+            header_y,
+            pin_running,
+            pinned_rows,
+            scroll_height,
+            scroll_total,
+        }
+    }
+}
+
+/// The part of the page in view: the first scrolled row shown, and the first column of the job table.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Window {
     pub top: usize,
@@ -302,8 +406,22 @@ pub struct Window {
 }
 
 impl Window {
-    /// After `key`, kept inside `page` for `rows` scrolled rows by `columns`.
     pub fn moved(self, key: Key, page: &Page, rows: usize, columns: usize) -> Window {
+        self.moved_bounds(key, page.scrolled.len(), page.widest(), rows, columns)
+    }
+
+    pub fn within(self, page: &Page, rows: usize, columns: usize) -> Window {
+        self.within_bounds(page.scrolled.len(), page.widest(), rows, columns)
+    }
+
+    pub fn moved_bounds(
+        self,
+        key: Key,
+        total_rows: usize,
+        widest: usize,
+        rows: usize,
+        columns: usize,
+    ) -> Window {
         let moved = match key {
             Key::Up => Window {
                 top: self.top.saturating_sub(1),
@@ -350,48 +468,316 @@ impl Window {
                 top: usize::MAX,
                 left: 0,
             },
-            Key::Quit => self,
+            _ => self,
         };
-        moved.within(page, rows, columns)
+        moved.within_bounds(total_rows, widest, rows, columns)
     }
 
-    /// Kept inside `page` for `rows` scrolled rows by `columns`.
-    pub fn within(self, page: &Page, rows: usize, columns: usize) -> Window {
+    pub fn within_bounds(
+        self,
+        total_rows: usize,
+        widest: usize,
+        rows: usize,
+        columns: usize,
+    ) -> Window {
         Window {
-            top: self.top.min(page.scrolled.len().saturating_sub(rows)),
-            left: self.left.min(page.widest().saturating_sub(columns)),
+            top: self.top.min(total_rows.saturating_sub(rows)),
+            left: self.left.min(widest.saturating_sub(columns)),
         }
     }
 
-    /// The scroll offsets ratatui takes: rows, then columns.
     fn offset(self) -> (u16, u16) {
         let cells = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
         (cells(self.top), cells(self.left))
     }
 }
 
+/// Interactive state for the live TUI (column prefs, drag-reorder state, modal column dialog, toast message).
+#[derive(Debug, Clone)]
+pub struct LiveState {
+    pub prefs: LivePrefs,
+    pub window: Window,
+    pub drag_col: Option<ColId>,
+    pub dialog_open: bool,
+    pub dialog_cursor: usize,
+    pub dialog_scroll: usize,
+    pub toast: Option<(String, Instant)>,
+}
+
+impl Default for LiveState {
+    fn default() -> Self {
+        Self::new(LivePrefs::default())
+    }
+}
+
+impl LiveState {
+    pub fn new(prefs: LivePrefs) -> Self {
+        Self {
+            prefs,
+            window: Window::default(),
+            drag_col: None,
+            dialog_open: false,
+            dialog_cursor: 0,
+            dialog_scroll: 0,
+            toast: None,
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    pub fn active_toast(&self) -> Option<&str> {
+        self.toast
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(m, _)| m.as_str())
+    }
+
+    /// Computes the centered dialog rect for a screen of `(rows, cols)`.
+    pub fn dialog_rect(rows: usize, cols: usize) -> Rect {
+        let width = cols.min(72).max(20) as u16;
+        let height = rows.min(34).max(10) as u16;
+        let x = ((cols as u16).saturating_sub(width)) / 2;
+        let y = ((rows as u16).saturating_sub(height)) / 2;
+        Rect::new(x, y, width, height)
+    }
+
+    /// Handles one input key/mouse event; returns `(quit, prefs_changed, dirty)`.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        frame: &LiveFrame,
+        rows: usize,
+        cols: usize,
+    ) -> (bool, bool, bool) {
+        if self.dialog_open {
+            return self.handle_dialog_key(key, rows, cols);
+        }
+        let layout = LiveLayout::compute(frame, rows);
+        match key {
+            Key::Quit => return (true, false, false),
+            Key::OpenConfig => {
+                self.dialog_open = true;
+                self.drag_col = None;
+                return (false, false, true);
+            }
+            Key::ToggleAllShort => {
+                self.prefs.toggle_all_short();
+                self.set_toast(if self.prefs.all_short() {
+                    "All columns: short mode"
+                } else {
+                    "All columns: full mode"
+                });
+                return (false, true, true);
+            }
+            Key::SaveConfig => {
+                match self.prefs.save() {
+                    Ok(p) => self.set_toast(format!("Saved {}", p.display())),
+                    Err(e) => self.set_toast(format!("Save failed: {e}")),
+                }
+                return (false, false, true);
+            }
+            Key::MouseDown { col, row } => {
+                if layout.header_rows > 0 && usize::from(row) == layout.header_y {
+                    let x = usize::from(col) + self.window.left;
+                    self.drag_col = frame.column_at(x);
+                    return (false, false, self.drag_col.is_some());
+                }
+                return (false, false, false);
+            }
+            Key::MouseDrag { col, .. } => {
+                if let Some(dragged) = self.drag_col {
+                    let x = usize::from(col) + self.window.left;
+                    if let Some(target) = frame.column_at(x) {
+                        if self.prefs.move_col_to(dragged, target) {
+                            return (false, true, true);
+                        }
+                    }
+                }
+                return (false, false, false);
+            }
+            Key::MouseUp { .. } => {
+                let was = self.drag_col.take().is_some();
+                return (false, false, was);
+            }
+            other => {
+                let next = self.window.moved_bounds(
+                    other,
+                    layout.scroll_total,
+                    frame.table_width(),
+                    layout.scroll_height,
+                    cols,
+                );
+                let changed = next != self.window;
+                self.window = next;
+                (false, false, changed)
+            }
+        }
+    }
+
+    fn handle_dialog_key(&mut self, key: Key, rows: usize, cols: usize) -> (bool, bool, bool) {
+        let len = self.prefs.columns.len();
+        let rect = Self::dialog_rect(rows, cols);
+        let list_height = usize::from(rect.height.saturating_sub(5)).max(1);
+        match key {
+            Key::Quit | Key::OpenConfig => {
+                self.dialog_open = false;
+                (false, false, true)
+            }
+            Key::Up | Key::ScrollUp => {
+                self.dialog_cursor = self.dialog_cursor.saturating_sub(1);
+                if self.dialog_cursor < self.dialog_scroll {
+                    self.dialog_scroll = self.dialog_cursor;
+                }
+                (false, false, true)
+            }
+            Key::Down | Key::ScrollDown => {
+                if self.dialog_cursor + 1 < len {
+                    self.dialog_cursor += 1;
+                }
+                if self.dialog_cursor >= self.dialog_scroll + list_height {
+                    self.dialog_scroll = self.dialog_cursor + 1 - list_height;
+                }
+                (false, false, true)
+            }
+            Key::Home => {
+                self.dialog_cursor = 0;
+                self.dialog_scroll = 0;
+                (false, false, true)
+            }
+            Key::End => {
+                self.dialog_cursor = len.saturating_sub(1);
+                self.dialog_scroll = len.saturating_sub(list_height);
+                (false, false, true)
+            }
+            Key::Enter | Key::PageDown => {
+                self.prefs.toggle_enabled(self.dialog_cursor);
+                (false, true, true)
+            }
+            Key::ToggleShort => {
+                self.prefs.toggle_short(self.dialog_cursor);
+                (false, true, true)
+            }
+            Key::ToggleAllShort => {
+                self.prefs.toggle_all_short();
+                (false, true, true)
+            }
+            Key::MoveUp | Key::Left => {
+                if self.dialog_cursor > 0 {
+                    let from = self.dialog_cursor;
+                    self.prefs.move_index(from, from - 1);
+                    self.dialog_cursor -= 1;
+                    if self.dialog_cursor < self.dialog_scroll {
+                        self.dialog_scroll = self.dialog_cursor;
+                    }
+                    (false, true, true)
+                } else {
+                    (false, false, false)
+                }
+            }
+            Key::MoveDown | Key::Right => {
+                if self.dialog_cursor + 1 < len {
+                    let from = self.dialog_cursor;
+                    self.prefs.move_index(from, from + 1);
+                    self.dialog_cursor += 1;
+                    if self.dialog_cursor >= self.dialog_scroll + list_height {
+                        self.dialog_scroll = self.dialog_cursor + 1 - list_height;
+                    }
+                    (false, true, true)
+                } else {
+                    (false, false, false)
+                }
+            }
+            Key::ResetConfig => {
+                self.prefs = LivePrefs::default();
+                self.set_toast("Reset columns to defaults");
+                (false, true, true)
+            }
+            Key::SaveConfig => {
+                match self.prefs.save() {
+                    Ok(p) => self.set_toast(format!("Saved {}", p.display())),
+                    Err(e) => self.set_toast(format!("Save failed: {e}")),
+                }
+                (false, false, true)
+            }
+            Key::MouseDown { col, row } => {
+                if col < rect.x
+                    || col >= rect.x + rect.width
+                    || row < rect.y
+                    || row >= rect.y + rect.height
+                {
+                    self.dialog_open = false;
+                    return (false, false, true);
+                }
+                let inner_y = row.saturating_sub(rect.y + 1);
+                let inner_x = col.saturating_sub(rect.x + 1);
+                let button_y = rect.height.saturating_sub(3);
+                if inner_y == button_y {
+                    // Buttons line: " [ Save (S) ]  [ All Short (M) ]  [ Reset (R) ]  [ Close (Esc) ]"
+                    if (1..=12).contains(&inner_x) {
+                        match self.prefs.save() {
+                            Ok(p) => self.set_toast(format!("Saved {}", p.display())),
+                            Err(e) => self.set_toast(format!("Save failed: {e}")),
+                        }
+                        return (false, false, true);
+                    } else if (15..=31).contains(&inner_x) {
+                        self.prefs.toggle_all_short();
+                        return (false, true, true);
+                    } else if (34..=46).contains(&inner_x) {
+                        self.prefs = LivePrefs::default();
+                        self.set_toast("Reset columns to defaults");
+                        return (false, true, true);
+                    } else if (49..=63).contains(&inner_x) {
+                        self.dialog_open = false;
+                        return (false, false, true);
+                    }
+                } else if usize::from(inner_y) < list_height {
+                    let idx = self.dialog_scroll + usize::from(inner_y);
+                    if idx < len {
+                        self.dialog_cursor = idx;
+                        if (1..=5).contains(&inner_x) {
+                            self.prefs.toggle_enabled(idx);
+                            return (false, true, true);
+                        } else if (7..=15).contains(&inner_x) {
+                            self.prefs.toggle_short(idx);
+                            return (false, true, true);
+                        }
+                        return (false, false, true);
+                    }
+                }
+                (false, false, false)
+            }
+            _ => (false, false, false),
+        }
+    }
+}
+
 /// What came within a wait.
 #[derive(Debug, PartialEq)]
 enum Input {
-    /// What the terminal sent.
     Bytes(Vec<u8>),
-    /// New lines are made.
     Refreshed,
-    /// The wait ran out with nothing sent.
     Quiet,
-    /// A signal (a resize, a stop) cut the wait short.
     Interrupted,
 }
 
-/// Delivers pushed pages to the live view from a producer thread. Returns `false` once the view has closed.
-pub struct FrameSink {
-    made: mpsc::Sender<Page>,
+/// Stream update pushed from the status-watcher thread to the live TUI.
+#[derive(Debug, Clone)]
+pub enum LiveUpdate {
+    Status(Box<Status>),
+    Error(String),
+}
+
+/// Delivers pushed status updates to the live view from a producer thread. Returns `false` once closed.
+pub struct LiveSink {
+    made: mpsc::Sender<LiveUpdate>,
     wake: UnixStream,
 }
 
-impl FrameSink {
-    pub fn send(&self, page: Page) -> bool {
-        if self.made.send(page).is_err() {
+impl LiveSink {
+    pub fn send(&self, update: LiveUpdate) -> bool {
+        if self.made.send(update).is_err() {
             return false;
         }
         let _ = (&self.wake).write_all(&[0]);
@@ -399,25 +785,59 @@ impl FrameSink {
     }
 }
 
-/// The pages, produced on a thread of their own; each new one is announced by a byte on
-/// `woken`. The thread runs with the view's signals blocked, so they reach the input thread's wait.
+struct Updates {
+    rx: mpsc::Receiver<LiveUpdate>,
+    woken: UnixStream,
+}
+
+impl Updates {
+    fn stream(produce: impl FnOnce(LiveSink) + Send + 'static) -> Result<Updates, String> {
+        let (wake, woken) = UnixStream::pair().map_err(|e| format!("live view: {e}"))?;
+        woken
+            .set_nonblocking(true)
+            .map_err(|e| format!("live view: {e}"))?;
+        let (made, rx) = mpsc::channel();
+        let blocked = Blocked::signals(&handlers().map(|(signal, _)| signal));
+        let started = thread::Builder::new()
+            .name("live-frames".into())
+            .spawn(move || produce(LiveSink { made, wake }));
+        drop(blocked);
+        started.map_err(|e| format!("live view: {e}"))?;
+        Ok(Updates { rx, woken })
+    }
+
+    fn newest(&self) -> Result<Option<LiveUpdate>, String> {
+        let mut announced = [0u8; 64];
+        while (&self.woken)
+            .read(&mut announced)
+            .is_ok_and(|read| read > 0)
+        {}
+        let mut newest = None;
+        loop {
+            match self.rx.try_recv() {
+                Ok(frame) => newest = Some(frame),
+                Err(TryRecvError::Empty) => return Ok(newest),
+                Err(TryRecvError::Disconnected) => {
+                    return Err("live view: its lines stopped coming".into())
+                }
+            }
+        }
+    }
+}
+
+/// Legacy page-based frame channel retained for unit tests.
+#[cfg(test)]
 struct Frames {
     frames: mpsc::Receiver<Page>,
     woken: UnixStream,
 }
 
+#[cfg(test)]
 impl Frames {
-    fn start(refresh: Duration, mut frame: impl FnMut() -> Page + Send + 'static) -> Result<Frames, String> {
-        Self::stream(move |sink| loop {
-            let began = Instant::now();
-            if !sink.send(frame()) {
-                return;
-            }
-            thread::sleep(refresh.saturating_sub(began.elapsed()));
-        })
-    }
-
-    fn stream(produce: impl FnOnce(FrameSink) + Send + 'static) -> Result<Frames, String> {
+    fn start(
+        refresh: Duration,
+        mut frame: impl FnMut() -> Page + Send + 'static,
+    ) -> Result<Frames, String> {
         let (wake, woken) = UnixStream::pair().map_err(|e| format!("live view: {e}"))?;
         woken
             .set_nonblocking(true)
@@ -426,13 +846,19 @@ impl Frames {
         let blocked = Blocked::signals(&handlers().map(|(signal, _)| signal));
         let started = thread::Builder::new()
             .name("live-frames".into())
-            .spawn(move || produce(FrameSink { made, wake }));
+            .spawn(move || loop {
+                let began = Instant::now();
+                if made.send(frame()).is_err() {
+                    return;
+                }
+                let _ = (&wake).write_all(&[0]);
+                thread::sleep(refresh.saturating_sub(began.elapsed()));
+            });
         drop(blocked);
         started.map_err(|e| format!("live view: {e}"))?;
         Ok(Frames { frames, woken })
     }
 
-    /// The newest page made since the last call, if any; a thread that stopped making them is an error.
     fn newest(&self) -> Result<Option<Page>, String> {
         let mut announced = [0u8; 64];
         while (&self.woken)
@@ -480,7 +906,6 @@ impl Drop for Blocked {
     }
 }
 
-/// A failed wait or read: a signal or a spurious wakeup only ends the wait, anything else the view.
 fn interrupted(error: std::io::Error) -> Result<Input, String> {
     match error.kind() {
         ErrorKind::Interrupted | ErrorKind::WouldBlock => Ok(Input::Interrupted),
@@ -488,8 +913,6 @@ fn interrupted(error: std::io::Error) -> Result<Input, String> {
     }
 }
 
-/// The terminal's output. A write waits for the terminal, but a stopping signal ends one that waits on a
-/// terminal that stopped reading, so a stop never waits on it.
 struct Output;
 
 impl Write for Output {
@@ -514,9 +937,6 @@ impl Write for Output {
     }
 }
 
-/// The terminal in raw mode on the alternate screen, with the view's signal handlers; all restored when
-/// dropped. ratatui's terminal is never dropped: its drop would show the cursor through a write that waits on
-/// the terminal, which leaving must not; the screen's own restore shows it.
 struct Screen {
     saved: libc::termios,
     handlers: Vec<(libc::c_int, libc::sigaction)>,
@@ -536,10 +956,8 @@ impl Screen {
         }
         // SAFETY: tcgetattr succeeded above.
         let saved = unsafe { saved.assume_init() };
-        // Writes nothing yet: it only learns the terminal's size.
         let terminal = Terminal::new(CrosstermBackend::new(BufWriter::new(Output)))
             .map_err(|e| format!("terminal: {e}"))?;
-        // The guard exists before anything changes, so every way out from here restores the terminal.
         let mut screen = Screen {
             saved,
             handlers: Vec::new(),
@@ -551,8 +969,7 @@ impl Screen {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = handler;
-            // SAFETY: both handlers only store to an atomic or do nothing, and poll returns on either; the
-            // whole previous action is kept to be put back.
+            // SAFETY: both handlers only store to an atomic or do nothing.
             unsafe {
                 libc::sigemptyset(&mut action.sa_mask);
                 libc::sigaction(signal, &action, &mut before);
@@ -568,11 +985,11 @@ impl Screen {
         if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &raw) } != 0 {
             return Err(format!("terminal: {}", std::io::Error::last_os_error()));
         }
-        written(Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"))?;
+        // Enable alternate screen, hide cursor, disable autowrap, SGR mouse click + button-drag (1000+1002+1006).
+        written(Output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h"))?;
         Ok(screen)
     }
 
-    /// Rows and columns of the terminal now.
     fn size(&self) -> (usize, usize) {
         let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
         // SAFETY: TIOCGWINSZ fills a winsize; on failure it stays zeroed.
@@ -585,8 +1002,6 @@ impl Screen {
         )
     }
 
-    /// What the terminal sends, or that new lines are made (`woken`), within `wait`. A hangup, an end of
-    /// input or a failed read is an error.
     fn read(&self, wait: Duration, woken: &UnixStream) -> Result<Input, String> {
         let mut watched = [0, woken.as_raw_fd()].map(|fd| libc::pollfd {
             fd,
@@ -618,24 +1033,143 @@ impl Screen {
         }
     }
 
-    /// The page in `window`, each line printable: the fixed lines, the scrolled ones under them, over the status
-    /// line in reverse video.
-    fn draw(&mut self, page: &Page, window: Window, status: &str) -> Result<(), String> {
-        let text = |lines: &[String]| Text::from_iter(lines.iter().map(|line| Line::raw(cells::printable(line))));
-        let (fixed, scrolled) = (text(&page.fixed), text(&page.scrolled));
-        let status = cells::printable(status);
-        let (top, left) = window.offset();
-        let drawn = self.terminal.draw(|frame| {
-            let (fixed_rows, _) = page.rows(usize::from(frame.area().height));
-            let [head, body, bar] = Layout::vertical([
-                Constraint::Length(u16::try_from(fixed_rows).unwrap_or(u16::MAX)),
+    fn draw_live(&mut self, frame: &LiveFrame, state: &LiveState, status_bar: &str) -> Result<(), String> {
+        let text_lines = |lines: &[String]| {
+            Text::from_iter(lines.iter().map(|line| Line::raw(cells::printable(line))))
+        };
+        let panel_text = text_lines(&frame.panel);
+        let status_text = cells::printable(status_bar);
+        let (top, left) = state.window.offset();
+        let drawn = self.terminal.draw(|f| {
+            let area = f.area();
+            let rows = usize::from(area.height);
+            let cols = usize::from(area.width);
+            let layout = LiveLayout::compute(frame, rows);
+            let full_w = frame.table_width().max(cols + usize::from(left));
+
+            let mut header_line = cells::printable(&frame.header);
+            let hw = cells::width(&header_line);
+            if hw < full_w {
+                header_line.push_str(&" ".repeat(full_w - hw));
+            }
+            let sep_line = if frame.separator.is_empty() {
+                String::new()
+            } else {
+                "-".repeat(full_w)
+            };
+
+            let constraints = [
+                Constraint::Length(u16::try_from(layout.panel_rows).unwrap_or(u16::MAX)),
+                Constraint::Length(u16::try_from(layout.header_rows).unwrap_or(0)),
+                Constraint::Length(u16::try_from(layout.pinned_rows).unwrap_or(0)),
                 Constraint::Fill(1),
                 Constraint::Length(1),
-            ])
-            .areas(frame.area());
-            frame.render_widget(Paragraph::new(fixed).scroll((0, left)), head);
-            frame.render_widget(Paragraph::new(scrolled).scroll((top, left)), body);
-            frame.render_widget(Paragraph::new(status).style(Style::new().reversed()), bar);
+            ];
+            let [panel_area, header_area, pinned_area, body_area, bar_area] =
+                Layout::vertical(constraints).areas(area);
+
+            // 1. GPU info + active processes: NEVER scrolls horizontally!
+            if layout.panel_rows > 0 {
+                f.render_widget(Paragraph::new(panel_text).scroll((0, 0)), panel_area);
+            }
+            // 2. Column titles: visually separated with inverted foreground/background colors!
+            if layout.header_rows > 0 {
+                let mut hdr_style = Style::new().reversed();
+                if state.drag_col.is_some() {
+                    hdr_style = hdr_style.add_modifier(Modifier::BOLD);
+                }
+                f.render_widget(
+                    Paragraph::new(Line::raw(header_line))
+                        .style(hdr_style)
+                        .scroll((0, left)),
+                    header_area,
+                );
+            }
+            // 3 & 4. Running rows + dashed separator + body rows.
+            if layout.pin_running {
+                let mut pinned: Vec<Line<'static>> = frame
+                    .running_rows
+                    .iter()
+                    .map(|l| Line::raw(cells::printable(l)))
+                    .collect();
+                pinned.push(Line::raw(sep_line));
+                f.render_widget(Paragraph::new(Text::from(pinned)).scroll((0, left)), pinned_area);
+                let body_text = text_lines(&frame.body_rows);
+                f.render_widget(Paragraph::new(body_text).scroll((top, left)), body_area);
+            } else {
+                let mut combined: Vec<Line<'static>> = frame
+                    .running_rows
+                    .iter()
+                    .map(|l| Line::raw(cells::printable(l)))
+                    .collect();
+                if !sep_line.is_empty() {
+                    combined.push(Line::raw(sep_line));
+                }
+                combined.extend(
+                    frame
+                        .body_rows
+                        .iter()
+                        .map(|l| Line::raw(cells::printable(l))),
+                );
+                f.render_widget(Paragraph::new(Text::from(combined)).scroll((top, left)), body_area);
+            }
+
+            // 5. Status bar
+            f.render_widget(
+                Paragraph::new(status_text).style(Style::new().reversed()),
+                bar_area,
+            );
+
+            // 6. Optional Column Configuration modal dialog
+            if state.dialog_open {
+                let rect = LiveState::dialog_rect(rows, cols);
+                f.render_widget(Clear, rect);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Columns: Space show/hide | t short | [/] move | m all short | s save | Esc close ");
+                let inner = block.inner(rect);
+                f.render_widget(block, rect);
+
+                let list_h = usize::from(inner.height.saturating_sub(2)).max(1);
+                let mut lines: Vec<Line<'static>> = Vec::with_capacity(list_h + 2);
+                let end = (state.dialog_scroll + list_h).min(state.prefs.columns.len());
+                for idx in state.dialog_scroll..end {
+                    let col = &state.prefs.columns[idx];
+                    let check = if col.enabled { "[x]" } else { "[ ]" };
+                    let mode = if col.short { "[short]" } else { "[full] " };
+                    let label = format!(
+                        " {check}  {mode}  {:<18}  (short: {})",
+                        col.id.display_label(),
+                        col.id.short_title()
+                    );
+                    let style = if idx == state.dialog_cursor {
+                        Style::new().reversed()
+                    } else {
+                        Style::default()
+                    };
+                    lines.push(Line::styled(label, style));
+                }
+                while lines.len() < list_h {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                let all_lbl = if state.prefs.all_short() {
+                    "[ All Full (M)  ]"
+                } else {
+                    "[ All Short (M) ]"
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("[ Save (S) ]", Style::new().reversed()),
+                    Span::raw("  "),
+                    Span::styled(all_lbl, Style::new().reversed()),
+                    Span::raw("  "),
+                    Span::styled("[ Reset (R) ]", Style::new().reversed()),
+                    Span::raw("  "),
+                    Span::styled("[ Close (Esc) ]", Style::new().reversed()),
+                ]));
+                f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            }
         });
         written(drawn.map(|_| ()))
     }
@@ -645,8 +1179,6 @@ fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
-/// A write to the terminal through `Output`: one that a stop cut short leaves the rest unwritten, so a stop
-/// never waits on a terminal that stopped reading.
 fn written(write: std::io::Result<()>) -> Result<(), String> {
     match (write, stopping()) {
         (Ok(()), _) | (Err(_), true) => Ok(()),
@@ -655,10 +1187,6 @@ fn written(write: std::io::Result<()>) -> Result<(), String> {
 }
 
 impl Drop for Screen {
-    /// The terminal's attributes first, at once rather than after pending output drains, so a terminal that
-    /// stopped reading cannot keep them raw; then the signal handlers; then the screen, in one write through a
-    /// non-blocking open of the terminal of its own, which a full terminal or another writer refuses at once
-    /// instead of making leaving wait.
     fn drop(&mut self) {
         // SAFETY: restores the attributes saved at entry and discards unread input.
         unsafe {
@@ -674,7 +1202,7 @@ impl Drop for Screen {
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open("/proc/self/fd/1");
         let _ = terminal.and_then(|mut terminal| {
-            terminal.write(b"\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l")
+            terminal.write(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l")
         });
     }
 }
@@ -685,25 +1213,36 @@ extern "C" fn stopped(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-/// Shows `frame()` until the viewer quits, made anew every `refresh`.
-pub fn run(refresh: Duration, frame: impl FnMut() -> Page + Send + 'static) -> Result<(), String> {
-    let frames = Frames::start(refresh, frame)?;
-    drive(refresh, frames)
-}
-
-/// Shows pages pushed into `FrameSink` until the viewer quits.
+/// Streams `LiveUpdate`s pushed into `LiveSink` until the viewer quits.
 pub fn stream(
     wake_poll: Duration,
-    produce: impl FnOnce(FrameSink) + Send + 'static,
+    show_command: bool,
+    produce: impl FnOnce(LiveSink) + Send + 'static,
 ) -> Result<(), String> {
-    let frames = Frames::stream(produce)?;
-    drive(wake_poll, frames)
+    let updates = Updates::stream(produce)?;
+    drive(wake_poll, show_command, updates)
 }
 
-fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
+fn render_update(
+    update: Option<&LiveUpdate>,
+    show_command: bool,
+    prefs: &LivePrefs,
+) -> LiveFrame {
+    match update {
+        Some(LiveUpdate::Status(s)) => status_view::live_frame(s, show_command, prefs),
+        Some(LiveUpdate::Error(msg)) => LiveFrame {
+            panel: vec![msg.clone()],
+            ..LiveFrame::default()
+        },
+        None => LiveFrame::default(),
+    }
+}
+
+fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), String> {
     let mut screen = Screen::enter()?;
-    let mut window = Window::default();
-    let mut page = Page::default();
+    let mut state = LiveState::new(LivePrefs::load());
+    let mut last_update: Option<LiveUpdate> = None;
+    let mut frame = LiveFrame::default();
     let mut pending: Vec<u8> = Vec::new();
     let mut last_size = (0, 0);
     let mut dirty = true;
@@ -713,28 +1252,46 @@ fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
             last_size = (rows, columns);
             dirty = true;
         }
-        let (_, height) = page.rows(rows);
-        let bounded = window.within(&page, height, columns);
-        if bounded != window {
-            window = bounded;
+        let layout = LiveLayout::compute(&frame, rows);
+        let bounded = state.window.within_bounds(
+            layout.scroll_total,
+            frame.table_width(),
+            layout.scroll_height,
+            columns,
+        );
+        if bounded != state.window {
+            state.window = bounded;
             dirty = true;
         }
         if dirty {
-            let status = format!(
-                " q quit  \u{2191}\u{2193}\u{2190}\u{2192}/scroll pan  Ctrl/Alt/Shift+\u{2190}\u{2191}\u{2193}\u{2192} Home/PgUp/PgDn/End   rows {}-{} of {}, col {}",
-                window.top + 1,
-                (window.top + height).min(page.scrolled.len()),
-                page.scrolled.len(),
-                window.left + 1
-            );
-            screen.draw(&page, window, &status)?;
+            let status_bar = if let Some(msg) = state.active_toast() {
+                format!(" {msg}")
+            } else {
+                let drag_hint = match state.drag_col {
+                    Some(c) => format!("  [dragging {}]", c.display_label()),
+                    None => String::new(),
+                };
+                let short_hint = if state.prefs.all_short() { "full" } else { "short" };
+                format!(
+                    " q quit  c cols  m {short_hint}  s save  drag hdr  rows {}-{} of {}, col {}{drag_hint}",
+                    if layout.scroll_total == 0 {
+                        0
+                    } else {
+                        state.window.top + 1
+                    },
+                    (state.window.top + layout.scroll_height).min(layout.scroll_total),
+                    layout.scroll_total,
+                    state.window.left + 1,
+                )
+            };
+            screen.draw_live(&frame, &state, &status_bar)?;
             dirty = false;
         }
         let wait = match pending.is_empty() {
             true => refresh,
             false => ESCAPE_WAIT,
         };
-        let pressed = match (screen.read(wait, &frames.woken)?, pending.is_empty()) {
+        let pressed = match (screen.read(wait, &updates.woken)?, pending.is_empty()) {
             (Input::Bytes(bytes), _) => {
                 pending.extend(bytes);
                 let (pressed, rest) = keys(&pending);
@@ -742,35 +1299,53 @@ fn drive(refresh: Duration, frames: Frames) -> Result<(), String> {
                 pressed
             }
             (Input::Refreshed, _) => {
-                if let Some(next) = frames.newest()? {
-                    if next != page {
-                        page = next;
+                if let Some(next) = updates.newest()? {
+                    last_update = Some(next);
+                    let next_frame =
+                        render_update(last_update.as_ref(), show_command, &state.prefs);
+                    if next_frame != frame {
+                        frame = next_frame;
                         dirty = true;
                     }
                 }
                 Vec::new()
             }
-            // A bare escape nothing followed within the wait is the Esc key; drop other stale partials.
             (Input::Quiet, false) => {
                 let is_esc = pending == [0x1b];
                 pending.clear();
-                if is_esc { vec![Key::Quit] } else { Vec::new() }
+                if is_esc {
+                    vec![Key::Quit]
+                } else {
+                    Vec::new()
+                }
             }
-            (Input::Quiet, true) => Vec::new(),
+            (Input::Quiet, true) => {
+                if state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|(_, until)| Instant::now() >= *until)
+                {
+                    state.toast = None;
+                    dirty = true;
+                }
+                Vec::new()
+            }
             (Input::Interrupted, _) => {
                 dirty = true;
                 Vec::new()
             }
         };
-        if pressed.contains(&Key::Quit) {
-            return Ok(());
-        }
-        let next_window = pressed
-            .into_iter()
-            .fold(window, |window, key| window.moved(key, &page, height, columns));
-        if next_window != window {
-            window = next_window;
-            dirty = true;
+        for key in pressed {
+            let (quit, prefs_changed, key_dirty) = state.handle_key(key, &frame, rows, columns);
+            if quit {
+                return Ok(());
+            }
+            if prefs_changed {
+                frame = render_update(last_update.as_ref(), show_command, &state.prefs);
+                dirty = true;
+            } else if key_dirty {
+                dirty = true;
+            }
         }
     }
     Ok(())
@@ -808,17 +1383,14 @@ mod tests {
     #[test]
     fn modified_arrows_and_pager_keys_map_to_home_page_end() {
         let none: &[u8] = b"";
-        // Ctrl+Arrows (modifier 5): Left=Home, Up=PageUp, Down=PageDown, Right=End.
         assert_eq!(
             keys(b"\x1b[1;5D\x1b[1;5A\x1b[1;5B\x1b[1;5C"),
             (vec![Key::Home, Key::PageUp, Key::PageDown, Key::End], none)
         );
-        // Alt/Option (modifier 3) and Shift (modifier 2) + Arrows, plus Kitty subparam form.
         assert_eq!(
             keys(b"\x1b[1;3D\x1b[1;3A\x1b[1;2B\x1b[1;2:1C"),
             (vec![Key::Home, Key::PageUp, Key::PageDown, Key::End], none)
         );
-        // Meta-prefixed CSI (iTerm2/macOS Alt+Arrow), macOS Option+Left/Right (ESC b / ESC f), and rxvt.
         assert_eq!(
             keys(b"\x1b\x1b[D\x1b\x1b[A\x1b\x1b[B\x1b\x1b[C\x1bb\x1bf\x1bOa\x1b[b"),
             (
@@ -835,7 +1407,6 @@ mod tests {
                 none
             )
         );
-        // Vim/pager fallbacks for terminals that swallow modified arrows.
         assert_eq!(
             keys(b"gG KJhjl k\x15\x04"),
             (
@@ -859,11 +1430,10 @@ mod tests {
     }
 
     #[test]
-    fn sgr_and_x10_mouse_wheel_events_scroll_in_two_dimensions() {
+    fn sgr_and_x10_mouse_wheel_and_drag_events() {
         let none: &[u8] = b"";
-        // SGR 1006: 64=up, 65=down, 66=left, 67=right; 68/69=Shift+up/down -> left/right; clicks/releases ignored.
         assert_eq!(
-            keys(b"\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<66;10;5M\x1b[<67;10;5M\x1b[<68;10;5M\x1b[<69;10;5M\x1b[<0;1;1M\x1b[<64;1;1m"),
+            keys(b"\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<66;10;5M\x1b[<67;10;5M\x1b[<68;10;5M\x1b[<69;10;5M\x1b[<0;1;1M\x1b[<32;5;1M\x1b[<0;5;1m\x1b[<64;1;1m"),
             (
                 vec![
                     Key::ScrollUp,
@@ -872,16 +1442,17 @@ mod tests {
                     Key::ScrollRight,
                     Key::ScrollLeft,
                     Key::ScrollRight,
+                    Key::MouseDown { col: 0, row: 0 },
+                    Key::MouseDrag { col: 4, row: 0 },
+                    Key::MouseUp { col: 4, row: 0 },
                 ],
                 none
             )
         );
-        // SGR Ctrl+Wheel: 80=Ctrl+up -> PageUp, 81=Ctrl+down -> PageDown, 82=Ctrl+left -> Home, 83=Ctrl+right -> End.
         assert_eq!(
             keys(b"\x1b[<80;5;5M\x1b[<81;5;5M\x1b[<82;5;5M\x1b[<83;5;5M"),
             (vec![Key::PageUp, Key::PageDown, Key::Home, Key::End], none)
         );
-        // Legacy X10 mouse wheel: cb+32 -> 96=up, 97=down, 98=left, 99=right; split reads wait for all 6 bytes.
         assert_eq!(keys(b"\x1b[M\x60!"), (Vec::new(), &b"\x1b[M\x60!"[..]));
         assert_eq!(
             keys(b"\x1b[M\x60!!\x1b[M\x61!!\x1b[M\x62!!\x1b[M\x63!!"),
@@ -902,7 +1473,13 @@ mod tests {
         let w = Window::default()
             .moved(Key::ScrollDown, &page, 5, 10)
             .moved(Key::ScrollRight, &page, 5, 10);
-        assert_eq!(w, Window { top: SCROLL_ROWS, left: SCROLL_COLUMNS });
+        assert_eq!(
+            w,
+            Window {
+                top: SCROLL_ROWS,
+                left: SCROLL_COLUMNS
+            }
+        );
         let w = w
             .moved(Key::ScrollUp, &page, 5, 10)
             .moved(Key::ScrollLeft, &page, 5, 10);
@@ -919,7 +1496,6 @@ mod tests {
         assert_eq!(keys(&garbled), (Vec::new(), &b""[..]));
     }
 
-    /// Waits until `woken` announces lines, at most five seconds.
     fn announced(woken: &UnixStream) -> bool {
         let mut watched = libc::pollfd {
             fd: woken.as_raw_fd(),
@@ -935,7 +1511,10 @@ mod tests {
         let mut made = 0;
         let frames = Frames::start(Duration::from_millis(5), move || {
             made += 1;
-            Page { fixed: Vec::new(), scrolled: vec![made.to_string()] }
+            Page {
+                fixed: Vec::new(),
+                scrolled: vec![made.to_string()],
+            }
         })
         .unwrap();
         assert!(announced(&frames.woken));
@@ -985,7 +1564,10 @@ mod tests {
     }
 
     fn scrolled(lines: Vec<String>) -> Page {
-        Page { fixed: Vec::new(), scrolled: lines }
+        Page {
+            fixed: Vec::new(),
+            scrolled: lines,
+        }
     }
 
     #[test]
@@ -995,20 +1577,27 @@ mod tests {
         assert_eq!(Window { top: 7, left: 9 }.offset(), (7, 9));
     }
 
-    /// The fixed lines stay in view: the scrolled ones fill the rest of the screen, the window scrolls only them,
-    /// and a wide fixed line still lets every line scroll sideways.
     #[test]
     fn the_scrolled_lines_fill_the_screen_under_the_fixed_ones() {
         let page = Page {
             fixed: vec!["GPU".into(), "ID  NAME".into(), "x".repeat(30)],
             scrolled: (0..20).map(|n| n.to_string()).collect(),
         };
-        assert_eq!(page.rows(10), (3, 6), "(a) the status line takes one row, the fixed lines three");
-        assert_eq!(page.rows(3), (2, 0), "(b) a short screen shows what fixed lines fit");
+        assert_eq!(page.rows(10), (3, 6));
+        assert_eq!(page.rows(3), (2, 0));
         let (_, rows) = page.rows(10);
-        assert_eq!(Window::default().moved(Key::End, &page, rows, 12), Window { top: 14, left: 0 }, "(c)");
-        assert_eq!(Window::default().moved(Key::PageDown, &page, rows, 12).top, 6, "(d) a screenful of rows");
-        assert_eq!(Window::default().moved(Key::Right, &page, rows, 12).left, 8, "(e) the fixed line is wider");
+        assert_eq!(
+            Window::default().moved(Key::End, &page, rows, 12),
+            Window { top: 14, left: 0 }
+        );
+        assert_eq!(
+            Window::default().moved(Key::PageDown, &page, rows, 12).top,
+            6
+        );
+        assert_eq!(
+            Window::default().moved(Key::Right, &page, rows, 12).left,
+            8
+        );
     }
 
     #[test]
@@ -1018,10 +1607,9 @@ mod tests {
                 .map(|n| format!("line {n} {}", "x".repeat(n * 4)))
                 .collect(),
         );
-        let window =
-            Window::default()
-                .moved(Key::Down, &lines, 4, 12)
-                .moved(Key::Right, &lines, 4, 12);
+        let window = Window::default()
+            .moved(Key::Down, &lines, 4, 12)
+            .moved(Key::Right, &lines, 4, 12);
         assert_eq!(window, Window { top: 1, left: 8 });
         assert_eq!(
             window.moved(Key::End, &lines, 4, 12),
@@ -1042,5 +1630,68 @@ mod tests {
             Window { top: 0, left: 500 }.within(&lines, 4, 12).left,
             43 - 12
         );
+    }
+
+    #[test]
+    fn running_rows_pin_when_at_least_8_scrolled_rows_fit_and_scroll_otherwise() {
+        let frame = LiveFrame {
+            panel: vec!["GPU".into(), "RTX".into(), "PID".into(), "other".into()],
+            header: "ID  STATE  NAME".into(),
+            column_spans: vec![
+                (ColId::Id, 0, 2),
+                (ColId::State, 4, 9),
+                (ColId::Name, 11, 15),
+            ],
+            running_rows: vec!["1  running  a".into(), "2  running  b".into()],
+            separator: "-".repeat(80),
+            body_rows: (3..20).map(|i| format!("{i}  queued   q")).collect(),
+        };
+        // 4 panel + 1 header + 2 running + 1 sep + 8 scrolled + 1 bar = 17 rows minimum to pin
+        let pinned = LiveLayout::compute(&frame, 17);
+        assert!(pinned.pin_running);
+        assert_eq!(pinned.pinned_rows, 3);
+        assert_eq!(pinned.scroll_height, 8);
+        assert_eq!(pinned.scroll_total, frame.body_rows.len());
+
+        // 16 rows leaves only 7 rows below pinned running -> must unpin and scroll together!
+        let unpinned = LiveLayout::compute(&frame, 16);
+        assert!(!unpinned.pin_running);
+        assert_eq!(unpinned.pinned_rows, 0);
+        assert_eq!(unpinned.scroll_height, 10);
+        assert_eq!(unpinned.scroll_total, 2 + 1 + frame.body_rows.len());
+    }
+
+    #[test]
+    fn mouse_drag_on_header_reorders_columns_and_dialog_edits_prefs() {
+        let frame = LiveFrame {
+            panel: vec!["GPU".into()],
+            header: "ID  QUEUED  STATE".into(),
+            column_spans: vec![
+                (ColId::Id, 0, 2),
+                (ColId::Queued, 4, 10),
+                (ColId::State, 12, 17),
+            ],
+            running_rows: Vec::new(),
+            separator: String::new(),
+            body_rows: Vec::new(),
+        };
+        let mut st = LiveState::default();
+        // Header is at row 1 (after 1-line panel). Drag STATE (col 13) onto ID (col 1).
+        let (quit, changed, _) = st.handle_key(Key::MouseDown { col: 13, row: 1 }, &frame, 24, 80);
+        assert!(!quit && !changed);
+        assert_eq!(st.drag_col, Some(ColId::State));
+        let (quit, changed, _) = st.handle_key(Key::MouseDrag { col: 1, row: 1 }, &frame, 24, 80);
+        assert!(!quit && changed);
+        assert_eq!(st.prefs.columns[0].id, ColId::State);
+        st.handle_key(Key::MouseUp { col: 1, row: 1 }, &frame, 24, 80);
+        assert_eq!(st.drag_col, None);
+
+        // Open dialog, toggle short on row 0, toggle all short, close dialog without quitting.
+        st.handle_key(Key::OpenConfig, &frame, 24, 80);
+        assert!(st.dialog_open);
+        let (_, changed, _) = st.handle_key(Key::ToggleShort, &frame, 24, 80);
+        assert!(changed && st.prefs.columns[0].short);
+        let (quit, _, _) = st.handle_key(Key::Quit, &frame, 24, 80);
+        assert!(!quit && !st.dialog_open);
     }
 }

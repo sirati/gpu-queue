@@ -300,6 +300,12 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         prepare_lead_secs: None,
         startup: None,
         host_memory_bytes: None,
+        max_priority: None,
+        agent_id: None,
+        identity: None,
+        cluster: None,
+        mean_power_alert_watts: None,
+        mean_usage_alert_percent: None,
     };
 
     let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
@@ -619,6 +625,12 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 prepare_lead_secs: None,
                 startup: None,
                 host_memory_bytes: None,
+                max_priority: None,
+                agent_id: None,
+                identity: None,
+                cluster: None,
+                mean_power_alert_watts: None,
+                mean_usage_alert_percent: None,
             },
         )
         .unwrap();

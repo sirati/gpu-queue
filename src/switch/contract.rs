@@ -24,7 +24,14 @@ pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
     if let Err(error) = d.journal.record("contract_violation", job) {
         eprintln!("gpu-queue: journal of a contract violation failed: {error}; {}", job.handle);
     }
-    job.violation_notice(violation);
+    job.violation_notice(violation.clone());
+    d.t3.record_alert(
+        job,
+        rule.into(),
+        format!("GPU usage contract violated: {}", violation.text),
+        d.config.cluster_alert_cooldown_secs,
+        violation.at,
+    );
     d.keep();
 }
 

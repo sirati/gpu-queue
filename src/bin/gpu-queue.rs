@@ -102,6 +102,12 @@ fn run() -> Result<i32, String> {
             host_memory_bytes: None,
             shutdown_grace_secs: None,
             watchdog,
+            max_priority: None,
+            agent_id: gpu_arbiter::agent_detect::detect_client_agent_id(),
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         },
         |reason| eprintln!("gpu-queue: {}", reason.reason),
     )?;

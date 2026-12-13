@@ -663,6 +663,10 @@ fn new_job(
     let key = match arrival {
         Arrival::Requeued => behind_head(s, spec.idle_only),
         Arrival::At(key) => key,
+        Arrival::Fresh if spec.max_priority.is_some() => Placement {
+            class: 1,
+            ns: super::state::monotonic_ns(),
+        },
         Arrival::Fresh => placement(s, spec.priority, &share, spec.idle_only),
     };
     let requeued = matches!(arrival, Arrival::Requeued) || key.class == 0;
@@ -683,6 +687,7 @@ fn new_job(
     let label = Some(
         label
             .filter(|name| !name.trim().is_empty())
+            .or_else(|| spec.identity.as_ref().map(|id| id.default_label()))
             .unwrap_or_else(|| format!("execution-{handle}")),
     );
     sj.jobs.insert(
@@ -693,6 +698,9 @@ fn new_job(
             settled_vram: None,
             terminal_status: None,
             violations: Vec::new(),
+            alerts: Vec::new(),
+            alerts_fired: std::collections::HashSet::new(),
+            boosted_nice: std::collections::HashMap::new(),
             device_lost: Vec::new(),
             gpu_processes: Vec::new(),
             host_memory_used_bytes: None,
@@ -918,6 +926,18 @@ async fn runner_session(
         let _ = write_line(&mut w, &Reply::error(e)).await;
         return;
     }
+    if d.config.require_agent_identity && resume.is_none() {
+        let origin = crate::agent_detect::classify_peer(runner_pid);
+        if let Err(e) = crate::agent_detect::enforce_policy(
+            origin,
+            spec.agent_id.as_deref(),
+            spec.identity.is_some(),
+        ) {
+            let _ = write_line(&mut w, &Reply::error(e)).await;
+            return;
+        }
+    }
+    d.t3.prefetch(spec.agent_id.as_deref());
     let mut spec = spec;
     if spec.idle_only && spec.idle_dwell_secs.is_none() {
         spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
@@ -944,6 +964,7 @@ async fn runner_session(
             None => new_job(s, &d.secret, side, runner_pid, Conn::Runner(tx), new),
         };
         let j = s.job(side, id).expect("inserted");
+        d.t3.register_job(side, id, j.spec.cluster.as_deref(), j.spec.agent_id.as_deref());
         // A resumed runner may have missed its go; a running one ignores it.
         if j.state == JobState::Running {
             j.go();
@@ -1116,6 +1137,12 @@ async fn lease_session(
         prepare_lead_secs,
         startup,
         host_memory_bytes,
+        max_priority,
+        agent_id,
+        identity,
+        cluster,
+        mean_power_alert_watts,
+        mean_usage_alert_percent,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1141,11 +1168,29 @@ async fn lease_session(
         prepare_lead_secs,
         startup,
         host_memory_bytes,
+        max_priority,
+        agent_id,
+        identity,
+        cluster,
+        mean_power_alert_watts,
+        mean_usage_alert_percent,
     };
     if let Err(e) = validate_lease(&spec, &group) {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
         return;
     }
+    if d.config.require_agent_identity && resume.is_none() {
+        let origin = crate::agent_detect::classify_peer(peer_pid);
+        if let Err(e) = crate::agent_detect::enforce_policy(
+            origin,
+            spec.agent_id.as_deref(),
+            spec.identity.is_some(),
+        ) {
+            let _ = write_lease(&mut w, &Reply::error(e)).await;
+            return;
+        }
+    }
+    d.t3.prefetch(spec.agent_id.as_deref());
     if spec.idle_only && spec.idle_dwell_secs.is_none() {
         spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
     }
@@ -1185,6 +1230,7 @@ async fn lease_session(
             return Err(Gone::Revoked(reason));
         }
         let job = s.job_mut(side, id).expect("inserted");
+        d.t3.register_job(side, id, job.spec.cluster.as_deref(), job.spec.agent_id.as_deref());
         // A prepared place's grace is its Ready's; a resume keeps it.
         if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
             job.shutdown_grace_secs = shutdown_grace_secs;
@@ -1525,6 +1571,12 @@ async fn place_mux_session(
                                 prepare_lead_secs,
                                 startup,
                                 host_memory_bytes,
+                                max_priority,
+                                agent_id,
+                                identity,
+                                cluster,
+                                mean_power_alert_watts,
+                                mean_usage_alert_percent,
                             } = request;
                             if shutdown_grace_secs
                                 .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
@@ -1554,6 +1606,12 @@ async fn place_mux_session(
                                 prepare_lead_secs,
                                 startup,
                                 host_memory_bytes,
+                                max_priority,
+                                agent_id,
+                                identity,
+                                cluster,
+                                mean_power_alert_watts,
+                                mean_usage_alert_percent,
                             };
                             if let Err(error) = validate_lease(&spec, &group) {
                                 let ev = PlaceMuxEvent::Error { client_id, error };
@@ -1562,6 +1620,21 @@ async fn place_mux_session(
                                 }
                                 continue;
                             }
+                            if d.config.require_agent_identity && resume.is_none() {
+                                let origin = crate::agent_detect::classify_peer(peer_pid);
+                                if let Err(error) = crate::agent_detect::enforce_policy(
+                                    origin,
+                                    spec.agent_id.as_deref(),
+                                    spec.identity.is_some(),
+                                ) {
+                                    let ev = PlaceMuxEvent::Error { client_id, error };
+                                    if write_line(&mut w, &ev).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            d.t3.prefetch(spec.agent_id.as_deref());
                             if spec.idle_only && spec.idle_dwell_secs.is_none() {
                                 spec.idle_dwell_secs = Some(d.config.idle_only_dwell_secs);
                             }
@@ -1614,6 +1687,12 @@ async fn place_mux_session(
                                 }
                                 let preparation = {
                                     let job = s.job_mut(side, id).expect("inserted");
+                                    d.t3.register_job(
+                                        side,
+                                        id,
+                                        job.spec.cluster.as_deref(),
+                                        job.spec.agent_id.as_deref(),
+                                    );
                                     if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
                                         job.shutdown_grace_secs = shutdown_grace_secs;
                                     }
@@ -1955,6 +2034,12 @@ pub(crate) mod tests {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            max_priority: None,
+            agent_id: None,
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         }
     }
 

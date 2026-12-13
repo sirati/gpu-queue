@@ -65,6 +65,7 @@ fn begin(
     let retention = Retention::new(seconds, monotonic_ns(), now_unix())?;
     let deadline = retention.deadline;
     super::contract::work_ends(d, job);
+    super::nice::restore_job(job);
     job.retention = Some(retention);
     // Admission must see memory allocated before this transition.
     s.left_gpu_at = Some(std::time::Instant::now());

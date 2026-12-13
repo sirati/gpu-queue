@@ -229,7 +229,7 @@ fn apply(
         &pid_cores,
         dt_secs.is_some(),
     );
-    record(s, &sample, tick, max_gap(&d.config));
+    record(d, s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
     s.view.births = births;
 }
@@ -279,6 +279,7 @@ fn attribute_host(
                 job.cpu_cores = Some(total);
             }
         }
+        super::nice::reconcile_job(job, &owned);
     }
 }
 
@@ -287,10 +288,17 @@ fn max_gap(cfg: &SwitchConfig) -> u64 {
     (cfg.gpu_poll_interval_secs.max(1.0) * 3e9) as u64
 }
 
-/// Each job holding an open grant adds the sample to its telemetry, as its processes on the card in this sample see
-/// it.
-fn record(s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
+/// Minimum main-phase GPU telemetry duration (seconds) before exclusive mean power/usage alerts fire.
+const MEAN_ALERT_MIN_SECS: f64 = 10.0;
+
+/// Each job in its main `running` phase (not `starting`, not `teardown`) adds the sample to its telemetry,
+/// and exclusive jobs are checked against any configured `--mean-power-alert` / `--mean-usage-alert`.
+fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
+    let now_ts = crate::protocol::now_unix();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.starting() || job.retention.is_some() {
+            continue;
+        }
         let Some(window) = job.open_grant() else {
             continue;
         };
@@ -304,6 +312,54 @@ fn record(s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
             shared: sample.computing.iter().any(|pid| !own.contains(pid)),
         };
         job.telemetry.observe(window, tick, &reading, max_gap);
+        if job.state == JobState::Running
+            && job.spec.mode == crate::protocol::Mode::Exclusive
+            && job.kill.is_none()
+            && job.end_reason.is_none()
+            && (job.spec.mean_power_alert_watts.is_some()
+                || job.spec.mean_usage_alert_percent.is_some())
+        {
+            if let Some(summary) = job.telemetry.summary() {
+                if summary.seconds > MEAN_ALERT_MIN_SECS {
+                    if let Some(min_w) = job.spec.mean_power_alert_watts {
+                        if let Some(mean_w) = summary.power_watts.and_then(|f| f.mean) {
+                            if mean_w < min_w {
+                                d.t3.record_alert(
+                                    job,
+                                    crate::protocol::AlertKind::MeanPowerLow,
+                                    format!(
+                                        "exclusive mean power {mean_w:.0} W fell below alert threshold {min_w:.0} W over {:.0} s",
+                                        summary.seconds
+                                    ),
+                                    d.config.cluster_alert_cooldown_secs,
+                                    now_ts,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(min_u) = job.spec.mean_usage_alert_percent {
+                        let mean_u = summary
+                            .gpu_utilization
+                            .or(summary.process_sm_utilization)
+                            .and_then(|f| f.mean);
+                        if let Some(mean_u) = mean_u {
+                            if mean_u < min_u {
+                                d.t3.record_alert(
+                                    job,
+                                    crate::protocol::AlertKind::MeanUsageLow,
+                                    format!(
+                                        "exclusive mean utilization {mean_u:.0}% fell below alert threshold {min_u:.0}% over {:.0} s",
+                                        summary.seconds
+                                    ),
+                                    d.config.cluster_alert_cooldown_secs,
+                                    now_ts,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -722,5 +778,148 @@ mod tests {
             assert_eq!(untold.host_memory_used_bytes, None);
             assert_eq!(untold.cpu_cores, None);
         });
+    }
+
+    #[test]
+    fn telemetry_measures_only_running_excluding_starting_and_teardown_and_alerts_after_10s() {
+        use crate::gpu::{Figures, Sample, Use};
+        use crate::protocol::{AlertKind, GpuStartup, JobSpec, JobState, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::gpu_start::Phase;
+        use crate::switch::retention::Retention;
+        use crate::switch::state::Side;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let excl_spec = JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            startup: Some(GpuStartup {
+                seconds: 30.0,
+                vram: 2 << 30,
+                exclusive_vram: 8 << 30,
+            }),
+            agent_id: Some("T3-11111111-2222-3333-4444-555555555555".into()),
+            mean_power_alert_watts: Some(250.0),
+            mean_usage_alert_percent: Some(60.0),
+            ..spec(Some("uid-1000"))
+        };
+        let (job_id, _rx) = enter(&d, SIDE, excl_spec, false, None);
+        let t0 = Instant::now();
+        d.with(|s| {
+            let job = s.job_mut(SIDE, job_id).unwrap();
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.pid_host = Some(500);
+            job.admitted_at = Some(t0);
+            job.gpu_processes = vec![JobGpuProcess {
+                pid: 500,
+                birth: 1000,
+                bytes: Some(2 << 30),
+                ram_bytes: None,
+                cpu_cores: None,
+            }];
+            job.gpu_start = Some(Phase::new(2 << 30));
+            job.timing.get_or_insert_with(Default::default).begin(100 * S);
+        });
+
+        let low_sample = || {
+            let mut s = Sample::default();
+            s.computing.insert(500);
+            s.utilisation.insert(500, Use { sm: 20, memory: 10 });
+            s.figures = Figures {
+                power_draw: Some(120.0),
+                utilization: Some(20),
+                ..Figures::default()
+            };
+            s
+        };
+
+        // 1) During `starting` (15 seconds): NO telemetry recorded, NO alerts fired.
+        for sec in 0..=15u64 {
+            d.with(|s| record(&d, s, &low_sample(), (100 + sec) * S, 5 * S));
+        }
+        d.with(|s| {
+            let job = s.job(SIDE, job_id).unwrap();
+            assert!(job.telemetry.summary().is_none(), "starting phase must not be measured");
+            assert!(job.alerts.is_empty(), "starting phase must not trigger alerts");
+        });
+
+        // 2) Transition to `running`: first 10s (<=10s) must NOT trigger alerts yet.
+        d.with(|s| {
+            let job = s.job_mut(SIDE, job_id).unwrap();
+            job.gpu_start.as_mut().unwrap().set_running_for_test();
+        });
+        for sec in 16..=25u64 {
+            d.with(|s| record(&d, s, &low_sample(), (100 + sec) * S, 5 * S));
+        }
+        d.with(|s| {
+            let job = s.job(SIDE, job_id).unwrap();
+            let secs = job.telemetry.summary().unwrap().seconds;
+            assert!(secs > 0.0 && secs <= 10.0, "secs={secs}");
+            assert!(job.alerts.is_empty(), "alerts must wait for >10s of running telemetry");
+        });
+
+        // 3) Past 10s in `running`: both MeanPowerLow and MeanUsageLow fire ONCE and never repeat.
+        for sec in 26..=35u64 {
+            d.with(|s| record(&d, s, &low_sample(), (100 + sec) * S, 5 * S));
+        }
+        let secs_before_teardown = d.with(|s| {
+            let job = s.job(SIDE, job_id).unwrap();
+            let kinds: Vec<AlertKind> = job.alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds.iter().filter(|&&k| k == AlertKind::MeanPowerLow).count(), 1);
+            assert_eq!(kinds.iter().filter(|&&k| k == AlertKind::MeanUsageLow).count(), 1);
+            job.telemetry.summary().unwrap().seconds
+        });
+
+        // 4) Enter `teardown` (retention.is_some()): telemetry must stop accumulating!
+        d.with(|s| {
+            let job = s.job_mut(SIDE, job_id).unwrap();
+            job.retention = Some(Retention::new(120.0, 136 * S, 9999.0).unwrap());
+        });
+        for sec in 36..=50u64 {
+            d.with(|s| record(&d, s, &low_sample(), (100 + sec) * S, 5 * S));
+        }
+        d.with(|s| {
+            let job = s.job(SIDE, job_id).unwrap();
+            assert_eq!(
+                job.telemetry.summary().unwrap().seconds,
+                secs_before_teardown,
+                "teardown phase must not be included in job telemetry"
+            );
+        });
+    }
+
+    #[test]
+    fn max_priority_orders_strictly_ahead_of_normal_and_requeued() {
+        use crate::protocol::JobSpec;
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::{Entry, Side};
+
+        const SIDE: Side = Side::Host(1000);
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (normal, _) = enter(&d, SIDE, JobSpec { priority: 10, ..spec(Some("a")) }, false, None);
+        let (requeued, _) = enter(&d, SIDE, JobSpec { priority: 10, ..spec(Some("b")) }, true, None);
+        let (max0_a, _) = enter(&d, SIDE, JobSpec { max_priority: Some(0), ..spec(Some("c")) }, false, None);
+        let (max10, _) = enter(&d, SIDE, JobSpec { max_priority: Some(10), ..spec(Some("d")) }, false, None);
+        let (max0_b, _) = enter(&d, SIDE, JobSpec { max_priority: Some(0), ..spec(Some("e")) }, false, None);
+        let (max100, _) = enter(&d, SIDE, JobSpec { max_priority: Some(100), ..spec(Some("f")) }, false, None);
+
+        let ordered: Vec<u64> = d.with(|s| {
+            s.line()
+                .into_iter()
+                .filter_map(|(_, e)| match e {
+                    Entry::Job(_, id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(
+            ordered,
+            vec![max100, max10, max0_a, max0_b, normal, requeued],
+            "max<N> must sort highest N first, FIFO on ties, strictly ahead of normal and requeued"
+        );
     }
 }

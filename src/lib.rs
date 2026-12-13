@@ -1,3 +1,4 @@
+pub mod agent_detect;
 pub mod arbiter;
 pub mod cells;
 pub mod cli;
@@ -7,12 +8,14 @@ pub mod estimate;
 pub mod front_end;
 #[cfg(test)]
 pub mod fixtures;
+pub mod git_meta;
 pub mod gpu;
 pub mod hook;
 pub mod http;
 pub mod independent;
 pub mod lease;
 pub mod live;
+pub mod live_config;
 pub mod local_time;
 pub mod mcp;
 pub mod notices;

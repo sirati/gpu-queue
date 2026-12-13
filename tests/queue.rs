@@ -1452,7 +1452,8 @@ fn status_is_one_job_table_beside_the_card_and_each_job_process() {
     assert!(row("other", "0 MiB"), "{out}");
     assert!(
         out.lines().any(|line| line.trim_start().starts_with("ID ")
-            && line.contains("UTIL MEAN/P90  POWER MEAN/P90  NAME")
+            && line.contains("UTIL MEAN/P90  POWER MEAN/P90  KIND  NAME")
+            && line.contains("CELL/ITER  GIT  BRANCH")
             && line.contains("MEM-CTRL MEAN/P90  POWER-LIMITED  HEAT-LIMITED  HW-SLOWDOWN  SHARED")),
         "the job table carries each job's telemetry: {out}"
     );
@@ -1635,7 +1636,7 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     let entered = shown_until(&terminal, Duration::from_secs(20), drawn);
     assert!(drawn(&entered));
     assert!(
-        entered.contains("\x1b[?1000h\x1b[?1006h"),
+        entered.contains("\x1b[?1000h\x1b[?1002h\x1b[?1006h"),
         "live view did not enable SGR mouse tracking: {entered:?}"
     );
     (&terminal).write_all(b"\x1b").unwrap();
@@ -1664,7 +1665,7 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
     assert!(cooked(&terminal), "SIGTERM left the terminal raw");
     let left = shown_until(&terminal, Duration::from_secs(2), |seen| seen.contains("\x1b[?1049l"));
     assert!(
-        left.contains("\x1b[?1006l\x1b[?1000l") && left.contains("\x1b[?1049l"),
+        left.contains("\x1b[?1006l\x1b[?1002l\x1b[?1000l") && left.contains("\x1b[?1049l"),
         "SIGTERM left mouse tracking or alternate screen up: {left:?}"
     );
 }

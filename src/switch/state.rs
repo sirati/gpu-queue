@@ -123,6 +123,13 @@ pub struct Job {
     pub terminal_status: Option<crate::protocol::TerminalStatus>,
     /// The GPU usage contract's broken rules, once each (`super::contract`).
     pub violations: Vec<crate::protocol::Violation>,
+    /// Additional operational alerts recorded on this job (e.g. mean power/usage alerts).
+    pub alerts: Vec<crate::protocol::JobAlert>,
+    /// Alert kinds already fired for this job (each `(job, alert_kind)` can only trigger/steer once).
+    pub alerts_fired: HashSet<crate::protocol::AlertKind>,
+    /// Thread IDs whose CPU niceness was lowered to `-1` while this exclusive job used < half the host cores,
+    /// mapped to their original nice values for restoration.
+    pub boosted_nice: HashMap<u32, i32>,
     /// The card losses linked to its runs, one association per run (`super::card`).
     pub device_lost: Vec<crate::protocol::GrantLoss>,
     /// The GPU processes of the job's tree in the latest card sample (`super::poller`).
@@ -219,6 +226,11 @@ impl Job {
             None if self.starting() => self.gpu_start.unwrap().reserved,
             None => self.settled_vram.unwrap_or(self.spec.vram),
         }
+    }
+
+    /// True only when an exclusive job is still in its pre-exclusive GPU startup phase.
+    pub(super) fn exclusive_starting(&self) -> bool {
+        self.spec.mode == Mode::Exclusive && self.starting()
     }
 
     pub fn party(&self) -> Party {
@@ -591,18 +603,33 @@ impl State {
         )
     }
 
-    /// Waiting entries in line order.
+    /// Waiting entries in line order. Any job with `max_priority: Some(m)` sorts strictly ahead of
+    /// non-max entries (higher `m` first, ties broken by FIFO `key`), followed by normal/requeued/idle entries.
     pub fn line(&self) -> Vec<(Placement, Entry)> {
-        let mut v: Vec<(Placement, Entry)> = self
+        let mut v: Vec<(u8, std::cmp::Reverse<i64>, Placement, Entry)> = self
             .jobs()
             .filter(|j| j.state == JobState::Queued)
-            .map(|j| (j.key, Entry::Job(j.side, j.id)))
+            .map(|j| {
+                let (tier, max_p) = match j.spec.max_priority {
+                    Some(m) => (0u8, std::cmp::Reverse(m)),
+                    None => (1u8, std::cmp::Reverse(0)),
+                };
+                (tier, max_p, j.key, Entry::Job(j.side, j.id))
+            })
             .collect();
         if self.ninfer.phase == NPhase::Queued {
-            v.push((self.ninfer.key, Entry::Ninfer));
+            let tier = if self.switch_to_ninfer { 0 } else { 1 };
+            v.push((tier, std::cmp::Reverse(i64::MAX), self.ninfer.key, Entry::Ninfer));
         }
-        v.sort_by_key(|(k, _)| *k);
-        v
+        v.sort_by_key(|&(tier, max_p, k, _)| (tier, max_p, k));
+        v.into_iter().map(|(_, _, k, e)| (k, e)).collect()
+    }
+
+    pub fn entry_max_priority(&self, e: Entry) -> Option<i64> {
+        match e {
+            Entry::Job(side, id) => self.job(side, id).and_then(|j| j.spec.max_priority),
+            Entry::Ninfer => None,
+        }
     }
 
     pub fn entry_priority(&self, e: Entry) -> i8 {

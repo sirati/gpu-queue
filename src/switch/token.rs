@@ -95,6 +95,9 @@ impl Claim<'_> {
         if self.spec.idle_only {
             canonical.push_str("|idle_only");
         }
+        if let Some(m) = self.spec.max_priority {
+            canonical.push_str(&format!("|max_priority={m}"));
+        }
         canonical
     }
 }
@@ -217,6 +220,12 @@ mod tests {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            max_priority: None,
+            agent_id: None,
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         };
         let key = Placement { class: 1, ns: 42 };
         let claim = Claim {
@@ -262,6 +271,12 @@ mod tests {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            max_priority: None,
+            agent_id: None,
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         };
         let key = Placement { class: 1, ns: 42 };
         // The canonical form of gpu-switch 6d54736, which knew no shares.

@@ -2246,6 +2246,12 @@ mod place_tests {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            max_priority: None,
+            agent_id: None,
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         }
     }
 

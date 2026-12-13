@@ -1651,6 +1651,12 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
         prepare_lead_secs: None,
         startup: None,
         host_memory_bytes: None,
+        max_priority: None,
+        agent_id: None,
+        identity: None,
+        cluster: None,
+        mean_power_alert_watts: None,
+        mean_usage_alert_percent: None,
     };
 
     // 1) Shared lease declares 24 GiB on a 32 GiB card.

@@ -63,6 +63,196 @@ impl Category {
 pub const PRIORITY_MIN: i8 = -10;
 pub const PRIORITY_MAX: i8 = 10;
 
+/// Parsed priority specification: either a normal `-10..=10` priority or a `max<N>` front-of-queue priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriorityArg {
+    Normal(i8),
+    Max(i64),
+}
+
+/// Parses either a normal integer priority (`-10..=10`) or `max<N>` (e.g. `max0`, `max10`, `max100`).
+pub fn parse_priority_arg(text: &str) -> Result<PriorityArg, String> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("max") {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "max priority must be 'max' followed by a non-negative integer, not {text:?}"
+            ));
+        }
+        let n = rest
+            .parse::<i64>()
+            .map_err(|_| format!("max priority must be 'max' followed by a non-negative integer, not {text:?}"))?;
+        return Ok(PriorityArg::Max(n));
+    }
+    let p = trimmed
+        .parse::<i8>()
+        .ok()
+        .filter(|p| (PRIORITY_MIN..=PRIORITY_MAX).contains(p))
+        .ok_or_else(|| {
+            format!("priority must be {PRIORITY_MIN}..{PRIORITY_MAX} or max<N>, not {text:?}")
+        })?;
+    Ok(PriorityArg::Normal(p))
+}
+
+/// Formats a job's priority for display (`max10`, `idle`, `idle(2)`, or `0`).
+pub fn format_priority(priority: i8, max_priority: Option<i64>, idle_only: bool) -> String {
+    if let Some(m) = max_priority {
+        format!("max{m}")
+    } else if idle_only {
+        match priority {
+            0 => "idle".to_string(),
+            p => format!("idle({p})"),
+        }
+    } else {
+        priority.to_string()
+    }
+}
+
+/// Orthogonal marker for what kind of structured identity a job declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Kernel,
+    Experiment,
+    Model,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Kernel => "kernel",
+            JobKind::Experiment => "experiment",
+            JobKind::Model => "model",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            JobKind::Kernel => "K",
+            JobKind::Experiment => "E",
+            JobKind::Model => "M",
+        }
+    }
+}
+
+/// Structured job naming and repository metadata, split into dedicated columns in `status --live`.
+/// Internally `--kernel-name` / `--experiment-name` / `--model-name` populate `main_name`, and
+/// `--measurement-cell` (`NONE` -> `None`) / `--iteration-name` / `--purpose` populate `sub_name`,
+/// while `kind` preserves which marker was used orthogonally to `Category`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobIdentity {
+    pub kind: JobKind,
+    pub main_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+}
+
+impl JobIdentity {
+    pub fn validate(&self, category: Category) -> Result<(), String> {
+        if self.main_name.trim().is_empty() {
+            return Err("job main name (--kernel-name / --experiment-name / --model-name) must not be empty".into());
+        }
+        match self.kind {
+            JobKind::Kernel => {
+                if self.sub_name.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    return Err("--measurement-cell must be non-empty or NONE".into());
+                }
+            }
+            JobKind::Experiment => {
+                if self.sub_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    return Err("--experiment-name requires a non-empty --iteration-name".into());
+                }
+            }
+            JobKind::Model => {
+                if !matches!(category, Category::Inference | Category::Train) {
+                    return Err("--model-name with --purpose is allowed only for --category inference or train".into());
+                }
+                if self.sub_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    return Err("--model-name requires a non-empty --purpose".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Synthesizes a compact display label when `--label` / `--name` is omitted.
+    pub fn default_label(&self) -> String {
+        match &self.sub_name {
+            Some(sub) if !sub.is_empty() => format!("{} {sub}", self.main_name),
+            _ => self.main_name.clone(),
+        }
+    }
+}
+
+/// Builds a `JobIdentity` from CLI/Python mutually-exclusive identity arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn build_identity(
+    kernel_name: Option<String>,
+    measurement_cell: Option<String>,
+    experiment_name: Option<String>,
+    iteration_name: Option<String>,
+    model_name: Option<String>,
+    purpose: Option<String>,
+    git_commit: Option<String>,
+    git_branch: Option<String>,
+    category: Category,
+) -> Result<Option<JobIdentity>, String> {
+    let has_kernel = kernel_name.is_some() || measurement_cell.is_some();
+    let has_experiment = experiment_name.is_some() || iteration_name.is_some();
+    let has_model = model_name.is_some() || purpose.is_some();
+    let count = usize::from(has_kernel) + usize::from(has_experiment) + usize::from(has_model);
+    if count > 1 {
+        return Err(
+            "choose only one job identity form: (--kernel-name + --measurement-cell), \
+             (--experiment-name + --iteration-name), or (--model-name + --purpose)"
+                .into(),
+        );
+    }
+    let identity = if has_kernel {
+        let main_name = kernel_name.ok_or("--measurement-cell requires --kernel-name")?;
+        let cell = measurement_cell
+            .ok_or("--kernel-name requires --measurement-cell CELL (or NONE if not applicable)")?;
+        let sub_name = if cell == "NONE" { None } else { Some(cell) };
+        Some(JobIdentity {
+            kind: JobKind::Kernel,
+            main_name,
+            sub_name,
+            git_commit,
+            git_branch,
+        })
+    } else if has_experiment {
+        let main_name = experiment_name.ok_or("--iteration-name requires --experiment-name")?;
+        let sub_name = Some(iteration_name.ok_or("--experiment-name requires --iteration-name")?);
+        Some(JobIdentity {
+            kind: JobKind::Experiment,
+            main_name,
+            sub_name,
+            git_commit,
+            git_branch,
+        })
+    } else if has_model {
+        let main_name = model_name.ok_or("--purpose requires --model-name")?;
+        let sub_name = Some(purpose.ok_or("--model-name requires --purpose")?);
+        Some(JobIdentity {
+            kind: JobKind::Model,
+            main_name,
+            sub_name,
+            git_commit,
+            git_branch,
+        })
+    } else {
+        None
+    };
+    if let Some(id) = &identity {
+        id.validate(category)?;
+    }
+    Ok(identity)
+}
+
 /// The watchdog policy a client declares, shown in status. It relaxes nothing: every grant keeps the one GPU
 /// usage contract (`switch::contract`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +284,7 @@ impl WatchdogPolicy {
     }
 }
 
-/// An exclusive lease may first run a shared GPU startup phase.
+/// An exclusive or shared lease may first run a GPU startup phase (`starting` -> `waitVRAM`/`waitEXCL` -> `running`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GpuStartup {
     pub seconds: f64,
@@ -104,11 +294,11 @@ pub struct GpuStartup {
 
 impl GpuStartup {
     pub fn validate(self, mode: Mode, cooperative: bool) -> Result<(), String> {
-        if mode != Mode::Exclusive || cooperative {
-            return Err("GPU startup requires a non-cooperative exclusive lease".into());
+        if mode == Mode::Exclusive && cooperative {
+            return Err("exclusive GPU startup requires a non-cooperative exclusive lease".into());
         }
         if !self.seconds.is_finite() || self.seconds <= 0.0 || self.vram == 0 || self.exclusive_vram == 0 {
-            return Err("GPU startup needs positive seconds, startup VRAM and exclusive VRAM".into());
+            return Err("GPU startup needs positive seconds, startup VRAM and target VRAM".into());
         }
         Ok(())
     }
@@ -158,6 +348,24 @@ pub struct JobSpec {
     /// `preparation_default_host_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_bytes: Option<u64>,
+    /// Front-of-queue `max<N>` priority tier: always placed ahead of non-max jobs, higher `N` first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i64>,
+    /// Agent identifier (`"T3-<thread-id>"` or `"I_AM_NOT_AN_AGENT"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Structured job naming and git metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<JobIdentity>,
+    /// Cluster identifier (e.g. a campaign ID) for 30-minute per-alert-type steering rate limiting and summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// Exclusive-only alert threshold: steer agent if mean power during main `running` phase (>10s) falls below this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_power_alert_watts: Option<f64>,
+    /// Exclusive-only alert threshold: steer agent if mean SM utilization (%) during main `running` phase (>10s) falls below this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_usage_alert_percent: Option<f64>,
 }
 
 /// The longest share name a client may give.
@@ -191,6 +399,23 @@ impl JobSpec {
                 "priority must be in {PRIORITY_MIN}..={PRIORITY_MAX}"
             ));
         }
+        if self.max_priority.is_some() && self.idle_only {
+            return Err("max priority (--priority max<N>) cannot be combined with --idle-only".into());
+        }
+        if let Some(agent) = &self.agent_id {
+            crate::agent_detect::validate_agent_id(agent)?;
+        }
+        if let Some(id) = &self.identity {
+            id.validate(self.category)?;
+        }
+        if self.cluster.as_ref().is_some_and(|c| c.is_empty() || c.len() > 256) {
+            return Err("cluster id must be 1 to 256 bytes".into());
+        }
+        validate_alerts(
+            self.mode,
+            self.mean_power_alert_watts,
+            self.mean_usage_alert_percent,
+        )?;
         if self.share.as_ref().is_some_and(|share| {
             share.is_empty()
                 || share.len() > SHARE_MAX
@@ -204,6 +429,31 @@ impl JobSpec {
         }
         Ok(())
     }
+}
+
+/// Validates optional exclusive mean power / utilization alert thresholds.
+pub fn validate_alerts(
+    mode: Mode,
+    mean_power_alert_watts: Option<f64>,
+    mean_usage_alert_percent: Option<f64>,
+) -> Result<(), String> {
+    if let Some(watts) = mean_power_alert_watts {
+        if mode != Mode::Exclusive {
+            return Err("--mean-power-alert is supported for --exclusive jobs only".into());
+        }
+        if !watts.is_finite() || watts <= 0.0 {
+            return Err("--mean-power-alert must be a positive number of watts".into());
+        }
+    }
+    if let Some(pct) = mean_usage_alert_percent {
+        if mode != Mode::Exclusive {
+            return Err("--mean-usage-alert is supported for --exclusive jobs only".into());
+        }
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return Err("--mean-usage-alert must be a percentage in 0..=100".into());
+        }
+    }
+    Ok(())
 }
 
 /// A turn is asked for by a cooperative job only, as a positive number of seconds.
@@ -507,6 +757,24 @@ pub struct LeaseRequest {
     /// See `JobSpec::host_memory_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_bytes: Option<u64>,
+    /// See `JobSpec::max_priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i64>,
+    /// See `JobSpec::agent_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// See `JobSpec::identity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<JobIdentity>,
+    /// See `JobSpec::cluster`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// See `JobSpec::mean_power_alert_watts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_power_alert_watts: Option<f64>,
+    /// See `JobSpec::mean_usage_alert_percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_usage_alert_percent: Option<f64>,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -772,13 +1040,33 @@ impl TerminalStatus {
 }
 
 impl OwnJob {
-    /// What the holder must read about its grants: each broken GPU usage contract rule, then each card loss.
+    /// What the holder must read about its grants: each broken GPU usage contract rule (deduplicated with xN),
+    /// each operational alert, then each card loss.
     pub fn warnings(&self, holder: &str) -> Vec<String> {
-        self.violations
-            .iter()
-            .map(|violation| violation.warning(holder))
-            .chain(self.device_lost.iter().map(|grant| grant.loss.notice(holder, grant.run)))
-            .collect()
+        let mut out: Vec<String> = Vec::new();
+        let mut seen_rules: BTreeMap<Rule, (String, usize)> = BTreeMap::new();
+        for violation in &self.violations {
+            seen_rules
+                .entry(violation.rule)
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert_with(|| (violation.warning(holder), 1));
+        }
+        for (_, (text, count)) in seen_rules {
+            if count > 1 {
+                out.push(format!("{text} (x{count})"));
+            } else {
+                out.push(text);
+            }
+        }
+        for alert in &self.alerts {
+            if alert.count > 1 {
+                out.push(format!("gpu-queue: ALERT for {holder}: {} (x{})", alert.text, alert.count));
+            } else {
+                out.push(format!("gpu-queue: ALERT for {holder}: {}", alert.text));
+            }
+        }
+        out.extend(self.device_lost.iter().map(|grant| grant.loss.notice(holder, grant.run)));
+        out
     }
 }
 
@@ -800,6 +1088,9 @@ pub struct OwnJob {
     /// The GPU usage contract's broken rules, once each (`switch::contract`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub violations: Vec<Violation>,
+    /// Additional operational alerts (e.g. exclusive mean power / usage alerts) recorded for this job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<JobAlert>,
     /// The card losses linked to its runs, each with its run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_lost: Vec<GrantLoss>,
@@ -840,6 +1131,26 @@ pub struct OwnJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dwell_secs: Option<f64>,
     pub priority: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i64>,
+    /// Agent identifier (`"T3-<thread-id>"` or `"I_AM_NOT_AN_AGENT"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Resolved T3 thread title (and parent thread title if a subagent), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_name: Option<String>,
+    /// Structured job naming and git metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<JobIdentity>,
+    /// Cluster identifier, if part of a multi-job cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_power_alert_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_usage_alert_percent: Option<f64>,
     /// 1-based place in the joint line while waiting.
     pub position: Option<usize>,
     /// Waiting behind NInfer's lease: runs only after `switch-gpu`.
@@ -1048,6 +1359,8 @@ pub struct OtherJob {
     pub vram: u64,
     pub cooperative: bool,
     pub priority: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,6 +1380,8 @@ pub struct LineEntry {
     /// Own jobs: the id. Other side: the handle. NInfer: null.
     pub job: Option<String>,
     pub priority: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1406,7 +1721,7 @@ pub enum ClientMsg {
 }
 
 /// A rule of the GPU usage contract every grant keeps (`switch::contract`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
     NoVram,
@@ -1415,6 +1730,62 @@ pub enum Rule {
     IdleCompute90,
     IdleCompute30,
     VramRetentionExpired,
+}
+
+/// Unified alert classification for per-job deduplication, per-cluster rate limiting, and T3 agent steering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    NoVram,
+    NoInitialCompute,
+    LowComputeDuty,
+    IdleCompute90,
+    IdleCompute30,
+    VramRetentionExpired,
+    MeanPowerLow,
+    MeanUsageLow,
+}
+
+impl From<Rule> for AlertKind {
+    fn from(rule: Rule) -> Self {
+        match rule {
+            Rule::NoVram => AlertKind::NoVram,
+            Rule::NoInitialCompute => AlertKind::NoInitialCompute,
+            Rule::LowComputeDuty => AlertKind::LowComputeDuty,
+            Rule::IdleCompute90 => AlertKind::IdleCompute90,
+            Rule::IdleCompute30 => AlertKind::IdleCompute30,
+            Rule::VramRetentionExpired => AlertKind::VramRetentionExpired,
+        }
+    }
+}
+
+impl AlertKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertKind::NoVram => "no_vram",
+            AlertKind::NoInitialCompute => "no_initial_compute",
+            AlertKind::LowComputeDuty => "low_compute_duty",
+            AlertKind::IdleCompute90 => "idle_compute_90",
+            AlertKind::IdleCompute30 => "idle_compute_30",
+            AlertKind::VramRetentionExpired => "vram_retention_expired",
+            AlertKind::MeanPowerLow => "mean_power_low",
+            AlertKind::MeanUsageLow => "mean_usage_low",
+        }
+    }
+}
+
+/// A recorded operational alert on a job (such as exclusive mean power/usage falling below threshold).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobAlert {
+    pub kind: AlertKind,
+    pub text: String,
+    pub at: f64,
+    #[serde(default = "default_alert_count")]
+    pub count: u32,
+}
+
+fn default_alert_count() -> u32 {
+    1
 }
 
 impl Rule {
@@ -1799,5 +2170,108 @@ mod device_loss_tests {
         let old: LeaseRequest =
             serde_json::from_value(serde_json::json!({"mode": "exclusive"})).unwrap();
         assert!(!old.idle_only && old.idle_dwell_secs.is_none());
+    }
+
+    #[test]
+    fn identity_forms_and_priority_arg_parsing() {
+        assert_eq!(parse_priority_arg("0").unwrap(), PriorityArg::Normal(0));
+        assert_eq!(parse_priority_arg("-10").unwrap(), PriorityArg::Normal(-10));
+        assert_eq!(parse_priority_arg("10").unwrap(), PriorityArg::Normal(10));
+        assert_eq!(parse_priority_arg("max0").unwrap(), PriorityArg::Max(0));
+        assert_eq!(parse_priority_arg("max42").unwrap(), PriorityArg::Max(42));
+        assert!(parse_priority_arg("max-1").is_err());
+        assert!(parse_priority_arg("max").is_err());
+        assert!(parse_priority_arg("11").is_err());
+        assert_eq!(format_priority(0, Some(10), false), "max10");
+        assert_eq!(format_priority(0, None, true), "idle");
+        assert_eq!(format_priority(-2, None, true), "idle(-2)");
+        assert_eq!(format_priority(5, None, false), "5");
+
+        // Kernel with NONE cell
+        let k = build_identity(
+            Some("moe".into()),
+            Some("NONE".into()),
+            None,
+            None,
+            None,
+            None,
+            Some("abc123456789".into()),
+            Some("unqualified/moe".into()),
+            Category::Benchmark,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(k.kind, JobKind::Kernel);
+        assert_eq!(k.main_name, "moe");
+        assert_eq!(k.sub_name, None);
+
+        // Experiment
+        let e = build_identity(
+            None,
+            None,
+            Some("lr-sweep".into()),
+            Some("iter-3".into()),
+            None,
+            None,
+            None,
+            None,
+            Category::Other,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.kind, JobKind::Experiment);
+        assert_eq!(e.sub_name.as_deref(), Some("iter-3"));
+
+        // Model allowed only for inference or train
+        assert!(build_identity(
+            None,
+            None,
+            None,
+            None,
+            Some("qwen3".into()),
+            Some("prefill".into()),
+            None,
+            None,
+            Category::Inference,
+        )
+        .is_ok());
+        assert!(build_identity(
+            None,
+            None,
+            None,
+            None,
+            Some("qwen3".into()),
+            Some("pretrain".into()),
+            None,
+            None,
+            Category::Train,
+        )
+        .is_ok());
+        assert!(build_identity(
+            None,
+            None,
+            None,
+            None,
+            Some("qwen3".into()),
+            Some("bench".into()),
+            None,
+            None,
+            Category::Benchmark,
+        )
+        .is_err());
+
+        // Mixing two forms rejected
+        assert!(build_identity(
+            Some("moe".into()),
+            Some("NONE".into()),
+            Some("exp".into()),
+            Some("i1".into()),
+            None,
+            None,
+            None,
+            None,
+            Category::Benchmark,
+        )
+        .is_err());
     }
 }

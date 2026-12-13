@@ -17,6 +17,7 @@ pub mod history;
 pub mod hooks;
 pub mod journal;
 pub mod lifecycle;
+pub mod nice;
 pub mod persist;
 pub mod poller;
 pub mod preparation;
@@ -28,6 +29,7 @@ pub mod startup;
 #[cfg(test)]
 pub mod stopping_fixture;
 pub mod state;
+pub mod t3_notify;
 pub mod telemetry;
 pub mod timing;
 pub mod token;

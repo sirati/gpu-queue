@@ -1,11 +1,14 @@
 //! A status snapshot as lines of text: the serving line, the GPU panel and one table of every job. Cells the
-//! daemon gives no data for stay empty. `gpu-run status` prints the snapshot, `status --live` redraws it as a page
-//! whose job rows scroll under the panel and the table's header.
+//! daemon gives no data for stay empty. `gpu-run status` prints the snapshot, `status --live` redraws it as a
+//! structured `LiveFrame` whose GPU panel never scrolls horizontally, whose column header bar is inverted,
+//! whose running rows stay pinned above a dashed separator when >= 8 scrolled rows fit, and whose columns can
+//! be reordered, toggled, or switched to minimal/shorthand formatting via `LivePrefs`.
 use crate::cells::{printable, width};
 use crate::live::Page;
+use crate::live_config::{ColId, ColumnPref, LivePrefs};
 use crate::protocol::{
-    Card, HostMemory, JobState, LineKind, Mode, OwnJob, Status, Telemetry, TerminalStatus,
-    ThrottleCause,
+    format_priority, Card, Category, HostMemory, JobKind, JobState, LineKind, Mode, OtherJob,
+    OwnJob, Status, Telemetry, TerminalStatus, ThrottleCause,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -30,6 +33,10 @@ pub fn duration(seconds: Option<f64>) -> Option<String> {
     seconds.map(|s| format!("{s:.1}s"))
 }
 
+pub fn duration_short(seconds: Option<f64>) -> Option<String> {
+    seconds.map(|s| format!("{:.0}s", s.max(0.0)))
+}
+
 pub fn size(bytes: u64) -> Option<String> {
     if bytes == 0 {
         None
@@ -48,12 +55,49 @@ fn size_zero(bytes: u64) -> String {
     }
 }
 
+/// Implied-GB shorthand size without unit; values `< 1 GB` omit the leading `0` before the decimal point.
+pub fn size_gb_short(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".into();
+    }
+    let gb = bytes as f64 / (1u64 << 30) as f64;
+    if gb < 1.0 {
+        let tenths = (gb * 10.0).round() / 10.0;
+        if tenths >= 1.0 {
+            "1.0".into()
+        } else if tenths >= 0.1 {
+            let s = format!("{tenths:.1}");
+            s.strip_prefix('0').unwrap_or(&s).to_string()
+        } else {
+            let hundredths = (gb * 100.0).round().max(1.0) / 100.0;
+            let s = format!("{hundredths:.2}");
+            s.strip_prefix('0').unwrap_or(&s).to_string()
+        }
+    } else {
+        format!("{gb:.1}")
+    }
+}
+
+pub fn vram_short(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| size_gb_short(bytes))
+}
+
 pub fn ram_cell(j: &OwnJob) -> Option<String> {
     let reserved = j.host_memory_bytes.filter(|&b| b > 0);
     match (j.host_memory_used_bytes, reserved) {
         (Some(used), Some(res)) => Some(format!("{}/{}", size_zero(used), size_zero(res))),
         (Some(used), None) => Some(size_zero(used)),
         (None, Some(res)) => Some(size_zero(res)),
+        (None, None) => None,
+    }
+}
+
+pub fn ram_cell_short(j: &OwnJob) -> Option<String> {
+    let reserved = j.host_memory_bytes.filter(|&b| b > 0);
+    match (j.host_memory_used_bytes, reserved) {
+        (Some(used), Some(res)) => Some(format!("{}/{}", size_gb_short(used), size_gb_short(res))),
+        (Some(used), None) => Some(size_gb_short(used)),
+        (None, Some(res)) => Some(size_gb_short(res)),
         (None, None) => None,
     }
 }
@@ -79,6 +123,9 @@ fn host_ram_cell(hm: &HostMemory) -> String {
 }
 
 pub fn what(j: &OwnJob) -> String {
+    if let Some(id) = &j.identity {
+        return id.default_label();
+    }
     j.label
         .clone()
         .filter(|name| !name.trim().is_empty())
@@ -133,6 +180,93 @@ pub fn display_state(j: &OwnJob) -> Cow<'static, str> {
     Cow::Borrowed(j.state.as_str())
 }
 
+/// Shorthand state (<= 5 chars, clearly readable).
+pub fn state_short(state: &str) -> String {
+    match state {
+        "running" => "run".into(),
+        "preparing" => "prep".into(),
+        "queued" => "queue".into(),
+        "ready" => "ready".into(),
+        "starting" => "start".into(),
+        "waitVRAM" => "wVRAM".into(),
+        "waitEXCL" => "wEXCL".into(),
+        "teardown" => "tdwn".into(),
+        "stopping" => "stop".into(),
+        "done" => "done".into(),
+        "failed" => "fail".into(),
+        "cancelled" => "cncl".into(),
+        "killed" => "kill".into(),
+        "parked" => "park".into(),
+        "stalled" => "stall".into(),
+        "waiting" => "wait".into(),
+        "timed_out" | "timeout" => "tmout".into(),
+        "oom" => "oom".into(),
+        "watchdog" => "wdog".into(),
+        "host_memory" => "hmem".into(),
+        "device_lost" => "dlost".into(),
+        s if s.starts_with("exit") => {
+            let mut out = format!("ex{}", &s[4..]);
+            if out.chars().count() > 5 {
+                out = out.chars().take(5).collect();
+            }
+            out
+        }
+        s if s.starts_with("sig") => {
+            if s.chars().count() <= 5 {
+                s.to_string()
+            } else {
+                let mut out = format!("sg{}", &s[3..]);
+                if out.chars().count() > 5 {
+                    out = out.chars().take(5).collect();
+                }
+                out
+            }
+        }
+        other => other.chars().take(5).collect(),
+    }
+}
+
+pub fn category_short(cat: Category) -> &'static str {
+    match cat {
+        Category::Benchmark => "bench",
+        Category::Accuracy => "accur",
+        Category::Inference => "infer",
+        Category::Train => "train",
+        Category::Test => "test",
+        Category::Eval => "eval",
+        Category::Other => "other",
+    }
+}
+
+pub fn kind_short(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Kernel => "krn",
+        JobKind::Experiment => "exp",
+        JobKind::Model => "mdl",
+    }
+}
+
+/// Truncates a string to at most 16 Unicode scalar values.
+pub fn trunc_16(s: &str) -> String {
+    if s.chars().count() > 16 {
+        s.chars().take(16).collect()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Shortens the prefix before the first `/` to its first letter (`unqualified/foo` -> `u/foo`), then caps at 16 chars.
+pub fn branch_short(branch: &str) -> String {
+    let shortened = match branch.split_once('/') {
+        Some((prefix, rest)) if !prefix.is_empty() => {
+            let first = prefix.chars().next().unwrap();
+            format!("{first}/{rest}")
+        }
+        _ => branch.to_string(),
+    };
+    trunc_16(&shortened)
+}
+
 /// Total preparation duration before GPU execution: for a `Place`, pre-GPU host preparation
 /// (`told_at -> ready_at`, or live elapsed `told_at -> now` while still preparing) plus any
 /// post-grant VRAM-startup time (`timing.preparation_seconds`); for non-place jobs, post-grant
@@ -170,6 +304,10 @@ pub fn queued_time(unix: f64) -> Option<String> {
         .map(|local| format!("{:02}:{:02}:{:02}", local.hour, local.minute, local.second))
 }
 
+pub fn queued_time_short(unix: f64) -> Option<String> {
+    crate::local_time::at(unix).map(|local| format!("{:02}{:02}", local.hour, local.minute))
+}
+
 /// Columns sized to their contents: numeric ones right-aligned; a left-aligned last column is unpadded, so a long
 /// last cell (a job's name) never pushes the others apart.
 pub struct Table {
@@ -201,13 +339,13 @@ impl Table {
         );
     }
 
-    pub fn lines(&self) -> Vec<String> {
+    pub fn widths(&self) -> Vec<usize> {
         let header: Vec<String> = self
             .columns
             .iter()
             .map(|(name, _)| name.to_string())
             .collect();
-        let widths: Vec<usize> = (0..self.columns.len())
+        (0..self.columns.len())
             .map(|column| {
                 std::iter::once(&header)
                     .chain(&self.rows)
@@ -215,7 +353,19 @@ impl Table {
                     .max()
                     .unwrap_or(0)
             })
+            .collect()
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        if self.columns.is_empty() {
+            return vec![String::new()];
+        }
+        let header: Vec<String> = self
+            .columns
+            .iter()
+            .map(|(name, _)| name.to_string())
             .collect();
+        let widths = self.widths();
         let last = self.columns.len() - 1;
         std::iter::once(&header)
             .chain(&self.rows)
@@ -238,6 +388,256 @@ impl Table {
                     .to_string()
             })
             .collect()
+    }
+}
+
+fn col_align(id: ColId) -> Align {
+    match id {
+        ColId::State
+        | ColId::Mode
+        | ColId::Category
+        | ColId::Coop
+        | ColId::Kind
+        | ColId::Name
+        | ColId::Subname
+        | ColId::GitCommit
+        | ColId::GitBranch => Align::Left,
+        _ => Align::Right,
+    }
+}
+
+fn col_header(col: &ColumnPref, show_command: bool) -> &'static str {
+    if col.short {
+        col.id.short_title()
+    } else if col.id == ColId::Name && show_command {
+        "NAME / COMMAND"
+    } else {
+        col.id.display_label()
+    }
+}
+
+fn own_cell(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<String> {
+    let timing = j.timing.as_ref();
+    let short = col.short;
+    match col.id {
+        ColId::Id => Some(j.id.to_string()),
+        ColId::Queued => {
+            if short {
+                queued_time_short(j.submitted_at)
+            } else {
+                queued_time(j.submitted_at)
+            }
+        }
+        ColId::State => {
+            let full = if j.behind_ninfer {
+                Cow::Borrowed("waiting")
+            } else {
+                display_state(j)
+            };
+            Some(if short {
+                state_short(&full)
+            } else {
+                full.into_owned()
+            })
+        }
+        ColId::Pos => j.position.map(|p| p.to_string()),
+        ColId::Mode => Some(match (j.mode, short) {
+            (Mode::Exclusive, true) => "E".into(),
+            (Mode::Shared, true) => "S".into(),
+            (m, false) => m.as_str().into(),
+        }),
+        ColId::Vram => {
+            if short {
+                vram_short(j.vram)
+            } else {
+                size(j.vram)
+            }
+        }
+        ColId::Ram => {
+            if short {
+                ram_cell_short(j)
+            } else {
+                ram_cell(j)
+            }
+        }
+        ColId::Prio => Some(format_priority(j.priority, j.max_priority, j.idle_only)),
+        ColId::Category => Some(if short {
+            category_short(j.category).into()
+        } else {
+            j.category.as_str().into()
+        }),
+        ColId::Coop => Some(match (j.cooperative, short) {
+            (true, true) => "Y".into(),
+            (false, true) => "N".into(),
+            (true, false) => "yes".into(),
+            (false, false) => "no".into(),
+        }),
+        ColId::Expect => {
+            let secs = j.expected_runtime_secs.map(|n| n as f64);
+            if short {
+                duration_short(secs)
+            } else {
+                duration(secs)
+            }
+        }
+        ColId::Prep => {
+            let secs = prep_seconds(j);
+            if short {
+                duration_short(secs)
+            } else {
+                duration(secs)
+            }
+        }
+        ColId::Gpu => {
+            let secs = timing.map(|t| t.gpu_seconds);
+            if short {
+                duration_short(secs)
+            } else {
+                duration(secs)
+            }
+        }
+        ColId::NoVram => {
+            let secs = timing.map(|t| t.no_vram_seconds);
+            if short {
+                duration_short(secs)
+            } else {
+                duration(secs)
+            }
+        }
+        ColId::NoUtil => {
+            let secs = timing.map(|t| t.no_utilisation_seconds);
+            if short {
+                duration_short(secs)
+            } else {
+                duration(secs)
+            }
+        }
+        ColId::Util => j
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.process_sm_utilization)
+            .map(|f| f.typical(if short { "%" } else { " %" })),
+        ColId::Power => j
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.power_watts)
+            .map(|f| f.typical(if short { "W" } else { " W" })),
+        ColId::Kind => j.identity.as_ref().map(|id| {
+            if short {
+                kind_short(id.kind).into()
+            } else {
+                id.kind.as_str().into()
+            }
+        }),
+        ColId::Name => {
+            let base = j
+                .identity
+                .as_ref()
+                .map(|id| id.main_name.clone())
+                .unwrap_or_else(|| what(j));
+            let val = if show_command {
+                format!("{base} / {}", command_line(&j.cmd, 120))
+            } else {
+                base
+            };
+            Some(if short { trunc_16(&val) } else { val })
+        }
+        ColId::Subname => j
+            .identity
+            .as_ref()
+            .and_then(|id| id.sub_name.as_deref())
+            .map(|s| if short { trunc_16(s) } else { s.to_string() }),
+        ColId::GitCommit => j
+            .identity
+            .as_ref()
+            .and_then(|id| id.git_commit.as_deref())
+            .map(|s| if short { trunc_16(s) } else { s.to_string() }),
+        ColId::GitBranch => j
+            .identity
+            .as_ref()
+            .and_then(|id| id.git_branch.as_deref())
+            .map(|s| {
+                if short {
+                    branch_short(s)
+                } else {
+                    s.to_string()
+                }
+            }),
+        ColId::MemCtrl => j
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.process_memory_utilization)
+            .map(|f| f.typical(if short { "%" } else { " %" })),
+        ColId::PowerLimited => throttle_cell(j, ThrottleCause::Power, short),
+        ColId::HeatLimited => throttle_cell(j, ThrottleCause::Heat, short),
+        ColId::HwSlowdown => throttle_cell(j, ThrottleCause::Hardware, short),
+        ColId::Shared => j.telemetry.as_ref().map(|t| {
+            if short {
+                format!("{:.0}s", t.shared_seconds)
+            } else {
+                format!("{:.0} s", t.shared_seconds)
+            }
+        }),
+    }
+}
+
+fn throttle_cell(j: &OwnJob, cause: ThrottleCause, short: bool) -> Option<String> {
+    let t = j.telemetry.as_ref()?;
+    (t.seconds > 0.0).then(|| {
+        let pct = 100.0 * t.throttled(cause) / t.seconds;
+        if short {
+            format!("{pct:.0}%")
+        } else {
+            format!("{pct:.0} %")
+        }
+    })
+}
+
+fn other_cell(j: &OtherJob, col: &ColumnPref) -> Option<String> {
+    let short = col.short;
+    match col.id {
+        ColId::Id => Some(j.handle.clone()),
+        ColId::State => Some(if short {
+            state_short(j.state.as_str())
+        } else {
+            j.state.as_str().into()
+        }),
+        ColId::Pos => j.position.map(|p| p.to_string()),
+        ColId::Mode => Some(match (j.mode, short) {
+            (Mode::Exclusive, true) => "E".into(),
+            (Mode::Shared, true) => "S".into(),
+            (m, false) => m.as_str().into(),
+        }),
+        ColId::Vram => {
+            if short {
+                vram_short(j.vram)
+            } else {
+                size(j.vram)
+            }
+        }
+        ColId::Prio => Some(format_priority(j.priority, j.max_priority, false)),
+        ColId::Coop => Some(match (j.cooperative, short) {
+            (true, true) => "Y".into(),
+            (false, true) => "N".into(),
+            (true, false) => "yes".into(),
+            (false, false) => "no".into(),
+        }),
+        _ => None,
+    }
+}
+
+fn ninfer_cell(position: usize, priority: i8, max_priority: Option<i64>, col: &ColumnPref) -> Option<String> {
+    let short = col.short;
+    match col.id {
+        ColId::State => Some(if short { "wait".into() } else { "waiting".into() }),
+        ColId::Pos => Some(position.to_string()),
+        ColId::Prio => Some(format_priority(priority, max_priority, false)),
+        ColId::Name => Some(if short {
+            trunc_16("NInfer (local model)")
+        } else {
+            "NInfer (local model)".into()
+        }),
+        _ => None,
     }
 }
 
@@ -270,7 +670,6 @@ pub fn serving(s: &Status) -> String {
     }
 }
 
-/// Where a job's row goes: finished, then running, then waiting in line order.
 /// Which jobs a job table lists, and in what order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Listing {
@@ -287,6 +686,12 @@ enum Place {
     Finished(f64, u64),
     Running(u64),
     Waiting(usize),
+}
+
+impl Place {
+    fn is_running(&self) -> bool {
+        matches!(self, Place::Running(_))
+    }
 }
 
 impl Listing {
@@ -329,14 +734,6 @@ fn own_place(j: &OwnJob) -> Place {
     place(j.state, j.position, j.id, j.finished_at)
 }
 
-fn mode(mode: Mode) -> Option<String> {
-    Some(mode.as_str().to_string())
-}
-
-fn cooperation(flag: bool) -> Option<String> {
-    Some(if flag { "yes" } else { "no" }.to_string())
-}
-
 /// The viewer's own jobs `listing` lists: as many as it takes of those that finished last, and every unfinished one.
 fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
     let mut finished: Vec<&OwnJob> = s.jobs.iter().filter(|j| j.state.is_terminal()).collect();
@@ -349,194 +746,65 @@ fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
         .collect()
 }
 
-/// A job's telemetry over its grants: its own processes' SM share and the card's power as mean/p90 before its name;
-/// after it, its processes' memory-controller share as mean/p90, the share of its grants in which power, heat or a
-/// hardware slowdown held the clocks down, and the seconds another process computed (while which the power is not
-/// its alone). Empty before its first sample.
-fn telemetry_cells(j: &OwnJob) -> ([Option<String>; 2], [Option<String>; 5]) {
-    let Some(telemetry) = &j.telemetry else {
-        return Default::default();
-    };
-    let limited = |cause| {
-        (telemetry.seconds > 0.0)
-            .then(|| format!("{:.0} %", 100.0 * telemetry.throttled(cause) / telemetry.seconds))
-    };
-    (
-        [
-            telemetry.process_sm_utilization.map(|figure| figure.typical(" %")),
-            telemetry.power_watts.map(|figure| figure.typical(" W")),
-        ],
-        [
-            telemetry.process_memory_utilization.map(|figure| figure.typical(" %")),
-            limited(ThrottleCause::Power),
-            limited(ThrottleCause::Heat),
-            limited(ThrottleCause::Hardware),
-            Some(format!("{:.0} s", telemetry.shared_seconds)),
-        ],
-    )
-}
-
-/// The job table's columns.
-fn job_table(show_command: bool) -> Table {
-    use Align::{Left, Right};
-    Table::new(&[
-        ("ID", Right),
-        ("QUEUED", Right),
-        ("STATE", Left),
-        ("POS", Right),
-        ("MODE", Left),
-        ("VRAM", Right),
-        ("RAM", Right),
-        ("PRIO", Right),
-        ("CATEGORY", Left),
-        ("COOP", Left),
-        ("EXPECT", Right),
-        ("PREP", Right),
-        ("GPU", Right),
-        ("NO-VRAM", Right),
-        ("NO-UTIL", Right),
-        ("UTIL MEAN/P90", Right),
-        ("POWER MEAN/P90", Right),
-        (
-            if show_command {
-                "NAME / COMMAND"
-            } else {
-                "NAME"
-            },
-            Left,
-        ),
-        ("MEM-CTRL MEAN/P90", Right),
-        ("POWER-LIMITED", Right),
-        ("HEAT-LIMITED", Right),
-        ("HW-SLOWDOWN", Right),
-        ("SHARED", Right),
-    ])
-}
-
-/// An own job's row, its telemetry (`telemetry_cells`) around its name.
-fn own_row(j: &OwnJob, show_command: bool) -> Vec<Option<String>> {
-    let timing = j.timing.as_ref();
-    let name = match show_command {
-        true => format!("{} / {}", what(j), command_line(&j.cmd, 120)),
-        false => what(j),
-    };
-    let state = match j.behind_ninfer {
-        true => "waiting".to_string(),
-        false => display_state(j).to_string(),
-    };
-    let ([utilisation, power], after) = telemetry_cells(j);
-    [
-        vec![
-            Some(j.id.to_string()),
-            queued_time(j.submitted_at),
-            Some(state),
-            j.position.map(|p| p.to_string()),
-            mode(j.mode),
-            size(j.vram),
-            ram_cell(j),
-            Some(if j.idle_only {
-                match j.priority {
-                    0 => "idle".to_string(),
-                    p => format!("idle({p})"),
-                }
-            } else {
-                j.priority.to_string()
-            }),
-            Some(j.category.as_str().to_string()),
-            cooperation(j.cooperative),
-            duration(j.expected_runtime_secs.map(|n| n as f64)),
-            duration(prep_seconds(j)),
-            duration(timing.map(|t| t.gpu_seconds)),
-            duration(timing.map(|t| t.no_vram_seconds)),
-            duration(timing.map(|t| t.no_utilisation_seconds)),
-            utilisation,
-            power,
-            Some(name),
-        ],
-        after.to_vec(),
-    ]
-    .concat()
-}
-
-/// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
-/// NInfer's place in the line. The first line is the header.
-pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
-    let mut table = job_table(show_command);
+/// Builds the job table using `prefs`, returning `(lines, column_spans, running_count)`.
+fn build_jobs_table(
+    s: &Status,
+    show_command: bool,
+    listing: Listing,
+    prefs: &LivePrefs,
+) -> (Vec<String>, Vec<(ColId, usize, usize)>, usize) {
+    let cols = prefs.enabled_columns();
+    let specs: Vec<(&'static str, Align)> = cols
+        .iter()
+        .map(|c| (col_header(c, show_command), col_align(c.id)))
+        .collect();
+    let mut table = Table::new(&specs);
     let mut rows: Vec<(Place, Vec<Option<String>>)> = listed(s, listing)
         .into_iter()
-        .map(|j| (own_place(j), own_row(j, show_command)))
+        .map(|j| {
+            let cells = cols.iter().map(|c| own_cell(j, c, show_command)).collect();
+            (own_place(j), cells)
+        })
         .collect();
-    // The daemon tells another side's job's handle, state, place, mode, VRAM, priority and cooperation only.
     rows.extend(s.other_jobs.iter().enumerate().map(|(order, j)| {
-        (
-            place(j.state, j.position, order as u64, None),
-            vec![
-                Some(j.handle.clone()),
-                None,
-                Some(j.state.as_str().to_string()),
-                j.position.map(|p| p.to_string()),
-                mode(j.mode),
-                size(j.vram),
-                None,
-                Some(j.priority.to_string()),
-                None,
-                cooperation(j.cooperative),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
-        )
+        let cells = cols.iter().map(|c| other_cell(j, c)).collect();
+        (place(j.state, j.position, order as u64, None), cells)
     }));
     rows.extend(
         s.line
             .iter()
             .filter(|e| e.kind == LineKind::Ninfer)
             .map(|e| {
-                (
-                    Place::Waiting(e.position),
-                    vec![
-                        None,
-                        None,
-                        Some("waiting".to_string()),
-                        Some(e.position.to_string()),
-                        None,
-                        None,
-                        None,
-                        Some(e.priority.to_string()),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some("NInfer (local model)".to_string()),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ],
-                )
+                let cells = cols
+                    .iter()
+                    .map(|c| ninfer_cell(e.position, e.priority, e.max_priority, c))
+                    .collect();
+                (Place::Waiting(e.position), cells)
             }),
     );
     rows.sort_by(|a, b| listing.order(&a.0, &b.0));
+    let running_count = rows.iter().take_while(|(p, _)| p.is_running()).count();
     for (_, cells) in rows {
         table.row(cells);
     }
-    table.lines()
+    let widths = table.widths();
+    let mut spans = Vec::with_capacity(cols.len());
+    let mut cursor = 0usize;
+    for (idx, (col, w)) in cols.iter().zip(&widths).enumerate() {
+        let end = cursor + *w;
+        spans.push((col.id, cursor, end));
+        cursor = end;
+        if idx + 1 < cols.len() {
+            cursor += 2; // "  " column gap
+        }
+    }
+    (table.lines(), spans, running_count)
+}
+
+/// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
+/// NInfer's place in the line. The first line is the header.
+pub fn jobs(s: &Status, show_command: bool, listing: Listing) -> Vec<String> {
+    build_jobs_table(s, show_command, listing, &LivePrefs::default()).0
 }
 
 /// The card as one row under its header, each figure as wide as its largest value, so the columns keep still
@@ -582,9 +850,15 @@ fn card_table(card: &Card, host_memory: Option<&HostMemory>) -> Vec<String> {
 
 /// `gpu-run history`: the job table of finished own jobs from the history on disk, in the order given.
 pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
-    let mut table = job_table(show_command);
+    let prefs = LivePrefs::default();
+    let cols = prefs.enabled_columns();
+    let specs: Vec<(&'static str, Align)> = cols
+        .iter()
+        .map(|c| (col_header(c, show_command), col_align(c.id)))
+        .collect();
+    let mut table = Table::new(&specs);
     for job in jobs {
-        table.row(own_row(job, show_command));
+        table.row(cols.iter().map(|c| own_cell(job, c, show_command)).collect());
     }
     table.lines()
 }
@@ -673,18 +947,96 @@ pub fn snapshot(s: &Status, show_command: bool) -> Vec<String> {
     lines
 }
 
-/// `gpu-run status --live`: in view, the summary and the serving line only while serving (the line then waits for
-/// NInfer), the GPU panel and the job table's header; under them, scrolling, every job row (`Listing::Whole`) and
-/// the jobs' contract warnings.
-pub fn live(s: &Status, show_command: bool) -> Page {
-    let mut fixed: Vec<String> = match s.serve_wanted {
+/// Structured live view frame rendered from a `Status` and `LivePrefs`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveFrame {
+    /// Non-horizontally-scrolling top block (serving lines when serving + GPU card + active processes).
+    pub panel: Vec<String>,
+    /// Inverted table header line (scrolls horizontally with the table).
+    pub header: String,
+    /// Display-column spans `(ColId, start_col, end_col)` in `header` for mouse drag-reordering.
+    pub column_spans: Vec<(ColId, usize, usize)>,
+    /// Currently running/stopping job rows (pinned above `separator` when >= 8 scrolled rows fit).
+    pub running_rows: Vec<String>,
+    /// Dashed line separating running rows from non-running rows (empty if `running_rows` is empty).
+    pub separator: String,
+    /// Queued and finished job rows plus contract warnings.
+    pub body_rows: Vec<String>,
+}
+
+impl LiveFrame {
+    /// Widest table line's display width (panel never scrolls horizontally, so excluded).
+    pub fn table_width(&self) -> usize {
+        std::iter::once(&self.header)
+            .chain(&self.running_rows)
+            .chain(&self.body_rows)
+            .map(|line| width(&printable(line)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Resolves a table-relative display column `x` (i.e. `screen_col + left`) to the column under it.
+    pub fn column_at(&self, x: usize) -> Option<ColId> {
+        if self.column_spans.is_empty() {
+            return None;
+        }
+        for &(id, start, end) in &self.column_spans {
+            if x >= start && x <= end + 1 {
+                return Some(id);
+            }
+        }
+        if x < self.column_spans[0].1 {
+            return Some(self.column_spans[0].0);
+        }
+        self.column_spans.last().map(|(id, _, _)| *id)
+    }
+}
+
+/// Builds a `LiveFrame` for `gpu-run status --live` using `prefs`.
+pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFrame {
+    let mut panel_lines: Vec<String> = match s.serve_wanted {
         true => vec![printable(&s.summary), printable(&serving(s))],
         false => Vec::new(),
     };
-    fixed.extend(panel(s));
-    let mut scrolled = jobs(s, show_command, Listing::Whole);
-    fixed.push(scrolled.remove(0));
-    scrolled.extend(warnings(s, Listing::Whole));
+    panel_lines.extend(panel(s));
+    let (mut table_lines, column_spans, running_count) =
+        build_jobs_table(s, show_command, Listing::Whole, prefs);
+    let header = if table_lines.is_empty() {
+        String::new()
+    } else {
+        table_lines.remove(0)
+    };
+    let running_rows: Vec<String> = table_lines.drain(..running_count.min(table_lines.len())).collect();
+    let mut body_rows = table_lines;
+    body_rows.extend(warnings(s, Listing::Whole));
+    let table_w = std::iter::once(&header)
+        .chain(&running_rows)
+        .chain(&body_rows)
+        .map(|l| width(&printable(l)))
+        .max()
+        .unwrap_or(0);
+    let separator = if running_rows.is_empty() {
+        String::new()
+    } else {
+        "-".repeat(table_w.max(80))
+    };
+    LiveFrame {
+        panel: panel_lines,
+        header,
+        column_spans,
+        running_rows,
+        separator,
+        body_rows,
+    }
+}
+
+/// Compatibility helper returning a flat `Page` (used by unit tests).
+pub fn live(s: &Status, show_command: bool) -> Page {
+    let frame = live_frame(s, show_command, &LivePrefs::default());
+    let mut fixed = frame.panel;
+    fixed.push(frame.header);
+    let mut scrolled = frame.running_rows;
+    scrolled.extend(frame.body_rows);
     Page { fixed, scrolled }
 }
 
@@ -692,7 +1044,9 @@ pub fn live(s: &Status, show_command: bool) -> Page {
 mod tests {
     use super::*;
     use crate::fixtures::{own, status};
-    use crate::protocol::{Figure, GpuProcess, JobTelemetry, JobTiming, LineEntry, OtherJob};
+    use crate::protocol::{
+        Figure, GpuProcess, JobIdentity, JobTelemetry, JobTiming, LineEntry, OtherJob,
+    };
     use std::collections::BTreeMap;
 
     fn card() -> Telemetry {
@@ -752,6 +1106,7 @@ mod tests {
             vram: 4 << 30,
             cooperative: true,
             priority: 0,
+            max_priority: None,
         };
         let mut s = status(vec![queued, done, running], vec![other]);
         s.line = vec![LineEntry {
@@ -759,6 +1114,7 @@ mod tests {
             kind: LineKind::Ninfer,
             job: None,
             priority: 0,
+            max_priority: None,
         }];
         let lines = jobs(&s, false, Listing::Recent);
         let ids: Vec<&str> = lines[1..]
@@ -956,12 +1312,8 @@ mod tests {
         );
     }
 
-    /// Finished jobs go by when they finished, not by their IDs: the snapshot lists the ten that finished last,
-    /// the earliest first, above the running jobs and the line; the live view lists the running jobs, the line,
-    /// then every finished job, the last to finish first.
     #[test]
     fn finished_jobs_are_listed_by_when_they_finished() {
-        // Job 1, a long exclusive one, finished last, after eleven later-numbered short ones.
         let mut finished: Vec<OwnJob> = (1..=12)
             .map(|id| {
                 let mut job = own(id, JobState::Done);
@@ -1193,9 +1545,7 @@ mod tests {
         );
         let header = &lines[0];
         let vram_col = header.find("VRAM").unwrap();
-        let ram_col = header.find("RAM").unwrap();
-        // Skip "VRAM" substring match by searching for "  RAM  "
-        let ram_col = header.find("  RAM  ").map(|i| i + 2).unwrap_or(ram_col);
+        let ram_col = header.find("  RAM  ").map(|i| i + 2).unwrap();
         let prio_col = header.find("PRIO").unwrap();
         assert!(vram_col < ram_col && ram_col < prio_col, "RAM must sit between VRAM and PRIO: {header}");
         assert!(!header.contains("EXIT"), "EXIT column must be removed: {header}");
@@ -1208,5 +1558,96 @@ mod tests {
         assert!(queued_row.contains("2.0G") && queued_row.contains("8.0G"), "queued row: {queued_row}");
         assert!(exit_row.contains("exit137") && exit_row.contains("2.0G"), "exit row: {exit_row}");
         assert!(sig_row.contains("sig9"), "signal row: {sig_row}");
+    }
+
+    #[test]
+    fn shorthand_mode_applies_all_minimal_formatting_rules_and_split_columns() {
+        let figure = |mean, p90, peak| Some(Figure { mean: Some(mean), p90: Some(p90), peak });
+        let mut job = own(7, JobState::Running);
+        job.mode = Mode::Shared;
+        job.vram = 512 << 20;
+        job.host_memory_used_bytes = Some(512 << 20);
+        job.host_memory_bytes = Some(2 << 30);
+        job.category = Category::Accuracy;
+        job.cooperative = true;
+        job.max_priority = Some(10);
+        job.expected_runtime_secs = Some(60);
+        job.timing = Some(JobTiming {
+            preparation_seconds: 1.4,
+            gpu_seconds: 12.6,
+            no_vram_seconds: 0.4,
+            no_utilisation_seconds: 2.2,
+            ..JobTiming::default()
+        });
+        job.telemetry = Some(JobTelemetry {
+            seconds: 100.0,
+            samples: 100,
+            power_watts: figure(487.2, 561.0, 575.0),
+            process_sm_utilization: figure(92.4, 99.0, 100.0),
+            process_memory_utilization: figure(60.0, 79.0, 87.0),
+            throttle_cause_seconds: BTreeMap::from([
+                ("power".into(), 79.0),
+                ("heat".into(), 12.0),
+                ("hardware".into(), 5.0),
+            ]),
+            shared_seconds: 8.4,
+            ..JobTelemetry::default()
+        });
+        job.identity = Some(JobIdentity {
+            kind: JobKind::Kernel,
+            main_name: "very_long_kernel_name_exceeding_16".into(),
+            sub_name: Some("cell_measurement_exceeding_16".into()),
+            git_commit: Some("0123456789abcdef9999".into()),
+            git_branch: Some("unqualified/foo".into()),
+        });
+        let mut prefs = LivePrefs::default();
+        prefs.toggle_all_short();
+        let frame = live_frame(&with_card(status(vec![job], Vec::new())), false, &prefs);
+        assert!(frame.header.contains("WHEN"));
+        assert!(frame.header.contains(" M "));
+        assert!(frame.header.contains(" C "));
+        assert!(frame.header.contains("CAT"));
+        assert!(frame.header.contains("UTIL"));
+        assert!(!frame.header.contains("MEAN/P90"));
+        assert!(frame.header.contains("memctl"));
+        assert!(frame.header.contains("P-lim"));
+        assert!(frame.header.contains("H-lim"));
+        assert!(frame.header.contains("HVslow"));
+        assert_eq!(frame.running_rows.len(), 1);
+        assert!(frame.separator.starts_with("---"));
+        let row = &frame.running_rows[0];
+        assert!(row.contains(" run "), "{row}");
+        assert!(row.contains(" S "), "{row}");
+        assert!(row.contains(" .5 "), "{row}");
+        assert!(row.contains(".5/2.0"), "{row}");
+        assert!(row.contains("max10"), "{row}");
+        assert!(row.contains("accur"), "{row}");
+        assert!(row.contains(" Y "), "{row}");
+        assert!(row.contains("60s"), "{row}");
+        assert!(row.contains("13s"), "{row}");
+        assert!(row.contains("92/99%"), "{row}");
+        assert!(row.contains("487/561W"), "{row}");
+        assert!(row.contains("60/79%"), "{row}");
+        assert!(row.contains("79%"), "{row}");
+        assert!(row.contains("12%"), "{row}");
+        assert!(row.contains("5%"), "{row}");
+        assert!(row.contains("8s"), "{row}");
+        assert!(row.contains("very_long_kernel"), "{row}");
+        assert!(!row.contains("very_long_kernel_name"), "16-char cap: {row}");
+        assert!(row.contains("cell_measurement"), "{row}");
+        assert!(!row.contains("cell_measurement_"), "16-char cap: {row}");
+        assert!(row.contains("u/foo"), "branch prefix shortened: {row}");
+        assert_eq!(branch_short("unqualified/very-long-branch-name"), "u/very-long-bran");
+        assert_eq!(state_short("preparing"), "prep");
+        assert_eq!(state_short("teardown"), "tdwn");
+        assert_eq!(state_short("waitVRAM"), "wVRAM");
+        assert_eq!(state_short("exit137"), "ex137");
+        for s in [
+            "running", "preparing", "queued", "ready", "starting", "waitVRAM", "waitEXCL",
+            "teardown", "stopping", "done", "failed", "cancelled", "killed", "parked",
+            "stalled", "waiting", "timed_out", "exit137", "sig15",
+        ] {
+            assert!(state_short(s).chars().count() <= 5, "state_short({s}) too long");
+        }
     }
 }

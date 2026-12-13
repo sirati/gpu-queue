@@ -78,6 +78,7 @@ fn line(s: &State, viewer: Side) -> Line {
             kind,
             job,
             priority: s.entry_priority(entry),
+            max_priority: s.entry_max_priority(entry),
         });
     }
     out
@@ -122,7 +123,14 @@ fn viewed_processes(j: &Job, requester: Option<&PidNamespace>) -> Vec<GpuProcess
         .collect()
 }
 
-fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
+fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
+    let title_info = d.and_then(|d| d.t3.cached_title(j.spec.agent_id.as_deref()));
+    let agent_name = title_info.as_ref().map(|info| info.title.clone());
+    let parent_agent_name = title_info
+        .as_ref()
+        .filter(|info| info.is_subagent)
+        .and_then(|info| info.parent.as_ref())
+        .and_then(|p| p.title.clone());
     OwnJob {
         startup: j.spec.startup,
         gpu_phase: j.gpu_start.filter(|_| j.starting()).map(|p| p.label().into()),
@@ -131,6 +139,7 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
         watchdog: j.spec.watchdog,
         terminal_status: j.terminal_status,
         violations: j.violations.clone(),
+        alerts: j.alerts.clone(),
         device_lost: j.device_lost.clone(),
         gpu_processes: Vec::new(),
         timing: j
@@ -166,6 +175,14 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
         idle_only: j.spec.idle_only,
         idle_dwell_secs: j.spec.idle_dwell_secs,
         priority: j.spec.priority,
+        max_priority: j.spec.max_priority,
+        agent_id: j.spec.agent_id.clone(),
+        agent_name,
+        parent_agent_name,
+        identity: j.spec.identity.clone(),
+        cluster: j.spec.cluster.clone(),
+        mean_power_alert_watts: j.spec.mean_power_alert_watts,
+        mean_usage_alert_percent: j.spec.mean_usage_alert_percent,
         position: l.position.get(&(j.side, j.id)).copied(),
         behind_ninfer: behind_ninfer(s, l, j),
         cmd: j.cmd.clone(),
@@ -194,7 +211,7 @@ fn own_job(s: &State, l: &Line, j: &Job) -> OwnJob {
 }
 
 pub fn own_job_of(s: &State, viewer: Side, j: &Job) -> OwnJob {
-    own_job(s, &line(s, viewer), j)
+    own_job(None, s, &line(s, viewer), j)
 }
 
 /// The status `viewer` may see; its own running jobs list their GPU processes as `requester`, the asking
@@ -243,7 +260,7 @@ pub fn status(
             .iter()
             .map(|j| OwnJob {
                 gpu_processes: viewed_processes(j, requester),
-                ..own_job(s, &l, j)
+                ..own_job(Some(d), s, &l, j)
             })
             .collect(),
         other_jobs: others
@@ -256,6 +273,7 @@ pub fn status(
                 vram: j.reserved_vram(),
                 cooperative: j.spec.cooperative,
                 priority: j.spec.priority,
+                max_priority: j.spec.max_priority,
             })
             .collect(),
         own: own_counts,

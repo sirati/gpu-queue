@@ -51,6 +51,8 @@ pub struct Daemon {
     pub incarnation: Instance,
     /// Serving, then stopping: published by the service before it saves and before its runtime drops.
     pub lifecycle: super::lifecycle::Lifecycle,
+    /// Non-blocking T3 Code agent title lookup, steering notifications, and cluster alert rate limiter.
+    pub t3: super::t3_notify::T3Notifier,
     #[cfg(test)]
     pub hooks: super::hooks::Hooks,
 }
@@ -99,6 +101,10 @@ impl Daemon {
             driver,
             secs(config.gpu_reopen_interval_secs),
         ));
+        let t3 = super::t3_notify::T3Notifier::spawn(
+            config.t3_url.clone(),
+            config.t3_token_file.clone(),
+        );
         let (bump, observed) = watch::channel(0);
         let (card_bump, _) = watch::channel(0);
         let (kept, worth_keeping) = watch::channel(0);
@@ -122,6 +128,7 @@ impl Daemon {
             card,
             incarnation,
             lifecycle: super::lifecycle::Lifecycle::new(),
+            t3,
             #[cfg(test)]
             hooks: Default::default(),
         }))
@@ -1252,7 +1259,7 @@ fn admit_pass(
                         ))
                     }
                     Mode::Exclusive if startup.is_some() && !holders.exclusive
-                        && !s.running().any(|j| j.starting() || j.spec.cooperative) =>
+                        && !s.running().any(|j| j.exclusive_starting() || j.spec.cooperative) =>
                     {
                         let plan = startup.unwrap();
                         check_room(s, card, plan.vram, foreign, None).admitted
@@ -1308,7 +1315,8 @@ fn admit_pass(
                         false,
                     )),
                     Mode::Shared => {
-                        let check = room_for(s, card, vram, foreign);
+                        let admit_vram = startup.map_or(vram, |p| p.vram);
+                        let check = room_for(s, card, admit_vram, foreign);
                         check
                             .admitted
                             .map_err(|why| {
@@ -1323,7 +1331,7 @@ fn admit_pass(
                                     fits_beside_preparing_shared(
                                         s,
                                         card,
-                                        vram,
+                                        admit_vram,
                                         preparing_shared_vram,
                                         super::backfill::fits(&d.config, s, side, id, now),
                                     )
@@ -1723,18 +1731,21 @@ pub fn finish_run(
     }
     job.runner(RunnerEvent::Done);
     job.telemetry.seal();
+    let cluster = job.spec.cluster.clone();
     eprintln!(
         "gpu-switch: job {} {}: exit {exit:?} signal {sig:?}",
         job.handle,
         state.as_str()
     );
+    d.t3.finish_job(side, id, cluster.as_deref());
 }
 
-/// The run stops holding its grant: its timing stops and the contract judges its working phase.
+/// The run stops holding its grant: its timing stops, niceness restores, and the contract judges its working phase.
 fn run_ended(d: &Daemon, job: &mut Job) {
     if let Some(timing) = &mut job.timing {
         timing.stop(monotonic_ns());
     }
+    super::nice::restore_job(job);
     super::contract::work_ends(d, job);
 }
 
@@ -1753,12 +1764,14 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
     job.finished_at = Some(now_unix());
     job.kill = None;
     job.telemetry.seal();
+    let cluster = job.spec.cluster.clone();
     if let Err(error) = d.journal.record("terminal_failure", job) {
         eprintln!("gpu-queue: {error}");
     }
     if was_running {
         s.left_gpu_at = Some(Instant::now());
     }
+    d.t3.finish_job(side, id, cluster.as_deref());
     d.keep();
 }
 

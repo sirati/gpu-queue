@@ -404,6 +404,12 @@ impl Server {
             prepare_lead_secs: None,
             startup: None,
             host_memory_bytes: None,
+            max_priority: None,
+            agent_id: crate::agent_detect::detect_client_agent_id(),
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;
