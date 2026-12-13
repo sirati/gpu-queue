@@ -105,7 +105,7 @@ pub struct SwitchConfig {
     #[serde(default = "d_lead_secs")]
     pub preparation_lead_secs: f64,
     /// Hard upper bound on simultaneously preparing/ready queued places when packing shared waves or
-    /// pipelining fast GPU jobs. None resolves to `16.max(preparation_places)` (or 0 when both
+    /// pipelining fast GPU jobs. None resolves to `32.max(preparation_places)` (or 0 when both
     /// `preparation_places` and `preparation_places_per_share` are 0).
     #[serde(default)]
     pub preparation_max_jobs: Option<usize>,
@@ -234,7 +234,7 @@ impl SwitchConfig {
         if self.preparation_places < d_places() {
             return self.preparation_places;
         }
-        self.preparation_places.max(16)
+        self.preparation_places.max(32)
     }
 
     pub fn load(path: &Path) -> Result<SwitchConfig, String> {

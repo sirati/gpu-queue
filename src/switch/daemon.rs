@@ -3061,6 +3061,7 @@ mod tests {
             let mock = crate::roles::nvml_mock();
             let mut line = Line::new(serde_json::json!({
                 "nvml": mock,
+                "preparation_max_jobs": 16,
                 "preparation_memory_throttle": false
             }));
             let observe = |line: &Line, sample: crate::gpu::Sample| {
@@ -3134,6 +3135,467 @@ mod tests {
         }
 
         #[test]
+        fn running_shared_staggered_departures_prepare_parallel_replacements_not_serial() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            // 5 running 6 GiB shared jobs (30 GiB on a 32 GiB card) finishing at staggered times:
+            // 5s, 8s, 11s, 14s, 18s from `t_now`.
+            let t_now = Instant::now();
+            let remaining = [5u64, 8, 11, 14, 18];
+            let mut running = Vec::new();
+            for &rem in &remaining {
+                let id = line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 6 * GIB,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(rem as i64),
+                        ..spec(Some("uid-1000"))
+                    },
+                    false,
+                );
+                running.push(id);
+            }
+            line.d.with(|s| schedule_at(&line.d, s, t_now));
+            for &id in &running {
+                assert_eq!(line.state(id), JobState::Running);
+            }
+
+            // Queue 10 more 6 GiB shared places with 22s runtime:
+            // Wave 1 (5 replacements) enters at [5, 8, 11, 14, 18]s -> ALL 5 fit in parallel within lead=45s!
+            // Wave 2 (next 5) enters at [27, 30, 33, 36, 40]s -> ALL 5 also within lead=45s!
+            // With the old bug, `vram_releases` serialized them at [5, 27, 49, 71, 93]s, leaving 3..10 asleep!
+            let mut queued = Vec::new();
+            for _ in 0..10 {
+                queued.push(line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 6 * GIB,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(22),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            // Add an 11th job whose earliest slot is 27+22 = 49s > 45s lead.
+            let distant = line.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 6 * GIB,
+                    category: crate::protocol::Category::Test,
+                    expected_runtime_secs: Some(22),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t_now));
+            assert_eq!(
+                line.told_ids(&queued),
+                queued,
+                "all 10 queued replacements (5 at t=5..18s and 5 at t=27..40s) must prepare in parallel"
+            );
+            assert!(
+                !line.told(distant),
+                "11th job (shadow_wait=49s > 45s lead) must stay asleep"
+            );
+        }
+
+        #[test]
+        fn observed_settled_vram_packs_full_concurrent_shared_wave_and_wakes_backfill() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            let observe = |line: &Line, sample: crate::gpu::Sample| {
+                let obs = crate::switch::card::tests::sampled(sample, Instant::now());
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+            };
+            observe(
+                &line,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+
+            // Seed 2 completed 8 GiB shared jobs that settled via `settle_vram` down to 3 GiB.
+            for i in 0..2 {
+                let id = line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Accuracy,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line.d.with(|s| {
+                    let j = s.job_mut(SIDE, id).unwrap();
+                    j.label = Some(format!("moe-headroom case{i}"));
+                    j.state = JobState::Done;
+                    j.runs = 1;
+                    j.started_at = Some(1000.0 + i as f64 * 200.0);
+                    j.finished_at = Some(1120.0 + i as f64 * 200.0);
+                    j.settled_vram = Some(3 * GIB);
+                });
+            }
+
+            // Queue 12 identical 8 GiB shared places (120s runtime) on a 32 GiB card:
+            // Raw declared VRAM only fits 4 (4*8 = 32 GiB), whereas after settling to 3 GiB,
+            // 9 jobs fit concurrently (8*3 + 8 = 32 GiB, while the 10th needs 9*3 + 8 = 35 > 32 GiB
+            // and must wait 120s for the first jobs to finish).
+            let mut places = Vec::new();
+            for i in 0..12 {
+                let id = line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Accuracy,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line.d.with(|s| {
+                    s.job_mut(SIDE, id).unwrap().label = Some(format!("moe-headroom q{i}"));
+                });
+                places.push(id);
+            }
+            line.schedule();
+            assert_eq!(
+                line.told_ids(&places),
+                places[..9],
+                "settled-VRAM packing must wake all 9 concurrently fitting jobs (8*3G + 8G = 32G) and defer 10..12"
+            );
+
+            // Part B: non-settling workload (settled_vram = None) must NEVER over-prepare beyond raw declared VRAM.
+            let mut line_non_settling = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line_non_settling,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            for i in 0..2 {
+                let id = line_non_settling.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line_non_settling.d.with(|s| {
+                    let j = s.job_mut(SIDE, id).unwrap();
+                    j.label = Some(format!("unsettled-kernel case{i}"));
+                    j.state = JobState::Done;
+                    j.runs = 1;
+                    j.started_at = Some(1000.0 + i as f64 * 200.0);
+                    j.finished_at = Some(1120.0 + i as f64 * 200.0);
+                    j.settled_vram = None;
+                });
+            }
+            let mut ns_places = Vec::new();
+            for i in 0..8 {
+                let id = line_non_settling.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Test,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line_non_settling.d.with(|s| {
+                    s.job_mut(SIDE, id).unwrap().label = Some(format!("unsettled-kernel q{i}"));
+                });
+                ns_places.push(id);
+            }
+            line_non_settling.schedule();
+            assert_eq!(
+                line_non_settling.told_ids(&ns_places),
+                ns_places[..4],
+                "non-settling workloads must pack strictly by declared VRAM (4*8G = 32G)"
+            );
+
+            // Part C: EASY backfill behind running unsettled jobs from a historically-settling bucket.
+            let mut line_bf = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            observe(
+                &line_bf,
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+            );
+            let seed = line_bf.enter(
+                JobSpec {
+                    mode: Mode::Shared,
+                    vram: 8 * GIB,
+                    category: crate::protocol::Category::Accuracy,
+                    expected_runtime_secs: Some(120),
+                    ..spec(Some("uid-1000"))
+                },
+                true,
+            );
+            line_bf.d.with(|s| {
+                let j = s.job_mut(SIDE, seed).unwrap();
+                j.label = Some("moe-headroom seed".into());
+                j.state = JobState::Done;
+                j.runs = 1;
+                j.started_at = Some(1000.0);
+                j.finished_at = Some(1120.0);
+                j.settled_vram = Some(3 * GIB);
+            });
+            let t0 = Instant::now();
+            // 4 running 8 GiB jobs fill 32 GiB declared, leaving 0 GiB at t=0,
+            // but they just started (elapsed=1s) and will settle to 3 GiB each (total 12 GiB -> 20 GiB free!).
+            for i in 0..4 {
+                let id = line_bf.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Accuracy,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    false,
+                );
+                line_bf.d.with(|s| {
+                    s.job_mut(SIDE, id).unwrap().label = Some(format!("moe-headroom run{i}"));
+                });
+            }
+            line_bf.d.with(|s| schedule_at(&line_bf.d, s, t0));
+            // Exclusive barrier at POS 1, followed by 2 short (60s <= 119s) shared places.
+            let excl = line_bf.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(120),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            let mut bf_places = Vec::new();
+            for i in 0..2 {
+                let id = line_bf.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 8 * GIB,
+                        category: crate::protocol::Category::Accuracy,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                );
+                line_bf.d.with(|s| {
+                    s.job_mut(SIDE, id).unwrap().label = Some(format!("moe-headroom bf{i}"));
+                });
+                bf_places.push(id);
+            }
+            line_bf.d.with(|s| schedule_at(&line_bf.d, s, t0 + Duration::from_secs(1)));
+            assert!(!line_bf.told(excl), "exclusive barrier waits 119s > 45s lead");
+            assert_eq!(
+                line_bf.told_ids(&bf_places),
+                bf_places,
+                "both short shared backfill places must wake immediately as the 4 running jobs are about to settle"
+            );
+        }
+
+        #[test]
+        fn teardown_retention_draining_vram_still_allows_parallel_shared_wave_preparation() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            let obs0 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs0));
+
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(120),
+                    ..spec(Some("uid-1000"))
+                },
+                false,
+            );
+            line.d.with(|s| {
+                s.job_mut(SIDE, holder).unwrap().pid_host = Some(4242);
+                schedule_at(&line.d, s, t0);
+            });
+            assert_eq!(line.state(holder), JobState::Running);
+
+            // Holder enters teardown while NVML still shows 18 GiB allocated by its PID (14 GiB free).
+            line.d.with(|s| {
+                let j = s.job_mut(SIDE, holder).unwrap();
+                j.retention = Some(
+                    crate::switch::retention::Retention::new(30.0, monotonic_ns(), now_unix())
+                        .unwrap(),
+                );
+            });
+            let obs1 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 14 * GIB)),
+                    compute: vec![(4242, Some(18 * GIB))],
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs1));
+
+            // 5 queued 6 GiB shared places (30 GiB total): 2 fit right now in 14 GiB, and the other 3
+            // fit as soon as teardown finishes draining (~1s), so ALL 5 must wake together!
+            let mut places = Vec::new();
+            for _ in 0..5 {
+                places.push(line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: 6 * GIB,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(2)));
+            assert_eq!(
+                line.told_ids(&places),
+                places,
+                "draining teardown VRAM must not hide freeing room from the remaining 3 shared places"
+            );
+        }
+
+        #[test]
+        fn large_shared_wave_not_truncated_at_16_and_not_split_by_ready_brake() {
+            const GIB: u64 = 1 << 30;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": false
+            }));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            let t0 = Instant::now();
+            let holder = line.enter(
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(10),
+                    ..spec(Some("holder"))
+                },
+                false,
+            );
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert_eq!(line.state(holder), JobState::Running);
+
+            // 2 Ready exclusive waves ahead (10s each -> total 30s <= 45s lead).
+            let e1 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(10),
+                    ..exclusive("uid-1000")
+                },
+                false,
+            );
+            let e2 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(10),
+                    ..exclusive("uid-1000")
+                },
+                false,
+            );
+            assert_eq!(line.state(e1), JobState::Queued);
+            assert_eq!(line.state(e2), JobState::Queued);
+
+            // Wave 3: 20 shared 1.5 GiB places (30 GiB total <= 32 GiB card).
+            // First 16 arrive and become Ready (total 18 Ready jobs ahead >= max_ready_jobs=16).
+            let mut wave3 = Vec::new();
+            for _ in 0..16 {
+                wave3.push(line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: GIB + GIB / 2,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(1)));
+            assert_eq!(line.told_ids(&wave3), wave3);
+            for &id in &wave3 {
+                line.ready(id).unwrap();
+            }
+
+            // Now 4 more 1.5 GiB shared places arrive in the SAME Wave 3 (20 * 1.5 = 30 GiB <= 32 GiB).
+            // Neither the old max_jobs=16 default nor ready_brake may split Wave 3!
+            let mut rest = Vec::new();
+            for _ in 0..4 {
+                rest.push(line.enter(
+                    JobSpec {
+                        mode: Mode::Shared,
+                        vram: GIB + GIB / 2,
+                        expected_runtime_secs: Some(120),
+                        ..spec(Some("uid-1000"))
+                    },
+                    true,
+                ));
+            }
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(2)));
+            assert_eq!(
+                line.told_ids(&rest),
+                rest,
+                "remaining 4 shared places in the same fitting Wave 3 must wake without truncation or mid-wave ready_brake"
+            );
+        }
+
+        #[test]
         fn adaptive_runtime_and_prep_time_pipeline_fast_jobs_ignoring_inflated_expected_secs() {
             const GIB: u64 = 1 << 30;
             let mock = crate::roles::nvml_mock();
@@ -3176,9 +3638,9 @@ mod tests {
                 p.ready_at = Some(1000.0);
             });
 
-            // Queue 20 identical 24 GiB shared places declaring 600s (1 job per wave on 32 GiB card).
+            // Queue 36 identical 24 GiB shared places declaring 600s (1 job per wave on 32 GiB card).
             let mut places = Vec::new();
-            for i in 0..20 {
+            for i in 0..36 {
                 let id = line.enter(
                     JobSpec {
                         mode: Mode::Shared,
@@ -3196,8 +3658,8 @@ mod tests {
             line.schedule();
             assert_eq!(
                 line.told_ids(&places).len(),
-                16,
-                "adaptive pipeline must ignore inflated 600s and wake up to preparation_max_jobs=16"
+                32,
+                "adaptive pipeline must ignore inflated 600s and wake up to default preparation_max_jobs=32"
             );
 
             // Ready-buffer brake: start a long Train job (not affected by Test history!) and mark 8 places Ready;
