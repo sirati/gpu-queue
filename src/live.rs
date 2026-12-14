@@ -12,6 +12,7 @@ use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -544,8 +545,13 @@ fn now_hhmmss() -> String {
 #[derive(Debug, Clone)]
 pub struct LiveState {
     pub prefs: LivePrefs,
+    /// Path to `live.json` when persistence is enabled (`None` in unit tests unless explicitly injected).
+    config_path: Option<PathBuf>,
+    /// Last `prefs.columns` persisted to `config_path` (for change-only auto-save).
+    last_persisted_columns: Vec<ColumnPref>,
     pub window: Window,
     pub drag_col: Option<ColId>,
+    drag_changed: bool,
     pub dialog_mode: DialogMode,
     pub dialog_cursor: usize,
     pub dialog_scroll: usize,
@@ -570,11 +576,18 @@ impl Default for LiveState {
 
 impl LiveState {
     pub fn new(prefs: LivePrefs) -> Self {
+        Self::new_with_path(prefs, None)
+    }
+
+    pub fn new_with_path(prefs: LivePrefs, config_path: Option<PathBuf>) -> Self {
         let initial = prefs.columns.clone();
         Self {
             prefs,
+            config_path,
+            last_persisted_columns: initial.clone(),
             window: Window::default(),
             drag_col: None,
+            drag_changed: false,
             dialog_mode: DialogMode::Closed,
             dialog_cursor: 0,
             dialog_scroll: 0,
@@ -587,6 +600,42 @@ impl LiveState {
             hover: None,
             active_tooltip: None,
             toast: None,
+        }
+    }
+
+    /// Persists the active column layout to `config_path` if it changed since the last write,
+    /// merging with the latest named layouts on disk so concurrent terminals never clobber each other.
+    pub fn persist_current_columns_if_changed(&mut self) {
+        if self.prefs.columns == self.last_persisted_columns {
+            return;
+        }
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        if self.prefs.persist_columns_to(path).is_ok() {
+            self.last_persisted_columns = self.prefs.columns.clone();
+        }
+    }
+
+    /// Explicit save triggered by the user (`S` / `[ Save (S) ]`).
+    fn save_current_explicit(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            self.set_toast("Saved in memory (no config path)".to_string());
+            return;
+        };
+        match self.prefs.persist_columns_to(&path) {
+            Ok(()) => {
+                self.last_persisted_columns = self.prefs.columns.clone();
+                self.set_toast(format!("Saved {}", path.display()));
+            }
+            Err(e) => self.set_toast(format!("Save failed: {e}")),
+        }
+    }
+
+    /// Refreshes named layouts from `config_path` so layouts saved in another terminal appear immediately.
+    fn reload_layouts(&mut self) {
+        if let Some(path) = self.config_path.as_deref() {
+            self.prefs.reload_layouts_from(path);
         }
     }
 
@@ -613,6 +662,7 @@ impl LiveState {
     }
 
     pub fn open_dialog(&mut self, mode: DialogMode) {
+        self.reload_layouts();
         if self.dialog_mode == DialogMode::Closed {
             // Preserve any outside-menu tweaks (e.g. header mouse drag or `m`) before editing.
             if self
@@ -625,6 +675,7 @@ impl LiveState {
             self.menu_open_columns = Some(self.prefs.columns.clone());
         }
         self.drag_col = None;
+        self.drag_changed = false;
         self.dialog_mode = mode;
         if mode == DialogMode::LoadLayout {
             self.load_cursor = 0;
@@ -634,13 +685,15 @@ impl LiveState {
         }
     }
 
-    /// Closes the dialog; if the column config changed since opening, auto-saves an unnamed session snapshot.
+    /// Closes the dialog; if the column config changed since opening, auto-saves an unnamed session snapshot
+    /// and persists the active layout so restarts remember the last layout.
     pub fn close_dialog(&mut self) {
         if let Some(opened_with) = self.menu_open_columns.take() {
             if self.prefs.columns != opened_with {
                 self.record_unnamed_snapshot(self.prefs.columns.clone());
             }
         }
+        self.persist_current_columns_if_changed();
         self.dialog_mode = DialogMode::Closed;
         self.save_as_input.clear();
     }
@@ -715,14 +768,35 @@ impl LiveState {
                 }
                 b'\r' | b'\n' => {
                     let name = self.save_as_input.trim().to_string();
-                    match self.prefs.save_named_layout(&name) {
-                        Ok(saved_name) => {
-                            match self.prefs.save() {
-                                Ok(_) => self.set_toast(format!("Saved layout '{saved_name}'")),
-                                Err(e) => self.set_toast(format!(
-                                    "Saved layout '{saved_name}' in memory (disk write failed: {e})"
-                                )),
+                    let result = if let Some(path) = self.config_path.clone() {
+                        match self.prefs.persist_named_layout_to(&path, &name) {
+                            Ok(saved_name) => {
+                                self.last_persisted_columns = self.prefs.columns.clone();
+                                Ok((saved_name, None))
                             }
+                            Err(e) => {
+                                // Still keep it in memory if validation passed and only disk failed.
+                                match self.prefs.save_named_layout(&name) {
+                                    Ok(saved_name) => Ok((saved_name, Some(e))),
+                                    Err(val_err) => Err(val_err),
+                                }
+                            }
+                        }
+                    } else {
+                        self.prefs
+                            .save_named_layout(&name)
+                            .map(|saved_name| (saved_name, None))
+                    };
+                    match result {
+                        Ok((saved_name, None)) => {
+                            self.set_toast(format!("Saved layout '{saved_name}'"));
+                            self.dialog_mode = DialogMode::Columns;
+                            self.save_as_input.clear();
+                        }
+                        Ok((saved_name, Some(err))) => {
+                            self.set_toast(format!(
+                                "Saved layout '{saved_name}' in memory (disk write failed: {err})"
+                            ));
                             self.dialog_mode = DialogMode::Columns;
                             self.save_as_input.clear();
                         }
@@ -778,6 +852,7 @@ impl LiveState {
             }
             Key::ToggleAllShort => {
                 self.prefs.toggle_all_short();
+                self.persist_current_columns_if_changed();
                 self.set_toast(if self.prefs.all_short() {
                     "All columns: short mode"
                 } else {
@@ -786,10 +861,7 @@ impl LiveState {
                 return (false, true, true);
             }
             Key::SaveConfig => {
-                match self.prefs.save() {
-                    Ok(p) => self.set_toast(format!("Saved {}", p.display())),
-                    Err(e) => self.set_toast(format!("Save failed: {e}")),
-                }
+                self.save_current_explicit();
                 return (false, false, true);
             }
             Key::MouseDown { col, row } => {
@@ -797,6 +869,7 @@ impl LiveState {
                 if layout.header_rows > 0 && usize::from(row) == layout.header_y {
                     let x = usize::from(col) + self.window.left;
                     self.drag_col = frame.column_at(x);
+                    self.drag_changed = false;
                     if self.drag_col.is_some() {
                         self.active_tooltip = None;
                     }
@@ -810,6 +883,7 @@ impl LiveState {
                     let x = usize::from(col) + self.window.left;
                     if let Some(target) = frame.column_at(x) {
                         if self.prefs.move_col_to(dragged, target) {
+                            self.drag_changed = true;
                             return (false, true, true);
                         }
                     }
@@ -823,6 +897,9 @@ impl LiveState {
             Key::MouseUp { col, row } => {
                 self.hover = Some((col, row));
                 let was = self.drag_col.take().is_some();
+                if std::mem::take(&mut self.drag_changed) {
+                    self.persist_current_columns_if_changed();
+                }
                 return (false, false, was);
             }
             other => {
@@ -949,6 +1026,7 @@ impl LiveState {
                                     self.set_toast(format!("Restored '{label}'"));
                                 }
                             }
+                            self.persist_current_columns_if_changed();
                             self.dialog_mode = DialogMode::Columns;
                             return (false, true, true);
                         }
@@ -957,8 +1035,14 @@ impl LiveState {
                     Key::DeleteItem => {
                         if let Some(LayoutChoice::Named { name, .. }) = choices.get(self.load_cursor)
                         {
-                            if self.prefs.delete_named_layout(name) {
-                                let _ = self.prefs.save();
+                            let removed = if let Some(path) = self.config_path.clone() {
+                                self.prefs
+                                    .delete_named_layout_on_disk(&path, name)
+                                    .unwrap_or_else(|_| self.prefs.delete_named_layout(name))
+                            } else {
+                                self.prefs.delete_named_layout(name)
+                            };
+                            if removed {
                                 self.set_toast(format!("Deleted saved layout '{name}'"));
                                 return (false, false, true);
                             }
@@ -1087,16 +1171,14 @@ impl LiveState {
                 (false, false, true)
             }
             Key::LoadLayout => {
+                self.reload_layouts();
                 self.dialog_mode = DialogMode::LoadLayout;
                 self.load_cursor = 0;
                 self.load_scroll = 0;
                 (false, false, true)
             }
             Key::SaveConfig => {
-                match self.prefs.save() {
-                    Ok(p) => self.set_toast(format!("Saved {}", p.display())),
-                    Err(e) => self.set_toast(format!("Save failed: {e}")),
-                }
+                self.save_current_explicit();
                 (false, false, true)
             }
             Key::MouseDown { col, row } => {
@@ -1114,16 +1196,14 @@ impl LiveState {
                     // Buttons line:
                     // " [ Save (S) ]  [ Save As (A) ]  [ Load (O) ]  [ All Short (M) ]  [ Reset (R) ]  [ Esc ]"
                     if (1..=12).contains(&inner_x) {
-                        match self.prefs.save() {
-                            Ok(p) => self.set_toast(format!("Saved {}", p.display())),
-                            Err(e) => self.set_toast(format!("Save failed: {e}")),
-                        }
+                        self.save_current_explicit();
                         return (false, false, true);
                     } else if (15..=29).contains(&inner_x) {
                         self.dialog_mode = DialogMode::SaveAs;
                         self.save_as_input.clear();
                         return (false, false, true);
                     } else if (32..=43).contains(&inner_x) {
+                        self.reload_layouts();
                         self.dialog_mode = DialogMode::LoadLayout;
                         self.load_cursor = 0;
                         self.load_scroll = 0;
@@ -1898,7 +1978,12 @@ fn render_update(
 
 fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), String> {
     let mut screen = Screen::enter()?;
-    let mut state = LiveState::new(LivePrefs::load());
+    let config_path = LivePrefs::default_path();
+    let prefs = config_path
+        .as_deref()
+        .and_then(|p| LivePrefs::load_from(p).ok())
+        .unwrap_or_default();
+    let mut state = LiveState::new_with_path(prefs, config_path);
     let mut last_update: Option<LiveUpdate> = None;
     let mut frame = LiveFrame::default();
     let mut pending: Vec<u8> = Vec::new();
@@ -2033,6 +2118,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
         for key in pressed {
             let (quit, prefs_changed, key_dirty) = state.handle_key(key, &frame, rows, columns);
             if quit {
+                state.persist_current_columns_if_changed();
                 return Ok(());
             }
             if prefs_changed {
@@ -2043,6 +2129,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             }
         }
     }
+    state.persist_current_columns_if_changed();
     Ok(())
 }
 
@@ -2616,5 +2703,59 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("queued-job-with-an-extremely-long-name-that-gets-truncated-here")));
+    }
+
+    #[test]
+    fn live_state_remembers_last_layout_across_restarts_and_preserves_concurrent_named_layouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-queue-live-state-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("live.json");
+        let frame = LiveFrame {
+            panel: vec!["GPU".into()],
+            header: "ID  QUEUED  STATE".into(),
+            column_spans: vec![
+                (ColId::Id, 0, 2),
+                (ColId::Queued, 4, 10),
+                (ColId::State, 12, 17),
+            ],
+            ..LiveFrame::default()
+        };
+
+        // Terminal A and Terminal B both start from empty state.
+        let mut a = LiveState::new_with_path(LivePrefs::default(), Some(path.clone()));
+        let mut b = LiveState::new_with_path(LivePrefs::default(), Some(path.clone()));
+
+        // Terminal B creates and saves a named layout "compact".
+        b.handle_key(Key::OpenConfig, &frame, 24, 90);
+        b.handle_key(Key::ToggleAllShort, &frame, 24, 90);
+        b.handle_key(Key::SaveAs, &frame, 24, 90);
+        b.handle_save_as_bytes(b"compact\n");
+        b.handle_key(Key::Quit, &frame, 24, 90);
+
+        // Terminal A (never knew about "compact") drags STATE before ID and releases mouse.
+        a.handle_key(Key::MouseDown { col: 13, row: 1 }, &frame, 24, 90);
+        a.handle_key(Key::MouseDrag { col: 1, row: 1 }, &frame, 24, 90);
+        a.handle_key(Key::MouseUp { col: 1, row: 1 }, &frame, 24, 90);
+
+        // Restart: new instance loads from disk and sees BOTH A's last layout (STATE first)
+        // AND B's saved named layout ("compact")!
+        let reloaded = LivePrefs::load_from(&path).unwrap();
+        assert_eq!(reloaded.columns[0].id, ColId::State);
+        assert!(reloaded.layouts.contains_key("compact"));
+
+        // Opening Load in restarted session and loading "compact" persists "compact" as last layout.
+        let mut c = LiveState::new_with_path(reloaded, Some(path.clone()));
+        c.handle_key(Key::LoadLayout, &frame, 24, 90);
+        c.handle_key(Key::Enter, &frame, 24, 90);
+        assert!(c.prefs.all_short());
+
+        let after_restart = LivePrefs::load_from(&path).unwrap();
+        assert!(after_restart.all_short());
+        assert!(after_restart.layouts.contains_key("compact"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

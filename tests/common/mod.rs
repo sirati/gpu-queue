@@ -231,6 +231,8 @@ impl Harness {
         let mut cmd = Command::new(bin);
         cmd.arg("--config")
             .arg(config)
+            .env("XDG_CONFIG_HOME", self.dir.join("config-daemon"))
+            .env("XDG_STATE_HOME", self.dir.join("state-daemon"))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
@@ -289,6 +291,13 @@ impl Harness {
     pub fn gpu_run(&self, who: Who) -> Command {
         let mut c = Command::new(GPU_RUN);
         c.env("GPU_SWITCH_SOCKET", self.sock(who))
+            .env(
+                "XDG_CONFIG_HOME",
+                self.dir.join(match who {
+                    Who::Host => "config-host",
+                    Who::Cont => "config-cont",
+                }),
+            )
             .env(
                 "XDG_STATE_HOME",
                 self.dir.join(match who {

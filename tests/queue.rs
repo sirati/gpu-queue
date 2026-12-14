@@ -1029,7 +1029,9 @@ fn serve_off_while_serving_stops_ninfer() {
 
 fn complete(h: &Harness, who: Option<Who>, line: &[&str]) -> Vec<String> {
     let mut c = std::process::Command::new(GPU_RUN);
-    c.env_remove("GPU_SWITCH_SOCKET");
+    c.env_remove("GPU_SWITCH_SOCKET")
+        .env("XDG_CONFIG_HOME", h.dir.join("config-complete"))
+        .env("XDG_STATE_HOME", h.dir.join("state-complete"));
     if let Some(w) = who {
         c.env("GPU_SWITCH_SOCKET", h.sock(w));
     }

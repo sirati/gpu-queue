@@ -247,6 +247,8 @@ fn gpu_run_place_exits_75_without_a_gpu_switch_or_one_without_places() {
     let place = |socket: &std::path::Path| {
         std::process::Command::new(common::GPU_RUN)
             .args(["--socket", socket.to_str().unwrap(), "place", "--exclusive", "--expected-secs", "60", "--", "true"])
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_STATE_HOME", dir.join("state"))
             .env_remove("GPU_QUEUE_PLACE")
             .output()
             .unwrap()

@@ -3,7 +3,66 @@
 //! (fallback `$HOME/.config/gpu-queue/live.json`).
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Advisory flock guard on `<config>.lock` so concurrent `gpu-run status --live`
+/// instances serialize read-modify-write updates to `live.json`.
+struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn lock(config_path: &Path, exclusive: bool) -> Result<Self, String> {
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let lock_path = config_path.with_extension("json.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            // SAFETY: valid open file descriptor and standard POSIX flock flag.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                return Ok(Self(file));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("{}: flock failed: {err}", lock_path.display()));
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // SAFETY: valid open file descriptor held by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Parses a JSON array of column entries leniently, skipping any unknown future `ColId`
+/// variants instead of discarding the entire `live.json` file.
+fn parse_columns_lenient(val: &serde_json::Value) -> Vec<ColumnPref> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| serde_json::from_value::<ColumnPref>(item.clone()).ok())
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,13 +263,23 @@ pub fn reconcile_columns(columns: &mut Vec<ColumnPref>) {
 impl LivePrefs {
     /// Returns the default config file path: `$XDG_CONFIG_HOME/gpu-queue/live.json` or
     /// `$HOME/.config/gpu-queue/live.json`.
+    ///
+    /// Always returns `None` under `#[cfg(test)]` so unit tests can never touch the
+    /// user's real config directory; tests must pass an explicit temporary path.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("gpu-queue").join("live.json"));
+        #[cfg(test)]
+        {
+            None
         }
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("gpu-queue").join("live.json"))
+        #[cfg(not(test))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(xdg).join("gpu-queue").join("live.json"));
+            }
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config").join("gpu-queue").join("live.json"))
+        }
     }
 
     pub fn load() -> Self {
@@ -219,11 +288,47 @@ impl LivePrefs {
             .unwrap_or_default()
     }
 
-    pub fn load_from(path: &Path) -> Result<Self, String> {
+    fn load_from_unlocked(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let mut prefs: Self = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| "live.json root must be a JSON object".to_string())?;
+        let columns = obj
+            .get("columns")
+            .map(parse_columns_lenient)
+            .unwrap_or_else(default_columns);
+        let mut layouts = BTreeMap::new();
+        if let Some(map) = obj.get("layouts").and_then(|v| v.as_object()) {
+            for (name, val) in map {
+                let mut cols = parse_columns_lenient(val);
+                reconcile_columns(&mut cols);
+                layouts.insert(name.clone(), cols);
+            }
+        }
+        let mut prefs = Self { columns, layouts };
         prefs.reconcile();
         Ok(prefs)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        let _lock = FileLock::lock(path, false)?;
+        Self::load_from_unlocked(path)
+    }
+
+    fn write_atomic_unlocked(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })?;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -234,14 +339,72 @@ impl LivePrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let _lock = FileLock::lock(path, true)?;
+        self.write_atomic_unlocked(path)
+    }
+
+    /// Persists `self.columns` to `path` while preserving the latest named `layouts` on disk,
+    /// then refreshes `self.layouts` from the merged file.
+    pub fn persist_columns_to(&mut self, path: &Path) -> Result<(), String> {
+        let _lock = FileLock::lock(path, true)?;
+        let mut disk = if path.exists() {
+            Self::load_from_unlocked(path)?
+        } else {
+            self.clone()
+        };
+        let mut cols = self.columns.clone();
+        reconcile_columns(&mut cols);
+        disk.columns = cols;
+        disk.reconcile();
+        disk.write_atomic_unlocked(path)?;
+        self.layouts = disk.layouts;
         Ok(())
+    }
+
+    /// Saves `self.columns` under `name` into `path` (merging with any named layouts saved by
+    /// other terminals), also updating the persisted current `columns` and refreshing `self.layouts`.
+    pub fn persist_named_layout_to(&mut self, path: &Path, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("layout name must not be empty".into());
+        }
+        let _lock = FileLock::lock(path, true)?;
+        let mut disk = if path.exists() {
+            Self::load_from_unlocked(path)?
+        } else {
+            self.clone()
+        };
+        let mut cols = self.columns.clone();
+        reconcile_columns(&mut cols);
+        disk.columns = cols.clone();
+        disk.layouts.insert(trimmed.to_string(), cols);
+        disk.reconcile();
+        disk.write_atomic_unlocked(path)?;
+        self.layouts = disk.layouts;
+        Ok(trimmed.to_string())
+    }
+
+    /// Deletes a named layout on `path` under lock and refreshes `self.layouts`.
+    pub fn delete_named_layout_on_disk(&mut self, path: &Path, name: &str) -> Result<bool, String> {
+        let _lock = FileLock::lock(path, true)?;
+        let mut disk = if path.exists() {
+            Self::load_from_unlocked(path)?
+        } else {
+            self.clone()
+        };
+        let removed = disk.layouts.remove(name).is_some();
+        if removed {
+            disk.write_atomic_unlocked(path)?;
+        }
+        self.layouts = disk.layouts;
+        Ok(removed)
+    }
+
+    /// Reloads only `self.layouts` from `path` without altering `self.columns`.
+    pub fn reload_layouts_from(&mut self, path: &Path) {
+        if let Ok(disk) = Self::load_from(path) {
+            self.layouts = disk.layouts;
+        }
     }
 
     /// Deduplicates columns and appends any newly introduced `ColId` variants at the end.
@@ -414,6 +577,51 @@ mod tests {
         assert!(loaded.all_short());
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.lock"));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn default_path_is_disabled_in_tests_and_concurrent_saves_preserve_layouts() {
+        // Unit tests must never touch the user's real $HOME / $XDG_CONFIG_HOME config file.
+        assert!(LivePrefs::default_path().is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-queue-live-merge-{}",
+            std::process::id()
+        ));
+        let path = dir.join("live.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Instance A starts, then Instance B saves named layout "wide".
+        let mut a = LivePrefs::default();
+        let mut b = LivePrefs::default();
+        b.toggle_all_short();
+        b.persist_named_layout_to(&path, "wide").unwrap();
+
+        // Instance A (which still has empty in-memory layouts) reorders a column and persists
+        // its current columns; "wide" saved by Instance B MUST survive and be synced into A.
+        assert!(a.move_col_to(ColId::Vram, ColId::Id));
+        a.persist_columns_to(&path).unwrap();
+        assert!(a.layouts.contains_key("wide"));
+
+        let reloaded = LivePrefs::load_from(&path).unwrap();
+        assert_eq!(reloaded.columns[0].id, ColId::Vram);
+        assert!(reloaded.layouts.contains_key("wide"));
+
+        // Unknown future ColId in live.json must not discard saved layouts.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["columns"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, serde_json::json!({"id": "future_unknown_col", "enabled": true, "short": true}));
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let resilient = LivePrefs::load_from(&path).unwrap();
+        assert_eq!(resilient.columns[0].id, ColId::Vram);
+        assert!(resilient.layouts.contains_key("wide"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
