@@ -987,6 +987,8 @@ pub enum JobState {
     Stopping,
     Running,
     Done,
+    /// Ended its turn cleanly via a cooperative yield.
+    Yielded,
     Failed,
     Cancelled,
     Killed,
@@ -1005,6 +1007,7 @@ impl JobState {
             JobState::Stopping => "stopping",
             JobState::Running => "running",
             JobState::Done => "done",
+            JobState::Yielded => "yielded",
             JobState::Failed => "failed",
             JobState::Cancelled => "cancelled",
             JobState::Killed => "killed",

@@ -121,7 +121,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
             ) {
                 job.yield_sent = true;
                 if job.shutdown_grace_secs.is_some() {
-                    job.end_reason = Some((JobState::Cancelled, reason.into()));
+                    job.end_reason = Some((JobState::Yielded, reason.into()));
                     super::enforcement::signal(d, job, Sig::Int);
                 } else {
                     job.runner(RunnerEvent::Yield);

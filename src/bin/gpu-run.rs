@@ -872,7 +872,10 @@ fn wait(socket: &Path, id: u64, report: bool) -> Result<ExitCode, String> {
     if report {
         print!(
             "{}",
-            gpu_arbiter::mcp::job_report(&job, job.state != JobState::Done)
+            gpu_arbiter::mcp::job_report(
+                &job,
+                !matches!(job.state, JobState::Done | JobState::Yielded),
+            )
         );
     }
     for warning in job.warnings(&what(&job)) {

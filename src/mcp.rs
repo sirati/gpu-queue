@@ -520,7 +520,10 @@ impl Server {
                 out += "This session has not queued any job; queue with gpu_submit first.\n";
             }
             for j in &session {
-                out += &job_report(j, j.state.is_terminal() && j.state != JobState::Done);
+                out += &job_report(
+                    j,
+                    j.state.is_terminal() && !matches!(j.state, JobState::Done | JobState::Yielded),
+                );
             }
             out += "Only if you really mean to hand the GPU to the queue anyway, call \
                     gpu_run_queue with force: true. That is not for normal use.";
@@ -607,6 +610,7 @@ pub fn job_report(j: &OwnJob, with_log: bool) -> String {
     };
     let how = match j.state {
         JobState::Done => "done".to_string(),
+        JobState::Yielded => "yielded".to_string(),
         s if s.is_terminal() => s.as_str().to_uppercase(),
         s => s.as_str().to_string(),
     };
@@ -658,7 +662,7 @@ fn run_report(ids: &[u64], ran: &[&OwnJob], held: &[&OwnJob]) -> String {
         )
     };
     for j in ran {
-        out += &job_report(j, j.state != JobState::Done);
+        out += &job_report(j, !matches!(j.state, JobState::Done | JobState::Yielded));
     }
     for j in held {
         out += &format!(

@@ -351,7 +351,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                         Mode::Exclusive => "cooperative yield to a waiting job",
                         Mode::Shared => "cooperative yield to a waiting blocked job",
                     };
-                    job.end_reason = Some((JobState::Cancelled, why.into()));
+                    job.end_reason = Some((JobState::Yielded, why.into()));
                     super::enforcement::signal(d, job, Sig::Int);
                 } else {
                     job.runner(RunnerEvent::Yield);
@@ -1724,7 +1724,7 @@ pub fn finish_run(
         job.error = error;
     }
     job.finished_at = Some(now_unix());
-    if state != JobState::Done {
+    if !matches!(state, JobState::Done | JobState::Yielded) {
         if let Err(error) = d.journal.record("terminal_failure", job) {
             eprintln!("gpu-queue: {error}");
         }

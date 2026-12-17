@@ -193,6 +193,7 @@ pub fn state_short(state: &str) -> String {
         "teardown" => "tdwn".into(),
         "stopping" => "stop".into(),
         "done" => "done".into(),
+        "yielded" => "yield".into(),
         "failed" => "fail".into(),
         "cancelled" => "cncl".into(),
         "killed" => "kill".into(),
@@ -2223,10 +2224,11 @@ mod tests {
         assert_eq!(state_short("preparing"), "prep");
         assert_eq!(state_short("teardown"), "tdwn");
         assert_eq!(state_short("waitVRAM"), "wVRAM");
+        assert_eq!(state_short("yielded"), "yield");
         assert_eq!(state_short("exit137"), "ex137");
         for s in [
             "running", "preparing", "queued", "ready", "starting", "waitVRAM", "waitEXCL",
-            "teardown", "stopping", "done", "failed", "cancelled", "killed", "parked",
+            "teardown", "stopping", "done", "yielded", "failed", "cancelled", "killed", "parked",
             "stalled", "waiting", "timed_out", "exit137", "sig15",
         ] {
             assert!(state_short(s).chars().count() <= 5, "state_short({s}) too long");

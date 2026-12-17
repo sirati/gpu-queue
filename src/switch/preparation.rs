@@ -216,7 +216,7 @@ impl RuntimeProfile {
                 j.spec.expected_runtime_secs,
             );
             let cat = (j.share.clone(), j.spec.category, j.spec.mode);
-            if j.state == JobState::Done && j.runs > 0 {
+            if matches!(j.state, JobState::Done | JobState::Yielded) && j.runs > 0 {
                 if let (Some(st), Some(fin)) = (j.started_at, j.finished_at) {
                     let wall = fin - st;
                     let timed = j

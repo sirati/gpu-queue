@@ -438,6 +438,7 @@ fn native_shared_policy_requests_cleanup_for_budget_and_sole_holder_turn() {
         );
         assert_eq!(shutdown["shutdown"]["permanent"], false);
         shared.release();
+        h.wait_job_state(Who::Host, 1, "yielded");
         if let Some(exclusive) = &mut exclusive {
             assert!(exclusive.granted(T));
             exclusive.release();
@@ -475,6 +476,7 @@ fn a_cooperative_lease_yields_after_the_turn_it_named() {
     assert!(granted.elapsed() >= Duration::from_secs_f64(2.4), "(c) not before 2.5 s: {:?}", granted.elapsed());
     assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
     shared.release();
+    h.wait_job_state(Who::Host, 1, "yielded");
     assert!(exclusive.granted(T));
     exclusive.release();
     assert_eq!(h.job(Who::Host, 1)["turn_secs"], 2.5, "(d) status shows the turn");
@@ -553,6 +555,14 @@ fn cooperative_exclusive_lease_yields_to_shared_waiter_after_its_turn_and_at_bud
     assert!(granted.elapsed() >= Duration::from_secs_f64(1.1), "{:?}", granted.elapsed());
     assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
     excl.release();
+    let yielded_excl = h.wait_job_state(Who::Host, 1, "yielded");
+    assert!(
+        yielded_excl["error"]
+            .as_str()
+            .unwrap()
+            .contains("exclusive GPU turn ended with another job waiting"),
+        "{yielded_excl}"
+    );
     assert!(waiter.granted(T));
     waiter.release();
 
@@ -570,6 +580,7 @@ fn cooperative_exclusive_lease_yields_to_shared_waiter_after_its_turn_and_at_bud
     );
     assert_eq!(shutdown["shutdown"]["permanent"], false, "{shutdown}");
     solo.release();
+    h.wait_job_state(Who::Host, 2, "yielded");
 }
 
 fn own_jobs(h: &Harness, who: Who) -> Vec<Value> {
