@@ -522,6 +522,7 @@ fn lost<T>(d: &Daemon, s: &mut State, observation: &Observation<T>, cause: &str)
             false => marked.join(", "),
         }
     );
+    super::watchman::notify_gpu_lost(d, s, &loss, cause);
     s.view.card.known = Known::Lost {
         loss,
         latest: cause.to_string(),

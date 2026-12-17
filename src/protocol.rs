@@ -1750,6 +1750,10 @@ pub enum AlertKind {
     VramRetentionExpired,
     MeanPowerLow,
     MeanUsageLow,
+    StuckOrphaned,
+    InfiniteSpinHang,
+    ForeignGpuProcess,
+    GpuLost,
 }
 
 impl From<Rule> for AlertKind {
@@ -1776,6 +1780,10 @@ impl AlertKind {
             AlertKind::VramRetentionExpired => "vram_retention_expired",
             AlertKind::MeanPowerLow => "mean_power_low",
             AlertKind::MeanUsageLow => "mean_usage_low",
+            AlertKind::StuckOrphaned => "stuck_orphaned",
+            AlertKind::InfiniteSpinHang => "infinite_spin_hang",
+            AlertKind::ForeignGpuProcess => "foreign_gpu_process",
+            AlertKind::GpuLost => "gpu_lost",
         }
     }
 }

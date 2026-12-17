@@ -34,6 +34,7 @@ pub mod telemetry;
 pub mod timing;
 pub mod token;
 pub mod view;
+pub mod watchman;
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};

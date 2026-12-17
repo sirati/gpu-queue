@@ -1,6 +1,7 @@
 //! Agent identity validation, client-side `T3CODE_THREAD_ID` discovery, and daemon-side cgroup /
 //! ancestry inspection for enforcing `--agent` in agent scopes and systemd service units.
 
+use std::collections::HashMap;
 use std::fs;
 
 /// Explicit opt-out string for non-agent systemd services / daemons.
@@ -58,6 +59,107 @@ pub fn detect_client_agent_id() -> Option<String> {
         }
     }
     None
+}
+
+/// Normalizes a raw T3 thread ID or `T3-<id>` string into `T3-<id>`, ignoring empty strings,
+/// control/whitespace characters, and `I_AM_NOT_AN_AGENT`.
+pub fn normalize_t3_agent_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == NOT_AN_AGENT {
+        return None;
+    }
+    let normalized = if trimmed.starts_with(T3_PREFIX) {
+        trimmed.to_string()
+    } else {
+        format!("{T3_PREFIX}{trimmed}")
+    };
+    validate_agent_id(&normalized).ok()?;
+    t3_thread_id(&normalized)?;
+    Some(normalized)
+}
+
+/// Parses `T3CODE_THREAD_ID` (preferred) or `ML_GPU_AGENT` from raw NUL-delimited `/proc/<pid>/environ` bytes.
+pub fn parse_t3_agent_from_environ(bytes: &[u8]) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for entry in bytes.split(|&b| b == 0) {
+        if let Some(rest) = entry.strip_prefix(b"T3CODE_THREAD_ID=") {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                if let Some(agent) = normalize_t3_agent_id(s) {
+                    return Some(agent);
+                }
+            }
+        } else if fallback.is_none() {
+            if let Some(rest) = entry.strip_prefix(b"ML_GPU_AGENT=") {
+                if let Ok(s) = std::str::from_utf8(rest) {
+                    fallback = normalize_t3_agent_id(s);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Daemon-side attribution of a PID (walking `pid` and up to 32 ancestors) to its owning T3 agent ID
+/// (`T3-<thread-id>`) via `/proc/<cur>/environ` (`T3CODE_THREAD_ID` or `ML_GPU_AGENT`).
+pub fn detect_thread_id_for_pid(pid: u32, parents: &HashMap<u32, u32>) -> Option<String> {
+    let mut cur = pid;
+    for _ in 0..32 {
+        if cur <= 1 {
+            break;
+        }
+        if let Ok(bytes) = fs::read(format!("/proc/{cur}/environ")) {
+            if let Some(agent) = parse_t3_agent_from_environ(&bytes) {
+                return Some(agent);
+            }
+        }
+        let next = parents
+            .get(&cur)
+            .copied()
+            .or_else(|| crate::procs::parent(cur));
+        match next {
+            Some(p) if p > 1 && p != cur => cur = p,
+            _ => break,
+        }
+    }
+    None
+}
+
+/// Reads `/proc/<pid>/cmdline` (joining NUL-separated argv with spaces), falling back to `/proc/<pid>/comm`.
+pub fn read_cmdline(pid: u32) -> String {
+    if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let joined: Vec<&str> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .collect();
+        if !joined.is_empty() {
+            return joined.join(" ");
+        }
+    }
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string())
+}
+
+/// Reads `/proc/<pid>/wchan` (trimmed), returning `None` when unreadable, empty, or `"0"`.
+pub fn read_wchan(pid: u32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/wchan")).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// True when `ppid` is init (PID 1) or a user `systemd` manager (`/proc/<ppid>/comm == "systemd"`).
+pub fn is_init_or_user_systemd(ppid: u32) -> bool {
+    if ppid == 1 {
+        return true;
+    }
+    fs::read_to_string(format!("/proc/{ppid}/comm"))
+        .map(|s| s.trim() == "systemd")
+        .unwrap_or(false)
 }
 
 fn read_t3_thread_id_from_proc(pid: u32) -> Option<String> {
@@ -265,5 +367,30 @@ mod tests {
         // Interactive shell explicitly passing T3-* still requires structured identity.
         assert!(enforce_policy(PeerOrigin::Interactive, Some("T3-abc"), false).is_err());
         assert!(enforce_policy(PeerOrigin::Interactive, Some("T3-abc"), true).is_ok());
+    }
+
+    #[test]
+    fn parses_t3_agent_from_environ_with_precedence() {
+        let env1 = b"PATH=/usr/bin\0T3CODE_THREAD_ID=4001e036-8372-4390-b9e5-2246b6299dcd\0ML_GPU_AGENT=T3-other\0";
+        assert_eq!(
+            parse_t3_agent_from_environ(env1).as_deref(),
+            Some("T3-4001e036-8372-4390-b9e5-2246b6299dcd")
+        );
+
+        let env2 = b"PATH=/usr/bin\0ML_GPU_AGENT=T3-a18df683-e78a-48b3-b62a-a97fe505c7b9\0";
+        assert_eq!(
+            parse_t3_agent_from_environ(env2).as_deref(),
+            Some("T3-a18df683-e78a-48b3-b62a-a97fe505c7b9")
+        );
+
+        let env3 = b"ML_GPU_AGENT=I_AM_NOT_AN_AGENT\0";
+        assert_eq!(parse_t3_agent_from_environ(env3), None);
+
+        assert_eq!(
+            normalize_t3_agent_id("a18df683-e78a-48b3-b62a-a97fe505c7b9").as_deref(),
+            Some("T3-a18df683-e78a-48b3-b62a-a97fe505c7b9")
+        );
+        assert_eq!(normalize_t3_agent_id(""), None);
+        assert_eq!(normalize_t3_agent_id(NOT_AN_AGENT), None);
     }
 }

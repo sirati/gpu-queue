@@ -232,6 +232,7 @@ fn apply(
     record(d, s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
     s.view.births = births;
+    super::watchman::observe(d, s, &sample, now);
 }
 
 /// Update each active or preparing job's live host RSS and CPU core usage from its process tree.

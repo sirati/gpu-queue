@@ -146,6 +146,28 @@ pub struct SwitchConfig {
     /// Cluster alert rate-limit window in seconds (default 1800 = 30 minutes).
     #[serde(default = "d_cluster_alert_cooldown")]
     pub cluster_alert_cooldown_secs: f64,
+    /// Grace window (seconds) before an unmanaged NVML compute process is attributed and steered.
+    #[serde(default = "d_foreign_gpu_grace")]
+    pub foreign_gpu_grace_secs: f64,
+    /// Minimum interval (seconds) between foreign-GPU steering alerts for the same PID or T3 thread.
+    #[serde(default = "d_foreign_gpu_cooldown")]
+    pub foreign_gpu_alert_cooldown_secs: f64,
+    /// Re-escalation interval (seconds) while a leased job stays `<5%` util past `IdleCompute30` or orphaned.
+    #[serde(default = "d_stuck_job_renotify")]
+    pub stuck_job_renotify_secs: f64,
+    /// Continuous spin duration (seconds) at `>=95%` SM, `<=1%` DRAM, and `< infinite_spin_power_watts` before alerting.
+    #[serde(default = "d_infinite_spin_secs")]
+    pub infinite_spin_secs: f64,
+    /// Mean power ceiling (watts) for the 90s infinite-spin GPU hang detector.
+    #[serde(default = "d_infinite_spin_power_watts")]
+    pub infinite_spin_power_watts: f64,
+    /// Re-alert interval (seconds) for an ongoing infinite-spin GPU hang (never suppressed by cluster cooldown).
+    #[serde(default = "d_infinite_spin_renotify")]
+    pub infinite_spin_renotify_secs: f64,
+    /// Optional operator / coordination T3 thread (raw UUID or `T3-<uuid>`) notified once per boot/incarnation
+    /// when `gpu-switch` transitions into `GPU LOST`. Set to `null` or `""` to disable.
+    #[serde(default = "d_gpu_lost_notify_thread")]
+    pub gpu_lost_notify_thread: Option<String>,
 }
 
 fn d_linger() -> f64 {
@@ -235,6 +257,27 @@ fn d_idle_only_dwell() -> f64 {
 fn d_cluster_alert_cooldown() -> f64 {
     1800.0
 }
+fn d_foreign_gpu_grace() -> f64 {
+    5.0
+}
+fn d_foreign_gpu_cooldown() -> f64 {
+    300.0
+}
+fn d_stuck_job_renotify() -> f64 {
+    300.0
+}
+fn d_infinite_spin_secs() -> f64 {
+    90.0
+}
+fn d_infinite_spin_power_watts() -> f64 {
+    220.0
+}
+fn d_infinite_spin_renotify() -> f64 {
+    300.0
+}
+fn d_gpu_lost_notify_thread() -> Option<String> {
+    Some("T3-a18df683-e78a-48b3-b62a-a97fe505c7b9".to_string())
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -306,6 +349,15 @@ impl SwitchConfig {
             ("preparation_stall_secs", self.preparation_stall_secs),
             ("idle_only_dwell_secs", self.idle_only_dwell_secs),
             ("cluster_alert_cooldown_secs", self.cluster_alert_cooldown_secs),
+            ("foreign_gpu_grace_secs", self.foreign_gpu_grace_secs),
+            (
+                "foreign_gpu_alert_cooldown_secs",
+                self.foreign_gpu_alert_cooldown_secs,
+            ),
+            ("stuck_job_renotify_secs", self.stuck_job_renotify_secs),
+            ("infinite_spin_secs", self.infinite_spin_secs),
+            ("infinite_spin_power_watts", self.infinite_spin_power_watts),
+            ("infinite_spin_renotify_secs", self.infinite_spin_renotify_secs),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {

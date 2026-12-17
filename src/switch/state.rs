@@ -480,6 +480,8 @@ pub struct View {
     /// Previous per-process CPU ticks (`(pid, birth) -> utime + stime`) and monotonic timestamp (ns).
     pub prev_cpu_ticks: HashMap<(u32, u64), u64>,
     pub prev_cpu_tick_ns: Option<u64>,
+    /// Automated watchman tracking state (foreign GPU PIDs, stuck/orphaned escalations, spin hangs, GPU LOST).
+    pub watchman: super::watchman::WatchmanState,
 }
 
 /// One waiting entry of the line.
@@ -544,6 +546,7 @@ impl State {
                 births: HashMap::new(),
                 prev_cpu_ticks: HashMap::new(),
                 prev_cpu_tick_ns: None,
+                watchman: super::watchman::WatchmanState::default(),
             },
             empty_since: None,
             idle_since: None,

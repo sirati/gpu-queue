@@ -536,6 +536,9 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
     s.profile_current = saved.profile_current;
     s.host_cache_current = saved.host_cache_current;
     s.view.card.restore(saved.card, same_boot);
+    if s.view.card.loss().is_some() {
+        s.view.watchman.gpu_lost_notified = true;
+    }
     if !same_boot {
         return;
     }
