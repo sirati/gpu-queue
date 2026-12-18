@@ -429,11 +429,6 @@ fn check_train_efficiency(
         .map(|id| id.default_label())
         .or_else(|| job.label.clone())
         .unwrap_or_else(|| job.handle.clone());
-    let task_desc = if label == job.handle {
-        job.handle.clone()
-    } else {
-        format!("{} ({label})", job.handle)
-    };
     let util_desc = match mean_u {
         Some(u) => format!("{u:.1}%/100% (target is >99%)"),
         None => "n/a (target is >99%)".to_string(),
@@ -446,14 +441,13 @@ fn check_train_efficiency(
         _ => "n/a".to_string(),
     };
     let issue = match (low_util, low_power) {
-        (true, true) => format!("low utilisation {util_desc} and low power usage {power_desc}"),
-        (true, false) => format!("low utilisation {util_desc} (power usage {power_desc})"),
-        (false, true) => format!("low power usage {power_desc} (utilisation {util_desc})"),
+        (true, true) => format!("Low utilisation {util_desc} and low power usage {power_desc}"),
+        (true, false) => format!("Low utilisation {util_desc} (power usage {power_desc})"),
+        (false, true) => format!("Low power usage {power_desc} (utilisation {util_desc})"),
         (false, false) => return,
     };
     let body = format!(
-        "Your task {task_desc} is showing {issue}. \
-         The human has judged this to be a hard bug that must be investigated immediately. \
+        "{issue}. The human has judged this to be a hard bug that must be investigated immediately. \
          Do not ignore this warning. This warning will not be repeated for this job. \
          The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
          The human emphasises: 'You must not ignore this message. This is a hard bug. \
@@ -1169,8 +1163,8 @@ mod tests {
             let log = d.t3.sent_log.lock().unwrap();
             assert_eq!(log.len(), 1);
             assert_eq!(log[0].0, "train-low-util");
-            assert!(log[0].2.contains("doggy-low-util pretrain"));
-            assert!(log[0].2.contains("95.0%/100% (target is >99%)"));
+            assert!(!log[0].2.contains("doggy-low-util"));
+            assert!(log[0].2.starts_with("Low utilisation 95.0%/100% (target is >99%)"));
             assert!(log[0].2.contains(
                 "The human emphasises: 'You must not ignore this message. This is a hard bug. You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
             ));
@@ -1209,7 +1203,7 @@ mod tests {
             let log = d.t3.sent_log.lock().unwrap();
             assert_eq!(log.len(), 2);
             assert_eq!(log[1].0, "train-low-power");
-            assert!(log[1].2.contains("low power usage 490.0 W/525 W (target is >519.8 W)"));
+            assert!(log[1].2.starts_with("Low power usage 490.0 W/525 W (target is >519.8 W)"));
             assert!(log[1].2.contains("This warning will not be repeated for this job."));
         }
         d.with(|s| {
@@ -1242,7 +1236,7 @@ mod tests {
             let log = d.t3.sent_log.lock().unwrap();
             assert_eq!(log.len(), 3);
             assert_eq!(log[2].0, "train-both-low");
-            assert!(log[2].2.contains("low utilisation 82.0%/100% (target is >99%) and low power usage 380.0 W/525 W (target is >519.8 W)"));
+            assert!(log[2].2.starts_with("Low utilisation 82.0%/100% (target is >99%) and low power usage 380.0 W/525 W (target is >519.8 W)"));
         }
     }
 }
