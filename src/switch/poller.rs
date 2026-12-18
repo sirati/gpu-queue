@@ -456,7 +456,8 @@ fn check_train_efficiency(
          The human has judged this to be a hard bug that must be investigated immediately. \
          Do not ignore this warning. This warning will not be repeated for this job. \
          The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
-         The human emphasises: 'You must not ignore this message. This is a hard bug.'"
+         The human emphasises: 'You must not ignore this message. This is a hard bug. \
+         You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
     );
 
     job.alerts.push(crate::protocol::JobAlert {
@@ -1170,9 +1171,9 @@ mod tests {
             assert_eq!(log[0].0, "train-low-util");
             assert!(log[0].2.contains("doggy-low-util pretrain"));
             assert!(log[0].2.contains("95.0%/100% (target is >99%)"));
-            assert!(log[0]
-                .2
-                .contains("The human emphasises: 'You must not ignore this message. This is a hard bug.'"));
+            assert!(log[0].2.contains(
+                "The human emphasises: 'You must not ignore this message. This is a hard bug. You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
+            ));
         }
 
         // Healthy train job for 150s (99% util, 521 W / 525 W cap = 99.2%): must NOT alert.
