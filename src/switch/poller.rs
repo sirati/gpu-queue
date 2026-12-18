@@ -291,9 +291,16 @@ fn max_gap(cfg: &SwitchConfig) -> u64 {
 
 /// Minimum main-phase GPU telemetry duration (seconds) before exclusive mean power/usage alerts fire.
 const MEAN_ALERT_MIN_SECS: f64 = 10.0;
+/// Minimum active main-phase GPU telemetry duration (seconds) before the train efficiency alert fires (2 minutes).
+const TRAIN_EFFICIENCY_MIN_SECS: f64 = 120.0;
+/// Minimum required mean SM utilization (%) for `train` jobs after `TRAIN_EFFICIENCY_MIN_SECS`.
+const TRAIN_EFFICIENCY_UTIL_MIN_PERCENT: f64 = 99.0;
+/// Minimum required mean power fraction of the enforced GPU power cap for `train` jobs.
+const TRAIN_EFFICIENCY_POWER_FRACTION: f64 = 0.99;
 
 /// Each job in its main `running` phase (not `starting`, not `teardown`) adds the sample to its telemetry,
-/// and exclusive jobs are checked against any configured `--mean-power-alert` / `--mean-usage-alert`.
+/// checks `train` jobs for low mean utilization/power after 2 minutes, and checks exclusive jobs against
+/// any configured `--mean-power-alert` / `--mean-usage-alert`.
 fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
     let now_ts = crate::protocol::now_unix();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
@@ -313,6 +320,16 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
             shared: sample.computing.iter().any(|pid| !own.contains(pid)),
         };
         job.telemetry.observe(window, tick, &reading, max_gap);
+        if job.state == JobState::Running
+            && job.spec.category == crate::protocol::Category::Train
+            && job.kill.is_none()
+            && job.end_reason.is_none()
+            && !job
+                .alerts_fired
+                .contains(&crate::protocol::AlertKind::TrainLowEfficiency)
+        {
+            check_train_efficiency(d, job, sample, now_ts);
+        }
         if job.state == JobState::Running
             && job.spec.mode == crate::protocol::Mode::Exclusive
             && job.kill.is_none()
@@ -360,6 +377,103 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Alerts the owning agent once per `train` job if, after >2 minutes of active main-phase GPU telemetry,
+/// mean utilization is below 99% or mean power draw is below 99% of the enforced power cap.
+/// Never suppressed by cluster cooldown.
+fn check_train_efficiency(
+    d: &Daemon,
+    job: &mut super::state::Job,
+    sample: &Sample,
+    now_ts: f64,
+) {
+    let Some(summary) = job.telemetry.summary() else {
+        return;
+    };
+    if summary.seconds <= TRAIN_EFFICIENCY_MIN_SECS {
+        return;
+    }
+    let mean_u = summary
+        .gpu_utilization
+        .or(summary.process_sm_utilization)
+        .and_then(|f| f.mean);
+    let mean_w = summary.power_watts.and_then(|f| f.mean);
+    let power_cap = summary
+        .power_limit_watts
+        .and_then(|f| f.mean)
+        .or(sample.figures.power_limit)
+        .filter(|&cap| cap.is_finite() && cap > 0.0);
+    let power_target = power_cap.map(|cap| cap * TRAIN_EFFICIENCY_POWER_FRACTION);
+
+    let low_util = mean_u.is_some_and(|u| u < TRAIN_EFFICIENCY_UTIL_MIN_PERCENT);
+    let low_power = mean_w
+        .zip(power_target)
+        .is_some_and(|(w, target)| w < target);
+    if !low_util && !low_power {
+        return;
+    }
+    if !job
+        .alerts_fired
+        .insert(crate::protocol::AlertKind::TrainLowEfficiency)
+    {
+        return;
+    }
+
+    let label = job
+        .spec
+        .identity
+        .as_ref()
+        .map(|id| id.default_label())
+        .or_else(|| job.label.clone())
+        .unwrap_or_else(|| job.handle.clone());
+    let task_desc = if label == job.handle {
+        job.handle.clone()
+    } else {
+        format!("{} ({label})", job.handle)
+    };
+    let util_desc = match mean_u {
+        Some(u) => format!("{u:.1}%/100% (target is >99%)"),
+        None => "n/a (target is >99%)".to_string(),
+    };
+    let power_desc = match (mean_w, power_cap, power_target) {
+        (Some(w), Some(cap), Some(target)) => {
+            format!("{w:.1} W/{cap:.0} W (target is >{target:.1} W)")
+        }
+        (Some(w), _, _) => format!("{w:.1} W (power cap unavailable)"),
+        _ => "n/a".to_string(),
+    };
+    let issue = match (low_util, low_power) {
+        (true, true) => format!("low utilisation {util_desc} and low power usage {power_desc}"),
+        (true, false) => format!("low utilisation {util_desc} (power usage {power_desc})"),
+        (false, true) => format!("low power usage {power_desc} (utilisation {util_desc})"),
+        (false, false) => return,
+    };
+    let body = format!(
+        "Your task {task_desc} is showing {issue}. \
+         The human has judged this to be a hard bug that must be investigated immediately. \
+         Do not ignore this warning. This warning will not be repeated for this job. \
+         The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
+         The human emphasises: 'You must not ignore this message. This is a hard bug.'"
+    );
+
+    job.alerts.push(crate::protocol::JobAlert {
+        kind: crate::protocol::AlertKind::TrainLowEfficiency,
+        text: body.clone(),
+        at: now_ts,
+        count: 1,
+    });
+
+    if let Some(agent_id) = job.spec.agent_id.as_deref() {
+        if crate::agent_detect::t3_thread_id(agent_id).is_some() {
+            let req_id = format!(
+                "gpu-switch:job:{}:{}",
+                job.handle,
+                crate::protocol::AlertKind::TrainLowEfficiency.as_str()
+            );
+            d.t3.steer(agent_id, req_id, job.handle.clone(), label, body);
         }
     }
 }
@@ -922,5 +1036,212 @@ mod tests {
             vec![max100, max10, max0_a, max0_b, normal, requeued],
             "max<N> must sort highest N first, FIFO on ties, strictly ahead of normal and requeued"
         );
+    }
+
+    #[test]
+    fn train_low_efficiency_alerts_once_after_2min_bypassing_cluster_cooldown() {
+        use crate::gpu::{Figures, Sample, Use};
+        use crate::protocol::{AlertKind, Category, JobIdentity, JobKind, JobSpec, JobState, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::Side;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let make_job = |category: Category, agent: &str, cluster: Option<&str>, pid: u32, name: &str| {
+            let sp = JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category,
+                agent_id: Some(agent.into()),
+                cluster: cluster.map(str::to_string),
+                identity: Some(JobIdentity {
+                    kind: JobKind::Model,
+                    main_name: name.into(),
+                    sub_name: Some("pretrain".into()),
+                    git_commit: None,
+                    git_branch: None,
+                }),
+                ..spec(Some("uid-1000"))
+            };
+            let (id, _rx) = enter(&d, SIDE, sp, false, None);
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.pid_host = Some(pid);
+                job.admitted_at = Some(Instant::now());
+                job.gpu_processes = vec![JobGpuProcess {
+                    pid,
+                    birth: 1000,
+                    bytes: Some(4 << 30),
+                    ram_bytes: None,
+                    cpu_cores: None,
+                }];
+                job.timing.get_or_insert_with(Default::default).begin(100 * S);
+            });
+            id
+        };
+
+        // 1) Healthy train job (>=99% util AND >=99% of 525 W cap = 519.75 W) -> never alerts.
+        let healthy = make_job(Category::Train, "T3-train-healthy", None, 501, "doggy-healthy");
+        // 2) Non-train (benchmark) job at low util/power -> never alerts.
+        let non_train = make_job(Category::Benchmark, "T3-bench-low", None, 502, "doggy-bench");
+        // 3) Train job with low util (95%) and healthy power (522 W) in a cluster with active cooldown -> alerts ONCE.
+        let low_util = make_job(
+            Category::Train,
+            "T3-train-low-util",
+            Some("train-cluster"),
+            503,
+            "doggy-low-util",
+        );
+        // 4) Train job with healthy util (100%) and low power (490 W / 525 W cap) -> alerts ONCE.
+        let low_power = make_job(
+            Category::Train,
+            "T3-train-low-power",
+            Some("train-cluster"),
+            504,
+            "doggy-low-power",
+        );
+
+        let sample_for = |pid: u32, util: u32, power_w: f64, cap_w: f64| {
+            let mut s = Sample::default();
+            s.computing.insert(pid);
+            s.utilisation.insert(pid, Use { sm: util, memory: 50 });
+            s.figures = Figures {
+                power_draw: Some(power_w),
+                power_limit: Some(cap_w),
+                utilization: Some(util),
+                ..Figures::default()
+            };
+            s
+        };
+
+        let feed_job = |job_id: u64, pid: u32, util: u32, power_w: f64, cap_w: f64, secs: u64| {
+            let smp = sample_for(pid, util, power_w, cap_w);
+            for sec in 0..=secs {
+                d.with(|s| {
+                    // Only observe the targeted job by temporarily setting others to Queued?
+                    // Simpler: call job.telemetry.observe + check_train_efficiency directly or isolate per daemon.
+                    let job = s.job_mut(SIDE, job_id).unwrap();
+                    let reading = Reading {
+                        card: &smp.figures,
+                        vram: Some(4 << 30),
+                        sm: util,
+                        memory: 50,
+                        shared: false,
+                    };
+                    job.telemetry.observe(100 * S, (100 + sec) * S, &reading, 5 * S);
+                    if job.spec.category == Category::Train {
+                        check_train_efficiency(&d, job, &smp, crate::protocol::now_unix());
+                    }
+                });
+            }
+        };
+
+        // Up to exactly 120s: must NOT alert yet.
+        feed_job(low_util, 503, 95, 522.0, 525.0, 120);
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "must not fire at <=120s"
+        );
+
+        // Past 120s (121s..150s): fires ONCE for low_util, never repeats.
+        let smp_low_util = sample_for(503, 95, 522.0, 525.0);
+        for sec in 121..=150u64 {
+            d.with(|s| {
+                let job = s.job_mut(SIDE, low_util).unwrap();
+                let reading = Reading {
+                    card: &smp_low_util.figures,
+                    vram: Some(4 << 30),
+                    sm: 95,
+                    memory: 50,
+                    shared: false,
+                };
+                job.telemetry
+                    .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
+                check_train_efficiency(&d, job, &smp_low_util, crate::protocol::now_unix());
+            });
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "train-low-util");
+            assert!(log[0].2.contains("doggy-low-util pretrain"));
+            assert!(log[0].2.contains("95.0%/100% (target is >99%)"));
+            assert!(log[0]
+                .2
+                .contains("The human emphasises: 'You must not ignore this message. This is a hard bug.'"));
+        }
+
+        // Healthy train job for 150s (99% util, 521 W / 525 W cap = 99.2%): must NOT alert.
+        feed_job(healthy, 501, 99, 521.0, 525.0, 150);
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+
+        // Non-train job for 150s via full record(): must NOT alert.
+        let smp_bench = sample_for(502, 10, 100.0, 525.0);
+        d.with(|s| {
+            s.job_mut(SIDE, healthy).unwrap().state = JobState::Done;
+            s.job_mut(SIDE, low_util).unwrap().state = JobState::Done;
+            s.job_mut(SIDE, low_power).unwrap().state = JobState::Queued;
+            s.job_mut(SIDE, low_power).unwrap().timing = None;
+        });
+        for sec in 0..=150u64 {
+            d.with(|s| record(&d, s, &smp_bench, (100 + sec) * S, 5 * S));
+        }
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+
+        // Second train job in the SAME cluster with 100% util but 490 W / 525 W cap (< 519.75 W):
+        // MUST STILL alert (never suppressed by cluster cooldown) and fire ONCE via record().
+        d.with(|s| {
+            s.job_mut(SIDE, non_train).unwrap().state = JobState::Done;
+            let lp = s.job_mut(SIDE, low_power).unwrap();
+            lp.state = JobState::Running;
+            lp.timing.get_or_insert_with(Default::default).begin(300 * S);
+        });
+        let smp_low_power = sample_for(504, 100, 490.0, 525.0);
+        for sec in 0..=140u64 {
+            d.with(|s| record(&d, s, &smp_low_power, (300 + sec) * S, 5 * S));
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].0, "train-low-power");
+            assert!(log[1].2.contains("low power usage 490.0 W/525 W (target is >519.8 W)"));
+            assert!(log[1].2.contains("This warning will not be repeated for this job."));
+        }
+        d.with(|s| {
+            let job = s.job(SIDE, low_power).unwrap();
+            assert_eq!(
+                job.alerts
+                    .iter()
+                    .filter(|a| a.kind == AlertKind::TrainLowEfficiency)
+                    .count(),
+                1
+            );
+        });
+
+        // 5) Train job with BOTH low util (82%) and low power (380 W / 525 W): fires ONCE with both metrics.
+        let both_low = make_job(Category::Train, "T3-train-both-low", None, 505, "doggy-both-low");
+        d.with(|s| {
+            s.job_mut(SIDE, low_power).unwrap().state = JobState::Done;
+            s.job_mut(SIDE, both_low)
+                .unwrap()
+                .timing
+                .as_mut()
+                .unwrap()
+                .begin(500 * S);
+        });
+        let smp_both = sample_for(505, 82, 380.0, 525.0);
+        for sec in 0..=130u64 {
+            d.with(|s| record(&d, s, &smp_both, (500 + sec) * S, 5 * S));
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].0, "train-both-low");
+            assert!(log[2].2.contains("low utilisation 82.0%/100% (target is >99%) and low power usage 380.0 W/525 W (target is >519.8 W)"));
+        }
     }
 }
