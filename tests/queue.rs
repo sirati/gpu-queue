@@ -382,6 +382,55 @@ fn priority_passes_lower_within_its_budget() {
 }
 
 #[test]
+fn edit_priority_preserves_identity_and_uses_original_arrival_order() {
+    let h = Harness::start("edit-priority", Opts::default());
+    let blk = blocker(&h, Who::Host);
+    let a = submit_cmd(&h, Who::Host, EXCL, &mark("a", "true"));
+    let b = submit_cmd(&h, Who::Host, EXCL, &mark("b", "true"));
+    let c = submit_cmd(&h, Who::Host, EXCL, &mark("c", "true"));
+    let before = h.job(Who::Host, b);
+    let handle = before["handle"].as_str().unwrap();
+    let change = |target: &str, value: &str| {
+        h.run_ok(Who::Host, &["priority", target, value]);
+    };
+    change(&c.to_string(), "1");
+    assert_eq!(h.job(Who::Host, c)["position"], 2);
+    change(&c.to_string(), "1");
+    assert_eq!(h.job(Who::Host, c)["position"], 2);
+    // A(0), B(0), C(+1) is A C B. Had B entered at +1, both B and C
+    // would have passed A. Re-submitting B at the tail would give A C B.
+    change(handle, "1");
+    assert_eq!(line_kinds(&h.status(Who::Host)), [
+        format!("own:{b}"), format!("own:{c}"), format!("own:{a}"),
+    ]);
+    change(handle, "0");
+    assert_eq!(line_kinds(&h.status(Who::Host)), [
+        format!("own:{a}"), format!("own:{c}"), format!("own:{b}"),
+    ]);
+    change(&c.to_string(), "max2");
+    assert_eq!(h.job(Who::Host, c)["position"], 1);
+    change(handle, "max3");
+    assert_eq!(h.job(Who::Host, b)["position"], 1);
+    assert!(!h.run(Who::Cont, &["priority", handle, "max9"]).status.success());
+    assert!(!h.run(Who::Host, &["priority", handle, "11"]).status.success());
+    assert!(!h.run(Who::Host, &["priority", &blk.to_string(), "2"]).status.success());
+    assert_eq!(h.job(Who::Host, b)["max_priority"], 3);
+    change(handle, "-1");
+    let after = h.job(Who::Host, b);
+    assert_eq!(after["priority"], -1);
+    assert!(after["max_priority"].is_null());
+    assert_eq!(after["position"], 3);
+    assert_eq!(before["runner_pid"], after["runner_pid"]);
+    assert_eq!(before["submitted_at"], after["submitted_at"]);
+    h.run_ok(Who::Host, &["cancel", &blk.to_string()]);
+    for id in [c, a, b] {
+        assert_eq!(h.wait_job(Who::Host, id), 0);
+    }
+    assert_eq!(order(&h), ["c", "a", "b"]);
+    assert!(!h.run(Who::Host, &["priority", handle, "1"]).status.success());
+}
+
+#[test]
 fn cancel_queued_and_running() {
     let h = Harness::start("cancel", Opts::default());
     let a = h.submit(Who::Host, EXCL, &["sleep", "30"]);
@@ -1056,6 +1105,8 @@ fn completion_offers_own_ids_and_other_handles() {
     let blk = blocker(&h, Who::Host);
     let queued = h.submit(Who::Host, EXCL, &["true"]);
     let done = h.submit(Who::Cont, EXCL, &["sleep", "30"]);
+    let editable = complete(&h, Some(Who::Host), &["gpu-run", "priority", ""]);
+    assert_eq!(editable, [queued.to_string()]);
     let ids = complete(&h, Some(Who::Host), &["gpu-run", "cancel", ""]);
     assert_eq!(ids, [blk.to_string(), queued.to_string()]);
     let handles = complete(&h, Some(Who::Host), &["gpu-run", "kill", ""]);

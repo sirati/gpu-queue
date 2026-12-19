@@ -174,6 +174,8 @@ pub struct Job {
     pub finished_at: Option<f64>,
     /// Finished and written to the history (`super::history`): it may leave memory.
     pub archived: bool,
+    /// When this turn entered the queue, independent of its sorted position.
+    pub entered_ns: u64,
     /// Place in the line while queued.
     pub key: Placement,
     /// Re-queued after a yield: behind the head, before fresh waiters.
@@ -609,23 +611,26 @@ impl State {
     /// Waiting entries in line order. Any job with `max_priority: Some(m)` sorts strictly ahead of
     /// non-max entries (higher `m` first, ties broken by FIFO `key`), followed by normal/requeued/idle entries.
     pub fn line(&self) -> Vec<(Placement, Entry)> {
-        let mut v: Vec<(u8, std::cmp::Reverse<i64>, Placement, Entry)> = self
-            .jobs()
+        let mut v: Vec<_> = self.jobs()
             .filter(|j| j.state == JobState::Queued)
-            .map(|j| {
-                let (tier, max_p) = match j.spec.max_priority {
-                    Some(m) => (0u8, std::cmp::Reverse(m)),
-                    None => (1u8, std::cmp::Reverse(0)),
-                };
-                (tier, max_p, j.key, Entry::Job(j.side, j.id))
-            })
+            .map(|j| (j.key, Entry::Job(j.side, j.id)))
             .collect();
         if self.ninfer.phase == NPhase::Queued {
-            let tier = if self.switch_to_ninfer { 0 } else { 1 };
-            v.push((tier, std::cmp::Reverse(i64::MAX), self.ninfer.key, Entry::Ninfer));
+            v.push((self.ninfer.key, Entry::Ninfer));
         }
-        v.sort_by_key(|&(tier, max_p, k, _)| (tier, max_p, k));
-        v.into_iter().map(|(_, _, k, e)| (k, e)).collect()
+        v.sort_by_key(|&(key, entry)| self.line_rank(key, entry));
+        v
+    }
+
+    pub(super) fn line_rank(&self, key: Placement, entry: Entry) -> (u8, std::cmp::Reverse<i64>, Placement) {
+        let (tier, priority) = match entry {
+            Entry::Ninfer => (u8::from(!self.switch_to_ninfer), i64::MAX),
+            _ => match self.entry_max_priority(entry) {
+                Some(m) => (0, m),
+                None => (1, 0),
+            },
+        };
+        (tier, std::cmp::Reverse(priority), key)
     }
 
     pub fn entry_max_priority(&self, e: Entry) -> Option<i64> {

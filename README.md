@@ -196,6 +196,13 @@ p − q of each level, never one of equal or higher priority. This includes
 negative q: priority 0 passes a −1 job once. A fresh entry never passes a
 re-queued entry or a forced NInfer.
 
+Change your queued job with `gpu-run priority ID|HANDLE N|maxN`, for example
+`gpu-run priority s305 2` or `gpu-run priority 305 max1`. The existing priority and
+share rules determine the position using the original arrival order of the
+waiting turns. Setting the same value is a no-op.
+The ID, submission time, preparation and session survive. Running and finished
+jobs cannot be reprioritized. Idle-only jobs cannot use the max tier.
+
 **Shares** (`--share S`, or `share` in a lease request: 1–128 bytes of
 letters, digits, `.`, `_`, `-`). Entries of one priority take turns by share:
 walking from the back, a new entry also passes a fresh job entry of equal

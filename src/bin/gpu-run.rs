@@ -13,7 +13,7 @@ use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
     build_identity, format_priority, parse_priority_arg, parse_vram, Category, JobSpec, JobState,
-    LeaseRequest, Mode, OwnJob, PriorityArg, Request, Status, WatchdogPolicy,
+    LeaseRequest, Mode, OwnJob, Request, Status, WatchdogPolicy,
 };
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
@@ -64,6 +64,7 @@ usage: gpu-run [--socket PATH] COMMAND
   wait ID [--report]             block until job ID ends; exit with its exit code
                                  (--report: print how it went, with its log's end on failure)
   logs ID [-f]                   print (or follow) the job's combined stdout/stderr
+  priority ID|HANDLE N|maxN      change the priority of your queued job (-10..10 or maxN)
   cancel ID                      remove a queued job, or SIGTERM a running one
   kill HANDLE                    host side: SIGINT/SIGTERM/SIGKILL a container job
   set-host-cache MIB [--apply-now]
@@ -158,6 +159,15 @@ fn main() -> ExitCode {
         }
         cli::LOGS => logs(&socket, &rest_str),
         cli::HISTORY => history(&socket, &rest_str),
+        cli::CHANGE_PRIORITY => match rest_str.as_slice() {
+            [job, priority] => {
+                simple(&socket, Request::SetPriority {
+                    job: job.clone(),
+                    priority: priority.clone(),
+                })
+            }
+            _ => return usage(),
+        },
         cli::CANCEL => match one_id(&rest_str) {
             Some(id) => simple(&socket, Request::Cancel { id }),
             None => return usage(),
@@ -304,16 +314,7 @@ impl SpecFlags {
             }
             cli::PRIORITY => {
                 let v = value()?;
-                match parse_priority_arg(&v)? {
-                    PriorityArg::Normal(p) => {
-                        self.priority = p;
-                        self.max_priority = None;
-                    }
-                    PriorityArg::Max(m) => {
-                        self.priority = 0;
-                        self.max_priority = Some(m);
-                    }
-                }
+                (self.priority, self.max_priority) = parse_priority_arg(&v)?.fields();
             }
             cli::EXPECTED => {
                 let v = value()?;

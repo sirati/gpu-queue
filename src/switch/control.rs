@@ -205,6 +205,9 @@ async fn connection(
             Request::Serve { on } => d.update(|s| set_serve(&d, s, on)),
             Request::SwitchGpu => d.update(switch_gpu),
             Request::SwitchNinfer => d.update(switch_ninfer),
+            Request::SetPriority { job, priority } => {
+                d.update(|s| set_priority(s, side, &job, &priority))
+            }
             Request::Cancel { id } => d.update(|s| cancel(&d, s, side, id)),
             Request::Kill { handle } => d.update(|s| kill(&d, s, side, &handle)),
             Request::Wait { id } => wait(&d, side, id).await,
@@ -475,6 +478,46 @@ pub(crate) fn hang_up(job: &mut Job) {
     hang_up_with_reason(job, "closed by gpu-switch");
 }
 
+/// Keep the session token, preparation and grant identity intact. Only the
+/// daemon's current scheduling fields change, including across reattachment.
+fn set_priority(s: &mut State, side: Side, target: &str, value: &str) -> Reply {
+    use super::state::Entry;
+    use crate::protocol::{format_priority, parse_priority_arg};
+
+    let (priority, max_priority) = match parse_priority_arg(value) {
+        Ok(p) => p.fields(),
+        Err(reason) => return Reply::error(reason),
+    };
+    let Some(job) = s.sides.get(&side).and_then(|own| {
+        let id = target.parse::<u64>().ok().or_else(|| {
+            target.strip_prefix(own.prefix.as_str())?.parse::<u64>().ok()
+        })?;
+        own.jobs.get(&id)
+    }) else {
+        return Reply::error("no such job on your side");
+    };
+    if job.state != JobState::Queued {
+        return Reply::error(format!("{} is {}, not queued", job.handle, job.state.as_str()));
+    }
+    let spec = &job.spec;
+    if spec.idle_only && max_priority.is_some() {
+        return Reply::error("max priority cannot be combined with --idle-only");
+    }
+    let id = job.id;
+    let entry = Entry::Job(side, id);
+    let handle = job.handle.clone();
+    let shown = format_priority(priority, max_priority, spec.idle_only);
+    if (spec.priority, spec.max_priority) != (priority, max_priority) {
+        let original_rank = s.line_rank(job.key, entry);
+        let job = s.job_mut(side, id).expect("same queued job");
+        job.spec.priority = priority;
+        job.spec.max_priority = max_priority;
+        super::daemon::reposition(s, side, id, original_rank);
+    }
+    let pos = s.line().iter().position(|(_, e)| *e == entry).expect("queued") + 1;
+    Reply::message(format!("{handle}: priority {shown}, position {pos}"))
+}
+
 fn cancel(d: &Daemon, s: &mut State, side: Side, id: u64) -> Reply {
     let grace = secs(d.config.job_kill_grace_secs);
     let Some(job) = s.job_mut(side, id) else {
@@ -660,14 +703,11 @@ fn new_job(
         );
     }
     let share = spec.share.clone().unwrap_or_else(|| side.pool());
+    let entered_ns = super::state::monotonic_ns();
     let key = match arrival {
         Arrival::Requeued => behind_head(s, spec.idle_only),
         Arrival::At(key) => key,
-        Arrival::Fresh if spec.max_priority.is_some() => Placement {
-            class: 1,
-            ns: super::state::monotonic_ns(),
-        },
-        Arrival::Fresh => placement(s, spec.priority, &share, spec.idle_only),
+        Arrival::Fresh => placement(s, &s.line(), &spec, &share, entered_ns),
     };
     let requeued = matches!(arrival, Arrival::Requeued) || key.class == 0;
     let token = secret.token(&Claim {
@@ -729,6 +769,7 @@ fn new_job(
             // A lease client's grant covers its own process tree.
             pid_host: lease.then_some(peer_pid),
             submitted_at: now_unix(),
+            entered_ns,
             started_at: None,
             finished_at: None,
             key,
@@ -2102,6 +2143,39 @@ pub(crate) mod tests {
             )
         });
         (id, rx)
+    }
+
+    #[test]
+    fn edited_queue_matches_the_same_arrivals_at_the_corrected_priority() {
+        let side = Side::Host(1000);
+        let mut seed = 49u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..16 {
+            let (d, _dir) = daemon(serde_json::json!({}));
+            let mut specs = Vec::new();
+            for _ in 0..18 {
+                let mut job = spec(Some(["a", "b", "c"][next() as usize % 3]));
+                job.priority = (next() % 7) as i8 - 3;
+                register(&d, side, job.clone());
+                specs.push(job);
+            }
+            for _ in 0..8 {
+                let i = next() as usize % specs.len();
+                let priority = (next() % 7) as i8 - 3;
+                specs[i].priority = priority;
+                let (reference, _dir) = daemon(serde_json::json!({}));
+                for spec in &specs {
+                    register(&reference, side, spec.clone());
+                }
+                let order = |d: &Daemon| d.with(|s| s.line().into_iter().map(|(_, e)| e).collect::<Vec<_>>());
+                let reply = d.update(|s| set_priority(s, side, &(i + 1).to_string(), &priority.to_string()));
+                assert!(reply.ok);
+                assert_eq!(order(&d), order(&reference));
+            }
+        }
     }
 
     #[test]

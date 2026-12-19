@@ -1517,19 +1517,87 @@ pub struct Waiting<'a> {
 /// Where a new entry of priority `p` and share `share` sorts (`place_in`).
 /// Idle-only entries live strictly in class 2, behind every normal entry and NInfer,
 /// with priority/share ordering only among themselves.
-pub fn placement(s: &State, p: i8, share: &str, idle_only: bool) -> Placement {
-    let line: Vec<Waiting> = s
-        .line()
-        .into_iter()
-        .filter(|(key, _)| if idle_only { key.class == 2 } else { key.class < 2 })
+pub fn placement(
+    s: &State,
+    entries: &[(Placement, Entry)],
+    spec: &crate::protocol::JobSpec,
+    share: &str,
+    entered_ns: u64,
+) -> Placement {
+    if spec.max_priority.is_some() {
+        return Placement { class: 1, ns: entered_ns };
+    }
+    let line: Vec<Waiting> = entries.iter().copied()
+        .filter(|(key, _)| if spec.idle_only { key.class == 2 } else { key.class < 2 })
         .map(|(key, e)| Waiting {
             key,
             priority: s.entry_priority(e),
             share: s.entry_share(e),
         })
         .collect();
-    let class = if idle_only { 2 } else { 1 };
-    place_in_class(&line, class, p, share, monotonic_ns())
+    let class = if spec.idle_only { 2 } else { 1 };
+    place_in_class(&line, class, spec.priority, share, entered_ns)
+}
+
+/// Propagate a priority edit through the existing line. The pass rule reads
+/// backwards, so only entries whose original walk could touch the changed
+/// interval need a new key. Earlier arrivals never depend on later ones.
+pub(super) fn reposition(
+    s: &mut State, side: Side, id: u64, original_rank: (u8, std::cmp::Reverse<i64>, Placement),
+) {
+    let target = s.job(side, id).unwrap();
+    let start = (target.entered_ns, side, id);
+    let idle = target.spec.idle_only;
+    let mut line = s.line();
+    let mut later: Vec<_> = s.jobs()
+        .filter(|j| j.state == JobState::Queued && j.spec.idle_only == idle)
+        .map(|j| (j.entered_ns, j.side, j.id))
+        .filter(|order| *order >= start)
+        .collect();
+    later.sort_unstable();
+    let mut right = None;
+    for (at, owner, job_id) in later {
+        let entry = Entry::Job(owner, job_id);
+        let job = s.job(owner, job_id).unwrap();
+        let old = job.key;
+        let rank = s.line_rank(old, entry);
+        // Max tiers use arrival time alone. A later fresh entry beyond an
+        // unchanged predecessor sees identical pass counts and share totals.
+        let prior = |e| match e {
+            Entry::Ninfer => !idle,
+            Entry::Job(o, i) => {
+                let j = s.job(o, i).unwrap();
+                j.spec.idle_only == idle && (j.entered_ns, o, i) < (at, owner, job_id)
+            }
+        };
+        if let Some(bound) = right {
+            if !job.requeued && (job.spec.max_priority.is_some() ||
+                line.iter().rev().any(|&(k, e)| {
+                    let r = s.line_rank(k, e);
+                    bound < r && r < rank && prior(e)
+                })) {
+                continue;
+            }
+        }
+        let preceding: Vec<_> = line.iter().copied().filter(|&(_, e)| prior(e)).collect();
+        let key = if job.requeued {
+            requeue_key(s, &preceding, idle, at)
+        } else {
+            placement(s, &preceding, &job.spec, &job.share, at)
+        };
+        let new_rank = s.line_rank(key, entry);
+        let limit = original_rank.max(rank).max(new_rank);
+        right = Some(right.map_or(limit, |r| limit.max(r)));
+        if key != old {
+            line.retain(|&(_, e)| e != entry);
+            let index = line.partition_point(|&(k, e)| s.line_rank(k, e) <= new_rank);
+            line.insert(index, (key, entry));
+            let job = s.job_mut(owner, job_id).unwrap();
+            job.key = key;
+            job.reason = None;
+            job.blocker = None;
+        }
+    }
 }
 
 /// One backward walk from the back of the line. A fresh entry of priority p passes a waiting entry e of
@@ -1600,9 +1668,11 @@ fn place_in_class(line: &[Waiting], class: u8, p: i8, share: &str, now: u64) -> 
 /// GPU_LOCK_RECIPE.md "Queue order"). Idle-only re-queues stay in class 2,
 /// never promoting into class 0 ahead of normal work.
 pub fn behind_head(s: &State, idle_only: bool) -> Placement {
-    let line: Vec<(Placement, bool)> = s
-        .line()
-        .into_iter()
+    requeue_key(s, &s.line(), idle_only, monotonic_ns())
+}
+
+fn requeue_key(s: &State, entries: &[(Placement, Entry)], idle_only: bool, at: u64) -> Placement {
+    let line: Vec<(Placement, bool)> = entries.iter().copied()
         .filter(|(k, _)| if idle_only { k.class == 2 } else { k.class < 2 })
         .map(|(k, e)| {
             let requeued = match e {
@@ -1621,6 +1691,7 @@ pub fn behind_head(s: &State, idle_only: bool) -> Placement {
         &line.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
         idx,
         default_class,
+        at,
     )
 }
 
@@ -1628,10 +1699,10 @@ pub fn behind_head(s: &State, idle_only: bool) -> Placement {
 /// gap further back.
 #[cfg_attr(not(test), allow(dead_code))]
 fn after(keys: &[Placement], idx: usize) -> Placement {
-    after_in_class(keys, idx, 0)
+    after_in_class(keys, idx, 0, monotonic_ns())
 }
 
-fn after_in_class(keys: &[Placement], mut idx: usize, default_class: u8) -> Placement {
+fn after_in_class(keys: &[Placement], mut idx: usize, default_class: u8, at: u64) -> Placement {
     loop {
         let a = idx.checked_sub(1).map(|i| keys[i]);
         let b = keys.get(idx).copied();
@@ -1639,7 +1710,7 @@ fn after_in_class(keys: &[Placement], mut idx: usize, default_class: u8) -> Plac
             (None, None) => {
                 return Placement {
                     class: default_class,
-                    ns: monotonic_ns(),
+                    ns: at,
                 }
             }
             (None, Some(b)) if b.ns > 0 => Some(Placement {
@@ -1705,6 +1776,7 @@ pub fn finish_run(
     job.kill = None;
     if yielded {
         job.state = JobState::Queued;
+        job.entered_ns = monotonic_ns();
         job.key = behind;
         job.requeued = true;
         eprintln!("gpu-switch: job {} yielded (76), re-queued", job.handle);

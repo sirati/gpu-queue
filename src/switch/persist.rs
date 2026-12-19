@@ -160,6 +160,8 @@ struct SavedJob {
     /// Written to the history; none before it.
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    entered_ns: Option<u64>,
     key: Placement,
     requeued: bool,
     runs: u32,
@@ -287,6 +289,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         started_at: j.started_at,
                         finished_at: j.finished_at,
                         archived: j.archived,
+                        entered_ns: Some(j.entered_ns),
                         key: j.key,
                         requeued: j.requeued,
                         runs: j.runs,
@@ -557,6 +560,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
     s.ninfer.link_lost_at = Some(clock.now);
     s.ninfer.stopped_at = (n.phase == NPhase::Releasing).then_some(clock.now);
     let until = clock.now + grace;
+    let wall = crate::protocol::now_unix();
     for side in saved.sides {
         let jobs = side
             .jobs
@@ -600,6 +604,10 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     started_at: j.started_at,
                     finished_at: j.finished_at,
                     archived: j.archived,
+                    entered_ns: j.entered_ns.unwrap_or_else(|| {
+                        let age = ((wall - j.submitted_at).max(0.0) * 1e9) as u64;
+                        clock.now_ns.saturating_sub(age)
+                    }),
                     key: j.key,
                     requeued: j.requeued,
                     runs: j.runs,

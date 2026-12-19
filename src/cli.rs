@@ -16,6 +16,7 @@ pub const SWITCH_NINFER: &str = "switch-ninfer";
 pub const WAIT: &str = "wait";
 pub const LOGS: &str = "logs";
 pub const HISTORY: &str = "history";
+pub const CHANGE_PRIORITY: &str = "priority";
 pub const CANCEL: &str = "cancel";
 pub const KILL: &str = "kill";
 pub const SET_HOST_CACHE: &str = "set-host-cache";
@@ -32,6 +33,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     WAIT,
     LOGS,
     HISTORY,
+    CHANGE_PRIORITY,
     CANCEL,
     KILL,
     SET_HOST_CACHE,
@@ -298,6 +300,11 @@ pub fn complete(
             );
             v
         }
+        CHANGE_PRIORITY if before.is_empty() => status()
+            .map(|s| s.jobs.iter()
+                .filter(|j| j.state == crate::protocol::JobState::Queued)
+                .map(|j| j.id.to_string()).collect())
+            .unwrap_or_default(),
         WAIT | CANCEL if before.is_empty() => own_ids(sub == CANCEL),
         HISTORY if prev == LIMIT => Vec::new(),
         HISTORY => HISTORY_FLAGS

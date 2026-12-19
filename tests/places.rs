@@ -132,6 +132,9 @@ fn a_reattaching_place_hears_prepare_again_until_it_is_ready() {
     let mut h = Harness::start("places-replay", Opts { arbiter: false, ..Opts::default() });
     let (mut session, reply) = Session::open(&h, &place());
     session.until("prepare", |line| line["prepare"] == true);
+    let id = reply["job"]["id"].as_u64().unwrap();
+    let before = h.job(Who::Host, id);
+    h.run_ok(Who::Host, &["priority", &id.to_string(), "max7"]);
     // gpu-switch restarts before the client's Ready reached it; the client's connection stays open.
     restart(&mut h);
     drop(session);
@@ -139,6 +142,9 @@ fn a_reattaching_place_hears_prepare_again_until_it_is_ready() {
     assert_eq!(again["ok"], true, "{again}");
     assert_eq!(again["preparation"], json!({"told": true, "ready": false, "parked": false}));
     assert!(again.get("reregistered").is_none());
+    let after = h.job(Who::Host, id);
+    assert_eq!(after["max_priority"], 7);
+    assert_eq!(after["preparation"]["told_at"], before["preparation"]["told_at"]);
     session.until("prepare replayed", |line| line["prepare"] == true);
     session.send(&ready());
     session.send(&ready());

@@ -70,6 +70,15 @@ pub enum PriorityArg {
     Max(i64),
 }
 
+impl PriorityArg {
+    pub fn fields(self) -> (i8, Option<i64>) {
+        match self {
+            Self::Normal(p) => (p, None),
+            Self::Max(m) => (0, Some(m)),
+        }
+    }
+}
+
 /// Parses either a normal integer priority (`-10..=10`) or `max<N>` (e.g. `max0`, `max10`, `max100`).
 pub fn parse_priority_arg(text: &str) -> Result<PriorityArg, String> {
     let trimmed = text.trim();
@@ -521,6 +530,11 @@ pub enum Request {
     SwitchGpu,
     /// Hold the line, let the GPU-resident jobs finish, then start NInfer.
     SwitchNinfer,
+    /// Change one of the caller's queued jobs by local ID or full handle.
+    SetPriority {
+        job: String,
+        priority: String,
+    },
     Cancel {
         id: u64,
     },
