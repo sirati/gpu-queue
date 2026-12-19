@@ -679,7 +679,17 @@ is tight), a ready-buffer cap, and a dual host-RAM budget (`host_memory_bytes` /
 defaulting to `preparation_default_host_bytes = 2 GiB`): total counted queued RAM stays within
 `preparation_max_host_bytes` (default `min(24 GiB, 30% MemTotal)`), and `MemAvailable` minus
 preparing-only (not yet `Ready`) places preserves `preparation_host_reserve_bytes` (default
-`min(16 GiB, 25% MemTotal)`), while always letting Wave 1's head job wake. When the GPU is free
+`min(16 GiB, 25% MemTotal)`), while always letting Wave 1's head job wake.
+Preparing places count at their full declaration. For ready trees, status keeps
+`host_memory_used_bytes` as summed RSS and reports the measured lookahead
+charge separately in `ready_memory_bytes`. Multi-process trees use anonymous
+PSS plus non-anonymous RSS, with a floor of the largest process RSS. Each
+positive RSS delta since the sample is charged immediately. Copy-on-write
+growth at constant RSS becomes visible at the next proportional sample
+(target interval 5 s). Missing, stale (>10 s), or mismatched samples fall
+back to RSS, or the declaration when RSS is unavailable. This estimate only
+controls preparation wakeups. Host claims and the free-memory reserve remain
+independent. When the GPU is free
 (`running == 0`) and the head of the line is not yet ready (`preparing` or `queued`), `gpu-switch`
 immediately grants the GPU to the next already-ready non-idle job in line order while the unready
 jobs keep their head-of-line positions and take the GPU as soon as they are ready; while the GPU

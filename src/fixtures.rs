@@ -25,6 +25,7 @@ pub fn own(id: u64, state: JobState) -> OwnJob {
         vram: 0,
         host_memory_bytes: None,
         host_memory_used_bytes: None,
+        ready_memory_bytes: None,
         cpu_cores: None,
         category: Cat::Other,
         cooperative: false,

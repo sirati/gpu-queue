@@ -60,6 +60,7 @@ pub async fn serve(
         tokio::spawn(control::serve(d.clone(), listener, role));
     }
     tokio::spawn(poller::run(d.clone()));
+    tokio::spawn(super::ready_memory::run(d.clone()));
     tokio::spawn(startup::run(d.clone()));
     tokio::spawn(daemon::run(d.clone()));
     let archiver = history::Archiver::spawn(d.clone());

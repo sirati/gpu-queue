@@ -21,6 +21,7 @@ pub mod nice;
 pub mod persist;
 pub mod poller;
 pub mod preparation;
+mod ready_memory;
 pub mod retention;
 pub mod room;
 pub mod runtime;

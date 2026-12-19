@@ -154,6 +154,8 @@ fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
         mode: j.spec.mode,
         vram: j.reserved_vram(),
         host_memory_bytes: j.spec.host_memory_bytes,
+        ready_memory_bytes: (j.state == JobState::Queued && j.admissible() && j.counted())
+            .then(|| j.ready_charge(std::time::Instant::now())).flatten(),
         host_memory_used_bytes: if j.state.is_terminal() {
             None
         } else if j.state == JobState::Queued

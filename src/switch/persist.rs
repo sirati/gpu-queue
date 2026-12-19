@@ -578,6 +578,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     device_lost: j.device_lost,
                     gpu_processes: Vec::new(),
                     host_memory_used_bytes: None,
+                    ready_memory: None,
                     cpu_cores: None,
                     id: j.id,
                     handle: j.handle,

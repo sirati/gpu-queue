@@ -246,16 +246,26 @@ fn attribute_host(
 ) {
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
         if !job_measures_host(job) {
+            job.ready_memory = None;
             job.host_memory_used_bytes = None;
             job.cpu_cores = None;
             continue;
         }
+        if job.state != JobState::Queued || !job.admissible() {
+            job.ready_memory = None;
+        }
         let Some((root, birth)) = job.pid_host.zip(job.process_started) else {
+            job.ready_memory = None;
             job.host_memory_used_bytes = None;
             job.cpu_cores = None;
             continue;
         };
         let owned = tree_while_root_lives(root, birth, parents, births);
+        if let Some(reading) = &mut job.ready_memory {
+            if !reading.refresh(&owned, births, rss_bytes) {
+                job.ready_memory = None;
+            }
+        }
         if owned.is_empty() {
             job.host_memory_used_bytes = None;
             job.cpu_cores = None;

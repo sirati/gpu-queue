@@ -136,6 +136,8 @@ pub struct Job {
     pub gpu_processes: Vec<JobGpuProcess>,
     /// Live host RAM (RSS) of the job's process tree in bytes (`super::poller`).
     pub host_memory_used_bytes: Option<u64>,
+    /// Live only. Never restore a proportional reading across daemon handover.
+    pub(super) ready_memory: Option<super::ready_memory::Reading>,
     /// Live CPU core usage of the job's process tree (`super::poller`).
     pub cpu_cores: Option<f64>,
     pub timing: Option<super::timing::Timing>,

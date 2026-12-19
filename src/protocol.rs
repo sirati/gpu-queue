@@ -1133,6 +1133,9 @@ pub struct OwnJob {
     /// Live host RAM (RSS) of the job's process tree in bytes while preparing, ready, running, or stopping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_used_bytes: Option<u64>,
+    /// Measured ready-job charge for preparation lookahead, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_memory_bytes: Option<u64>,
     /// Live CPU core usage of the job's process tree (1.0 = one full core) while active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<f64>,

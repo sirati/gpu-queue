@@ -747,6 +747,7 @@ fn new_job(
             device_lost: Vec::new(),
             gpu_processes: Vec::new(),
             host_memory_used_bytes: None,
+            ready_memory: None,
             cpu_cores: None,
             archived: false,
             id,

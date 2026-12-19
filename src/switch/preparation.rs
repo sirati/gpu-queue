@@ -1160,7 +1160,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         }
         if j.counted() {
             let hb = if j.admissible() {
-                j.host_memory_used_bytes
+                j.ready_charge(now)
                     .filter(|&b| b > 0)
                     .unwrap_or_else(|| job_host_bytes(j))
             } else {
