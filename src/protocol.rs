@@ -740,7 +740,7 @@ pub struct LeaseRequest {
     /// queues, and the group's VRAM counts once.
     #[serde(default)]
     pub group: Option<String>,
-    /// Released and asking again: behind the head, before fresh waiters.
+    /// Non-cooperative recovery only. Cooperative continuations use ordinary placement.
     #[serde(default)]
     pub requeued: bool,
     #[serde(default)]

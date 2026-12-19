@@ -251,9 +251,12 @@ Status shows each own job's `share`, its current `reason`, the `blocker`
 `preparing_ahead`, with the shares of the jobs that block) and a place's
 `preparation`.
 
-**Re-queue.** A cooperative job that yields (exit 76) re-enters right
-behind the head: after entries re-queued before it, before every fresh
-waiter. This mirrors ml-project's `_gpu_line.py`.
+**Re-queue.** A cooperative job that yields (exit 76) takes a new turn
+under the usual priority and share rules. Older waiters with the same
+priority and share go first. The same applies to cooperative leases and
+places even when the client sets `requeued=true` for checkpoint recovery.
+Only non-cooperative recovery requests receive behind-head placement.
+Reattaching to a retained session preserves its existing position.
 
 **Idle-only scheduling** (`--idle-only [--idle-dwell-secs D]` on `gpu-run submit`
 and `gpu-run place`, `idle_only=True, idle_dwell_secs=...` on `gpu_queue.Lease`,
@@ -421,7 +424,7 @@ The yield is requested when the job has held the GPU for
 `coop_min_hold_secs`, an eligible waiter stands in line (an exclusive entry or
 NInfer for a shared holder; any normal queued job or NInfer for an exclusive
 holder), and every running job is cooperative; or when its turn/budget expires.
-Exit 76 re-queues the job right behind the head.
+Exit 76 starts another queue turn with ordinary placement.
 
 **A job's own turn.** A cooperative job (shared or exclusive) may name its turn
 when it starts: `--turn-secs T` (`gpu-run submit` and `place`), `turn_secs=T`

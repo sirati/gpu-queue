@@ -704,12 +704,15 @@ fn new_job(
     }
     let share = spec.share.clone().unwrap_or_else(|| side.pool());
     let entered_ns = super::state::monotonic_ns();
+    // A yielded worker can return as a new lease or mux place. Its checkpoint
+    // flag is not an entitlement to a recovery position.
+    let recovery = matches!(arrival, Arrival::Requeued) && !spec.cooperative;
     let key = match arrival {
-        Arrival::Requeued => behind_head(s, spec.idle_only),
+        Arrival::Requeued if recovery => behind_head(s, spec.idle_only),
         Arrival::At(key) => key,
-        Arrival::Fresh => placement(s, &s.line(), &spec, &share, entered_ns),
+        Arrival::Fresh | Arrival::Requeued => placement(s, &s.line(), &spec, &share, entered_ns),
     };
-    let requeued = matches!(arrival, Arrival::Requeued) || key.class == 0;
+    let requeued = recovery || key.class == 0;
     let token = secret.token(&Claim {
         side,
         spec: &spec,

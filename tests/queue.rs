@@ -832,6 +832,22 @@ fn a_run_time_limit_reached_while_gpu_switch_is_down_reaches_it_once_it_is_back(
 }
 
 #[test]
+fn yielded_turn_cannot_cut_between_older_waiters() {
+    let h = Harness::start("yield-order", Opts::default());
+    let command = mark("turn", "if test ! -f yielded; then touch yielded; while test ! -f release; do sleep .02; done; exit 76; fi");
+    let turn = submit_cmd(&h, Who::Host, &["--exclusive", "--cooperative"], &command);
+    h.wait_job_state(Who::Host, turn, "running");
+    let first = submit_cmd(&h, Who::Host, EXCL, &mark("first", "true"));
+    let second = submit_cmd(&h, Who::Host, EXCL, &mark("second", "true"));
+    std::fs::write(h.dir.join("release"), "").unwrap();
+    for id in [first, second, turn] {
+        assert_eq!(h.wait_job(Who::Host, id), 0);
+    }
+    assert_eq!(order(&h), ["turn", "first", "second", "turn"]);
+    assert_eq!(h.job(Who::Host, turn)["runs"], 2);
+}
+
+#[test]
 fn cooperative_job_yields_to_an_exclusive_waiter_and_requeues() {
     let h = Harness::start(
         "coop",
@@ -1768,7 +1784,7 @@ fn idle_only_submit_respects_ninfer_normal_priority_cooperative_yield_and_requeu
     let coop_hold = h.hold("--ms 15000 --sm 50 --mem 1 --exit-on-yield");
     let coop = h.submit(
         Who::Host,
-        &["--shared", "--vram", "1G", "--cooperative", "--expected-secs", "60"],
+        &["--shared", "--vram", "1G", "--cooperative", "--priority", "-10", "--expected-secs", "60"],
         &["sh", "-c", &format!("exec {coop_hold}")],
     );
     h.wait_job_state(Who::Host, coop, "running");

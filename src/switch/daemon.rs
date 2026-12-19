@@ -1761,8 +1761,6 @@ pub fn finish_run(
     sig: Option<i32>,
 ) {
     s.left_gpu_at = Some(Instant::now());
-    let idle_only = s.job(side, id).is_some_and(|j| j.spec.idle_only);
-    let behind = behind_head(s, idle_only);
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
@@ -1775,10 +1773,16 @@ pub fn finish_run(
     job.signal = sig.or(job.signal);
     job.kill = None;
     if yielded {
+        // The previous turn is still running here, so it cannot count as
+        // a waiter when placing its successor.
+        let entered_ns = monotonic_ns();
+        let job = s.job(side, id).expect("ending job");
+        let key = placement(s, &s.line(), &job.spec, &job.share, entered_ns);
+        let job = s.job_mut(side, id).expect("ending job");
         job.state = JobState::Queued;
-        job.entered_ns = monotonic_ns();
-        job.key = behind;
-        job.requeued = true;
+        job.entered_ns = entered_ns;
+        job.key = key;
+        job.requeued = false;
         eprintln!("gpu-switch: job {} yielded (76), re-queued", job.handle);
         return;
     }

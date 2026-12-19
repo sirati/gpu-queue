@@ -212,7 +212,7 @@ the formats. The parts that matter are `_gpu_lease.py`, `_gpu_line.py`,
 - **Lease request** (`"lease_protocol": 2`): `mode`, `vram`, `label`,
   `priority`, plus `group` (one job's processes: a shared member of a running
   group never queues, and the group's VRAM counts once), `requeued` (behind
-  the head, before fresh waiters), `cooperative`, `resume`.
+  the head only for non-cooperative recovery), `cooperative`, `resume`.
 - **Census** `{"op":"census","group"}`: `exclusive_waiting`, `others`,
   `non_cooperative_others` — counts only, for the client's yield decisions.
 - **State survives a restart.** It is written to `state_dir` (default

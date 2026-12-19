@@ -980,6 +980,12 @@ fn a_requeued_lease_goes_behind_the_head_before_fresh_waiters() {
         &["--exclusive", "--label", "again", "--requeued"],
     );
     again.json(T, "waiting").unwrap();
+    let mut yielded = Client::start(
+        &h,
+        Who::Host,
+        &["--exclusive", "--label", "yielded", "--cooperative", "--requeued"],
+    );
+    yielded.json(T, "waiting").unwrap();
     let positions: Vec<(String, u64)> = own_jobs(&h, Who::Host)
         .iter()
         .filter(|j| j["state"] == "queued")
@@ -992,14 +998,15 @@ fn a_requeued_lease_goes_behind_the_head_before_fresh_waiters() {
         .collect();
     let at = |label: &str| positions.iter().find(|(l, _)| l == label).unwrap().1;
     assert_eq!(
-        (at("first"), at("again"), at("fresh")),
-        (1, 2, 3),
+        (at("first"), at("again"), at("fresh"), at("yielded")),
+        (1, 2, 3, 4),
         "{positions:?}"
     );
     holder.release();
     first.release();
     again.release();
     fresh.release();
+    yielded.release();
 }
 
 #[test]
