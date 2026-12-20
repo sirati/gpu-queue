@@ -202,6 +202,11 @@ impl Daemon {
         self.bump.subscribe()
     }
 
+    /// Subscribes only to durable state changes (`d.keep()`), avoiding 10 Hz NVML observation wakes.
+    pub fn subscribe_kept(&self) -> watch::Receiver<u64> {
+        self.kept.subscribe()
+    }
+
     /// Announces that a card observation was applied, waking `WatchCard` subscribers.
     pub fn card_observed(&self) {
         self.card_bump.send_modify(|v| *v = v.wrapping_add(1));

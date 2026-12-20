@@ -21,13 +21,21 @@ struct ProviderSession {
 
 impl ProviderSession {
     fn open(h: &Harness, who: Who) -> (ProviderSession, Value) {
+        Self::open_with(h, who, &[])
+    }
+
+    fn open_with(h: &Harness, who: Who, watch_runners: &[&str]) -> (ProviderSession, Value) {
         let writer = UnixStream::connect(h.sock(who)).unwrap();
         writer.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let mut s = ProviderSession {
             reader: BufReader::new(writer.try_clone().unwrap()),
             writer,
         };
-        s.send(&json!({"op": "external_provider", "provider": "vast"}));
+        let mut req = json!({"op": "external_provider", "provider": "vast"});
+        if !watch_runners.is_empty() {
+            req["watch_runners"] = json!(watch_runners);
+        }
+        s.send(&req);
         let reply = s.next(T).expect("handshake reply");
         (s, reply)
     }
@@ -460,5 +468,158 @@ fn place_waiter_prepares_for_external_gpu_while_local_busy_and_provisioning_tran
     assert_eq!(st2["external_gpus"][0]["active_jobs"], 1);
 
     lease.release();
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats() {
+    use gpu_arbiter::live_config::LivePrefs;
+    use gpu_arbiter::protocol::Status;
+    use gpu_arbiter::status_view::live_frame;
+
+    let h = Harness::start("ext-demand", Opts::default());
+    let (mut p, reply) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["external_gpu_protocol"], 1);
+
+    // 1) Initial demand snapshot pushed immediately after handshake.
+    let d0 = p.until("initial demand", |v| v["event"] == "demand");
+    assert_eq!(d0["eligible_queued"], 0);
+    assert_eq!(d0["eligible_running_external"], 0);
+    assert_eq!(d0["max_vram_bytes"], 0);
+    assert_eq!(d0["requested_compute_caps"], json!([]));
+    assert!(d0.get("min_pcie_bw_gbps").is_none());
+
+    // Occupy local GPU so a queued container job or local-only job does not alter opsec demand.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+    let cont_job = h.submit(Who::Cont, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Cont, cont_job, "queued");
+    // Unrelated runner job must not affect watch_runners=["opsec"] demand.
+    let other_runner = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--runner", "other", "--external-only"],
+        &["true"],
+    );
+    h.wait_job_state(Who::Host, other_runner, "queued");
+    assert!(
+        p.next(Duration::from_millis(150)).is_none(),
+        "unrelated jobs must not push spurious demand events"
+    );
+
+    // 2) Queue an external-only opsec lease in a background thread -> demand pushes immediately!
+    let target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        prefer_external: Some(true),
+        min_compute_cap: Some([12, 0]),
+        min_vram_bytes: Some(40u64 << 30),
+        min_pcie_bw_gbps: Some(16.0),
+        ..Default::default()
+    };
+    let sock = h.sock(Who::Host).to_path_buf();
+    let waiter_thread = std::thread::spawn(move || {
+        Lease::acquire(&sock, lease_req(Some(target), false), |_| {}).expect("external opsec lease")
+    });
+
+    let d1 = p.until("queued demand", |v| {
+        v["event"] == "demand" && v["eligible_queued"] == 1
+    });
+    assert_eq!(d1["eligible_running_external"], 0);
+    assert_eq!(d1["max_vram_bytes"], 40u64 << 30);
+    assert_eq!(d1["requested_compute_caps"], json!([[12, 0]]));
+    assert_eq!(d1["min_pcie_bw_gbps"], 16.0);
+
+    // 3) Register a matching Blackwell remote GPU -> job admits, demand shifts queued 1 -> running 1!
+    let mut reg = reg_msg("vast-40:0", 0, true);
+    reg["name"] = json!("RTX PRO 6000");
+    reg["compute_cap"] = json!([12, 0]);
+    reg["vram_total_bytes"] = json!(96u64 << 30);
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    let mut lease = waiter_thread.join().expect("opsec lease thread");
+    assert_eq!(lease.assignment.as_ref().unwrap().gpu_id, "vast-40:0");
+    let d2 = p.until("running demand", |v| {
+        v["event"] == "demand" && v["eligible_running_external"] == 1
+    });
+    assert_eq!(d2["eligible_queued"], 0);
+
+    // 4) Send two telemetry samples -> running job's JobTelemetry populates and live_frame shows it!
+    for _ in 0..2 {
+        let ack = p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "vast-40:0",
+            "gpu_util_pct": 96,
+            "mem_util_pct": 52,
+            "vram_used_bytes": 24u64 << 30,
+            "power_watts": 480.0,
+            "power_limit_watts": 700.0,
+            "temp_c": 64,
+            "process_count": 1,
+            "note": "running opsec"
+        }));
+        assert_eq!(ack["ok"], true, "{ack}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let host_status_val = h.status(Who::Host);
+    let host_status: Status = serde_json::from_value(host_status_val.clone()).unwrap();
+    let remote_job = host_status
+        .jobs
+        .iter()
+        .find(|j| j.id == lease.id)
+        .expect("remote job in host status");
+    assert_eq!(remote_job.assigned_gpu.as_deref(), Some("vast-40:0"));
+    let telem = remote_job
+        .telemetry
+        .as_ref()
+        .expect("remote job must accumulate telemetry from update_gpu_telemetry");
+    assert_eq!(telem.samples, 2);
+    assert!(telem.seconds > 0.0);
+    assert_eq!(telem.process_sm_utilization.unwrap().mean.unwrap().round(), 96.0);
+    assert_eq!(telem.power_watts.unwrap().mean.unwrap().round(), 480.0);
+
+    let frame = live_frame(&host_status, false, &LivePrefs::default());
+    let panel_text = frame.panel.join("\n");
+    assert!(panel_text.contains("REMOTE GPU"), "{panel_text}");
+    assert!(panel_text.contains("vast-40:0"), "{panel_text}");
+    assert!(panel_text.contains("running opsec"), "{panel_text}");
+    let running_text = frame.running_rows.join("\n");
+    assert!(
+        running_text.contains("vast-40:0"),
+        "running remote job must be pinned in running_rows with DEVICE=vast-40:0: {running_text}"
+    );
+    assert!(
+        running_text.contains("96 %") && running_text.contains("480 W"),
+        "running remote job must display live UTIL and POWER in status --live: {running_text}"
+    );
+
+    // Container side sees zero external GPUs and zero host remote jobs.
+    let cont_status = h.status(Who::Cont);
+    assert!(
+        cont_status.get("external_gpus").is_none()
+            || cont_status["external_gpus"].as_array().unwrap().is_empty()
+    );
+    assert!(
+        !cont_status["other_jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["handle"] == lease.handle),
+        "container must not see host remote job: {cont_status}"
+    );
+
+    // 5) Release remote job -> demand drops back to 0 running!
+    lease.release();
+    let d3 = p.until("idle demand", |v| {
+        v["event"] == "demand"
+            && v["eligible_queued"] == 0
+            && v["eligible_running_external"] == 0
+    });
+    assert_eq!(d3["max_vram_bytes"], 0);
+
+    h.run_ok(Who::Host, &["cancel", &other_runner.to_string()]);
+    h.run_ok(Who::Cont, &["cancel", &cont_job.to_string()]);
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }

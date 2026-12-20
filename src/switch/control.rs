@@ -178,9 +178,12 @@ async fn connection(
             Request::ArbiterAttach => {
                 Reply::error("arbiter_attach is for gpu-arbiter's own socket")
             }
-            Request::ExternalProvider { provider } => match side {
+            Request::ExternalProvider {
+                provider,
+                watch_runners,
+            } => match side {
                 Side::Host(peer_uid) => {
-                    external_provider_session(d, peer_uid, provider, lines, w).await;
+                    external_provider_session(d, peer_uid, provider, watch_runners, lines, w).await;
                     return;
                 }
                 Side::Container => {
@@ -279,6 +282,7 @@ async fn watch_status_session(
         let tick = match !d.card.configured()
             && d.with(|s| {
                 !s.queue_empty()
+                    || s.all_running().next().is_some()
                     || s.empty_since.is_some()
                     || s.jobs().any(|j| j.state == JobState::Queued)
             })
@@ -2261,10 +2265,13 @@ fn resume_assignment_fields(
 /// Long-lived external GPU provider session on the host socket (`SO_PEERCRED` UID authenticated).
 /// Disconnecting fails closed immediately, unregistering all GPUs owned by this connection and
 /// notifying any running jobs assigned to them with `DeviceLost`.
+/// When `watch_runners` is non-empty, pushes side-scoped `ProviderEvent::Demand` updates on durable
+/// state changes (`d.subscribe_kept()`, never waking the local NVML poller).
 async fn external_provider_session(
     d: Arc<Daemon>,
     peer_uid: u32,
     provider_label: Option<String>,
+    watch_runners: Vec<String>,
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
 ) {
@@ -2278,6 +2285,10 @@ async fn external_provider_session(
             return;
         }
     }
+    if let Err(err) = super::external::validate_watch_runners(&watch_runners) {
+        let _ = write_line(&mut w, &Reply::error(err)).await;
+        return;
+    }
     let conn_id = d.with(|s| {
         let id = s.next_conn;
         s.next_conn += 1;
@@ -2290,12 +2301,36 @@ async fn external_provider_session(
     if write_line(&mut w, &handshake).await.is_err() {
         return;
     }
+    let side = Side::Host(peer_uid);
+    let mut kept_changes = d.subscribe_kept();
+    kept_changes.borrow_and_update();
+    let mut last_demand = if !watch_runners.is_empty() {
+        let initial = d.with(|s| super::external::compute_demand(s, side, &watch_runners));
+        if write_line(&mut w, &initial.to_event()).await.is_err() {
+            return;
+        }
+        Some(initial)
+    } else {
+        None
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<ProviderEvent>();
     loop {
         tokio::select! {
             Some(ev) = rx.recv() => {
                 if write_line(&mut w, &ev).await.is_err() {
                     break;
+                }
+            }
+            changed = kept_changes.changed(), if !watch_runners.is_empty() => {
+                if changed.is_err() {
+                    break;
+                }
+                let next = d.with(|s| super::external::compute_demand(s, side, &watch_runners));
+                if last_demand.as_ref() != Some(&next) {
+                    if write_line(&mut w, &next.to_event()).await.is_err() {
+                        break;
+                    }
+                    last_demand = Some(next);
                 }
             }
             line = lines.next_line() => match line {

@@ -391,6 +391,87 @@ fn validate_runner_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates optional `watch_runners` passed on an `external_provider` handshake.
+pub fn validate_watch_runners(runners: &[String]) -> Result<(), String> {
+    if runners.len() > 32 {
+        return Err("watch_runners may list at most 32 runners".into());
+    }
+    for r in runners {
+        validate_runner_name(r)?;
+    }
+    Ok(())
+}
+
+/// Comparable snapshot of queued/running external demand for one side (`Side::Host(peer_uid)`)
+/// and one provider's `watch_runners` filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDemand {
+    pub eligible_queued: usize,
+    pub eligible_running_external: usize,
+    pub max_vram_bytes: u64,
+    pub requested_compute_caps: Vec<[u32; 2]>,
+    min_pcie_bw_bits: Option<u64>,
+}
+
+impl ExternalDemand {
+    pub fn to_event(&self) -> ProviderEvent {
+        ProviderEvent::Demand {
+            eligible_queued: self.eligible_queued,
+            eligible_running_external: self.eligible_running_external,
+            max_vram_bytes: self.max_vram_bytes,
+            requested_compute_caps: self.requested_compute_caps.clone(),
+            min_pcie_bw_gbps: self.min_pcie_bw_bits.map(f64::from_bits),
+        }
+    }
+}
+
+/// Computes the current external-GPU demand strictly for `viewer`'s own jobs matching `watch_runners`.
+pub fn compute_demand(s: &State, viewer: Side, watch_runners: &[String]) -> ExternalDemand {
+    let mut eligible_queued = 0usize;
+    let mut eligible_running_external = 0usize;
+    let mut max_vram_bytes = 0u64;
+    let mut caps = BTreeSet::<[u32; 2]>::new();
+    let mut min_pcie_bw: Option<f64> = None;
+    for job in s.jobs().filter(|j| j.side == viewer) {
+        let Some(target) = job.spec.execution_target.as_ref() else {
+            continue;
+        };
+        if !target.allow_external {
+            continue;
+        }
+        let Some(runner) = target.runner.as_deref() else {
+            continue;
+        };
+        if !watch_runners.iter().any(|w| w == runner) {
+            continue;
+        }
+        if job.state == JobState::Queued && !job.spec.idle_only {
+            eligible_queued += 1;
+            max_vram_bytes = max_vram_bytes
+                .max(job.reserved_vram())
+                .max(target.min_vram_bytes.unwrap_or(0));
+            if let Some(cc) = target.exact_compute_cap.or(target.min_compute_cap) {
+                caps.insert(cc);
+            }
+            if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
+                min_pcie_bw = Some(min_pcie_bw.map_or(bw, |cur| cur.max(bw)));
+            }
+        } else if matches!(job.state, JobState::Running | JobState::Stopping) && job.is_external() {
+            eligible_running_external += 1;
+        }
+    }
+    ExternalDemand {
+        eligible_queued,
+        eligible_running_external,
+        max_vram_bytes,
+        requested_compute_caps: caps.into_iter().collect(),
+        min_pcie_bw_bits: min_pcie_bw.map(f64::to_bits),
+    }
+}
+
+/// Maximum gap between remote provider telemetry updates counted as one continuous interval (30 s).
+const EXTERNAL_TELEM_MAX_GAP_NS: u64 = 30_000_000_000;
+
 fn validate_registration(
     peer_uid: u32,
     reg: &ExternalGpuRegistration,
@@ -559,6 +640,49 @@ pub fn update_telemetry(
     };
     if persist {
         d.keep();
+    }
+    // Feed remote GPU telemetry into active job(s) running on this external GPU so `status --live`
+    // renders live UTIL / POWER / VRAM stats and tooltips for remote runs too.
+    let has_metrics = gpu_util_pct.is_some()
+        || mem_util_pct.is_some()
+        || vram_used_bytes.is_some()
+        || power_watts.is_some()
+        || temp_c.is_some();
+    if has_metrics {
+        let active_keys: Vec<(Side, u64)> = s
+            .jobs()
+            .filter(|j| j.state == JobState::Running && j.assigned_gpu.as_deref() == Some(gpu_id))
+            .map(|j| (j.side, j.id))
+            .collect();
+        if !active_keys.is_empty() {
+            let shared = active_keys.len() > 1;
+            let figures = crate::gpu::Figures {
+                power_draw: power_watts,
+                power_limit: power_limit_watts,
+                temperature: temp_c,
+                utilization: gpu_util_pct,
+                memory_utilization: mem_util_pct,
+                sm_clock: None,
+                throttle: None,
+                energy: None,
+            };
+            let reading = super::telemetry::Reading {
+                card: &figures,
+                vram: if shared { None } else { vram_used_bytes },
+                sm: gpu_util_pct.unwrap_or(0),
+                memory: mem_util_pct.unwrap_or(0),
+                shared,
+            };
+            let at = super::state::monotonic_ns();
+            for (side, id) in active_keys {
+                if let Some(job) = s.job_mut(side, id) {
+                    if let Some(window) = job.open_grant() {
+                        job.telemetry
+                            .observe(window, at, &reading, EXTERNAL_TELEM_MAX_GAP_NS);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

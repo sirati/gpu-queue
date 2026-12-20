@@ -698,6 +698,16 @@ pub enum ProviderEvent {
         handle: String,
         state: JobState,
     },
+    /// Push demand summary for the provider's own side (`Side::Host(peer_uid)`) and `watch_runners`,
+    /// sent once after handshake and thereafter only when the summary tuple changes.
+    Demand {
+        eligible_queued: usize,
+        eligible_running_external: usize,
+        max_vram_bytes: u64,
+        requested_compute_caps: Vec<[u32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_pcie_bw_gbps: Option<f64>,
+    },
 }
 
 /// Authorized-viewer representation of an external GPU slot in `Status`. Never carries `endpoint`.
@@ -1006,6 +1016,10 @@ pub enum Request {
     ExternalProvider {
         #[serde(default)]
         provider: Option<String>,
+        /// Optional list of runner names to push `ProviderEvent::Demand` updates for (scoped to
+        /// the peer UID's own side; zero polling and zero live NVML poller wakeups).
+        #[serde(default)]
+        watch_runners: Vec<String>,
     },
 }
 
