@@ -273,7 +273,8 @@ fn multi_gpu_dynamic_assignment_prefer_busy_and_env_vars() {
     assert!(parts[4].contains("\"10.0.0.42\""), "{line}");
     assert_eq!(h.job(Who::Host, cli_job)["assigned_gpu"], "vast-10:0");
 
-    // 4) With --prefer-local and free local GPU, job takes local GPU!
+    // 4) With --prefer-local and free local GPU, job takes local GPU (even right after a local departure
+    //    while waiting for the post-departure NVML sample confirmation).
     let mut prefer_local = Lease::acquire(
         h.sock(Who::Host),
         lease_req(
@@ -290,6 +291,44 @@ fn multi_gpu_dynamic_assignment_prefer_busy_and_env_vars() {
     assert_eq!(al.location, GpuLocation::Local);
     assert_eq!(al.gpu_id, "local");
     prefer_local.release();
+
+    // Immediately after releasing local, a second prefer_local must wait for the fresh sample and still take local;
+    // while it holds local, a concurrent prefer_local spills dynamically to an external GPU.
+    let mut prefer_local_after_exit = Lease::acquire(
+        h.sock(Who::Host),
+        lease_req(
+            Some(ExecutionTarget {
+                prefer_external: Some(false),
+                ..target.clone()
+            }),
+            false,
+        ),
+        |_| {},
+    )
+    .expect("prefer_local after exit");
+    assert_eq!(
+        prefer_local_after_exit.assignment.as_ref().unwrap().location,
+        GpuLocation::Local
+    );
+
+    let mut spill = Lease::acquire(
+        h.sock(Who::Host),
+        lease_req(
+            Some(ExecutionTarget {
+                prefer_external: Some(false),
+                ..target.clone()
+            }),
+            false,
+        ),
+        |_| {},
+    )
+    .expect("prefer_local dynamic spill while local busy");
+    assert_eq!(
+        spill.assignment.as_ref().unwrap().location,
+        GpuLocation::External
+    );
+    spill.release();
+    prefer_local_after_exit.release();
 }
 
 #[test]

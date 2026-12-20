@@ -501,6 +501,7 @@ pub fn register_gpu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_telemetry(
+    d: &Daemon,
     s: &mut State,
     conn_id: u64,
     gpu_id: &str,
@@ -536,8 +537,12 @@ pub fn update_telemetry(
     if gpu.active_conn() != Some(conn_id) {
         return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
     }
+    let mut persist = false;
     if let Some(new_state) = state {
-        gpu.state = new_state;
+        if gpu.state != new_state {
+            gpu.state = new_state;
+            persist = true;
+        }
     }
     if let Some(n) = note {
         gpu.note = if n.is_empty() { None } else { Some(n) };
@@ -552,6 +557,9 @@ pub fn update_telemetry(
         process_count,
         last_telemetry_at: Some(now_unix()),
     };
+    if persist {
+        d.keep();
+    }
     Ok(())
 }
 

@@ -911,10 +911,12 @@ impl State {
         self.jobs().filter(|j| j.state == JobState::Running)
     }
 
-    /// Jobs currently running on one specific external GPU.
+    /// Jobs currently holding one specific external GPU (including `Stopping` teardown until exit).
     pub fn external_running<'a>(&'a self, gpu_id: &'a str) -> impl Iterator<Item = &'a Job> {
-        self.jobs()
-            .filter(move |j| j.state == JobState::Running && j.assigned_gpu.as_deref() == Some(gpu_id))
+        self.jobs().filter(move |j| {
+            matches!(j.state, JobState::Running | JobState::Stopping)
+                && j.assigned_gpu.as_deref() == Some(gpu_id)
+        })
     }
 
     /// Host pids of a job's process tree, from the last poll.

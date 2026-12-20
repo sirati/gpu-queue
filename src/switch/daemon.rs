@@ -930,6 +930,31 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
     eprintln!("gpu-switch: job {handle} admitted on external GPU {gpu_id}");
 }
 
+/// True when the local GPU has no known blocker for `job` and is only waiting for a brief
+/// post-departure or startup NVML sample confirmation (`!fresh_after(left_gpu_at)`). Prevents
+/// Pass 3 from immediately spilling a `prefer_local` job onto a paid external GPU during the
+/// short NVML settle window after a local job exits.
+fn local_sample_pending_for(d: &Daemon, s: &State, job: &Job) -> bool {
+    if !job.allows_local() {
+        return false;
+    }
+    if s.ninfer_owns() || (s.switch_to_ninfer && s.ninfer.phase == NPhase::Queued) {
+        return false;
+    }
+    let waiting_for_sample = match super::card::usable(d, s) {
+        super::card::Usable::Card(Some(_)) => !s.view.card.fresh_after(s.left_gpu_at),
+        super::card::Usable::Unanswered(reason) => reason == "waiting for a GPU sample",
+        super::card::Usable::Card(None) | super::card::Usable::Lost(_) => false,
+    };
+    if !waiting_for_sample {
+        return false;
+    }
+    match job.mode() {
+        Mode::Exclusive => s.running().next().is_none(),
+        Mode::Shared => !s.running().any(|r| r.mode() == Mode::Exclusive),
+    }
+}
+
 /// Scans waiting admissible jobs in line order and assigns eligible external-capable jobs to matching free
 /// external GPUs. When `prefer_external_only` is true (Pass 1, before local admission), only assigns
 /// `prefer_external` jobs onto `prefer_busy` external GPUs; when false (Pass 3, after local admission),
@@ -956,6 +981,12 @@ fn admit_external_pass(d: &Daemon, s: &mut State, now: Instant, prefer_external_
                 continue;
             }
             if prefer_external_only && !job.prefers_external() {
+                continue;
+            }
+            if !prefer_external_only
+                && !job.prefers_external()
+                && local_sample_pending_for(d, s, job)
+            {
                 continue;
             }
             super::external::pick_external_gpu(s, job, prefer_external_only)
@@ -1571,6 +1602,7 @@ fn admit_members(d: &Daemon, s: &mut State, now: Instant) {
         .filter(|j| {
             j.state == JobState::Queued
                 && j.mode() == Mode::Shared
+                && j.allows_local()
                 && j.admissible()
                 && j.detached().is_none()
                 && running.contains(&j.party())
@@ -1966,7 +1998,7 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             return;
         }
         run_ended(d, job);
-        let was_running = job.state == JobState::Running;
+        let was_running = matches!(job.state, JobState::Running | JobState::Stopping);
         let external = job.assigned_gpu.clone();
         let handle = job.handle.clone();
         let finished_ts = now_unix();

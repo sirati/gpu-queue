@@ -2353,6 +2353,7 @@ async fn external_provider_session(
                             let res = if state_changed {
                                 d.update(|s| {
                                     super::external::update_telemetry(
+                                        &d,
                                         s,
                                         conn_id,
                                         &gpu_id,
@@ -2370,6 +2371,7 @@ async fn external_provider_session(
                             } else {
                                 d.observe(|s| {
                                     super::external::update_telemetry(
+                                        &d,
                                         s,
                                         conn_id,
                                         &gpu_id,
