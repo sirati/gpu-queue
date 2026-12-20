@@ -1627,13 +1627,15 @@ fn place_in_class(line: &[Waiting], class: u8, p: i8, share: &str, now: u64) -> 
         })
         .collect();
     let waiting = counted.get(&Some(share)).copied().unwrap_or(0);
-    let mut used = [0usize; 21];
+    const PRIORITY_LEVELS: usize =
+        (crate::protocol::PRIORITY_MAX as i16 - crate::protocol::PRIORITY_MIN as i16 + 1) as usize;
+    let mut used = [0usize; PRIORITY_LEVELS];
     let mut idx = line.len();
     while idx > 0 {
         let e = &line[idx - 1];
         let q = e.priority;
-        let level = (q - crate::protocol::PRIORITY_MIN) as usize;
-        let by_priority = e.key.class != 0 && q < p && used[level] < (p - q) as usize;
+        let level = usize::from(q.abs_diff(crate::protocol::PRIORITY_MIN));
+        let by_priority = e.key.class != 0 && q < p && used[level] < usize::from(p.abs_diff(q));
         let by_turn = e.key.class == class
             && q == p
             && e.share.is_some_and(|other| other != share)
@@ -1978,6 +1980,17 @@ mod tests {
         assert_eq!(line.names().iter().position(|n| *n == "B0"), Some(15), "B passes exactly five");
         line.place("B", 5);
         assert_eq!(line.names().iter().position(|n| *n == "B1"), Some(16), "the second B stops behind the first");
+        // Full i8 span: +127 passes exactly 255 entries at -128 without overflow and stops at the 256th.
+        let mut wide = Placed::default();
+        for _ in 0..260 {
+            wide.place("A", i8::MIN);
+        }
+        wide.place("B", i8::MAX);
+        assert_eq!(
+            wide.names().iter().position(|n| *n == "B0"),
+            Some(5),
+            "+127 passes exactly 255 entries at -128"
+        );
     }
 
     #[test]
@@ -2016,15 +2029,17 @@ mod tests {
     /// successor, so its keys differ; where they sort does not.
     fn place_in_d179805(line: &[(Placement, i8)], p: i8, now: u64) -> Placement {
         let back = Placement { class: 1, ns: now };
-        let mut used = [0usize; 21];
+        const PRIORITY_LEVELS: usize =
+            (crate::protocol::PRIORITY_MAX as i16 - crate::protocol::PRIORITY_MIN as i16 + 1) as usize;
+        let mut used = [0usize; PRIORITY_LEVELS];
         let mut idx = line.len();
         while idx > 0 {
             let q = line[idx - 1].1;
             if q >= p {
                 break;
             }
-            let level = (q - crate::protocol::PRIORITY_MIN) as usize;
-            if used[level] >= (p - q) as usize {
+            let level = usize::from(q.abs_diff(crate::protocol::PRIORITY_MIN));
+            if used[level] >= usize::from(p.abs_diff(q)) {
                 break;
             }
             used[level] += 1;
@@ -2057,17 +2072,19 @@ mod tests {
         };
         for case in 0..20_000 {
             let requeued = if case % 2 == 0 { 0 } else { random(3) };
+            let wide = case % 4 >= 2;
+            let (span, offset): (u64, i16) = if wide { (256, 128) } else { (21, 10) };
             let mut ns = 1 + random(3);
             let mut line = Vec::new();
             for _ in 0..requeued {
-                line.push((Placement { class: 0, ns }, random(21) as i8 - 10));
+                line.push((Placement { class: 0, ns }, (random(span) as i16 - offset) as i8));
                 ns += 1 + random(3);
             }
             for _ in 0..random(12) {
-                line.push((k(ns), random(21) as i8 - 10));
+                line.push((k(ns), (random(span) as i16 - offset) as i8));
                 ns += 1 + random(3);
             }
-            let p = random(21) as i8 - 10;
+            let p = (random(span) as i16 - offset) as i8;
             let now = ns + 1000;
             let fresh: Vec<_> = line.iter().copied().filter(|(key, _)| key.class == 1).collect();
             let placed = place_in(&alone(&line), p, "a", now);
@@ -6555,6 +6572,7 @@ mod tests {
                     "preparation_places": 2,
                     "preparation_places_per_share": 2
                 }));
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((91 << 20, 60 << 20));
                 observe(&d, foreign_sample(32 * GIB, 8 * GIB, &[]));
 
                 let excl_spec = || JobSpec {

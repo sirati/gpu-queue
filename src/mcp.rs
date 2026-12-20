@@ -1025,7 +1025,8 @@ mod tests {
             (json!({"timeout_secs": 3601}), "1..=3600"),
             (json!({"timeout_secs": "60"}), "timeout_secs is required"),
             (json!({"category": "fun"}), "category"),
-            (json!({"priority": 11}), "priority"),
+            (json!({"priority": 128}), "priority"),
+            (json!({"priority": -129}), "priority"),
             (json!({"cwd": "/nonexistent-dir"}), "not a directory"),
         ] {
             let mut args = ok.clone();

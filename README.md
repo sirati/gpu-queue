@@ -190,7 +190,7 @@ head enters when `available ≥ request`, or when the card is otherwise
 empty. Samples are polled, so actual usage lags by up to
 `gpu_poll_interval_secs`; a just-admitted job counts at its declaration.
 
-**Priority** (`--priority p`, −10..10, default 0). From the back of the
+**Priority** (`--priority p`, −128..127, default 0). From the back of the
 line, a new entry passes waiting entries of lower priority q, at most
 p − q of each level, never one of equal or higher priority. This includes
 negative q: priority 0 passes a −1 job once. A fresh entry never passes a
@@ -317,7 +317,7 @@ prints one state word:
 On either socket, a process sends one line:
 
 ```
-{"op":"lease","mode":"exclusive"|"shared","vram":<bytes, shared only, >0>,"label":"<text>","priority":<-10..10, default 0>}
+{"op":"lease","mode":"exclusive"|"shared","vram":<bytes, shared only, >0>,"label":"<text>","priority":<-128..127, default 0>}
 ```
 
 Every line the daemon sends on this connection carries

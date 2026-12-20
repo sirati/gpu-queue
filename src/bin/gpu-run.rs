@@ -31,7 +31,7 @@ usage: gpu-run [--socket PATH] COMMAND
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
                                  C: train benchmark accuracy test eval inference other.
-                                 N: -10..10 or max<N> (e.g. max0, max10), default 0
+                                 N: -128..127 or max<N> (e.g. max0, max10), default 0
                                  SECS: SIGTERM the job after this long running, SIGKILL
                                  10 s later (default: no limit)
                                  S: the share whose turn it takes in the line (default:
@@ -64,7 +64,7 @@ usage: gpu-run [--socket PATH] COMMAND
   wait ID [--report]             block until job ID ends; exit with its exit code
                                  (--report: print how it went, with its log's end on failure)
   logs ID [-f]                   print (or follow) the job's combined stdout/stderr
-  priority ID|HANDLE N|maxN      change the priority of your queued job (-10..10 or maxN)
+  priority ID|HANDLE N|maxN      change the priority of your queued job (-128..127 or maxN)
   cancel ID                      remove a queued job, or SIGTERM a running one
   kill HANDLE                    host side: SIGINT/SIGTERM/SIGKILL a container job
   set-host-cache MIB [--apply-now]

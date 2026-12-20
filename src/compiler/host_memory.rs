@@ -1940,7 +1940,7 @@ impl HostMemory {
         &mut self,
         sample: &Snapshot,
         headroom: u64,
-        held: BTreeMap<String, u64>,
+        held: BTreeMap<String, u128>,
         phase: Persisting,
         mut budget: Budget,
         record: &mut Record,

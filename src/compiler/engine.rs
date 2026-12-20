@@ -1029,11 +1029,11 @@ impl Engine {
     }
 
     /// What each party holds of its running compilers with a runtime contract, weighed by its priority.
-    fn held(&self, amount: impl Fn(&Running) -> u64) -> BTreeMap<String, u64> {
+    fn held(&self, amount: impl Fn(&Running) -> u64) -> BTreeMap<String, u128> {
         let mut held = BTreeMap::new();
         for running in self.running.values().filter(|running| running.contracted(&self.instance.boot_id)) {
             let group = running.record["group_id"].as_str().unwrap_or_default();
-            let charged: &mut u64 = held.entry(self.parties.of(group).to_owned()).or_default();
+            let charged: &mut u128 = held.entry(self.parties.of(group).to_owned()).or_default();
             *charged = charged
                 .saturating_add(fairness::charge(amount(running), self.parties.priority(group)));
         }
@@ -2630,7 +2630,7 @@ impl Engine {
         (shares, free_slots)
     }
     /// Each party's RAM holding of running compilers: their ordinary reservations, what they hold of the budget.
-    fn ram_held(&self) -> BTreeMap<String, u64> {
+    fn ram_held(&self) -> BTreeMap<String, u128> {
         self.held(|running| running.ordinary(self.config.average_ram))
     }
     fn reserved(&self, sample: &Snapshot) -> (BTreeSet<usize>, u64) {
@@ -4982,16 +4982,22 @@ mod tests {
                 "group":{"group_id":id,"jobs":[]}})
         };
         assert_eq!(
-            engine.requested(urgent("urgent", 10)).await.unwrap()["priority"],
-            10
+            engine.requested(urgent("urgent", 127)).await.unwrap()["priority"],
+            127
         );
-        assert!(engine.requested(urgent("beyond", 11)).await.is_err());
+        assert_eq!(
+            engine.requested(urgent("lowest", -128)).await.unwrap()["priority"],
+            -128
+        );
+        assert!(engine.requested(urgent("beyond", 128)).await.is_err());
+        assert!(engine.requested(urgent("below", -129)).await.is_err());
         let restored = restore_of(&engine).await;
         let held = |id: &str| (restored.parties.of(id).to_owned(), restored.parties.priority(id));
         assert_eq!(held("recorded"), ("alpha".to_owned(), 3), "a legacy group keeps its party file");
         assert_eq!(held("legacy"), (party::UNATTRIBUTED.to_owned(), 0), "a legacy group without one is unattributed");
         assert_eq!(held("new"), ("beta".to_owned(), 10), "a record's own party wins over an orphan party file");
-        assert_eq!(restored.parties.priority("urgent"), 10);
+        assert_eq!(restored.parties.priority("urgent"), 127);
+        assert_eq!(restored.parties.priority("lowest"), -128);
         wrote(&file("groups", "unknown"), &json!({"group":group("unknown"),"party":"p","priority":0,"unknown":1})).await;
         assert!(
             Engine::restore(engine.handoff_config(), Clock::system(), Store::default(), Instance::current().unwrap(), attribution()).await.is_err(),

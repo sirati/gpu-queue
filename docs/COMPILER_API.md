@@ -361,7 +361,7 @@ remaining declared runtime among active jobs.
 
 Use `category="benchmark"` for timing, `"accuracy"` for numerical accuracy,
 `"test"` for correctness or resource checks, and `"other"` for other work.
-Priority ranges from -10 through 10, with zero as the default. Positive priority
+Priority ranges from -128 through 127, with zero as the default. Positive priority
 may advance work according to the GPU queue's fairness rules; it does not bypass
 capacity or exclusivity. Names should identify the kernel, feature, operation and
 actual source commit.

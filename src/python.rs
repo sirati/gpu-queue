@@ -81,9 +81,11 @@ fn parse_py_priority(priority: Option<&Bound<'_, PyAny>>) -> PyResult<(i8, Optio
             PriorityArg::Max(m) => Ok((0, Some(m))),
         };
     }
-    let p: i64 = obj
-        .extract()
-        .map_err(|_| PyValueError::new_err("priority must be an int (-10..10) or 'max<N>'"))?;
+    let p: i64 = obj.extract().map_err(|_| {
+        PyValueError::new_err(format!(
+            "priority must be an int ({PRIORITY_MIN}..{PRIORITY_MAX}) or 'max<N>'"
+        ))
+    })?;
     if !(i64::from(PRIORITY_MIN)..=i64::from(PRIORITY_MAX)).contains(&p) {
         return Err(PyValueError::new_err(format!(
             "priority must be {PRIORITY_MIN}..{PRIORITY_MAX} or 'max<N>'"

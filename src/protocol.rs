@@ -60,10 +60,10 @@ impl Category {
     }
 }
 
-pub const PRIORITY_MIN: i8 = -10;
-pub const PRIORITY_MAX: i8 = 10;
+pub const PRIORITY_MIN: i8 = i8::MIN;
+pub const PRIORITY_MAX: i8 = i8::MAX;
 
-/// Parsed priority specification: either a normal `-10..=10` priority or a `max<N>` front-of-queue priority.
+/// Parsed priority specification: either a normal `-128..=127` priority or a `max<N>` front-of-queue priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PriorityArg {
     Normal(i8),
@@ -79,7 +79,7 @@ impl PriorityArg {
     }
 }
 
-/// Parses either a normal integer priority (`-10..=10`) or `max<N>` (e.g. `max0`, `max10`, `max100`).
+/// Parses either a normal integer priority (`-128..=127`) or `max<N>` (e.g. `max0`, `max10`, `max100`).
 pub fn parse_priority_arg(text: &str) -> Result<PriorityArg, String> {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix("max") {
@@ -2274,15 +2274,20 @@ mod device_loss_tests {
         assert_eq!(parse_priority_arg("0").unwrap(), PriorityArg::Normal(0));
         assert_eq!(parse_priority_arg("-10").unwrap(), PriorityArg::Normal(-10));
         assert_eq!(parse_priority_arg("10").unwrap(), PriorityArg::Normal(10));
+        assert_eq!(parse_priority_arg("-128").unwrap(), PriorityArg::Normal(-128));
+        assert_eq!(parse_priority_arg("127").unwrap(), PriorityArg::Normal(127));
         assert_eq!(parse_priority_arg("max0").unwrap(), PriorityArg::Max(0));
         assert_eq!(parse_priority_arg("max42").unwrap(), PriorityArg::Max(42));
         assert!(parse_priority_arg("max-1").is_err());
         assert!(parse_priority_arg("max").is_err());
-        assert!(parse_priority_arg("11").is_err());
+        assert!(parse_priority_arg("-129").is_err());
+        assert!(parse_priority_arg("128").is_err());
         assert_eq!(format_priority(0, Some(10), false), "max10");
         assert_eq!(format_priority(0, None, true), "idle");
         assert_eq!(format_priority(-2, None, true), "idle(-2)");
+        assert_eq!(format_priority(-128, None, true), "idle(-128)");
         assert_eq!(format_priority(5, None, false), "5");
+        assert_eq!(format_priority(127, None, false), "127");
 
         // Kernel with NONE cell
         let k = build_identity(

@@ -48,12 +48,18 @@ fn unit(path: &str) -> String {
     format!("/{}", components[..through].join("/"))
 }
 
-/// Priorities share the GPU line's range.
+/// Priorities share the GPU line's range (`-128..=127`).
 pub fn bounded(priority: i64) -> Result<i8, String> {
     i8::try_from(priority)
         .ok()
-        .filter(|p| (-10..=10).contains(p))
-        .ok_or_else(|| "priority must be an integer between -10 and 10".into())
+        .filter(|p| (crate::protocol::PRIORITY_MIN..=crate::protocol::PRIORITY_MAX).contains(p))
+        .ok_or_else(|| {
+            format!(
+                "priority must be an integer between {} and {}",
+                crate::protocol::PRIORITY_MIN,
+                crate::protocol::PRIORITY_MAX
+            )
+        })
 }
 /// A submission's priority; unstated means 0.
 pub fn priority(request: &serde_json::Value) -> Result<i8, String> {
@@ -127,9 +133,11 @@ mod tests {
         assert_eq!(parties.of("g"), "campaign");
         assert_eq!((parties.priority("g"), parties.priority("legacy")), (10, 0));
         assert_eq!(priority(&serde_json::json!({})), Ok(0));
-        assert_eq!(priority(&serde_json::json!({"priority": -10})), Ok(-10));
+        assert_eq!(priority(&serde_json::json!({"priority": -128})), Ok(-128));
+        assert_eq!(priority(&serde_json::json!({"priority": 127})), Ok(127));
         for invalid in [
-            serde_json::json!(11),
+            serde_json::json!(-129),
+            serde_json::json!(128),
             serde_json::json!(2.5),
             serde_json::json!("10"),
         ] {

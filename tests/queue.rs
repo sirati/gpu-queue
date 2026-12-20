@@ -80,7 +80,11 @@ fn submit_requires_a_mode() {
             "not a VRAM size",
         ),
         (
-            vec!["submit", "--exclusive", "--priority", "11", "--", "true"],
+            vec!["submit", "--exclusive", "--priority", "128", "--", "true"],
+            "priority",
+        ),
+        (
+            vec!["submit", "--exclusive", "--priority", "-129", "--", "true"],
             "priority",
         ),
         (
@@ -412,9 +416,15 @@ fn edit_priority_preserves_identity_and_uses_original_arrival_order() {
     change(handle, "max3");
     assert_eq!(h.job(Who::Host, b)["position"], 1);
     assert!(!h.run(Who::Cont, &["priority", handle, "max9"]).status.success());
-    assert!(!h.run(Who::Host, &["priority", handle, "11"]).status.success());
+    assert!(!h.run(Who::Host, &["priority", handle, "128"]).status.success());
+    assert!(!h.run(Who::Host, &["priority", handle, "-129"]).status.success());
     assert!(!h.run(Who::Host, &["priority", &blk.to_string(), "2"]).status.success());
     assert_eq!(h.job(Who::Host, b)["max_priority"], 3);
+    change(handle, "127");
+    assert_eq!(h.job(Who::Host, b)["priority"], 127);
+    assert!(h.job(Who::Host, b)["max_priority"].is_null());
+    change(handle, "-128");
+    assert_eq!(h.job(Who::Host, b)["priority"], -128);
     change(handle, "-1");
     let after = h.job(Who::Host, b);
     assert_eq!(after["priority"], -1);

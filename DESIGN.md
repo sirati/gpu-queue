@@ -370,7 +370,7 @@ reasons. The daemon's state, cache and any files of its own are private to the
   Their own jobs show it by id; the other side's by handle; Python leases as
   entries in the line. Add the position and the priority to the cross-side
   view: handle, state, position, mode, VRAM, cooperative, priority.
-- **Priority.** Set at submit with `--priority N`, N from -10 to 10, default
+- **Priority.** Set at submit with `--priority N`, N from -128 to 127, default
   0. Python leases count as 0.
 - **The skip rule.** A job of priority p may pass waiting jobs of a lower
   priority q, at most p − q of them for each lower level q, counted separately

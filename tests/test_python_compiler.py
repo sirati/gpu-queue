@@ -282,15 +282,16 @@ class PythonCompilerTests(unittest.TestCase):
             self.api.CompileResult.from_json({**receipt, 'attempt': {**receipt['attempt'], 'cause': 'exploded'}})
 
     def test_claims_and_submissions_carry_their_priority(self):
-        with self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=10):
+        with self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=127):
             claim, = self.queue.health()['host_memory']['claims']
-            self.assertEqual(claim['priority'], 10)
-        self.queue.submit(self.api.CompileGroup('urgent', [self.job('quick', 'pass')]), priority=-10)
+            self.assertEqual(claim['priority'], 127)
+        self.queue.submit(self.api.CompileGroup('urgent', [self.job('quick', 'pass')]), priority=-128)
         self.queue.wait('urgent', self.token())
-        with self.assertRaisesRegex(ValueError, 'between -10 and 10'):
-            self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=11)
-        with self.assertRaisesRegex(ValueError, 'between -10 and 10'):
-            self.queue.submit(self.api.CompileGroup('invalid', [self.job('never', 'pass')]), priority=11)
+        for bad in (-129, 128):
+            with self.assertRaisesRegex(ValueError, 'between -128 and 127'):
+                self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=bad)
+            with self.assertRaisesRegex(ValueError, 'between -128 and 127'):
+                self.queue.submit(self.api.CompileGroup('invalid', [self.job('never', 'pass')]), priority=bad)
 
     def test_a_protection_reserves_nothing_and_is_held_until_released(self):
         with self.api.HostMemoryProtection(label='qad', state_dir=str(self.state)) as protection:
@@ -716,7 +717,7 @@ child.communicate(timeout=10)
                 refused()
             self.assertNotIsInstance(caught.exception, self.api.AuthorityUnavailable)
         with self.assertRaises(ValueError):
-            self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=11)
+            self.api.HostMemoryClaim(memory_bytes=8 << 20, state_dir=str(self.state), priority=128)
         with self.assertRaises(TypeError):
             self.queue.wait('unknown-group')
 

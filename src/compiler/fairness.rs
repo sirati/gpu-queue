@@ -3,24 +3,25 @@
 //! What a party was served before never counts, so a long-running large
 //! campaign keeps its share while a new small one takes its turn.
 //! Priority weighs a party's share: holdings are charged at their amount divided
-//! by the weight 1+p, or multiplied by 1-p below zero, so a priority-10 party
-//! holds eleven times the share of a priority-0 one and nothing starves.
+//! by the weight 1+p, or multiplied by 1-p below zero, across the full i8 range
+//! (-128..=127), so higher priority holds a proportionally larger share and nothing starves.
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
 
-// Divisible by every weight 1..=11, so space charges stay exact integers.
-const SCALE: u64 = 27720;
+// 4 * lcm(1..=32): divisible by every weight 1..=32, 64, and 128, and small
+// enough that u64::MAX * SCALE * 129 never overflows u128.
+const SCALE: u128 = 577_614_211_574_400;
 
-fn weight(priority: i8) -> (u64, u64) {
+fn weight(priority: i8) -> (u128, u128) {
     let priority = i64::from(priority);
-    (1 + priority.max(0) as u64, 1 + (-priority).max(0) as u64)
+    (1 + priority.max(0) as u128, 1 + (-priority).max(0) as u128)
 }
 /// Space held at a priority, in comparable units.
-pub fn charge(amount: u64, priority: i8) -> u64 {
+pub fn charge(amount: u64, priority: i8) -> u128 {
     let (above, below) = weight(priority);
-    amount.saturating_mul(SCALE / above * below)
+    u128::from(amount).saturating_mul(SCALE).saturating_mul(below) / above
 }
 /// When a party last took a slot, in Unix seconds; one that never did is oldest.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,11 +42,11 @@ impl PartialOrd for LastTurn {
 /// goes next to the party holding the least of it. A party's own requests keep
 /// their order; equal holdings go to the earliest request.
 pub struct Shares<T> {
-    held: BTreeMap<String, u64>,
+    held: BTreeMap<String, u128>,
     waiting: BTreeMap<String, BTreeSet<T>>,
 }
 impl<T: Ord> Shares<T> {
-    pub fn new(held: BTreeMap<String, u64>) -> Self {
+    pub fn new(held: BTreeMap<String, u128>) -> Self {
         Self {
             held,
             waiting: BTreeMap::new(),
@@ -76,7 +77,7 @@ impl<T: Ord> Shares<T> {
         let request = self.waiting.get_mut(&party)?.pop_first()?;
         Some((party, request))
     }
-    pub fn grant(&mut self, party: &str, amount: u64) {
+    pub fn grant(&mut self, party: &str, amount: u128) {
         let held = self.held.entry(party.to_owned()).or_default();
         *held = held.saturating_add(amount);
     }
@@ -98,7 +99,18 @@ mod tests {
     fn priority_weighs_holdings_symmetrically() {
         assert_eq!(charge(11, 10), charge(1, 0));
         assert_eq!(charge(1, -10), charge(11, 0));
-        assert_eq!(charge(5 << 40, 0), (5 << 40) * SCALE);
+        assert_eq!(charge(128, 127), charge(1, 0));
+        assert_eq!(charge(1, -128), charge(129, 0));
+        assert_eq!(charge(5 << 40, 0), u128::from(5u64 << 40) * SCALE);
+        assert_eq!(charge(5 << 40, -128), u128::from(5u64 << 40) * SCALE * 129);
+        assert_eq!(charge(u64::MAX, -128), u128::from(u64::MAX) * SCALE * 129);
+        for p in i8::MIN..i8::MAX {
+            assert!(
+                charge(1, p) > charge(1, p + 1) && charge(1, p + 1) > 0,
+                "strictly monotonic at {p} -> {}",
+                p + 1
+            );
+        }
     }
     #[test]
     fn equal_slot_holdings_go_to_the_oldest_turn_whatever_was_served_before() {
