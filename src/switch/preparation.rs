@@ -1752,6 +1752,13 @@ pub fn transfer(job: &mut Job, requester: u32, to: ProcessIdentity) -> Result<()
     job.runner_pid = to.pid;
     job.pid_host = Some(to.pid);
     job.process_started = Some(to.birth);
+    let mut lineage = crate::agent_detect::capture_supervisor_lineage(to.pid);
+    for entry in &job.lineage {
+        if !lineage.contains(entry) {
+            lineage.push(*entry);
+        }
+    }
+    job.lineage = lineage;
     Ok(())
 }
 

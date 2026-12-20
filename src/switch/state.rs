@@ -127,6 +127,18 @@ pub struct Job {
     pub alerts: Vec<crate::protocol::JobAlert>,
     /// Alert kinds already fired for this job (each `(job, alert_kind)` can only trigger/steer once).
     pub alerts_fired: HashSet<crate::protocol::AlertKind>,
+    /// Buffered alerts waiting for this job's batch window (2 min for train, 10 s for non-train, or job end).
+    pub pending_alerts: Vec<(crate::protocol::AlertKind, String)>,
+    /// True once the 2-minute training efficiency check has been evaluated for this job (persists across yields).
+    pub train_efficiency_checked: bool,
+    /// Run number whose initial startup alert batch window has already flushed.
+    pub alert_batch_flushed_run: u32,
+    /// Monotonic instant when the job entered its main `running` phase (after any `starting` phase).
+    pub main_phase_started_at: Option<Instant>,
+    /// Cumulative telemetry seconds recorded before the current run began (for per-run batch windows).
+    pub run_telem_baseline_secs: f64,
+    /// `(pid, birth_ticks)` starting at peer PID and walking supervisor ancestors for cooperative continuation.
+    pub lineage: Vec<(u32, u64)>,
     /// Thread IDs whose CPU niceness was lowered to `-1` while this exclusive job used < half the host cores,
     /// mapped to their original nice values for restoration.
     pub boosted_nice: HashMap<u32, i32>,
@@ -336,10 +348,18 @@ impl Job {
     /// Every recorded violation and every loss association again, for a holder that reattached; it ignores those
     /// it heard.
     pub fn replay_notices(&self) {
-        for violation in &self.violations {
+        for violation in self
+            .violations
+            .iter()
+            .filter(|v| self.runs == 0 || v.run == self.runs)
+        {
             self.violation_notice(violation.clone());
         }
-        for grant in &self.device_lost {
+        for grant in self
+            .device_lost
+            .iter()
+            .filter(|g| self.runs == 0 || g.run == self.runs)
+        {
             self.loss_notice(grant.clone());
         }
     }

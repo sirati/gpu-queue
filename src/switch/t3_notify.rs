@@ -1,5 +1,6 @@
 //! T3 Code agent title lookup (`threads:read-title`), alert steering (`threads:notify`), per-job
-//! alert deduplication, and per-cluster 30-minute rate limiting with deduplicated final summaries.
+//! alert deduplication and batching (2 min for training, 10 s for non-training), and suite/cluster-wide
+//! single-message coalescing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,11 +17,23 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::agent_detect::t3_thread_id;
-use crate::protocol::{now_unix, AlertKind, JobAlert};
-use crate::switch::state::{Job, Side};
+use crate::protocol::{AlertKind, Category, JobAlert, JobKind, JobState, Mode};
+use crate::switch::daemon::Daemon;
+use crate::switch::state::{Job, Side, State};
 
 const TITLE_CACHE_TTL: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-job startup alert batching delay for non-training jobs (and post-2-min training resumes).
+pub const NON_TRAIN_ALERT_BATCH_SECS: f64 = 10.0;
+/// Fallback wall-clock delay for stalled training jobs that never accumulate telemetry.
+pub const TRAIN_STALLED_ALERT_BATCH_SECS: f64 = 120.0;
+/// Upper safety bound waiting for `check_train_efficiency` when telemetry stalls mid-run.
+const TRAIN_EFFICIENCY_WAIT_FALLBACK_SECS: f64 = 135.0;
+/// Grace window so exclusive `--mean-power-alert` / `--mean-usage-alert` (>10 s telemetry)
+/// coalesce into the same 10-second non-train startup batch.
+const MEAN_ALERT_COALESCE_FALLBACK_SECS: f64 = 13.0;
+/// Suite/cluster coalescing window when multiple concurrent jobs in a suite are active.
+pub const SUITE_COALESCE_SECS: f64 = 10.0;
 
 /// Resolved T3 thread identity returned by `GET /api/orchestration/threads/{threadId}/title`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,22 +70,110 @@ impl ThreadTitleInfo {
     }
 }
 
-/// Per-cluster alert tracking stored in `State`.
+/// Logical suite or cluster key for coalescing alerts from associated jobs into a single message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuiteIdentity {
+    /// Map key scoped to `(agent_id, suite)`.
+    pub key: String,
+    /// Human-readable name shown in the combined suite message.
+    pub display_name: String,
+    /// True when explicitly declared via `--cluster` (never expires while daemon holds state).
+    pub explicit_cluster: bool,
+}
+
+/// Maps a job to its suite/cluster grouping for T3 alert coalescing.
+/// - Explicit `--cluster` always groups all jobs of `(agent_id, cluster)`.
+/// - Kernel suites (`JobKind::Kernel`) without `--cluster` group by `(agent_id, kernel, main_name, rev)`.
+/// - Non-training experiment/model sweeps without `--cluster` group by `(agent_id, kind, main_name, rev)`.
+/// - Non-cooperative training sweeps without `--cluster` group by `(agent_id, train, main_name, rev)`.
+/// - Cooperative standalone training jobs (without `--cluster`) return `None` because they already
+///   keep one task ID and alert history across cooperative yields.
+pub fn alert_suite_key(job: &Job) -> Option<SuiteIdentity> {
+    let agent_id = job.spec.agent_id.as_deref()?;
+    t3_thread_id(agent_id)?;
+    if let Some(cluster) = job.spec.cluster.as_deref().filter(|c| !c.trim().is_empty()) {
+        return Some(SuiteIdentity {
+            key: format!("{agent_id}\0cluster:{cluster}"),
+            display_name: cluster.to_string(),
+            explicit_cluster: true,
+        });
+    }
+    let id = job.spec.identity.as_ref()?;
+    let rev = id
+        .git_commit
+        .as_deref()
+        .or(id.git_branch.as_deref())
+        .unwrap_or("");
+    if id.kind == JobKind::Kernel {
+        return Some(SuiteIdentity {
+            key: format!("{agent_id}\0suite:kernel:{}:{rev}", id.main_name),
+            display_name: id.main_name.clone(),
+            explicit_cluster: false,
+        });
+    }
+    if job.spec.category != Category::Train {
+        return Some(SuiteIdentity {
+            key: format!(
+                "{agent_id}\0suite:{}:{}:{rev}",
+                id.kind.as_str(),
+                id.main_name
+            ),
+            display_name: id.main_name.clone(),
+            explicit_cluster: false,
+        });
+    }
+    if !job.spec.cooperative {
+        return Some(SuiteIdentity {
+            key: format!("{agent_id}\0suite:train:{}:{rev}", id.main_name),
+            display_name: id.main_name.clone(),
+            explicit_cluster: false,
+        });
+    }
+    None
+}
+
+/// Per-cluster / per-suite alert tracking stored across smooth handovers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClusterState {
-    /// Active (queued/running/stopping) jobs belonging to this cluster.
+    /// Active (queued/running/stopping) jobs belonging to this suite/cluster.
     #[serde(default)]
     pub active_jobs: HashSet<(Side, u64)>,
-    /// Last unix timestamp when an alert of `AlertKind` was steered live for this cluster.
+    /// Legacy cooldown map retained for backward compatibility with older snapshots.
     #[serde(default)]
     pub last_steered: HashMap<AlertKind, f64>,
-    /// Extra alerts suppressed by the 30-minute per-cluster cooldown, accumulated for the final summary.
+    /// Extra alerts suppressed after the suite's single live message was sent.
     /// Maps `AlertKind -> (representative_text, count)`.
     #[serde(default)]
     pub suppressed: BTreeMap<AlertKind, (String, u32)>,
-    /// Agent ID associated with this cluster (for delivering the final cluster summary).
+    /// Agent ID associated with this suite/cluster.
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// Human-readable display name for this cluster or suite.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// True when backed by an explicit `--cluster`.
+    #[serde(default)]
+    pub explicit_cluster: bool,
+    /// True once this suite/cluster has already delivered its single live T3 alert message.
+    #[serde(default)]
+    pub sent_live: bool,
+    /// Alerts currently coalescing before the suite's single live send.
+    #[serde(default)]
+    pub pending_batch: BTreeMap<AlertKind, (String, u32)>,
+    /// Distinct jobs that contributed alerts to `pending_batch`.
+    #[serde(default)]
+    pub pending_jobs: HashSet<(Side, u64)>,
+    /// Representative handle and label for `pending_batch`.
+    #[serde(default)]
+    pub sample_handle: Option<String>,
+    #[serde(default)]
+    pub sample_label: Option<String>,
+    /// Unix timestamp when `pending_batch` becomes due for delivery.
+    #[serde(default)]
+    pub batch_due_at: Option<f64>,
+    /// Last unix timestamp of activity (register, alert, or finish) in this suite.
+    #[serde(default)]
+    pub last_activity: f64,
 }
 
 /// Background request handled by the T3 notifier task.
@@ -91,7 +192,7 @@ pub enum NotifyTask {
 }
 
 /// Shared handle held by `Daemon` for non-blocking T3 title lookups, steering notifications,
-/// and per-cluster alert rate limiting / final summaries.
+/// and per-job / per-suite alert batching and deduplication.
 pub struct T3Notifier {
     tx: Option<mpsc::UnboundedSender<NotifyTask>>,
     titles: Arc<Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>>,
@@ -189,18 +290,25 @@ impl T3Notifier {
         }
     }
 
-    pub fn register_job(&self, side: Side, id: u64, cluster: Option<&str>, agent_id: Option<&str>) {
-        let Some(cluster) = cluster else {
+    pub fn register_job(&self, job: &Job) {
+        let Some(suite) = alert_suite_key(job) else {
             return;
         };
+        let now_ts = crate::protocol::now_unix();
         let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(cluster.to_string()).or_default();
-        entry.active_jobs.insert((side, id));
+        let entry = guard.entry(suite.key).or_default();
+        entry.active_jobs.insert((job.side, job.id));
         if entry.agent_id.is_none() {
-            entry.agent_id = agent_id.map(str::to_string);
+            entry.agent_id = job.spec.agent_id.clone();
         }
+        if entry.display_name.is_none() {
+            entry.display_name = Some(suite.display_name);
+        }
+        entry.explicit_cluster |= suite.explicit_cluster;
+        entry.last_activity = now_ts;
     }
 
+    /// Immediately records and delivers a single alert (used by direct callers/tests).
     pub fn record_alert(
         &self,
         job: &mut Job,
@@ -209,40 +317,156 @@ impl T3Notifier {
         cooldown_secs: f64,
         now_ts: f64,
     ) -> bool {
-        let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
-        record_alert(self, &mut guard, job, kind, text, cooldown_secs, now_ts)
+        if !queue_job_alert(job, kind, text, now_ts) {
+            return false;
+        }
+        let items = std::mem::take(&mut job.pending_alerts);
+        self.deliver_job_batch(job, items, cooldown_secs, now_ts)
     }
 
-    pub fn finish_job(&self, side: Side, id: u64, cluster: Option<&str>) {
-        let Some(cluster_name) = cluster else {
+    /// Delivers a flushed batch of alerts from one job, either directly (for standalone jobs) or
+    /// through its suite/cluster single-message deduplicator.
+    pub fn deliver_job_batch(
+        &self,
+        job: &Job,
+        items: Vec<(AlertKind, String)>,
+        cooldown_secs: f64,
+        now_ts: f64,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let Some(agent_id) = job.spec.agent_id.clone() else {
+            return false;
+        };
+        if t3_thread_id(&agent_id).is_none() {
+            return false;
+        }
+        let job_label = job_display_label(job);
+
+        let Some(suite) = alert_suite_key(job) else {
+            let (req_id, body) = format_standalone_batch(job, &items, now_ts);
+            self.steer(&agent_id, req_id, job.handle.clone(), job_label, body);
+            return true;
+        };
+
+        let to_send = {
+            let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(suite.key.clone()).or_default();
+            if entry.agent_id.is_none() {
+                entry.agent_id = Some(agent_id.clone());
+            }
+            if entry.display_name.is_none() {
+                entry.display_name = Some(suite.display_name.clone());
+            }
+            entry.explicit_cluster |= suite.explicit_cluster;
+            if !entry.explicit_cluster
+                && entry.sent_live
+                && entry.active_jobs.is_empty()
+                && entry.last_activity > 0.0
+                && now_ts - entry.last_activity > cooldown_secs
+            {
+                entry.sent_live = false;
+                entry.suppressed.clear();
+            }
+            entry.last_activity = now_ts;
+
+            if entry.sent_live {
+                for (kind, text) in items {
+                    entry
+                        .suppressed
+                        .entry(kind)
+                        .and_modify(|(_, count)| *count = count.saturating_add(1))
+                        .or_insert((text, 1));
+                }
+                return false;
+            }
+
+            for (kind, text) in items {
+                entry
+                    .pending_batch
+                    .entry(kind)
+                    .and_modify(|(_, count)| *count = count.saturating_add(1))
+                    .or_insert((text, 1));
+            }
+            entry.pending_jobs.insert((job.side, job.id));
+            entry.sample_handle.get_or_insert_with(|| job.handle.clone());
+            entry.sample_label.get_or_insert_with(|| job_label.clone());
+
+            let other_active = entry
+                .active_jobs
+                .iter()
+                .any(|&key| key != (job.side, job.id));
+            if !other_active {
+                take_suite_dispatch(&suite.key, entry, now_ts, false)
+            } else {
+                let due = *entry
+                    .batch_due_at
+                    .get_or_insert(now_ts + SUITE_COALESCE_SECS);
+                if now_ts >= due {
+                    take_suite_dispatch(&suite.key, entry, now_ts, true)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((agent, req_id, handle, label, body)) = to_send {
+            self.steer(&agent, req_id, handle, label, body);
+            return true;
+        }
+        false
+    }
+
+    /// Flushes any suite/cluster pending alert batch whose coalescing window has elapsed (or whose
+    /// active jobs have all finished).
+    pub fn flush_due_suites(&self, now_ts: f64) {
+        let dispatches = {
+            let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (key, entry) in guard.iter_mut() {
+                if entry.sent_live || entry.pending_batch.is_empty() {
+                    continue;
+                }
+                let due = entry.batch_due_at.is_some_and(|at| now_ts >= at)
+                    || entry.active_jobs.is_empty();
+                if due {
+                    let more_active = !entry.active_jobs.is_empty();
+                    if let Some(msg) = take_suite_dispatch(key, entry, now_ts, more_active) {
+                        out.push(msg);
+                    }
+                }
+            }
+            out
+        };
+        for (agent, req_id, handle, label, body) in dispatches {
+            self.steer(&agent, req_id, handle, label, body);
+        }
+    }
+
+    /// Removes a finished job from its suite/cluster active set and flushes the suite's single
+    /// pending message immediately if it was the last active job and the suite has not alerted yet.
+    /// Once a suite has sent its live alert (`sent_live == true`), finishing jobs never emit
+    /// additional messages (avoiding spam across waves or suite completion).
+    pub fn finish_job(&self, job: &Job, now_ts: f64) {
+        let Some(suite) = alert_suite_key(job) else {
             return;
         };
-        let (agent_id, summary) = {
+        let to_send = {
             let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.get_mut(cluster_name) else {
+            let Some(entry) = guard.get_mut(&suite.key) else {
                 return;
             };
-            entry.active_jobs.remove(&(side, id));
-            if !entry.active_jobs.is_empty() || entry.suppressed.is_empty() {
-                return;
+            entry.active_jobs.remove(&(job.side, job.id));
+            entry.last_activity = now_ts;
+            if !entry.sent_live && !entry.pending_batch.is_empty() && entry.active_jobs.is_empty() {
+                take_suite_dispatch(&suite.key, entry, now_ts, false)
+            } else {
+                None
             }
-            let summary = format_dedup_summary(&entry.suppressed);
-            let agent_id = entry.agent_id.clone();
-            entry.suppressed.clear();
-            (agent_id, summary)
         };
-        if let Some(agent_id) = agent_id {
-            let req_id = format!(
-                "gpu-switch:cluster-summary:{cluster_name}:{}",
-                now_unix() as u64
-            );
-            self.steer(
-                &agent_id,
-                req_id,
-                format!("cluster:{cluster_name}"),
-                cluster_name.to_string(),
-                format!("Cluster {cluster_name} finished with extra alerts: {summary}"),
-            );
+        if let Some((agent, req_id, handle, label, body)) = to_send {
+            self.steer(&agent, req_id, handle, label, body);
         }
     }
 
@@ -339,24 +563,123 @@ impl T3Notifier {
     }
 }
 
-/// Records an alert on a job, enforces once-per-`(job, alert_kind)` deduplication and per-cluster
-/// 30-minute rate limiting, and dispatches T3 steering when allowed.
-/// Returns `true` if a live steer was emitted immediately.
-pub fn record_alert(
-    notifier: &T3Notifier,
-    clusters: &mut HashMap<String, ClusterState>,
-    job: &mut Job,
-    kind: AlertKind,
-    text: String,
-    cooldown_secs: f64,
+fn job_display_label(job: &Job) -> String {
+    job.spec
+        .identity
+        .as_ref()
+        .map(|id| id.default_label())
+        .or_else(|| job.label.clone())
+        .unwrap_or_else(|| job.handle.clone())
+}
+
+fn format_standalone_batch(
+    job: &Job,
+    items: &[(AlertKind, String)],
     now_ts: f64,
-) -> bool {
-    // Each (job, alert_kind) can only fire and steer once.
+) -> (String, String) {
+    if items.len() == 1 {
+        let (kind, text) = &items[0];
+        let req_id = format!("gpu-switch:job:{}:{}", job.handle, kind.as_str());
+        return (req_id, text.clone());
+    }
+    let req_id = format!(
+        "gpu-switch:job:{}:batch:r{}:{}",
+        job.handle, job.runs, now_ts as u64
+    );
+    let lines = items
+        .iter()
+        .map(|(_, text)| format!("- {text}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (req_id, format!("Multiple alerts:\n{lines}"))
+}
+
+fn take_suite_dispatch(
+    suite_key: &str,
+    entry: &mut ClusterState,
+    now_ts: f64,
+    more_active: bool,
+) -> Option<(String, String, String, String, String)> {
+    let agent_id = entry.agent_id.clone()?;
+    if entry.pending_batch.is_empty() {
+        return None;
+    }
+    let batch = std::mem::take(&mut entry.pending_batch);
+    let jobs = std::mem::take(&mut entry.pending_jobs);
+    let sample_handle = entry
+        .sample_handle
+        .take()
+        .unwrap_or_else(|| "suite".to_string());
+    let sample_label = entry
+        .sample_label
+        .take()
+        .or_else(|| entry.display_name.clone())
+        .unwrap_or_else(|| sample_handle.clone());
+    entry.batch_due_at = None;
+    entry.sent_live = true;
+    for &kind in batch.keys() {
+        entry.last_steered.insert(kind, now_ts);
+    }
+
+    let display_name = entry
+        .display_name
+        .as_deref()
+        .unwrap_or(&sample_label)
+        .to_string();
+    let total_alerts: u32 = batch.values().map(|(_, count)| *count).sum();
+    let job_count = jobs.len().max(1);
+    let body = if batch.len() == 1 && total_alerts == 1 && job_count == 1 && !more_active {
+        batch.into_values().next().unwrap().0
+    } else {
+        let summary = format_dedup_summary(&batch);
+        let tag = if entry.explicit_cluster {
+            if job_count > 1 {
+                format!("[cluster {display_name}, {job_count} jobs]")
+            } else {
+                format!("[cluster {display_name}]")
+            }
+        } else if job_count > 1 {
+            format!("[suite {display_name}, {job_count} jobs]")
+        } else {
+            format!("[suite {display_name}]")
+        };
+        let tail = if more_active || job_count > 1 {
+            " (further alerts in this suite are deduplicated)"
+        } else {
+            ""
+        };
+        format!("{tag} {summary}{tail}")
+    };
+    let handle = if job_count > 1 {
+        format!(
+            "{}:{display_name}",
+            if entry.explicit_cluster { "cluster" } else { "suite" }
+        )
+    } else {
+        sample_handle
+    };
+    let req_id = format!(
+        "gpu-switch:suite:{}:{}",
+        suite_key.replace('\0', ":"),
+        now_ts as u64
+    );
+    Some((agent_id, req_id, handle, sample_label, body))
+}
+
+/// Records an alert once per `(job, kind)` and buffers it in `job.pending_alerts` until the job's
+/// batch window elapses (2 min for training, 10 s for non-training, or job end).
+/// Returns `true` if newly queued (not previously fired for this job).
+pub fn queue_job_alert(job: &mut Job, kind: AlertKind, text: String, now_ts: f64) -> bool {
     if !job.alerts_fired.insert(kind) {
         return false;
     }
-    // Store operational (non-contract-Rule) alerts on `job.alerts` so status / wait --report include them.
-    if matches!(kind, AlertKind::MeanPowerLow | AlertKind::MeanUsageLow) {
+    // Store operational alerts on `job.alerts` so status / wait --report include them.
+    // Never push contract rules or internal resume variants into `OwnJob.alerts` so older
+    // `gpu-run` binaries remain wire-compatible.
+    if matches!(
+        kind,
+        AlertKind::MeanPowerLow | AlertKind::MeanUsageLow | AlertKind::TrainLowEfficiency
+    ) {
         job.alerts.push(JobAlert {
             kind,
             text: text.clone(),
@@ -364,56 +687,93 @@ pub fn record_alert(
             count: 1,
         });
     }
-    let job_label = job
-        .spec
-        .identity
-        .as_ref()
-        .map(|id| id.default_label())
-        .or_else(|| job.label.clone())
-        .unwrap_or_else(|| job.handle.clone());
-    let Some(agent_id) = job.spec.agent_id.clone() else {
-        return false;
-    };
-    if t3_thread_id(&agent_id).is_none() {
+    job.pending_alerts.push((kind, text));
+    true
+}
+
+/// True when `job.pending_alerts` is ready to flush into a single batched T3 notification.
+pub fn should_flush_job_alerts(job: &Job, now: Instant, ending: bool) -> bool {
+    if job.pending_alerts.is_empty() {
         return false;
     }
-
-    if let Some(cluster_name) = job.spec.cluster.clone() {
-        let cluster = clusters.entry(cluster_name.clone()).or_default();
-        if cluster.agent_id.is_none() {
-            cluster.agent_id = Some(agent_id.clone());
-        }
-        let recently_steered = cluster
-            .last_steered
-            .get(&kind)
-            .is_some_and(|&prev| now_ts - prev < cooldown_secs);
-        if recently_steered {
-            cluster
-                .suppressed
-                .entry(kind)
-                .and_modify(|(_, count)| *count += 1)
-                .or_insert((text, 1));
+    if ending {
+        // If a cooperative training job yields before its 2-minute check, carry startup alerts
+        // into the next turn so they still batch together with the 2-minute check.
+        if job.state == JobState::Yielded
+            && job.spec.category == Category::Train
+            && !job.train_efficiency_checked
+        {
             return false;
         }
-        cluster.last_steered.insert(kind, now_ts);
-        let req_id = format!(
-            "gpu-switch:cluster:{cluster_name}:{}:{}",
-            kind.as_str(),
-            job.handle
-        );
-        notifier.steer(
-            &agent_id,
-            req_id,
-            job.handle.clone(),
-            job_label,
-            format!("[cluster {cluster_name}] {text}"),
-        );
+        return true;
+    }
+    if job.runs > 0 && job.alert_batch_flushed_run == job.runs {
+        return true;
+    }
+    let telem_secs = job.telemetry.summary().map_or(0.0, |s| s.seconds);
+    let run_telem_secs = (telem_secs - job.run_telem_baseline_secs).max(0.0);
+    let wall_elapsed = if job.starting() {
+        let startup_est = job.spec.startup.map_or(0.0, |p| p.seconds);
+        job.admitted_at.map_or(0.0, |t| {
+            (now.saturating_duration_since(t).as_secs_f64() - startup_est).max(0.0)
+        })
+    } else {
+        job.main_phase_started_at
+            .or(job.admitted_at)
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64())
+    };
+
+    if job.spec.category == Category::Train && !job.train_efficiency_checked {
+        if telem_secs < 1.0 && wall_elapsed >= TRAIN_STALLED_ALERT_BATCH_SECS {
+            return true;
+        }
+        return wall_elapsed >= TRAIN_EFFICIENCY_WAIT_FALLBACK_SECS;
+    }
+
+    if job.spec.category == Category::Train && job.train_efficiency_checked && job.runs <= 1 {
         return true;
     }
 
-    let req_id = format!("gpu-switch:job:{}:{}", job.handle, kind.as_str());
-    notifier.steer(&agent_id, req_id, job.handle.clone(), job_label, text);
-    true
+    // Non-training jobs (or training resume turns after the 2-minute check already ran):
+    // wait 10 s into this run's main phase so startup + mean alerts arrive together in one reminder.
+    let has_mean_alerts = job.spec.mode == Mode::Exclusive
+        && (job.spec.mean_power_alert_watts.is_some()
+            || job.spec.mean_usage_alert_percent.is_some());
+    if has_mean_alerts
+        && run_telem_secs >= 1.0
+        && run_telem_secs <= NON_TRAIN_ALERT_BATCH_SECS
+        && wall_elapsed < MEAN_ALERT_COALESCE_FALLBACK_SECS
+    {
+        return false;
+    }
+    wall_elapsed.max(run_telem_secs) >= NON_TRAIN_ALERT_BATCH_SECS
+}
+
+/// Flushes `job.pending_alerts` as one combined notification if the batch window is ready (or job is ending).
+pub fn flush_job_alerts(
+    d: &Daemon,
+    job: &mut Job,
+    now: Instant,
+    now_ts: f64,
+    ending: bool,
+) -> bool {
+    if !should_flush_job_alerts(job, now, ending) {
+        return false;
+    }
+    let items = std::mem::take(&mut job.pending_alerts);
+    job.alert_batch_flushed_run = job.runs;
+    d.t3.deliver_job_batch(job, items, d.config.cluster_alert_cooldown_secs, now_ts)
+}
+
+/// Periodic sweep (called from `daemon::reconcile` and `poller::record`) that flushes any due
+/// per-job alert batches and any due suite/cluster coalescing windows.
+pub fn flush_due(d: &Daemon, s: &mut State, now: Instant, now_ts: f64) {
+    for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.state == JobState::Running && !job.pending_alerts.is_empty() {
+            flush_job_alerts(d, job, now, now_ts, false);
+        }
+    }
+    d.t3.flush_due_suites(now_ts);
 }
 
 /// Formats deduplicated alert summaries without repeating text: `<text>` for 1, `<text> xN` for N > 1.
@@ -608,5 +968,456 @@ mod tests {
             }),
         };
         assert_eq!(sub.display(), "GPU Queue -> subagent Run kernel tests");
+    }
+
+    #[test]
+    fn training_job_batches_startup_violations_until_2min_check_in_one_message() {
+        use crate::gpu::{Figures, Sample, Use};
+        use crate::protocol::{JobIdentity, JobSpec, Rule};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::JobGpuProcess;
+        use crate::switch::telemetry::Reading;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let sp = JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Train,
+            cooperative: true,
+            agent_id: Some("T3-train-batch".into()),
+            identity: Some(JobIdentity {
+                kind: JobKind::Experiment,
+                main_name: "d384_bf16".into(),
+                sub_name: Some("step100".into()),
+                git_commit: Some("aaa111".into()),
+                git_branch: Some("main".into()),
+            }),
+            ..spec(Some("uid-1000"))
+        };
+        let (id, _rx) = enter(&d, SIDE, sp, false, None);
+        let t0 = Instant::now();
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id).unwrap();
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.pid_host = Some(500);
+            job.admitted_at = Some(t0);
+            job.main_phase_started_at = Some(t0);
+            job.gpu_processes = vec![JobGpuProcess {
+                pid: 500,
+                birth: 1000,
+                bytes: Some(4 << 30),
+                ram_bytes: None,
+                cpu_cores: None,
+            }];
+            job.timing.get_or_insert_with(Default::default).begin(100 * S);
+            // Fire both 1s NoVram and 3s NoInitialCompute at startup.
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+        });
+
+        // Must NOT send at t = 1s, 3s, 10s, or 119s while training job is actively computing toward 2 min.
+        let low_sample = {
+            let mut smp = Sample::default();
+            smp.computing.insert(500);
+            smp.utilisation.insert(500, Use { sm: 92, memory: 50 });
+            smp.figures = Figures {
+                power_draw: Some(480.0),
+                power_limit: Some(525.0),
+                utilization: Some(92),
+                ..Figures::default()
+            };
+            smp
+        };
+        for sec in 0..=120u64 {
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                let reading = Reading {
+                    card: &low_sample.figures,
+                    vram: Some(4 << 30),
+                    sm: 92,
+                    memory: 50,
+                    shared: false,
+                };
+                job.telemetry.observe(100 * S, (100 + sec) * S, &reading, 5 * S);
+                flush_due(
+                    &d,
+                    s,
+                    t0 + Duration::from_secs(sec),
+                    1_800_000_000.0 + sec as f64,
+                );
+            });
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "startup violations for a training run must wait until the 2-minute test"
+        );
+
+        // At 121s (>120s), the 2-minute efficiency check triggers and flushes all 3 alerts in ONE message.
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id).unwrap();
+            let reading = Reading {
+                card: &low_sample.figures,
+                vram: Some(4 << 30),
+                sm: 92,
+                memory: 50,
+                shared: false,
+            };
+            job.telemetry.observe(100 * S, (100 + 121) * S, &reading, 5 * S);
+            job.train_efficiency_checked = true;
+            queue_job_alert(
+                job,
+                AlertKind::TrainLowEfficiency,
+                "Low utilisation 92.0%/100% (target is >99%)".into(),
+                1_800_000_121.0,
+            );
+            flush_job_alerts(&d, job, t0 + Duration::from_secs(121), 1_800_000_121.0, false);
+        });
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1, "expected exactly 1 combined message, got {log:?}");
+            assert_eq!(log[0].0, "train-batch");
+            assert!(log[0].2.contains("no GPU VRAM allocation"), "{}", log[0].2);
+            assert!(log[0].2.contains("no GPU compute in the first 3 s"), "{}", log[0].2);
+            assert!(log[0].2.contains("Low utilisation 92.0%/100%"), "{}", log[0].2);
+        }
+    }
+
+    #[test]
+    fn non_train_batches_startup_violations_for_10s_and_short_job_flushes_once_on_end() {
+        use crate::protocol::{JobSpec, Rule};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const SIDE: Side = Side::Host(1000);
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let sp = JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            agent_id: Some("T3-bench-batch".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (id, _rx) = enter(&d, SIDE, sp.clone(), false, None);
+        let t0 = Instant::now();
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id).unwrap();
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.admitted_at = Some(t0);
+            job.main_phase_started_at = Some(t0);
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+            flush_due(&d, s, t0 + Duration::from_secs(9), 1_800_000_009.0);
+        });
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "non-train startup alerts must wait 10s"
+        );
+        d.with(|s| flush_due(&d, s, t0 + Duration::from_secs(10), 1_800_000_010.0));
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1, "expected 1 combined reminder at 10s: {log:?}");
+            assert!(log[0].2.contains("no GPU VRAM allocation"));
+            assert!(log[0].2.contains("no GPU compute in the first 3 s"));
+        }
+
+        // Short job ending at 4s flushes all alerts together in 1 message immediately on finish.
+        d.t3.sent_log.lock().unwrap().clear();
+        let (short_id, _rx2) = enter(&d, SIDE, sp, false, None);
+        d.with(|s| {
+            let job = s.job_mut(SIDE, short_id).unwrap();
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.admitted_at = Some(t0);
+            job.main_phase_started_at = Some(t0);
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+            crate::switch::contract::violated(&d, job, Rule::LowComputeDuty);
+            job.state = JobState::Done;
+            flush_job_alerts(&d, job, t0 + Duration::from_secs(4), 1_800_000_004.0, true);
+        });
+        let log = d.t3.sent_log.lock().unwrap();
+        assert_eq!(log.len(), 1, "short finished job must send 1 combined reminder");
+        assert!(log[0].2.contains("no GPU VRAM allocation"));
+        assert!(log[0].2.contains("no GPU compute in the first 3 s"));
+        assert!(log[0].2.contains("idle for at least half"));
+    }
+
+    #[test]
+    fn resume_startup_violations_fire_once_separately_and_never_enter_own_job_alerts() {
+        use crate::gpu::Figures;
+        use crate::protocol::{JobIdentity, JobSpec, Rule};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::telemetry::Reading;
+
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let sp = JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Train,
+            cooperative: true,
+            agent_id: Some("T3-coop-resume".into()),
+            identity: Some(JobIdentity {
+                kind: JobKind::Experiment,
+                main_name: "d384_nvfp4".into(),
+                sub_name: Some("step0".into()),
+                git_commit: Some("bbb222".into()),
+                git_branch: Some("main".into()),
+            }),
+            ..spec(Some("uid-1000"))
+        };
+        let (id, _rx) = enter(&d, SIDE, sp, false, None);
+        let t0 = Instant::now();
+        // Run 1: startup violations + 200s healthy telemetry -> 1 batched message at 2 min.
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id).unwrap();
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.admitted_at = Some(t0);
+            job.main_phase_started_at = Some(t0);
+            job.run_telem_baseline_secs = 0.0;
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+            let figs = Figures {
+                power_draw: Some(522.0),
+                power_limit: Some(525.0),
+                utilization: Some(100),
+                ..Figures::default()
+            };
+            let reading = Reading {
+                card: &figs,
+                vram: Some(4 << 30),
+                sm: 100,
+                memory: 60,
+                shared: false,
+            };
+            for sec in 0..=200u64 {
+                job.telemetry.observe(100 * S, (100 + sec) * S, &reading, 5 * S);
+            }
+            job.train_efficiency_checked = true;
+            flush_job_alerts(&d, job, t0 + Duration::from_secs(200), 1_800_000_200.0, false);
+        });
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+        d.t3.sent_log.lock().unwrap().clear();
+
+        // Run 2 (first resume): cumulative telemetry is already 200s, so run_telem_baseline_secs=200.0
+        // ensures resume violations wait 10s into Run 2 and arrive in ONE combined resume message.
+        let t2 = t0 + Duration::from_secs(300);
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id).unwrap();
+            job.runs = 2;
+            job.admitted_at = Some(t2);
+            job.main_phase_started_at = Some(t2);
+            job.run_telem_baseline_secs = job.telemetry.summary().unwrap().seconds;
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+            flush_due(&d, s, t2 + Duration::from_secs(3), 1_800_000_303.0);
+        });
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "resume alerts must still wait 10s even when prior turn accumulated 200s telemetry"
+        );
+        d.with(|s| flush_due(&d, s, t2 + Duration::from_secs(10), 1_800_000_310.0));
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1, "first resume must send 1 combined message: {log:?}");
+            assert!(log[0].2.contains("on resume (run 2): no GPU VRAM"), "{}", log[0].2);
+            assert!(log[0].2.contains("on resume (run 2): no GPU compute"), "{}", log[0].2);
+        }
+        d.t3.sent_log.lock().unwrap().clear();
+
+        // Run 3 (second resume): ResumeNoVram and ResumeNoInitialCompute already fired -> 0 messages!
+        let t3 = t0 + Duration::from_secs(600);
+        d.with(|s| {
+            {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.runs = 3;
+                job.admitted_at = Some(t3);
+                job.main_phase_started_at = Some(t3);
+                job.run_telem_baseline_secs = job.telemetry.summary().unwrap().seconds;
+                crate::switch::contract::violated(&d, job, Rule::NoVram);
+                crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+            }
+            flush_due(&d, s, t3 + Duration::from_secs(15), 1_800_000_615.0);
+            // Wire compatibility: OwnJob.alerts must never serialize resume_no_vram / resume_no_initial_compute.
+            let job = s.job(SIDE, id).unwrap();
+            let view = crate::switch::view::own_job_of(s, SIDE, job);
+            let encoded = serde_json::to_string(&view.alerts).unwrap();
+            assert!(!encoded.contains("resume_no_vram"), "{encoded}");
+            assert!(!encoded.contains("resume_no_initial_compute"), "{encoded}");
+        });
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "subsequent resumes must not repeat resume startup alerts"
+        );
+    }
+
+    #[test]
+    fn kernel_testing_suite_of_100_jobs_sends_strictly_one_message() {
+        use crate::protocol::{JobIdentity, JobSpec, Rule};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const SIDE: Side = Side::Host(1000);
+        let (d, _dir) = daemon(serde_json::json!({}));
+
+        // (A) 100 parallel jobs in an explicit kernel testing cluster -> strictly 1 combined message.
+        let mut ids = Vec::new();
+        for i in 0..100usize {
+            let sp = JobSpec {
+                mode: Mode::Shared,
+                vram: 1 << 30,
+                category: Category::Accuracy,
+                agent_id: Some("T3-kernel-agent".into()),
+                cluster: Some("geistattn-abc123-suite1".into()),
+                identity: Some(JobIdentity {
+                    kind: JobKind::Kernel,
+                    main_name: "geistattn".into(),
+                    sub_name: Some(format!("cell_{i}")),
+                    git_commit: Some("abc123".into()),
+                    git_branch: Some("main".into()),
+                }),
+                ..spec(Some("uid-1000"))
+            };
+            let (id, _rx) = enter(&d, SIDE, sp, false, None);
+            d.with(|s| {
+                let job = s.job(SIDE, id).unwrap();
+                d.t3.register_job(job);
+            });
+            ids.push(id);
+        }
+
+        let t0 = Instant::now();
+        let ts0 = 1_800_000_000.0;
+        // Wave 1 (first 20 jobs) violate and finish within 5s: coalesced during 10s suite window.
+        for (idx, &id) in ids[..20].iter().enumerate() {
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.admitted_at = Some(t0);
+                job.main_phase_started_at = Some(t0);
+                crate::switch::contract::violated(&d, job, Rule::NoVram);
+                crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+                job.state = JobState::Done;
+                let ts = ts0 + (idx as f64) * 0.2;
+                flush_job_alerts(&d, job, t0 + Duration::from_secs(2), ts, true);
+                d.t3.finish_job(job, ts);
+            });
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "while remaining suite jobs are active, suite waits its 10s coalesce window"
+        );
+        // After 10s window elapses -> 1 single coalesced message with x20 counts!
+        d.t3.flush_due_suites(ts0 + 11.0);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1, "expected 1 message for wave 1: {log:?}");
+            assert!(log[0].2.contains("x20"), "expected x20 count: {}", log[0].2);
+        }
+
+        // Remaining 80 jobs all violate and finish -> ZERO additional messages (not even at suite end!).
+        for (idx, &id) in ids[20..].iter().enumerate() {
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.admitted_at = Some(t0);
+                job.main_phase_started_at = Some(t0);
+                crate::switch::contract::violated(&d, job, Rule::NoVram);
+                crate::switch::contract::violated(&d, job, Rule::LowComputeDuty);
+                job.state = JobState::Done;
+                let ts = ts0 + 20.0 + idx as f64;
+                flush_job_alerts(&d, job, t0 + Duration::from_secs(20), ts, true);
+                d.t3.finish_job(job, ts);
+            });
+        }
+        d.t3.flush_due_suites(ts0 + 500.0);
+        assert_eq!(
+            d.t3.sent_log.lock().unwrap().len(),
+            1,
+            "100-job kernel cluster must produce strictly 1 T3 message total"
+        );
+
+        // (B) 100 sequential kernel jobs WITHOUT --cluster on the same git_commit -> strictly 1 message;
+        // then a new git_commit alerts once again.
+        d.t3.sent_log.lock().unwrap().clear();
+        for i in 0..100usize {
+            let sp = JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category: Category::Benchmark,
+                agent_id: Some("T3-seq-kernel-agent".into()),
+                cluster: None,
+                identity: Some(JobIdentity {
+                    kind: JobKind::Kernel,
+                    main_name: "rwkv7-layer".into(),
+                    sub_name: Some(format!("cell_{i}")),
+                    git_commit: Some("commit_v1".into()),
+                    git_branch: Some("main".into()),
+                }),
+                ..spec(Some("uid-1000"))
+            };
+            let (id, _rx) = enter(&d, SIDE, sp, false, None);
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                d.t3.register_job(job);
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.admitted_at = Some(t0);
+                job.main_phase_started_at = Some(t0);
+                crate::switch::contract::violated(&d, job, Rule::NoVram);
+                crate::switch::contract::violated(&d, job, Rule::NoInitialCompute);
+                job.state = JobState::Done;
+                let ts = ts0 + 1000.0 + (i as f64) * 5.0;
+                flush_job_alerts(&d, job, t0 + Duration::from_secs(4), ts, true);
+                d.t3.finish_job(job, ts);
+            });
+        }
+        assert_eq!(
+            d.t3.sent_log.lock().unwrap().len(),
+            1,
+            "100 sequential kernel jobs on the same commit must produce strictly 1 message"
+        );
+
+        // New git commit on the same kernel alerts again once.
+        let sp_v2 = JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            agent_id: Some("T3-seq-kernel-agent".into()),
+            cluster: None,
+            identity: Some(JobIdentity {
+                kind: JobKind::Kernel,
+                main_name: "rwkv7-layer".into(),
+                sub_name: Some("cell_0".into()),
+                git_commit: Some("commit_v2".into()),
+                git_branch: Some("main".into()),
+            }),
+            ..spec(Some("uid-1000"))
+        };
+        let (id_v2, _rx) = enter(&d, SIDE, sp_v2, false, None);
+        d.with(|s| {
+            let job = s.job_mut(SIDE, id_v2).unwrap();
+            d.t3.register_job(job);
+            job.state = JobState::Running;
+            job.runs = 1;
+            job.admitted_at = Some(t0);
+            job.main_phase_started_at = Some(t0);
+            crate::switch::contract::violated(&d, job, Rule::NoVram);
+            job.state = JobState::Done;
+            flush_job_alerts(&d, job, t0 + Duration::from_secs(4), ts0 + 2000.0, true);
+            d.t3.finish_job(job, ts0 + 2000.0);
+        });
+        assert_eq!(
+            d.t3.sent_log.lock().unwrap().len(),
+            2,
+            "new git commit must be treated as a new suite and alert once"
+        );
     }
 }

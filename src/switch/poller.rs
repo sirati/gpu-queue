@@ -334,9 +334,7 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
             && job.spec.category == crate::protocol::Category::Train
             && job.kill.is_none()
             && job.end_reason.is_none()
-            && !job
-                .alerts_fired
-                .contains(&crate::protocol::AlertKind::TrainLowEfficiency)
+            && !job.train_efficiency_checked
         {
             check_train_efficiency(d, job, sample, now_ts);
         }
@@ -352,14 +350,13 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
                     if let Some(min_w) = job.spec.mean_power_alert_watts {
                         if let Some(mean_w) = summary.power_watts.and_then(|f| f.mean) {
                             if mean_w < min_w {
-                                d.t3.record_alert(
+                                super::t3_notify::queue_job_alert(
                                     job,
                                     crate::protocol::AlertKind::MeanPowerLow,
                                     format!(
                                         "exclusive mean power {mean_w:.0} W fell below alert threshold {min_w:.0} W over {:.0} s",
                                         summary.seconds
                                     ),
-                                    d.config.cluster_alert_cooldown_secs,
                                     now_ts,
                                 );
                             }
@@ -372,14 +369,13 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
                             .and_then(|f| f.mean);
                         if let Some(mean_u) = mean_u {
                             if mean_u < min_u {
-                                d.t3.record_alert(
+                                super::t3_notify::queue_job_alert(
                                     job,
                                     crate::protocol::AlertKind::MeanUsageLow,
                                     format!(
                                         "exclusive mean utilization {mean_u:.0}% fell below alert threshold {min_u:.0}% over {:.0} s",
                                         summary.seconds
                                     ),
-                                    d.config.cluster_alert_cooldown_secs,
                                     now_ts,
                                 );
                             }
@@ -388,12 +384,17 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
                 }
             }
         }
+        if job.state == JobState::Running && !job.pending_alerts.is_empty() {
+            super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_ts, false);
+        }
     }
+    d.t3.flush_due_suites(now_ts);
 }
 
-/// Alerts the owning agent once per `train` job if, after >2 minutes of active main-phase GPU telemetry,
-/// mean utilization is below 99% or mean power draw is below 99% of the enforced power cap.
-/// Never suppressed by cluster cooldown.
+/// Evaluates a `train` job once after >2 minutes of active main-phase GPU telemetry: if mean
+/// utilization is below 99% or mean power draw is below 99% of the enforced power cap, queues
+/// `TrainLowEfficiency`, marks the 2-minute gate evaluated, and flushes any buffered startup
+/// alerts together in one combined notification.
 fn check_train_efficiency(
     d: &Daemon,
     job: &mut super::state::Job,
@@ -406,6 +407,7 @@ fn check_train_efficiency(
     if summary.seconds <= TRAIN_EFFICIENCY_MIN_SECS {
         return;
     }
+    job.train_efficiency_checked = true;
     let mean_u = summary
         .gpu_utilization
         .or(summary.process_sm_utilization)
@@ -422,64 +424,40 @@ fn check_train_efficiency(
     let low_power = mean_w
         .zip(power_target)
         .is_some_and(|(w, target)| w < target);
-    if !low_util && !low_power {
-        return;
+    if low_util || low_power {
+        let util_desc = match mean_u {
+            Some(u) => format!("{u:.1}%/100% (target is >99%)"),
+            None => "n/a (target is >99%)".to_string(),
+        };
+        let power_desc = match (mean_w, power_cap, power_target) {
+            (Some(w), Some(cap), Some(target)) => {
+                format!("{w:.1} W/{cap:.0} W (target is >{target:.1} W)")
+            }
+            (Some(w), _, _) => format!("{w:.1} W (power cap unavailable)"),
+            _ => "n/a".to_string(),
+        };
+        let issue = match (low_util, low_power) {
+            (true, true) => format!("Low utilisation {util_desc} and low power usage {power_desc}"),
+            (true, false) => format!("Low utilisation {util_desc} (power usage {power_desc})"),
+            (false, true) => format!("Low power usage {power_desc} (utilisation {util_desc})"),
+            (false, false) => unreachable!(),
+        };
+        let body = format!(
+            "{issue}. The human has judged this to be a hard bug that must be investigated immediately. \
+             Do not ignore this warning. This warning will not be repeated for this job. \
+             The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
+             The human emphasises: 'You must not ignore this message. This is a hard bug. \
+             You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
+        );
+        super::t3_notify::queue_job_alert(
+            job,
+            crate::protocol::AlertKind::TrainLowEfficiency,
+            body,
+            now_ts,
+        );
     }
-    if !job
-        .alerts_fired
-        .insert(crate::protocol::AlertKind::TrainLowEfficiency)
-    {
-        return;
-    }
-
-    let label = job
-        .spec
-        .identity
-        .as_ref()
-        .map(|id| id.default_label())
-        .or_else(|| job.label.clone())
-        .unwrap_or_else(|| job.handle.clone());
-    let util_desc = match mean_u {
-        Some(u) => format!("{u:.1}%/100% (target is >99%)"),
-        None => "n/a (target is >99%)".to_string(),
-    };
-    let power_desc = match (mean_w, power_cap, power_target) {
-        (Some(w), Some(cap), Some(target)) => {
-            format!("{w:.1} W/{cap:.0} W (target is >{target:.1} W)")
-        }
-        (Some(w), _, _) => format!("{w:.1} W (power cap unavailable)"),
-        _ => "n/a".to_string(),
-    };
-    let issue = match (low_util, low_power) {
-        (true, true) => format!("Low utilisation {util_desc} and low power usage {power_desc}"),
-        (true, false) => format!("Low utilisation {util_desc} (power usage {power_desc})"),
-        (false, true) => format!("Low power usage {power_desc} (utilisation {util_desc})"),
-        (false, false) => return,
-    };
-    let body = format!(
-        "{issue}. The human has judged this to be a hard bug that must be investigated immediately. \
-         Do not ignore this warning. This warning will not be repeated for this job. \
-         The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
-         The human emphasises: 'You must not ignore this message. This is a hard bug. \
-         You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
-    );
-
-    job.alerts.push(crate::protocol::JobAlert {
-        kind: crate::protocol::AlertKind::TrainLowEfficiency,
-        text: body.clone(),
-        at: now_ts,
-        count: 1,
-    });
-
-    if let Some(agent_id) = job.spec.agent_id.as_deref() {
-        if crate::agent_detect::t3_thread_id(agent_id).is_some() {
-            let req_id = format!(
-                "gpu-switch:job:{}:{}",
-                job.handle,
-                crate::protocol::AlertKind::TrainLowEfficiency.as_str()
-            );
-            d.t3.steer(agent_id, req_id, job.handle.clone(), label, body);
-        }
+    if !job.pending_alerts.is_empty() {
+        super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_ts, false);
     }
 }
 

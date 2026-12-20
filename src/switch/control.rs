@@ -743,6 +743,12 @@ fn new_job(
             violations: Vec::new(),
             alerts: Vec::new(),
             alerts_fired: std::collections::HashSet::new(),
+            pending_alerts: Vec::new(),
+            train_efficiency_checked: false,
+            alert_batch_flushed_run: 0,
+            main_phase_started_at: None,
+            run_telem_baseline_secs: 0.0,
+            lineage: crate::agent_detect::capture_supervisor_lineage(peer_pid),
             boosted_nice: std::collections::HashMap::new(),
             device_lost: Vec::new(),
             gpu_processes: Vec::new(),
@@ -795,6 +801,268 @@ fn new_job(
             transferred_from: None,
         },
     );
+    id
+}
+
+fn explicit_label<'a>(label: Option<&'a str>, handle: Option<&str>) -> Option<&'a str> {
+    let trimmed = label.map(str::trim).filter(|s| !s.is_empty())?;
+    if handle.is_some_and(|h| trimmed.strip_prefix("execution-") == Some(h)) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn strip_trailing_digits(s: &str) -> (&str, bool) {
+    let stem = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    (stem, stem.len() < s.len())
+}
+
+fn is_turn_stem(stem: &str) -> bool {
+    let norm = stem.trim_end_matches(|c: char| matches!(c, '_' | '-' | '.'));
+    matches!(
+        norm.to_ascii_lowercase().as_str(),
+        "step"
+            | "turn"
+            | "slice"
+            | "iter"
+            | "iteration"
+            | "round"
+            | "chunk"
+            | "epoch"
+            | "part"
+            | "stage"
+            | "wave"
+    )
+}
+
+fn sub_names_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(sa), Some(sb)) = (a, b) else {
+        return false;
+    };
+    let (stem_a, digits_a) = strip_trailing_digits(sa);
+    let (stem_b, digits_b) = strip_trailing_digits(sb);
+    !stem_a.is_empty() && stem_a == stem_b && (digits_a || digits_b)
+}
+
+fn sub_names_incrementing_turn(
+    a: Option<&str>,
+    b: Option<&str>,
+    same_explicit_label: bool,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(sa), Some(sb)) = (a, b) else {
+        return false;
+    };
+    let (stem_a, digits_a) = strip_trailing_digits(sa);
+    let (stem_b, digits_b) = strip_trailing_digits(sb);
+    if stem_a.is_empty() || stem_a != stem_b || !(digits_a || digits_b) {
+        return false;
+    }
+    same_explicit_label || is_turn_stem(stem_a)
+}
+
+/// Finds a previously `Yielded` cooperative job on `side` that this incoming cooperative lease or
+/// place is continuing, either explicitly (`continue_job`) or automatically via same process,
+/// shared supervisor lineage, or matching structured identity turn stem.
+fn find_yielded_continuation(
+    s: &State,
+    side: Side,
+    lineage: &[(u32, u64)],
+    new: &NewJob,
+    continue_job: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if let Some(target_id) = continue_job {
+        if !new.spec.cooperative {
+            return Err("continue_job requires a cooperative lease".into());
+        }
+        let Some(job) = s.job(side, target_id) else {
+            return Err(format!("cannot continue job {target_id}: no such job on your side"));
+        };
+        if !job.spec.cooperative {
+            return Err(format!("cannot continue job {}: job is not cooperative", job.handle));
+        }
+        if job.state != JobState::Yielded {
+            return Err(format!(
+                "cannot continue job {}: state is {}, expected yielded",
+                job.handle,
+                job.state.as_str()
+            ));
+        }
+        return Ok(Some(target_id));
+    }
+    if !new.spec.cooperative {
+        return Ok(None);
+    }
+    let Some(sj) = s.sides.get(&side) else {
+        return Ok(None);
+    };
+    let new_explicit_label = explicit_label(new.label.as_deref(), None);
+    let peer_ident = lineage.first().copied();
+    let mut best: Option<(u8, f64, u64)> = None;
+    for cand in sj.jobs.values() {
+        if cand.state != JobState::Yielded || !cand.spec.cooperative {
+            continue;
+        }
+        if cand.spec.mode != new.spec.mode
+            || cand.spec.category != new.spec.category
+            || cand.spec.agent_id != new.spec.agent_id
+            || cand.spec.cluster != new.spec.cluster
+            || cand.group != new.group
+        {
+            continue;
+        }
+        let cand_explicit_label = explicit_label(cand.label.as_deref(), Some(&cand.handle));
+        let same_explicit_label =
+            new_explicit_label.is_some() && new_explicit_label == cand_explicit_label;
+
+        let tier = if peer_ident.is_some()
+            && cand.lineage.first().copied() == peer_ident
+            && match (&cand.spec.identity, &new.spec.identity) {
+                (Some(a), Some(b)) => a.kind == b.kind && a.main_name == b.main_name,
+                _ => true,
+            } {
+            Some(3u8)
+        } else if lineage.len() > 1
+            && cand.lineage.len() > 1
+            && lineage[1..].iter().any(|anc| cand.lineage[1..].contains(anc))
+            && match (&cand.spec.identity, &new.spec.identity) {
+                (Some(a), Some(b)) => {
+                    a.kind == b.kind
+                        && a.main_name == b.main_name
+                        && sub_names_compatible(a.sub_name.as_deref(), b.sub_name.as_deref())
+                }
+                (None, None) => same_explicit_label && cand.spec.turn_secs == new.spec.turn_secs,
+                _ => false,
+            }
+        {
+            Some(2u8)
+        } else if let (Some(a), Some(b)) = (&cand.spec.identity, &new.spec.identity) {
+            if a.kind == b.kind
+                && a.main_name == b.main_name
+                && a.git_commit == b.git_commit
+                && a.git_branch == b.git_branch
+                && sub_names_incrementing_turn(
+                    a.sub_name.as_deref(),
+                    b.sub_name.as_deref(),
+                    same_explicit_label,
+                )
+            {
+                Some(1u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(tier) = tier else {
+            continue;
+        };
+        let finished = cand.finished_at.unwrap_or(0.0);
+        let replace = match best {
+            None => true,
+            Some((bt, bf, bid)) => {
+                (tier > bt)
+                    || (tier == bt && finished.total_cmp(&bf) == std::cmp::Ordering::Greater)
+                    || (tier == bt && finished.total_cmp(&bf) == std::cmp::Ordering::Equal && cand.id > bid)
+            }
+        };
+        if replace {
+            best = Some((tier, finished, cand.id));
+        }
+    }
+    Ok(best.map(|(_, _, id)| id))
+}
+
+/// Re-enters a previously `Yielded` cooperative job under its original ID and handle, keeping
+/// `runs`, `alerts_fired`, `alerts`, `violations`, `device_lost`, `telemetry`, `timing`, and
+/// `train_efficiency_checked` while placing it in line using ordinary queue placement (never a
+/// preferential recovery shortcut).
+fn continue_yielded_job(
+    s: &mut State,
+    secret: &Secret,
+    side: Side,
+    id: u64,
+    peer_pid: u32,
+    lineage: Vec<(u32, u64)>,
+    conn: Conn,
+    new: NewJob,
+) -> u64 {
+    let NewJob {
+        spec,
+        label,
+        group,
+        prepares,
+        ..
+    } = new;
+    let share = spec.share.clone().unwrap_or_else(|| side.pool());
+    let entered_ns = super::state::monotonic_ns();
+    // Cooperative continuations always use ordinary placement (no preferential recovery requeue).
+    let key = placement(s, &s.line(), &spec, &share, entered_ns);
+    let token = secret.token(&Claim {
+        side,
+        spec: &spec,
+        group: group.as_deref(),
+        key,
+    });
+    let lease = matches!(conn, Conn::Client(_) | Conn::MuxClient { .. });
+    let job = s.job_mut(side, id).expect("yielded job exists");
+    let updated_label = label
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| spec.identity.as_ref().map(|ident| ident.default_label()));
+    if let Some(lbl) = updated_label {
+        job.label = Some(lbl);
+    }
+    let keep_pending =
+        spec.category == crate::protocol::Category::Train && !job.train_efficiency_checked;
+    if !keep_pending {
+        job.pending_alerts.clear();
+    }
+    job.spec = spec;
+    job.share = share;
+    job.group = group;
+    job.lease = lease;
+    job.token = token;
+    job.state = JobState::Queued;
+    job.archived = false;
+    job.exit_code = None;
+    job.signal = None;
+    job.error = None;
+    job.runner_pid = peer_pid;
+    job.conn = conn;
+    job.departing = false;
+    job.pid_inner = None;
+    job.pid_host = lease.then_some(peer_pid);
+    job.finished_at = None;
+    job.entered_ns = entered_ns;
+    job.key = key;
+    job.requeued = false;
+    job.admitted_at = None;
+    job.main_phase_started_at = None;
+    job.yield_sent = false;
+    job.kill = None;
+    job.end_reason = None;
+    job.terminal_status = None;
+    job.shutdown = None;
+    job.retention = None;
+    job.gpu_start = None;
+    job.settled_vram = None;
+    job.gpu_processes.clear();
+    job.host_memory_used_bytes = None;
+    job.ready_memory = None;
+    job.cpu_cores = None;
+    job.process_started = crate::procs::started(peer_pid);
+    job.lineage = lineage;
+    job.police = Police::default();
+    job.reason = None;
+    job.blocker = None;
+    job.place = prepares.then(super::preparation::Place::default);
+    job.transferred_from = None;
     id
 }
 
@@ -1009,7 +1277,7 @@ async fn runner_session(
             None => new_job(s, &d.secret, side, runner_pid, Conn::Runner(tx), new),
         };
         let j = s.job(side, id).expect("inserted");
-        d.t3.register_job(side, id, j.spec.cluster.as_deref(), j.spec.agent_id.as_deref());
+        d.t3.register_job(j);
         // A resumed runner may have missed its go; a running one ignores it.
         if j.state == JobState::Running {
             j.go();
@@ -1188,6 +1456,7 @@ async fn lease_session(
         cluster,
         mean_power_alert_watts,
         mean_usage_alert_percent,
+        continue_job,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1258,15 +1527,38 @@ async fn lease_session(
         },
         prepares,
     };
+    let lineage = crate::agent_detect::capture_supervisor_lineage(peer_pid);
     let created = d.update(|s| {
         let Resumed { id, reregistered, transferred, revoked } = match &resume {
             Some(resume) => resume_job(&d, s, side, peer_pid, Conn::Client(tx), new, resume)?,
-            None => Resumed {
-                id: new_job(s, &d.secret, side, peer_pid, Conn::Client(tx), new),
-                reregistered: false,
-                transferred: None,
-                revoked: None,
-            },
+            None => {
+                let continued = find_yielded_continuation(s, side, &lineage, &new, continue_job)?;
+                let id = match continued {
+                    Some(target_id) => {
+                        eprintln!(
+                            "gpu-switch: cooperative lease continuing {} for pid {peer_pid}",
+                            s.job(side, target_id).map(|j| j.handle.as_str()).unwrap_or("?")
+                        );
+                        continue_yielded_job(
+                            s,
+                            &d.secret,
+                            side,
+                            target_id,
+                            peer_pid,
+                            lineage.clone(),
+                            Conn::Client(tx),
+                            new,
+                        )
+                    }
+                    None => new_job(s, &d.secret, side, peer_pid, Conn::Client(tx), new),
+                };
+                Resumed {
+                    id,
+                    reregistered: false,
+                    transferred: None,
+                    revoked: None,
+                }
+            }
         };
         if let Some(owner) = transferred {
             return Err(Gone::Transferred(owner));
@@ -1275,7 +1567,7 @@ async fn lease_session(
             return Err(Gone::Revoked(reason));
         }
         let job = s.job_mut(side, id).expect("inserted");
-        d.t3.register_job(side, id, job.spec.cluster.as_deref(), job.spec.agent_id.as_deref());
+        d.t3.register_job(job);
         // A prepared place's grace is its Ready's; a resume keeps it.
         if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
             job.shutdown_grace_secs = shutdown_grace_secs;
@@ -1289,7 +1581,9 @@ async fn lease_session(
         if let Some(shutdown) = &job.shutdown {
             job.shutdown_notice(shutdown.clone());
         }
-        job.replay_notices();
+        if resume.is_some() {
+            job.replay_notices();
+        }
         let handle = job.handle.clone();
         let watchdog = job.spec.watchdog;
         let turn_secs = job.spec.turn_secs;
@@ -1622,6 +1916,7 @@ async fn place_mux_session(
                                 cluster,
                                 mean_power_alert_watts,
                                 mean_usage_alert_percent,
+                                continue_job,
                             } = request;
                             if shutdown_grace_secs
                                 .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
@@ -1707,6 +2002,7 @@ async fn place_mux_session(
                                 client_id: client_id.clone(),
                                 tx: mux_tx.clone(),
                             };
+                            let lineage = crate::agent_detect::capture_supervisor_lineage(peer_pid);
                             let created = d.update(|s| {
                                 let Resumed {
                                     id,
@@ -1717,12 +2013,42 @@ async fn place_mux_session(
                                     Some(resume) => {
                                         resume_job(&d, s, side, peer_pid, conn, new, resume)?
                                     }
-                                    None => Resumed {
-                                        id: new_job(s, &d.secret, side, peer_pid, conn, new),
-                                        reregistered: false,
-                                        transferred: None,
-                                        revoked: None,
-                                    },
+                                    None => {
+                                        let continued = find_yielded_continuation(
+                                            s,
+                                            side,
+                                            &lineage,
+                                            &new,
+                                            continue_job,
+                                        )?;
+                                        let id = match continued {
+                                            Some(target_id) => {
+                                                eprintln!(
+                                                    "gpu-switch: cooperative place_mux continuing {} ({client_id}) for pid {peer_pid}",
+                                                    s.job(side, target_id)
+                                                        .map(|j| j.handle.as_str())
+                                                        .unwrap_or("?")
+                                                );
+                                                continue_yielded_job(
+                                                    s,
+                                                    &d.secret,
+                                                    side,
+                                                    target_id,
+                                                    peer_pid,
+                                                    lineage.clone(),
+                                                    conn,
+                                                    new,
+                                                )
+                                            }
+                                            None => new_job(s, &d.secret, side, peer_pid, conn, new),
+                                        };
+                                        Resumed {
+                                            id,
+                                            reregistered: false,
+                                            transferred: None,
+                                            revoked: None,
+                                        }
+                                    }
                                 };
                                 if let Some(owner) = transferred {
                                     return Err(Gone::Transferred(owner));
@@ -1732,12 +2058,7 @@ async fn place_mux_session(
                                 }
                                 let preparation = {
                                     let job = s.job_mut(side, id).expect("inserted");
-                                    d.t3.register_job(
-                                        side,
-                                        id,
-                                        job.spec.cluster.as_deref(),
-                                        job.spec.agent_id.as_deref(),
-                                    );
+                                    d.t3.register_job(job);
                                     if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
                                         job.shutdown_grace_secs = shutdown_grace_secs;
                                     }
@@ -2777,5 +3098,266 @@ mod reattachment {
         }
         lease.release();
         assert!(matches!(lease.device_loss(), crate::protocol::DeviceLossReport::Lost(_)), "{:?}", lease.device_loss());
+    }
+}
+
+#[cfg(test)]
+mod cooperative_continuation_tests {
+    use super::*;
+    use crate::protocol::{AlertKind, Category, JobIdentity, JobKind, Mode};
+
+    const SIDE: Side = Side::Host(1000);
+
+    fn coop_new(
+        label: Option<&str>,
+        main_name: Option<&str>,
+        sub_name: Option<&str>,
+        turn_secs: Option<f64>,
+    ) -> NewJob<'static> {
+        let mut s = tests::spec(Some("uid-1000"));
+        s.mode = Mode::Exclusive;
+        s.vram = 0;
+        s.category = Category::Train;
+        s.cooperative = true;
+        s.turn_secs = turn_secs;
+        s.agent_id = Some("T3-coop-agent".into());
+        s.identity = main_name.map(|m| JobIdentity {
+            kind: JobKind::Experiment,
+            main_name: m.into(),
+            sub_name: sub_name.map(str::to_string),
+            git_commit: Some("e08e4b08a299".into()),
+            git_branch: Some("main".into()),
+        });
+        NewJob {
+            spec: s,
+            cmd: Vec::new(),
+            label: label.map(str::to_string),
+            group: None,
+            cwd: String::new(),
+            log_dir: None,
+            arrival: Arrival::Fresh,
+            prepares: false,
+        }
+    }
+
+    #[test]
+    fn continuation_matches_same_pid_supervisor_and_turn_stem_without_false_collisions() {
+        let (d, _dir) = tests::daemon(serde_json::json!({}));
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        let (tx_w, _rx_w) = mpsc::unbounded_channel();
+
+        d.with(|s| {
+            // 1) Yielded d384 BF16 (step10000) and yielded symbolic joined_branch_jb2.
+            let bf16_id = new_job(
+                s,
+                &d.secret,
+                SIDE,
+                1001,
+                Conn::Client(tx1),
+                coop_new(
+                    Some("D384 bf16 step10000 aaa"),
+                    Some("d384_bf16_15000"),
+                    Some("step10000"),
+                    Some(600.0),
+                ),
+            );
+            {
+                let j = s.job_mut(SIDE, bf16_id).unwrap();
+                j.state = JobState::Yielded;
+                j.runs = 1;
+                j.finished_at = Some(100.0);
+                j.lineage = vec![(1001, 10), (500, 5)];
+                j.alerts_fired.insert(AlertKind::TrainLowEfficiency);
+                j.train_efficiency_checked = true;
+            }
+            let jb_id = new_job(
+                s,
+                &d.secret,
+                SIDE,
+                2001,
+                Conn::Client(tx2),
+                coop_new(
+                    Some("symbolic-label-jb"),
+                    Some("symbolic_loop"),
+                    Some("joined_branch_jb2"),
+                    Some(540.0),
+                ),
+            );
+            {
+                let j = s.job_mut(SIDE, jb_id).unwrap();
+                j.state = JobState::Yielded;
+                j.runs = 1;
+                j.finished_at = Some(110.0);
+                j.lineage = vec![(2001, 20)];
+            }
+            // Add an ordinary queued waiter so we can verify continued job gets ordinary placement (no shortcut).
+            let waiter_id = new_job(
+                s,
+                &d.secret,
+                SIDE,
+                3001,
+                Conn::Client(tx_w),
+                NewJob {
+                    spec: tests::spec(Some("uid-1000")),
+                    cmd: Vec::new(),
+                    label: Some("ordinary-waiter".into()),
+                    group: None,
+                    cwd: String::new(),
+                    log_dir: None,
+                    arrival: Arrival::Fresh,
+                    prepares: false,
+                },
+            );
+
+            // Different main_name (NVFP4) must NOT match BF16!
+            let nvfp4 = coop_new(
+                Some("D384 nvfp4 step10000 bbb"),
+                Some("d384_nvfp4_15000"),
+                Some("step10000"),
+                Some(600.0),
+            );
+            assert_eq!(
+                find_yielded_continuation(s, SIDE, &[(1002, 11), (500, 5)], &nvfp4, None).unwrap(),
+                None
+            );
+
+            // Different symbolic stem (joined_internal_ji2) must NOT match joined_branch_jb2!
+            let ji = coop_new(
+                Some("symbolic-label-jb"),
+                Some("symbolic_loop"),
+                Some("joined_internal_ji2"),
+                Some(540.0),
+            );
+            assert_eq!(
+                find_yielded_continuation(s, SIDE, &[(2002, 21)], &ji, None).unwrap(),
+                None
+            );
+
+            // Cross-unit symbolic continuation (joined_branch_jb3) DOES match jb_id!
+            let jb3 = coop_new(
+                Some("symbolic-label-jb"),
+                Some("symbolic_loop"),
+                Some("joined_branch_jb3"),
+                Some(540.0),
+            );
+            assert_eq!(
+                find_yielded_continuation(s, SIDE, &[(2003, 22)], &jb3, None).unwrap(),
+                Some(jb_id)
+            );
+
+            // d384 BF16 step10410 matches bf16_id (both via supervisor lineage and turn stem),
+            // keeps same ID/runs/alerts_fired/train_efficiency_checked, and sorts BEHIND waiter_id!
+            let bf16_next = coop_new(
+                Some("D384 bf16 step10410 ccc"),
+                Some("d384_bf16_15000"),
+                Some("step10410"),
+                Some(600.0),
+            );
+            assert_eq!(
+                find_yielded_continuation(s, SIDE, &[(1002, 11), (500, 5)], &bf16_next, None).unwrap(),
+                Some(bf16_id)
+            );
+            let continued_id = continue_yielded_job(
+                s,
+                &d.secret,
+                SIDE,
+                bf16_id,
+                1002,
+                vec![(1002, 11), (500, 5)],
+                Conn::Client(tx3),
+                bf16_next,
+            );
+            assert_eq!(continued_id, bf16_id);
+            let job = s.job(SIDE, bf16_id).unwrap();
+            assert_eq!(job.state, JobState::Queued);
+            assert_eq!(job.runs, 1);
+            assert!(!job.requeued, "cooperative continuation must use ordinary placement");
+            assert!(job.alerts_fired.contains(&AlertKind::TrainLowEfficiency));
+            assert!(job.train_efficiency_checked);
+            assert_eq!(
+                job.spec.identity.as_ref().and_then(|i| i.sub_name.as_deref()),
+                Some("step10410")
+            );
+            let waiter = s.job(SIDE, waiter_id).unwrap();
+            assert!(
+                waiter.key < job.key,
+                "continued cooperative job must queue behind existing waiter ({:?} vs {:?})",
+                waiter.key,
+                job.key
+            );
+
+            // Explicit continue_job refuses an active (Queued) job and succeeds on a Yielded job.
+            let explicit_err = find_yielded_continuation(
+                s,
+                SIDE,
+                &[(9999, 99)],
+                &coop_new(None, None, None, None),
+                Some(bf16_id),
+            );
+            assert!(explicit_err.is_err());
+            let explicit_ok = find_yielded_continuation(
+                s,
+                SIDE,
+                &[(9999, 99)],
+                &coop_new(None, None, None, None),
+                Some(jb_id),
+            )
+            .unwrap();
+            assert_eq!(explicit_ok, Some(jb_id));
+
+            // Two unlabeled identity=None processes sharing a parent PID must NOT false-match.
+            let (tx_u, _rx_u) = mpsc::unbounded_channel();
+            let unl_id = new_job(
+                s,
+                &d.secret,
+                SIDE,
+                4001,
+                Conn::Client(tx_u),
+                NewJob {
+                    spec: JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        cooperative: true,
+                        ..tests::spec(Some("uid-1000"))
+                    },
+                    cmd: Vec::new(),
+                    label: None,
+                    group: None,
+                    cwd: String::new(),
+                    log_dir: None,
+                    arrival: Arrival::Fresh,
+                    prepares: false,
+                },
+            );
+            {
+                let j = s.job_mut(SIDE, unl_id).unwrap();
+                j.state = JobState::Yielded;
+                j.finished_at = Some(120.0);
+                j.lineage = vec![(4001, 40), (4000, 39)];
+            }
+            let sibling_unlabeled = NewJob {
+                spec: JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    cooperative: true,
+                    ..tests::spec(Some("uid-1000"))
+                },
+                cmd: Vec::new(),
+                label: None,
+                group: None,
+                cwd: String::new(),
+                log_dir: None,
+                arrival: Arrival::Fresh,
+                prepares: false,
+            };
+            assert_eq!(
+                find_yielded_continuation(s, SIDE, &[(4002, 41), (4000, 39)], &sibling_unlabeled, None)
+                    .unwrap(),
+                None,
+                "unlabeled distinct PIDs sharing a test parent must not collide"
+            );
+        });
     }
 }

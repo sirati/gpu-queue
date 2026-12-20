@@ -162,6 +162,58 @@ pub fn is_init_or_user_systemd(ppid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// True when `pid` is a shared session/terminal multiplexer or interactive login shell that
+/// should not link unrelated sibling runs as one cooperative job supervisor.
+fn is_supervisor_boundary(pid: u32) -> bool {
+    if pid <= 1 || is_init_or_user_systemd(pid) || is_agent_process(pid) {
+        return true;
+    }
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if matches!(
+        comm.as_str(),
+        "sshd" | "tmux" | "tmux: server" | "screen" | "login" | "su" | "sudo"
+    ) {
+        return true;
+    }
+    if matches!(comm.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash") {
+        let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        // Keep shell wrapper scripts running inside a dedicated `.service` unit, but stop at
+        // interactive terminal/agent-scope shells.
+        if classify_from_signals(&cg, false) != PeerOrigin::SystemdService {
+            return true;
+        }
+    }
+    false
+}
+
+/// Captures `(pid, birth_ticks)` starting at `pid` and walking up to 16 supervisor ancestors,
+/// stopping before init, user `systemd`, agent processes, multiplexers, and interactive shells.
+/// Used to correlate cooperative yield + retry turns from the same process or supervisor tree.
+pub fn capture_supervisor_lineage(pid: u32) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    let Some(birth) = crate::procs::started(pid) else {
+        return out;
+    };
+    out.push((pid, birth));
+    let mut cur = pid;
+    for _ in 0..16 {
+        let Some(parent) = crate::procs::parent(cur) else {
+            break;
+        };
+        if parent == cur || is_supervisor_boundary(parent) {
+            break;
+        }
+        let Some(pbirth) = crate::procs::started(parent) else {
+            break;
+        };
+        out.push((parent, pbirth));
+        cur = parent;
+    }
+    out
+}
+
 fn read_t3_thread_id_from_proc(pid: u32) -> Option<String> {
     let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
     for entry in bytes.split(|&b| b == 0) {

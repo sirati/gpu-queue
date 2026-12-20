@@ -465,8 +465,15 @@ struct PlaceArguments {
 
 fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
     let mut flags = SpecFlags::default();
-    let (mut label, mut max_runtime_secs, mut grace, mut cancel, mut prepare_lead_secs, mut host_memory_bytes) =
-        (None, None, None, None, None, None);
+    let (
+        mut label,
+        mut max_runtime_secs,
+        mut grace,
+        mut cancel,
+        mut prepare_lead_secs,
+        mut host_memory_bytes,
+        mut continue_job,
+    ) = (None, None, None, None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -512,6 +519,10 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
                     format!("not a host memory size: {v:?} (e.g. 2G, 512M, 1.5GiB)")
                 })?);
             }
+            cli::CONTINUE_JOB => {
+                let v = value()?;
+                continue_job = Some(gpu_arbiter::protocol::parse_job_id_or_handle(&v)?);
+            }
             flag if flags.take(flag, &mut value)? => {}
             s => return Err(format!("unknown option {s}")),
         }
@@ -552,6 +563,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             cluster: spec.cluster,
             mean_power_alert_watts: spec.mean_power_alert_watts,
             mean_usage_alert_percent: spec.mean_usage_alert_percent,
+            continue_job,
         },
         cancel: CancelFile::new(cancel),
         argv,

@@ -312,6 +312,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     super::fairness::reconcile(d, s, now);
     super::runtime::reconcile(d, s);
     super::retention::reconcile(d, s);
+    super::t3_notify::flush_due(d, s, now, now_unix());
     let cfg = &d.config;
     let grace = secs(cfg.reattach_grace_secs);
     // Scheduled signals, yield requests.
@@ -876,6 +877,8 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
     job.police = Police::default();
     job.settled_vram = None;
     job.gpu_start = job.spec.startup.map(|plan| super::gpu_start::Phase::new(plan.vram));
+    job.main_phase_started_at = job.gpu_start.is_none().then_some(now);
+    job.run_telem_baseline_secs = job.telemetry.summary().map_or(0.0, |s| s.seconds);
     job.gpu_processes = Vec::new();
     job.terminal_status = None;
     job.shutdown = None;
@@ -1773,6 +1776,11 @@ pub fn finish_run(
     job.signal = sig.or(job.signal);
     job.kill = None;
     if yielded {
+        // Flush any buffered alerts for non-training jobs or training jobs past the 2-minute check;
+        // pre-2-minute training jobs carry their buffered startup alerts into the next turn.
+        if job.spec.category != crate::protocol::Category::Train || job.train_efficiency_checked {
+            super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_unix(), true);
+        }
         // The previous turn is still running here, so it cannot count as
         // a waiter when placing its successor.
         let entered_ns = monotonic_ns();
@@ -1783,6 +1791,7 @@ pub fn finish_run(
         job.entered_ns = entered_ns;
         job.key = key;
         job.requeued = false;
+        job.main_phase_started_at = None;
         eprintln!("gpu-switch: job {} yielded (76), re-queued", job.handle);
         return;
     }
@@ -1795,25 +1804,28 @@ pub fn finish_run(
             Some(format!("process exited: code {exit:?}, signal {sig:?}")),
         ),
     };
+    let finished_ts = now_unix();
     job.state = state;
     if error.is_some() {
         job.error = error;
     }
-    job.finished_at = Some(now_unix());
+    job.finished_at = Some(finished_ts);
+    super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
     if !matches!(state, JobState::Done | JobState::Yielded) {
         if let Err(error) = d.journal.record("terminal_failure", job) {
             eprintln!("gpu-queue: {error}");
         }
     }
     job.runner(RunnerEvent::Done);
-    job.telemetry.seal();
-    let cluster = job.spec.cluster.clone();
+    if !(state == JobState::Yielded && job.spec.cooperative) {
+        job.telemetry.seal();
+    }
     eprintln!(
         "gpu-switch: job {} {}: exit {exit:?} signal {sig:?}",
         job.handle,
         state.as_str()
     );
-    d.t3.finish_job(side, id, cluster.as_deref());
+    d.t3.finish_job(job, finished_ts);
 }
 
 /// The run stops holding its grant: its timing stops, niceness restores, and the contract judges its working phase.
@@ -1835,19 +1847,20 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
     }
     run_ended(d, job);
     let was_running = job.state == JobState::Running;
+    let finished_ts = now_unix();
     job.state = state;
     job.error = Some(error);
-    job.finished_at = Some(now_unix());
+    job.finished_at = Some(finished_ts);
     job.kill = None;
+    super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
     job.telemetry.seal();
-    let cluster = job.spec.cluster.clone();
     if let Err(error) = d.journal.record("terminal_failure", job) {
         eprintln!("gpu-queue: {error}");
     }
+    d.t3.finish_job(job, finished_ts);
     if was_running {
         s.left_gpu_at = Some(Instant::now());
     }
-    d.t3.finish_job(side, id, cluster.as_deref());
     d.keep();
 }
 

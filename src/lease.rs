@@ -42,6 +42,7 @@ pub struct Lease {
     pub notices: Arc<Mutex<Notices>>,
     watcher: Option<JoinHandle<()>>,
     pub id: u64,
+    pub handle: String,
 }
 
 /// What a lease update means for the session.
@@ -516,6 +517,7 @@ impl Session {
             ..
         } = self;
         let id = job.id;
+        let handle = job.handle.clone();
         let cancel_supported = job.cancel_protocol == 1;
         let answers_release = Arc::new(AtomicBool::new(job.contract_protocol == 2));
         let retention_supported = job.vram_retention_protocol == 2;
@@ -667,6 +669,7 @@ impl Session {
             notices,
             watcher: Some(watcher),
             id,
+            handle,
         }
     }
 }
@@ -2252,6 +2255,7 @@ mod place_tests {
             cluster: None,
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
+            continue_job: None,
         }
     }
 

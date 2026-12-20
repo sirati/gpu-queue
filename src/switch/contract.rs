@@ -7,13 +7,14 @@
 use super::compute_watchdog::Thresholds;
 use super::daemon::Daemon;
 use super::state::Job;
-use crate::protocol::{now_unix, Rule, Violation};
+use crate::protocol::{now_unix, AlertKind, Rule, Violation};
 
 pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
+    let limits = Thresholds::of(&d.config);
     let violation = Violation {
         rule,
         run: job.runs,
-        text: Thresholds::of(&d.config).describe(rule),
+        text: limits.describe(rule),
         at: now_unix(),
     };
     let relieved = job.retention.is_some() && !rule.binds_retention();
@@ -25,13 +26,28 @@ pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
         eprintln!("gpu-queue: journal of a contract violation failed: {error}; {}", job.handle);
     }
     job.violation_notice(violation.clone());
-    d.t3.record_alert(
-        job,
-        rule.into(),
-        format!("GPU usage contract violated: {}", violation.text),
-        d.config.cluster_alert_cooldown_secs,
-        violation.at,
-    );
+    let (alert_kind, alert_text) = match (rule, job.runs > 1) {
+        (Rule::NoVram, true) => (
+            AlertKind::ResumeNoVram,
+            format!(
+                "GPU usage contract violated on resume (run {}): no GPU VRAM allocation within {} s of resuming",
+                job.runs, limits.vram
+            ),
+        ),
+        (Rule::NoInitialCompute, true) => (
+            AlertKind::ResumeNoInitialCompute,
+            format!(
+                "GPU usage contract violated on resume (run {}): no GPU compute in the first {} s of resuming",
+                job.runs,
+                limits.first_compute_secs()
+            ),
+        ),
+        _ => (
+            rule.into(),
+            format!("GPU usage contract violated: {}", violation.text),
+        ),
+    };
+    super::t3_notify::queue_job_alert(job, alert_kind, alert_text, violation.at);
     d.keep();
 }
 

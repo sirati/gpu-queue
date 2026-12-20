@@ -789,6 +789,10 @@ pub struct LeaseRequest {
     /// See `JobSpec::mean_usage_alert_percent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_usage_alert_percent: Option<f64>,
+    /// Explicit job ID of a previously yielded cooperative job to continue under the same task ID
+    /// and alert/telemetry history (still using ordinary queue placement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_job: Option<u64>,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -1759,11 +1763,15 @@ pub enum Rule {
 }
 
 /// Unified alert classification for per-job deduplication, per-cluster rate limiting, and T3 agent steering.
+/// Note: `ResumeNoVram`, `ResumeNoInitialCompute`, and `Unknown` are internal/forward-compat variants and
+/// are never serialized into wire `OwnJob.alerts` so older `gpu-run` binaries remain compatible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
     NoVram,
     NoInitialCompute,
+    ResumeNoVram,
+    ResumeNoInitialCompute,
     LowComputeDuty,
     IdleCompute90,
     IdleCompute30,
@@ -1775,6 +1783,8 @@ pub enum AlertKind {
     InfiniteSpinHang,
     ForeignGpuProcess,
     GpuLost,
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<Rule> for AlertKind {
@@ -1795,6 +1805,8 @@ impl AlertKind {
         match self {
             AlertKind::NoVram => "no_vram",
             AlertKind::NoInitialCompute => "no_initial_compute",
+            AlertKind::ResumeNoVram => "resume_no_vram",
+            AlertKind::ResumeNoInitialCompute => "resume_no_initial_compute",
             AlertKind::LowComputeDuty => "low_compute_duty",
             AlertKind::IdleCompute90 => "idle_compute_90",
             AlertKind::IdleCompute30 => "idle_compute_30",
@@ -1806,6 +1818,7 @@ impl AlertKind {
             AlertKind::InfiniteSpinHang => "infinite_spin_hang",
             AlertKind::ForeignGpuProcess => "foreign_gpu_process",
             AlertKind::GpuLost => "gpu_lost",
+            AlertKind::Unknown => "unknown",
         }
     }
 }
@@ -1930,6 +1943,27 @@ pub fn now_unix() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Parses a numeric job ID or prefixed handle (`"1881"`, `"s1881"`, `"h1881"`, `"c1881"`, `"u1000-1881"`).
+pub fn parse_job_id_or_handle(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("job ID must not be empty".into());
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return Ok(id);
+    }
+    let digits = trimmed
+        .rsplit_once('-')
+        .map(|(_, tail)| tail)
+        .unwrap_or_else(|| trimmed.trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = digits.parse::<u64>() {
+            return Ok(id);
+        }
+    }
+    Err(format!("invalid job ID or handle: {raw:?}"))
 }
 
 /// Python's `vram_bytes` (tools/gpu_exclusive.py:21-25).

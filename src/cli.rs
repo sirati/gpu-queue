@@ -75,6 +75,7 @@ pub const GIT_BRANCH: &str = "--git-branch";
 pub const CLUSTER: &str = "--cluster";
 pub const MEAN_POWER_ALERT: &str = "--mean-power-alert";
 pub const MEAN_USAGE_ALERT: &str = "--mean-usage-alert";
+pub const CONTINUE_JOB: &str = "--continue-job";
 pub const END: &str = "--";
 pub const MODES: &[&str] = &[EXCLUSIVE, SHARED];
 pub const SUBMIT_FLAGS: &[&str] = &[
@@ -130,6 +131,7 @@ pub const VALUED: &[&str] = &[
     CLUSTER,
     MEAN_POWER_ALERT,
     MEAN_USAGE_ALERT,
+    CONTINUE_JOB,
 ];
 
 pub const APPLY_NOW: &str = "--apply-now";

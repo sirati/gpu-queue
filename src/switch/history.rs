@@ -131,24 +131,52 @@ fn unwritten(s: &State) -> Vec<(Side, OwnJob)> {
     jobs
 }
 
-/// The written jobs leave memory but for the `kept` of each side that finished last.
+/// Maximum age (24 h) and cap for keeping recently yielded cooperative jobs in memory across bursts
+/// of unrelated finished jobs so a returning cooperative slice can continue under the same task ID.
+const YIELDED_COOP_KEEP_SECS: f64 = 86_400.0;
+const YIELDED_COOP_KEEP_MAX: usize = 64;
+
+/// The written jobs leave memory but for the `kept` of each side that finished last (plus recently
+/// yielded cooperative jobs that may return for their next turn).
 fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
     for (side, job) in jobs {
         if let Some(kept) = s.job_mut(*side, job.id) {
-            kept.archived = true;
+            if kept.state.is_terminal() {
+                kept.archived = true;
+            }
         }
     }
+    let now = crate::protocol::now_unix();
     for sj in s.sides.values_mut() {
+        let mut yielded_coop: Vec<(f64, u64)> = sj
+            .jobs
+            .values()
+            .filter(|job| {
+                job.state == crate::protocol::JobState::Yielded
+                    && job.spec.cooperative
+                    && job
+                        .finished_at
+                        .is_some_and(|at| now - at <= YIELDED_COOP_KEEP_SECS)
+            })
+            .map(|job| (job.finished_at.unwrap_or(0.0), job.id))
+            .collect();
+        yielded_coop.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        let protected: std::collections::HashSet<u64> = yielded_coop
+            .into_iter()
+            .take(YIELDED_COOP_KEEP_MAX)
+            .map(|(_, id)| id)
+            .collect();
+
         let mut finished: Vec<(f64, u64)> = sj
             .jobs
             .values()
-            .filter(|job| job.state.is_terminal())
+            .filter(|job| job.state.is_terminal() && !protected.contains(&job.id))
             .map(|job| (job.finished_at.unwrap_or(0.0), job.id))
             .collect();
         finished.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let earlier = finished.len().saturating_sub(kept);
         for (_, id) in &finished[..earlier] {
-            if sj.jobs.get(id).is_some_and(|job| job.archived) {
+            if sj.jobs.get(id).is_some_and(|job| job.archived && job.state.is_terminal()) {
                 sj.jobs.remove(id);
             }
         }

@@ -181,6 +181,9 @@ fn step(
             } else {
                 Stage::Running
             });
+            if target.is_none() {
+                job.main_phase_started_at = Some(std::time::Instant::now());
+            }
         } else {
             phase.transition(request);
         }

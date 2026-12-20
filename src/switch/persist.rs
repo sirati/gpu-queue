@@ -126,6 +126,18 @@ struct SavedJob {
     alerts: Vec<crate::protocol::JobAlert>,
     #[serde(default)]
     alerts_fired: std::collections::HashSet<crate::protocol::AlertKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_alerts: Vec<(crate::protocol::AlertKind, String)>,
+    #[serde(default)]
+    train_efficiency_checked: bool,
+    #[serde(default)]
+    alert_batch_flushed_run: u32,
+    #[serde(default)]
+    main_phase_started_at: Option<u64>,
+    #[serde(default)]
+    run_telem_baseline_secs: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<(u32, u64)>,
     #[serde(default)]
     device_lost: Vec<crate::protocol::GrantLoss>,
     #[serde(default)]
@@ -266,6 +278,12 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         violations: j.violations.clone(),
                         alerts: j.alerts.clone(),
                         alerts_fired: j.alerts_fired.clone(),
+                        pending_alerts: j.pending_alerts.clone(),
+                        train_efficiency_checked: j.train_efficiency_checked,
+                        alert_batch_flushed_run: j.alert_batch_flushed_run,
+                        main_phase_started_at: ns(j.main_phase_started_at),
+                        run_telem_baseline_secs: j.run_telem_baseline_secs,
+                        lineage: j.lineage.clone(),
                         device_lost: j.device_lost.clone(),
                         id: j.id,
                         handle: j.handle.clone(),
@@ -574,6 +592,12 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     violations: j.violations,
                     alerts: j.alerts,
                     alerts_fired: j.alerts_fired,
+                    pending_alerts: j.pending_alerts,
+                    train_efficiency_checked: j.train_efficiency_checked,
+                    alert_batch_flushed_run: j.alert_batch_flushed_run,
+                    main_phase_started_at: at(j.main_phase_started_at),
+                    run_telem_baseline_secs: j.run_telem_baseline_secs,
+                    lineage: j.lineage,
                     boosted_nice: std::collections::HashMap::new(),
                     device_lost: j.device_lost,
                     gpu_processes: Vec::new(),

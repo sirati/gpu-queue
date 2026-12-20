@@ -314,6 +314,7 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         cluster: None,
         mean_power_alert_watts: None,
         mean_usage_alert_percent: None,
+        continue_job: None,
     };
 
     let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
@@ -639,6 +640,7 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 cluster: None,
                 mean_power_alert_watts: None,
                 mean_usage_alert_percent: None,
+                continue_job: None,
             },
         )
         .unwrap();

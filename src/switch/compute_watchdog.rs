@@ -25,6 +25,10 @@ impl Thresholds {
             sustained_idle: config.idle_secs,
         }
     }
+    /// Seconds within which a running grant must first compute.
+    pub fn first_compute_secs(&self) -> u64 {
+        self.first_compute / SECOND
+    }
     /// The broken rule, as the grant's holder reads it.
     pub fn describe(&self, rule: Rule) -> String {
         match rule {

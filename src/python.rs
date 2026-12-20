@@ -92,6 +92,26 @@ fn parse_py_priority(priority: Option<&Bound<'_, PyAny>>) -> PyResult<(i8, Optio
     Ok((p as i8, None))
 }
 
+fn parse_py_continue_job(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    let Some(obj) = value else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return crate::protocol::parse_job_id_or_handle(&s)
+            .map(Some)
+            .map_err(PyValueError::new_err);
+    }
+    if let Ok(id) = obj.extract::<u64>() {
+        return Ok(Some(id));
+    }
+    Err(PyValueError::new_err(
+        "continue_job must be an integer job ID or handle string (e.g. 's1881')",
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_identity_and_agent(
     mode: Mode,
@@ -217,7 +237,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -259,8 +279,10 @@ impl PythonLease {
         cluster: Option<String>,
         mean_power_alert_watts: Option<f64>,
         mean_usage_alert_percent: Option<f64>,
+        continue_job: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<Self>> {
         let (priority, max_priority) = parse_py_priority(priority)?;
+        let continue_job = parse_py_continue_job(continue_job)?;
         let boundary_yields = Arc::new(AtomicBool::new(yields_at_boundaries(yields)?));
         let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
         let category = Category::parse(category)
@@ -340,6 +362,7 @@ impl PythonLease {
                     cluster,
                     mean_power_alert_watts,
                     mean_usage_alert_percent,
+                    continue_job,
                 },
                 native: None,
                 notices: Default::default(),
@@ -525,6 +548,16 @@ impl PythonLease {
         };
         report?;
         Self::release(slf, py)
+    }
+
+    #[getter]
+    fn job_id(&self) -> Option<u64> {
+        self.native.as_ref().map(|native| native.id)
+    }
+
+    #[getter]
+    fn handle(&self) -> Option<String> {
+        self.native.as_ref().map(|native| native.handle.clone())
     }
 
     /// The warning printed for each GPU usage contract rule this grant broke: the run went on, and the holder
@@ -831,7 +864,7 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
 /// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
 /// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
 #[pyfunction]
-#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None))]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None))]
 #[allow(clippy::too_many_arguments)]
 fn acquire_place(
     py: Python<'_>,
@@ -869,8 +902,10 @@ fn acquire_place(
     cluster: Option<String>,
     mean_power_alert_watts: Option<f64>,
     mean_usage_alert_percent: Option<f64>,
+    continue_job: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PythonPlace>> {
     let (priority, max_priority) = parse_py_priority(priority)?;
+    let continue_job = parse_py_continue_job(continue_job)?;
     let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
     let category = Category::parse(category)
         .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
@@ -946,6 +981,7 @@ fn acquire_place(
         cluster,
         mean_power_alert_watts,
         mean_usage_alert_percent,
+        continue_job,
     };
     let path = PathBuf::from(socket);
     let interruption = Arc::new(Mutex::new(None));
@@ -1148,7 +1184,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -1187,11 +1223,13 @@ impl PythonPlaceWaiter {
         cluster: Option<String>,
         mean_power_alert_watts: Option<f64>,
         mean_usage_alert_percent: Option<f64>,
+        continue_job: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if client_id.is_empty() {
             return Err(PyValueError::new_err("client_id must not be empty"));
         }
         let (priority, max_priority) = parse_py_priority(priority)?;
+        let continue_job = parse_py_continue_job(continue_job)?;
         let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
         let category = Category::parse(category)
             .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
@@ -1267,6 +1305,7 @@ impl PythonPlaceWaiter {
             cluster,
             mean_power_alert_watts,
             mean_usage_alert_percent,
+            continue_job,
         };
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));

@@ -1675,6 +1675,7 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
         cluster: None,
         mean_power_alert_watts: None,
         mean_usage_alert_percent: None,
+        continue_job: None,
     };
 
     // 1) Shared lease declares 24 GiB on a 32 GiB card.
@@ -1753,4 +1754,115 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
     .expect("exclusive granted");
     assert_eq!(excl.settle_vram(Some(4 * GIB), GIB).unwrap(), 0);
     excl.release();
+}
+
+#[test]
+fn cooperative_native_lease_yield_and_retry_keeps_same_task_id_and_ordinary_placement() {
+    use gpu_arbiter::lease::Lease;
+    use gpu_arbiter::protocol::{Category, LeaseRequest, Mode, WatchdogPolicy};
+    use std::sync::{Arc, Mutex};
+
+    let h = Harness::start(
+        "coop-continue",
+        Opts {
+            switch: json!({
+                "coop_min_hold_secs": 0.2,
+                "coop_max_turn_secs": 5.0,
+                "job_kill_grace_secs": 0.2
+            }),
+            ..Opts::default()
+        },
+    );
+
+    let make_coop_req = |continue_job: Option<u64>| LeaseRequest {
+        category: Category::Train,
+        max_runtime_secs: None,
+        expected_runtime_secs: Some(600),
+        shutdown_grace_secs: Some(0.3),
+        mode: Mode::Exclusive,
+        vram: Some(0),
+        label: Some("coop-train-loop".into()),
+        priority: 0,
+        group: None,
+        requeued: false,
+        cooperative: true,
+        turn_secs: Some(0.3),
+        resume: None,
+        watchdog: WatchdogPolicy::Standard,
+        share: None,
+        prepares: false,
+        idle_only: false,
+        idle_dwell_secs: None,
+        prepare_lead_secs: None,
+        startup: None,
+        host_memory_bytes: None,
+        max_priority: None,
+        agent_id: None,
+        identity: None,
+        cluster: None,
+        mean_power_alert_watts: None,
+        mean_usage_alert_percent: None,
+        continue_job,
+    };
+
+    // 1) Acquire cooperative exclusive lease (turn 1).
+    let yield_seen = Arc::new(Mutex::new(false));
+    let yield_flag = yield_seen.clone();
+    let mut lease1 = Lease::acquire(h.sock(Who::Host), make_coop_req(None), move |req| {
+        if !req.permanent {
+            *yield_flag.lock().unwrap() = true;
+        }
+    })
+    .expect("turn 1 granted");
+    let first_id = lease1.id;
+    let first_handle = lease1.handle.clone();
+    assert_eq!(h.job(Who::Host, first_id)["runs"], 1);
+
+    // 2) Queue two waiting jobs (waiter1, then waiter2 in deterministic order). Turn 1 yields to waiter1.
+    let mut waiter1 = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "30"]);
+    waiter1.json(T, "waiting").expect("waiter1 queued");
+    let mut waiter2 = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "30"]);
+    waiter2.json(T, "waiting").expect("waiter2 queued");
+    wait_until("turn 1 asked to yield", T, || *yield_seen.lock().unwrap());
+    lease1.release();
+    h.wait_job_state(Who::Host, first_id, "yielded");
+    assert!(waiter1.granted(T), "waiter1 must take GPU after yield");
+
+    // 3) Re-enter cooperative lease in same process while waiter1 holds GPU and waiter2 waits:
+    //    must keep the SAME task ID & handle, queue BEHIND waiter2 (ordinary placement), and reach runs == 2!
+    let sock = h.sock(Who::Host).to_path_buf();
+    let retry_thread = std::thread::spawn(move || {
+        Lease::acquire(&sock, make_coop_req(None), |_| {}).expect("turn 2 granted")
+    });
+
+    // Wait until the continued job is back in queued state under the SAME ID, behind waiter2!
+    wait_until("turn 2 queued under same ID", T, || {
+        let j = h.job(Who::Host, first_id);
+        j["state"] == "queued" && j["position"].as_u64().is_some_and(|p| p >= 2)
+    });
+    let queued_job = h.job(Who::Host, first_id);
+    assert_eq!(queued_job["handle"], first_handle);
+    assert_eq!(queued_job["runs"], 1);
+    assert_eq!(
+        queued_job["position"], 2,
+        "continued cooperative job must queue behind waiter2 (ordinary placement): {queued_job}"
+    );
+
+    // Release waiter1 -> waiter2 MUST run next, NOT the continued cooperative job!
+    waiter1.release();
+    assert!(waiter2.granted(T), "waiter2 must run before continued cooperative turn 2");
+    waiter2.release();
+
+    let mut lease2 = retry_thread.join().expect("turn 2 thread");
+    assert_eq!(lease2.id, first_id, "turn 2 must keep the same job ID");
+    assert_eq!(lease2.handle, first_handle, "turn 2 must keep the same handle");
+    assert_eq!(h.job(Who::Host, first_id)["runs"], 2, "turn 2 must increment runs to 2");
+
+    // 4) Explicitly passing continue_job for a currently running job must fail cleanly.
+    let err = Lease::acquire(h.sock(Who::Host), make_coop_req(Some(first_id)), |_| {});
+    assert!(err.is_err(), "continue_job on a running job must be rejected");
+
+    lease2.release();
+    h.wait_job_state(Who::Host, first_id, "done");
+    assert_eq!(h.job(Who::Host, first_id)["runs"], 2);
 }
