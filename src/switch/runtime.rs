@@ -18,7 +18,7 @@ pub fn reconcile(d: &Daemon, s: &mut State) {
                     job.spec.max_runtime_secs,
                     job.timing
                         .as_ref()
-                        .map(|timing| timing.snapshot(at).gpu_seconds)
+                        .map(|timing| timing.current_run_gpu_seconds(at))
                         .unwrap_or(0.0),
                 )
             {
@@ -45,5 +45,20 @@ mod tests {
         assert!(!expired(Some(10), 0.0));
         assert!(!expired(Some(10), 9.99));
         assert!(expired(Some(10), 10.0));
+    }
+
+    #[test]
+    fn cooperative_turn_two_uses_per_turn_gpu_seconds_not_cumulative() {
+        const S: u64 = 1_000_000_000;
+        let mut timing = crate::switch::timing::Timing::default();
+        // Turn 1 runs 602 s then yields.
+        timing.begin(100 * S);
+        timing.stop(702 * S);
+        // Turn 2 runs 58 s: cumulative is 660 s, per-turn is 58 s -> NOT expired for 660 s limit.
+        timing.begin(1000 * S);
+        assert!((timing.snapshot(1058 * S).gpu_seconds - 660.0).abs() < 1e-6);
+        assert!(!expired(Some(660), timing.current_run_gpu_seconds(1058 * S)));
+        // Turn 2 reaches 660 s on its own -> expired.
+        assert!(expired(Some(660), timing.current_run_gpu_seconds(1660 * S)));
     }
 }

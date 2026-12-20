@@ -222,7 +222,7 @@ impl RuntimeProfile {
                     let timed = j
                         .timing
                         .as_ref()
-                        .map(|t| t.snapshot(0).gpu_seconds)
+                        .and_then(|t| t.last_run_gpu_seconds(j.runs))
                         .filter(|&g| g.is_finite() && g > 0.0);
                     let dur = timed.unwrap_or(wall);
                     if dur.is_finite() && dur > 0.0 {

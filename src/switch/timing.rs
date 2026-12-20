@@ -48,10 +48,18 @@ pub struct Timing {
     /// process was taking most of the GPU utilization.
     #[serde(default)]
     contended: ZeroTime,
+    /// Cumulative wall `gpu_seconds` before the latest run began (`None` only in legacy snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_wall_baseline: Option<f64>,
+    /// Cumulative `contended.seconds` before the latest run began (`None` only in legacy snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_contended_baseline: Option<f64>,
 }
 
 impl Timing {
     pub fn begin(&mut self, at: u64) {
+        self.run_wall_baseline = Some(self.gpu_seconds);
+        self.run_contended_baseline = Some(self.contended.seconds);
         self.running_since = Some(at);
         self.preparation_since = Some(at);
         self.memory.reset();
@@ -150,6 +158,45 @@ impl Timing {
             contended_seconds: contention,
         }
     }
+
+    /// Non-contended GPU seconds held during the currently active run only (excluding prior
+    /// cooperative turns). Returns `0.0` when no run is active.
+    pub fn current_run_gpu_seconds(&self, at: u64) -> f64 {
+        let Some(start) = self.running_since else {
+            return 0.0;
+        };
+        let wall = seconds(at.saturating_sub(start));
+        let gate = self
+            .gate_since
+            .map_or(0.0, |g| seconds(at.saturating_sub(g)));
+        let contended = match self.run_contended_baseline {
+            Some(base) => (self.contended.seconds - base).max(0.0) + gate,
+            // Legacy snapshot saved before per-run baselines existed: if no prior turns exist
+            // (`gpu_seconds == 0.0`), all `contended.seconds` belong to this run; otherwise only
+            // an active gate wait is attributable without borrowing prior turns' counters.
+            None if self.gpu_seconds == 0.0 => self.contended.seconds + gate,
+            None => gate,
+        };
+        (wall - contended).max(0.0)
+    }
+
+    /// Non-contended GPU seconds of the most recently completed run (`running_since.is_none()`).
+    /// Returns `None` if a run is still active or if a legacy multi-turn snapshot lacks a per-run
+    /// baseline (callers fall back to single-run wall time `finished_at - started_at`).
+    pub fn last_run_gpu_seconds(&self, runs: u32) -> Option<f64> {
+        if self.running_since.is_some() {
+            return None;
+        }
+        match (self.run_wall_baseline, self.run_contended_baseline) {
+            (Some(wall_base), Some(cont_base)) => {
+                let wall = (self.gpu_seconds - wall_base).max(0.0);
+                let cont = (self.contended.seconds - cont_base).max(0.0);
+                Some((wall - cont).max(0.0))
+            }
+            _ if runs <= 1 => Some(self.snapshot(0).gpu_seconds),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +293,48 @@ mod tests {
         let legacy: Timing = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.snapshot(100 * S).contended_seconds, 0.0);
         assert_eq!(legacy.snapshot(100 * S).gpu_seconds, 20.0);
+    }
+
+    #[test]
+    fn per_run_gpu_seconds_excludes_prior_cooperative_turns_and_handles_legacy_snapshots() {
+        let mut timing = Timing::default();
+        // Turn 1: 602s wall, 10s contended => 592s non-contended.
+        timing.begin(100 * S);
+        for t in 110..=120 {
+            timing.compute_with_contention(t * S, Some(false), true, 3 * S);
+        }
+        timing.stop(702 * S);
+        assert!((timing.snapshot(800 * S).gpu_seconds - 592.0).abs() < 1e-6);
+        assert!((timing.last_run_gpu_seconds(1).unwrap() - 592.0).abs() < 1e-6);
+        assert_eq!(timing.current_run_gpu_seconds(800 * S), 0.0);
+
+        // Turn 2: starts at 1000s, runs 58s (with 3s contended in Turn 2 => 55s per-turn, 647s cumulative).
+        timing.begin(1000 * S);
+        for t in 1010..=1013 {
+            timing.compute_with_contention(t * S, Some(false), true, 3 * S);
+        }
+        assert!((timing.current_run_gpu_seconds(1058 * S) - 55.0).abs() < 1e-6);
+        assert!((timing.snapshot(1058 * S).gpu_seconds - 647.0).abs() < 1e-6);
+        assert_eq!(timing.last_run_gpu_seconds(2), None);
+
+        // Legacy snapshot restored mid-Turn-2 (no run_*_baseline): still excludes Turn 1's 602s!
+        let mut legacy_active = serde_json::to_value(&timing).unwrap();
+        legacy_active.as_object_mut().unwrap().remove("run_wall_baseline");
+        legacy_active.as_object_mut().unwrap().remove("run_contended_baseline");
+        let legacy_active: Timing = serde_json::from_value(legacy_active).unwrap();
+        assert!((legacy_active.current_run_gpu_seconds(1058 * S) - 58.0).abs() < 1e-6);
+
+        // Finish Turn 2 at 1600s (600s wall, 3s contended => 597s per-turn, 1189s cumulative).
+        timing.stop(1600 * S);
+        assert!((timing.last_run_gpu_seconds(2).unwrap() - 597.0).abs() < 1e-6);
+        assert!((timing.snapshot(1700 * S).gpu_seconds - 1189.0).abs() < 1e-6);
+
+        // Legacy finished multi-turn snapshot returns None so callers fall back to wall (fin - st).
+        let mut legacy_done = serde_json::to_value(&timing).unwrap();
+        legacy_done.as_object_mut().unwrap().remove("run_wall_baseline");
+        legacy_done.as_object_mut().unwrap().remove("run_contended_baseline");
+        let legacy_done: Timing = serde_json::from_value(legacy_done).unwrap();
+        assert_eq!(legacy_done.last_run_gpu_seconds(2), None);
+        assert!((legacy_done.last_run_gpu_seconds(1).unwrap() - 1189.0).abs() < 1e-6);
     }
 }

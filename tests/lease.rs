@@ -1868,3 +1868,111 @@ fn cooperative_native_lease_yield_and_retry_keeps_same_task_id_and_ordinary_plac
     h.wait_job_state(Who::Host, first_id, "done");
     assert_eq!(h.job(Who::Host, first_id)["runs"], 2);
 }
+
+#[test]
+fn cooperative_multi_turn_max_runtime_resets_per_turn() {
+    use gpu_arbiter::lease::Lease;
+    use gpu_arbiter::protocol::{Category, LeaseRequest, Mode, WatchdogPolicy};
+    use std::sync::{Arc, Mutex};
+
+    let h = Harness::start(
+        "coop-max-rt",
+        Opts {
+            switch: json!({
+                "coop_min_hold_secs": 0.2,
+                "coop_max_turn_secs": 5.0,
+                "job_kill_grace_secs": 0.2
+            }),
+            ..Opts::default()
+        },
+    );
+
+    let make_req = |turn_secs: f64| LeaseRequest {
+        category: Category::Train,
+        max_runtime_secs: Some(2),
+        expected_runtime_secs: Some(2),
+        shutdown_grace_secs: Some(0.5),
+        mode: Mode::Exclusive,
+        vram: Some(0),
+        label: Some("coop-max-rt-train".into()),
+        priority: 0,
+        group: None,
+        requeued: false,
+        cooperative: true,
+        turn_secs: Some(turn_secs),
+        resume: None,
+        watchdog: WatchdogPolicy::Standard,
+        share: None,
+        prepares: false,
+        idle_only: false,
+        idle_dwell_secs: None,
+        prepare_lead_secs: None,
+        startup: None,
+        host_memory_bytes: None,
+        max_priority: None,
+        agent_id: None,
+        identity: None,
+        cluster: None,
+        mean_power_alert_watts: None,
+        mean_usage_alert_percent: None,
+        continue_job: None,
+        execution_target: None,
+    };
+
+    // Turn 1: run ~1.2s (< 2s max_runtime_secs) while holding GPU VRAM + SM compute,
+    // then yield cleanly to a waiter.
+    let claim = h.gpu_dir.join(std::process::id().to_string());
+    let yield_seen = Arc::new(Mutex::new(false));
+    let yield_flag = yield_seen.clone();
+    let permanent_seen = Arc::new(Mutex::new(false));
+    let perm_flag = permanent_seen.clone();
+    let mut lease1 = Lease::acquire(h.sock(Who::Host), make_req(1.1), move |req| {
+        if req.permanent {
+            *perm_flag.lock().unwrap() = true;
+        } else {
+            *yield_flag.lock().unwrap() = true;
+        }
+    })
+    .expect("turn 1 granted");
+    std::fs::write(&claim, "mem=1024 sm=80 type=C").unwrap();
+    let job_id = lease1.id;
+
+    let mut waiter = Client::start(&h, Who::Host, &["--exclusive", "--expected-secs", "10"]);
+    waiter.json(T, "waiting").expect("waiter queued");
+    wait_until("turn 1 asked to yield", T, || *yield_seen.lock().unwrap());
+    assert!(!*permanent_seen.lock().unwrap(), "turn 1 must not hit max_runtime_secs");
+    let _ = std::fs::remove_file(&claim);
+    lease1.release();
+    h.wait_job_state(Who::Host, job_id, "yielded");
+    assert!(waiter.granted(T));
+    waiter.release();
+
+    // Turn 2: continues the SAME job ID (`runs == 2`) with `max_runtime_secs = Some(2)`.
+    // Hold for 1.2s so cumulative gpu_seconds (~2.4s) exceeds 2s while Turn 2 stays below 2s:
+    // daemon must NOT trigger "GPU runtime limit exceeded: 2 seconds".
+    let perm2 = Arc::new(Mutex::new(false));
+    let perm2_flag = perm2.clone();
+    let mut lease2 = Lease::acquire(h.sock(Who::Host), make_req(3.0), move |req| {
+        if req.permanent {
+            *perm2_flag.lock().unwrap() = true;
+        }
+    })
+    .expect("turn 2 granted");
+    std::fs::write(&claim, "mem=1024 sm=80 type=C").unwrap();
+    assert_eq!(lease2.id, job_id);
+    assert_eq!(h.job(Who::Host, job_id)["runs"], 2);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        !*perm2.lock().unwrap(),
+        "turn 2 must not be killed by cumulative Turn 1 + Turn 2 gpu_seconds"
+    );
+    let _ = std::fs::remove_file(&claim);
+    lease2.release();
+    h.wait_job_state(Who::Host, job_id, "done");
+    let finished = h.job(Who::Host, job_id);
+    assert_eq!(finished["runs"], 2);
+    assert!(
+        finished["timing"]["gpu_seconds"].as_f64().unwrap_or(0.0) >= 2.0,
+        "cumulative timing should exceed single-turn limit while finishing cleanly: {finished}"
+    );
+}
