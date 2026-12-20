@@ -3782,6 +3782,107 @@ mod tests {
         }
 
         #[test]
+        fn slow_preparing_head_on_empty_gpu_wakes_backup_respecting_ram_reserve_and_lets_it_run_immediately() {
+            const GIB: u64 = 1 << 30;
+            const GIB_KIB: u64 = 1024 * 1024;
+            let mock = crate::roles::nvml_mock();
+            let mut line = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *line.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 72 * GIB_KIB));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+
+            let t0 = Instant::now();
+            let big_spec = || JobSpec {
+                expected_runtime_secs: Some(600),
+                host_memory_bytes: Some(13 * GIB),
+                ..exclusive("uid-1000")
+            };
+            let p1 = line.enter(big_spec(), true);
+            let p2 = line.enter(big_spec(), true);
+            let p3 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(5),
+                    host_memory_bytes: Some(1 * GIB),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+
+            // At t=0: GPU is empty; p1 wakes, p2 stays untold (600s > 45s lead and 13+13 > 24G ceiling).
+            line.d.with(|s| schedule_at(&line.d, s, t0));
+            assert!(line.told(p1));
+            assert!(!line.told(p2));
+            assert!(!line.told(p3));
+
+            // At t=14s (< 15s backup threshold): still only p1 preparing.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(14)));
+            assert!(!line.told(p2));
+            assert!(!line.told(p3));
+
+            // At t=15s: GPU still empty with zero ready jobs -> p2 wakes as backup despite 24G ceiling
+            // and 600s shadow_wait because 72 GiB available easily clears the 16 GiB reserve; p3 stays untold.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(15)));
+            assert!(line.told(p2), "slow head on empty GPU must wake p2 backup after 15s");
+            assert!(!line.told(p3), "only one backup wakes per 15s interval");
+
+            // At t=29s (p2 age=14s < 15s): p3 still untold.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(29)));
+            assert!(!line.told(p3));
+
+            // When p2 finishes preparing, it immediately takes the empty GPU ahead of slow p1.
+            line.ready(p2).unwrap();
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(29)));
+            assert_eq!(line.state(p2), JobState::Running);
+            assert_eq!(line.state(p1), JobState::Queued);
+
+            // Tight-RAM reserve check: with 30 GiB available and 13 GiB head preparing, 13 GiB p2 would
+            // breach the 16 GiB reserve (30 - 13 = 17 < 16 + 13), so the 1 GiB p3 wakes instead!
+            let mut tight = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *tight.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 30 * GIB_KIB));
+            let obs2 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            tight.d.observe(|s| crate::switch::card::observe(&tight.d, s, obs2));
+            let q1 = tight.enter(big_spec(), true);
+            let q2 = tight.enter(big_spec(), true);
+            let q3 = tight.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(5),
+                    host_memory_bytes: Some(1 * GIB),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            tight.d.with(|s| schedule_at(&tight.d, s, t0));
+            assert!(tight.told(q1));
+            assert!(!tight.told(q2));
+            assert!(!tight.told(q3));
+            tight.d.with(|s| schedule_at(&tight.d, s, t0 + Duration::from_secs(15)));
+            assert!(!tight.told(q2), "p2 would breach 16 GiB host-RAM reserve");
+            assert!(tight.told(q3), "small job fitting reserve rescues the empty GPU");
+        }
+
+        #[test]
         fn large_shared_wave_not_truncated_at_16_and_not_split_by_ready_brake() {
             const GIB: u64 = 1 << 30;
             let mock = crate::roles::nvml_mock();

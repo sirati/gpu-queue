@@ -57,7 +57,7 @@ fn publish_authority(unit: &Path, runtime: &Path) -> Result<(), String> {
     publish_dropin(
         runtime,
         "zz-native-authority.conf",
-        &format!("[Unit]\nRefuseManualStop=yes\n[Service]\nExecStart=\nExecStart=\"{image}\"\n"),
+        &format!("[Unit]\nRefuseManualStop=yes\nStartLimitIntervalSec=0\n[Service]\nExecStart=\nExecStart=\"{image}\"\n"),
     )
 }
 
@@ -120,6 +120,7 @@ pub fn activate(unit: &Path) -> Result<(), String> {
     publish_delegation(&runtime)?;
     publish(unit, &runtime)?;
     systemctl(&["daemon-reload"])?;
+    let _ = systemctl(&["reset-failed", "doggy-compile.service"]);
     systemctl(&["start", "--no-block", "doggy-compile.service"])?;
     let state = super::default_state();
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
@@ -268,6 +269,7 @@ mod tests {
         .unwrap();
         assert!(contents.contains("ExecStart=\"/nix/store/current/bin/compile-queue\""));
         assert!(contents.contains("RefuseManualStop=yes"));
+        assert!(contents.contains("StartLimitIntervalSec=0"));
         publish_authority(current, &runtime).unwrap();
         assert_eq!(
             std::fs::read_dir(runtime.join("systemd/user/doggy-compile.service.d"))

@@ -47,6 +47,10 @@ pub struct Place {
     /// restarts so a reattached place gets a fresh grace window.
     #[serde(skip)]
     pub stalled: bool,
+    /// Monotonic instant when this place was told in the current daemon incarnation (for deterministic
+    /// elapsed-preparation checks; falls back to `told_at` across daemon restarts).
+    #[serde(skip)]
+    pub told_instant: Option<Instant>,
     /// Monotonic instant when this told unready place began continuously blocking a runnable ready job.
     #[serde(skip)]
     pub blocking_since: Option<Instant>,
@@ -55,6 +59,13 @@ pub struct Place {
 impl Place {
     pub fn told(&self) -> bool {
         self.told_at.is_some()
+    }
+    pub fn told_age_secs(&self, now: Instant, now_ts: f64) -> Option<f64> {
+        if let Some(inst) = self.told_instant {
+            Some(now.saturating_duration_since(inst).as_secs_f64())
+        } else {
+            self.told_at.map(|ts| (now_ts - ts).max(0.0))
+        }
     }
     pub fn view(&self) -> PreparationView {
         PreparationView {
@@ -487,6 +498,27 @@ impl HostRamBudget {
         }
         true
     }
+
+    /// Empty-GPU backup wakeups bypass `max_host_bytes` (so e.g. a second large job can overlap
+    /// behind a slow/stuck head) while strictly enforcing `reserve_bytes` against live
+    /// `MemAvailable` so host RAM never OOMs.
+    fn allows_reserve_only(&self, next_bytes: u64, total_preparing_bytes: u64) -> bool {
+        if let (Some(reserve), Some(avail)) = (self.reserve_bytes, self.avail_bytes) {
+            if avail.saturating_sub(total_preparing_bytes) < reserve.saturating_add(next_bytes) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Elapsed preparation time after which an empty GPU (`running == 0`, zero ready jobs) wakes one
+/// additional backup job/wave in line order so a slow or hung head cannot starve an idle card.
+fn empty_gpu_backup_secs(cfg: &SwitchConfig) -> Option<f64> {
+    if cfg.preparation_stall_secs <= 0.0 || cfg.preparation_lead_secs <= 0.0 {
+        return None;
+    }
+    Some((cfg.preparation_stall_secs / 4.0).clamp(1.0, 15.0))
 }
 
 fn host_memory_cap_from(
@@ -1142,9 +1174,12 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             .host_memory_bytes
             .unwrap_or(d.config.preparation_default_host_bytes)
     };
+    let now_ts = now_unix();
     let mut total_told_host_bytes = 0u64;
     let mut total_preparing_host_bytes = 0u64;
     let mut any_ready_normal_queued = false;
+    let mut preparing_local_count = 0usize;
+    let mut min_preparing_age_secs = f64::INFINITY;
     for (_, entry) in s.line() {
         let Entry::Job(side, id) = entry else {
             continue;
@@ -1169,9 +1204,26 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
             if !j.admissible() {
                 total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
+                if j.allows_local() {
+                    if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
+                        preparing_local_count += 1;
+                        min_preparing_age_secs = min_preparing_age_secs.min(age);
+                    }
+                }
             }
         }
     }
+    let mut empty_gpu_backup_remaining = usize::from(
+        running_count == 0
+            && !any_ready_normal_queued
+            && !ninfer_holds_indefinitely
+            && !s.switch_to_ninfer
+            && !foreign_active
+            && preparing_local_count > 0
+            && empty_gpu_backup_secs(&d.config)
+                .is_some_and(|threshold| min_preparing_age_secs >= threshold),
+    );
+    let mut backup_wave: Option<usize> = None;
     let mut has_stalled_ahead = false;
     let mut host_ram_blocked_ahead = false;
     let mut untold_wave_ahead = false;
@@ -1509,13 +1561,28 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             {
                 host_ram_blocked_ahead = true;
             }
-            waiting_untold
+            let normal_tells = waiting_untold
                 && cap_ok
                 && host_ram_ok
                 && proximity_ok
                 && fifo_order_ok
                 && !ready_brake
+                && !stalled_drain_hold;
+            let backup_eligible = !normal_tells
+                && waiting_untold
+                && !job_parked
+                && !job_foreign_blocked
+                && cap_ok
                 && !stalled_drain_hold
+                && (empty_gpu_backup_remaining > 0 || backup_wave == Some(wave_index))
+                && host_budget.allows_reserve_only(next_host_bytes, total_preparing_host_bytes);
+            if backup_eligible && empty_gpu_backup_remaining > 0 {
+                empty_gpu_backup_remaining -= 1;
+                if job.mode() == Mode::Shared {
+                    backup_wave = Some(wave_index);
+                }
+            }
+            normal_tells || backup_eligible
         };
         if tells {
             if !job.spec.idle_only {
@@ -1746,7 +1813,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let mut records = Vec::new();
     for (side, id, telling) in &told {
         let job = s.job_mut(*side, *id).expect("waiting job");
-        job.place.as_mut().expect("a place").told_at = Some(now_unix());
+        let place = job.place.as_mut().expect("a place");
+        place.told_at = Some(now_unix());
+        place.told_instant = Some(now);
         d.keep();
         records.push(super::journal::Journal::told_entry(job, telling));
     }

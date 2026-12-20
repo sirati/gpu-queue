@@ -40,12 +40,15 @@ rustPlatform.buildRustPackage {
     [Unit]
     Description=Rust compiler queue
     RefuseManualStop=yes
+    StartLimitIntervalSec=0
     [Service]
     Type=notify
     NotifyAccess=main
     ExecStart=$out/bin/compile-queue
     Restart=always
-    RestartSec=1
+    RestartSec=2
+    RestartSteps=5
+    RestartMaxDelaySec=30
     WatchdogSec=60
     TimeoutStartSec=120
     TimeoutStopSec=infinity
