@@ -67,6 +67,11 @@ struct Saved {
     /// Cluster alert rate-limiting / suppressed-alert state across smooth handovers.
     #[serde(default)]
     clusters: std::collections::HashMap<String, super::t3_notify::ClusterState>,
+    /// Registered external GPUs preserved across smooth daemon restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_gpus: Vec<super::external::SavedExternalGpu>,
+    #[serde(default)]
+    external_loss_seq: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +197,8 @@ struct SavedJob {
     place: Option<super::preparation::Place>,
     #[serde(default)]
     transferred_from: Option<crate::protocol::ProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned_gpu: Option<String>,
 }
 
 /// CLOCK_MONOTONIC instants: the same clock across a restart of this process.
@@ -319,6 +326,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         process_started: j.process_started,
                         place: j.place.clone(),
                         transferred_from: j.transferred_from,
+                        assigned_gpu: j.assigned_gpu.clone(),
                         police: SavedPolice {
                             compute_watchdog: j.police.compute_watchdog.clone(),
                             shared_spent: j.police.shared_spent,
@@ -346,6 +354,8 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
             .collect(),
         card: s.view.card.saved(),
         clusters,
+        external_gpus: s.external_gpus.values().map(|g| g.save()).collect(),
+        external_loss_seq: s.external_loss_seq,
     }
 }
 
@@ -579,6 +589,12 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
     s.ninfer.stopped_at = (n.phase == NPhase::Releasing).then_some(clock.now);
     let until = clock.now + grace;
     let wall = crate::protocol::now_unix();
+    s.external_loss_seq = saved.external_loss_seq;
+    for saved_gpu in saved.external_gpus {
+        let gpu_id = saved_gpu.gpu_id.clone();
+        s.external_gpus
+            .insert(gpu_id, super::external::ExternalGpu::restore(saved_gpu, until));
+    }
     for side in saved.sides {
         let jobs = side
             .jobs
@@ -669,6 +685,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     blocker: None,
                     place: j.place,
                     transferred_from: j.transferred_from,
+                    assigned_gpu: j.assigned_gpu,
                 };
                 (job.id, job)
             })

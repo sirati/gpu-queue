@@ -43,6 +43,7 @@ pub struct Lease {
     watcher: Option<JoinHandle<()>>,
     pub id: u64,
     pub handle: String,
+    pub assignment: Option<crate::protocol::GpuAssignment>,
 }
 
 /// What a lease update means for the session.
@@ -506,7 +507,11 @@ impl Session {
     }
 
     /// The granted session becomes the lease its watcher keeps.
-    fn lease(self, notify: impl Fn(ShutdownRequest) + Send + 'static) -> Lease {
+    fn lease(
+        self,
+        notify: impl Fn(ShutdownRequest) + Send + 'static,
+        assignment: Option<crate::protocol::GpuAssignment>,
+    ) -> Lease {
         let Session {
             socket,
             mut request,
@@ -670,6 +675,7 @@ impl Session {
             watcher: Some(watcher),
             id,
             handle,
+            assignment,
         }
     }
 }
@@ -983,7 +989,10 @@ impl Told {
         loop {
             let line = session.line(check)?;
             match serde_json::from_str::<ClientMsg>(&line) {
-                Ok(ClientMsg::Granted { granted: true }) => return Ok(session.lease(notify)),
+                Ok(ClientMsg::Granted {
+                    granted: true,
+                    assignment,
+                }) => return Ok(session.lease(notify, assignment)),
                 Ok(ClientMsg::Revoked { revoked }) => return Err(PlaceError::Revoked(revoked)),
                 _ => {
                     if let Some(refused) = Session::refusal(&line) {
@@ -1084,6 +1093,16 @@ impl Lease {
         }
         crate::protocol::idle_echoed(request.idle_only, job.idle_only)
             .map_err(PlaceError::Unavailable)?;
+        if request
+            .execution_target
+            .as_ref()
+            .is_some_and(|t| t.allow_external || !t.allow_local)
+            && job.external_gpu_protocol < 1
+        {
+            return Err(PlaceError::Unavailable(
+                "gpu-switch does not support external GPU routing (execution_target); upgrade the service".into(),
+            ));
+        }
         if job.watchdog != request.watchdog {
             return Err(PlaceError::Refused(format!(
                 "gpu-switch cannot apply the {} watchdog policy; upgrade the service",
@@ -2256,6 +2275,7 @@ mod place_tests {
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
             continue_job: None,
+            execution_target: None,
         }
     }
 

@@ -7,8 +7,8 @@ use crate::cells::{printable, width};
 use crate::live::Page;
 use crate::live_config::{ColId, ColumnPref, LivePrefs};
 use crate::protocol::{
-    format_priority, Card, Category, HostMemory, JobKind, JobState, LineKind, Mode, OtherJob,
-    OwnJob, Status, Telemetry, TerminalStatus, ThrottleCause,
+    format_priority, Card, Category, ExternalGpuView, HostMemory, JobKind, JobState, LineKind,
+    Mode, OtherJob, OwnJob, Status, Telemetry, TerminalStatus, ThrottleCause,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -396,6 +396,7 @@ fn col_align(id: ColId) -> Align {
     match id {
         ColId::State
         | ColId::Mode
+        | ColId::Device
         | ColId::Category
         | ColId::Coop
         | ColId::Kind
@@ -449,6 +450,7 @@ fn own_cell(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<String> 
             (Mode::Shared, true) => "S".into(),
             (m, false) => m.as_str().into(),
         }),
+        ColId::Device => Some(device_cell(j, short)),
         ColId::Vram => {
             if short {
                 vram_short(j.vram)
@@ -653,6 +655,7 @@ fn ninfer_cell(position: usize, priority: i8, max_priority: Option<i64>, col: &C
     match col.id {
         ColId::State => Some(if short { "wait".into() } else { "waiting".into() }),
         ColId::Pos => Some(position.to_string()),
+        ColId::Device => Some(if short { "loc".into() } else { "local".into() }),
         ColId::Prio => Some(format_priority(priority, max_priority, false)),
         ColId::Name => Some(if short {
             trunc_16("NInfer (local model)")
@@ -913,60 +916,158 @@ pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
 /// The card as gpu-switch read it, and each GPU process of the viewer's running jobs (as the daemon attributes
 /// them, by pids of the viewer's side) with its job's RAM, CPU cores, GPU seconds against the requested ones
 /// and the job's name last; every other process is one `other` row.
-pub fn panel(s: &Status) -> Vec<String> {
-    let card = match &s.card {
-        Telemetry::Read(card) => card,
-        Telemetry::Unavailable { error } => {
-            return vec![printable(&format!("GPU: telemetry unavailable: {error}"))]
+fn device_cell(j: &OwnJob, short: bool) -> String {
+    if let Some(gpu) = &j.assigned_gpu {
+        if gpu == "local" {
+            return if short { "loc".into() } else { "local".into() };
         }
-    };
-    let mut lines = card_table(card, s.host_memory.as_ref());
-    use Align::{Left, Right};
-    let mut table = Table::new(&[
-        ("PID", Right),
-        ("VRAM", Right),
-        ("RAM", Right),
-        ("CORES", Right),
-        ("GPU / REQUESTED", Right),
-        ("NAME", Left),
-    ]);
-    let mut known = 0;
-    for j in &s.jobs {
-        for process in &j.gpu_processes {
-            known += process.memory_mib.unwrap_or(0);
-            let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
-            let requested = j.expected_runtime_secs.map(|n| n.to_string());
-            let ram = j
-                .host_memory_used_bytes
-                .or_else(|| process.ram_mib.map(|mib| mib << 20))
-                .map(ram_panel_cell);
-            let cores = j.cpu_cores.or(process.cpu_cores).map(|c| format!("{c:.1}"));
-            table.row(vec![
-                Some(process.pid.to_string()),
-                process.memory_mib.map(|mib| format!("{mib} MiB")),
-                ram,
-                cores,
-                Some(format!(
-                    "{}/{} s",
-                    used.unwrap_or_default(),
-                    requested.unwrap_or_default()
-                )),
-                Some(format!("{} ({})", what(j), j.id)),
-            ]);
+        return if short { trunc_16(gpu) } else { gpu.clone() };
+    }
+    match &j.execution_target {
+        Some(t) if t.allow_external && t.allow_local => "auto".into(),
+        Some(t) if t.allow_external => match &t.gpu_id {
+            Some(id) => {
+                if short {
+                    trunc_16(id)
+                } else {
+                    id.clone()
+                }
+            }
+            None => "ext".into(),
+        },
+        _ => {
+            if short {
+                "loc".into()
+            } else {
+                "local".into()
+            }
         }
     }
-    table.row(vec![
-        Some("other".to_string()),
-        Some(format!(
-            "{} MiB",
-            card.memory_used_mib.saturating_sub(known)
-        )),
-        None,
-        None,
-        None,
-        None,
-    ]);
-    lines.extend(table.lines().into_iter().map(|line| format!("  {line}")));
+}
+
+fn external_gpus_table(gpus: &[ExternalGpuView]) -> Vec<String> {
+    use Align::{Left, Right};
+    let has_note = gpus.iter().any(|g| g.note.as_deref().is_some_and(|n| !n.is_empty()));
+    let mut cols = vec![
+        ("REMOTE GPU", Left),
+        ("NAME", Left),
+        ("PROVIDER", Left),
+        ("STATE", Left),
+        ("UTIL", Right),
+        ("VRAM", Left),
+        ("POWER/TEMP", Right),
+        ("$/HR", Right),
+        ("TYPE", Left),
+        ("JOBS", Left),
+    ];
+    if has_note {
+        cols.push(("NOTE", Left));
+    }
+    let mut table = Table::new(&cols);
+    for g in gpus {
+        let util = g
+            .gpu_util_pct
+            .map(|u| format!("{u:>3} %"))
+            .unwrap_or_else(|| "-".into());
+        let used = g.vram_used_bytes.unwrap_or(g.vram_reserved_bytes);
+        let vram = format!("{}/{}", size_zero(used), size_zero(g.vram_total_bytes));
+        let power_temp = match (g.power_watts, g.power_limit_watts, g.temp_c) {
+            (Some(w), Some(lim), Some(t)) => format!("{w:.0}/{lim:.0}W {t}C"),
+            (Some(w), None, Some(t)) => format!("{w:.0}W {t}C"),
+            (Some(w), Some(lim), None) => format!("{w:.0}/{lim:.0}W"),
+            (Some(w), None, None) => format!("{w:.0}W"),
+            (None, _, Some(t)) => format!("{t}C"),
+            (None, _, None) => "-".into(),
+        };
+        let price = g
+            .price_per_hour_usd
+            .map(|p| format!("${p:.2}"))
+            .unwrap_or_else(|| "-".into());
+        let kind = if g.interruptible { "spot" } else { "fixed" }.to_string();
+        let jobs = if g.active_handles.is_empty() {
+            g.active_jobs.to_string()
+        } else {
+            format!("{} ({})", g.active_jobs, g.active_handles.join(","))
+        };
+        let mut row = vec![
+            Some(g.gpu_id.clone()),
+            Some(g.name.clone()),
+            Some(g.provider.clone()),
+            Some(g.state.as_str().to_string()),
+            Some(util),
+            Some(vram),
+            Some(power_temp),
+            Some(price),
+            Some(kind),
+            Some(jobs),
+        ];
+        if has_note {
+            row.push(g.note.clone());
+        }
+        table.row(row);
+    }
+    table.lines()
+}
+
+pub fn panel(s: &Status) -> Vec<String> {
+    let mut lines = match &s.card {
+        Telemetry::Read(card) => {
+            let mut lines = card_table(card, s.host_memory.as_ref());
+            use Align::{Left, Right};
+            let mut table = Table::new(&[
+                ("PID", Right),
+                ("VRAM", Right),
+                ("RAM", Right),
+                ("CORES", Right),
+                ("GPU / REQUESTED", Right),
+                ("NAME", Left),
+            ]);
+            let mut known = 0;
+            for j in &s.jobs {
+                for process in &j.gpu_processes {
+                    known += process.memory_mib.unwrap_or(0);
+                    let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
+                    let requested = j.expected_runtime_secs.map(|n| n.to_string());
+                    let ram = j
+                        .host_memory_used_bytes
+                        .or_else(|| process.ram_mib.map(|mib| mib << 20))
+                        .map(ram_panel_cell);
+                    let cores = j.cpu_cores.or(process.cpu_cores).map(|c| format!("{c:.1}"));
+                    table.row(vec![
+                        Some(process.pid.to_string()),
+                        process.memory_mib.map(|mib| format!("{mib} MiB")),
+                        ram,
+                        cores,
+                        Some(format!(
+                            "{}/{} s",
+                            used.unwrap_or_default(),
+                            requested.unwrap_or_default()
+                        )),
+                        Some(format!("{} ({})", what(j), j.id)),
+                    ]);
+                }
+            }
+            table.row(vec![
+                Some("other".to_string()),
+                Some(format!(
+                    "{} MiB",
+                    card.memory_used_mib.saturating_sub(known)
+                )),
+                None,
+                None,
+                None,
+                None,
+            ]);
+            lines.extend(table.lines().into_iter().map(|line| format!("  {line}")));
+            lines
+        }
+        Telemetry::Unavailable { error } => {
+            vec![printable(&format!("GPU: telemetry unavailable: {error}"))]
+        }
+    };
+    if !s.external_gpus.is_empty() {
+        lines.extend(external_gpus_table(&s.external_gpus));
+    }
     lines
 }
 
@@ -1381,6 +1482,44 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
             }],
             wrap: false,
         }),
+        ColId::Device => {
+            let mut lines = Vec::new();
+            if let Some(gpu) = &j.assigned_gpu {
+                lines.push(format!("assigned: {gpu}"));
+            }
+            if let Some(t) = &j.execution_target {
+                if let Some(r) = &t.runner {
+                    lines.push(format!("runner:   {r}"));
+                }
+                lines.push(format!(
+                    "routing:  local={}, external={}, prefer_external={}",
+                    t.allow_local,
+                    t.allow_external,
+                    t.effective_prefer_external()
+                ));
+                if let Some(cc) = t.exact_compute_cap {
+                    lines.push(format!("cc exact: {}.{}", cc[0], cc[1]));
+                } else if let Some(cc) = t.min_compute_cap {
+                    lines.push(format!("cc min:   {}.{}", cc[0], cc[1]));
+                }
+                if let Some(v) = t.min_vram_bytes {
+                    lines.push(format!("min vram: {}", size_zero(v)));
+                }
+                if let Some(id) = &t.gpu_id {
+                    lines.push(format!("pinned:   {id}"));
+                }
+            }
+            (short || lines.len() > 1 || j.assigned_gpu.as_deref().is_some_and(|g| g != displayed))
+                .then(|| Tooltip {
+                    title: Some("DEVICE".into()),
+                    lines: if lines.is_empty() {
+                        vec!["local GPU".into()]
+                    } else {
+                        lines
+                    },
+                    wrap: false,
+                })
+        }
         ColId::Coop if short => Some(Tooltip {
             title: Some("COOPERATIVE".into()),
             lines: vec![match (j.cooperative, j.turn_secs) {
@@ -2319,5 +2458,81 @@ mod tests {
 
         let hdr_tip = header_tooltip(&prefs.columns.iter().find(|c| c.id == ColId::Mode).unwrap()).unwrap();
         assert_eq!(hdr_tip.lines, vec!["MODE"]);
+    }
+
+    #[test]
+    fn panel_and_device_column_render_external_gpus() {
+        use crate::protocol::{ExecutionTarget, ExternalGpuState, ExternalGpuView};
+
+        let mut running = own(1, JobState::Running);
+        running.assigned_gpu = Some("vast-42:0".into());
+        running.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            prefer_external: Some(true),
+            min_compute_cap: Some([9, 0]),
+            ..Default::default()
+        });
+        let mut queued_auto = own(2, JobState::Queued);
+        queued_auto.position = Some(1);
+        queued_auto.execution_target = running.execution_target.clone();
+        let mut queued_ext = own(3, JobState::Queued);
+        queued_ext.position = Some(2);
+        queued_ext.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: false,
+            allow_external: true,
+            ..Default::default()
+        });
+        let mut s = with_card(status(vec![running, queued_auto, queued_ext], Vec::new()));
+        s.external_gpus.push(ExternalGpuView {
+            gpu_id: "vast-42:0".into(),
+            provider: "vast".into(),
+            instance_id: "42".into(),
+            device_ordinal: 0,
+            name: "H100 SXM".into(),
+            compute_cap: [9, 0],
+            sm_count: Some(132),
+            vram_total_bytes: 80 << 30,
+            vram_reserved_bytes: 80 << 30,
+            pcie_bw_gbps: Some(64.0),
+            price_per_hour_usd: Some(1.45),
+            interruptible: true,
+            prefer_busy: true,
+            allowed_runners: vec!["opsec".into()],
+            allowed_categories: None,
+            state: ExternalGpuState::Ready,
+            active_jobs: 1,
+            active_handles: vec!["s1".into()],
+            gpu_util_pct: Some(88),
+            mem_util_pct: Some(50),
+            vram_used_bytes: Some(24 << 30),
+            power_watts: Some(410.0),
+            power_limit_watts: Some(700.0),
+            temp_c: Some(61),
+            process_count: Some(1),
+            note: Some("spot".into()),
+            registered_at: 100.0,
+            last_telemetry_at: Some(105.0),
+        });
+        let p = panel(&s).join("\n");
+        assert!(p.contains("REMOTE GPU"), "{p}");
+        assert!(p.contains("vast-42:0"), "{p}");
+        assert!(p.contains("H100 SXM"), "{p}");
+        assert!(p.contains("$1.45"), "{p}");
+        assert!(p.contains("spot"), "{p}");
+        assert!(p.contains("1 (s1)"), "{p}");
+
+        let jlines = jobs(&s, false, Listing::Recent).join("\n");
+        assert!(jlines.contains("DEVICE"), "{jlines}");
+        assert!(jlines.contains("vast-42:0"), "{jlines}");
+        assert!(jlines.contains("auto"), "{jlines}");
+        assert!(jlines.contains("ext"), "{jlines}");
+
+        let prefs = LivePrefs::default();
+        let tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(1), ColId::Device).unwrap();
+        let body = tip.lines.join("\n");
+        assert!(body.contains("assigned: vast-42:0") && body.contains("runner:   opsec"), "{body}");
     }
 }

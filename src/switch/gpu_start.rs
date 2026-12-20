@@ -117,6 +117,9 @@ fn step(
     target: Option<u64>,
 ) -> Result<bool, String> {
     let job = s.owned_lease(side, pid, resume, "GPU startup")?;
+    if job.is_external() {
+        return Ok(true);
+    }
     if job.retention.is_some() {
         return Err("teardown is irreversible".into());
     }

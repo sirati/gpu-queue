@@ -1558,6 +1558,70 @@ print(json.dumps(claim.release()), flush=True)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_external_gpu_provider_and_lease_assignment(self):
+        driver_script = textwrap.dedent(r'''
+            import json
+            import socket
+            import sys
+            import gpu_queue
+
+            sock_path = sys.argv[1]
+            prov = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            prov.connect(sock_path)
+            prov_r = prov.makefile('r', encoding='utf-8')
+            prov.sendall((json.dumps({'op': 'external_provider', 'provider': 'vast'}) + '\n').encode())
+            hs = json.loads(prov_r.readline())
+            assert hs['ok'] is True and hs['external_gpu_protocol'] == 1, hs
+
+            reg = {
+                'op': 'register_gpu',
+                'gpu_id': 'vast-py:0',
+                'provider': 'vast',
+                'instance_id': 'py-1',
+                'device_ordinal': 0,
+                'name': 'RTX 5090',
+                'compute_cap': [12, 0],
+                'vram_total_bytes': 32 << 30,
+                'prefer_busy': True,
+                'authorized_sides': ['self'],
+                'allowed_runners': ['opsec'],
+                'endpoint': {'host': '127.0.0.1', 'port': 22222},
+            }
+            prov.sendall((json.dumps(reg) + '\n').encode())
+            ack = json.loads(prov_r.readline())
+            assert ack['event'] == 'ack' and ack['ok'] is True, ack
+
+            target = {
+                'runner': 'opsec',
+                'allow_local': True,
+                'allow_external': True,
+                'prefer_external': True,
+                'min_compute_cap': [12, 0],
+            }
+            lease = gpu_queue.Lease(
+                mode='exclusive',
+                category='test',
+                expected_runtime_secs=30,
+                socket=sock_path,
+                label='py-ext-lease',
+                execution_target=target,
+            )
+            with lease:
+                assign = lease.assignment
+                assert assign is not None, assign
+                assert assign['gpu_id'] == 'vast-py:0', assign
+                assert assign['location'] == 'external', assign
+                assert assign['endpoint'] == {'host': '127.0.0.1', 'port': 22222}, assign
+            assert lease.assignment['gpu_id'] == 'vast-py:0'
+            prov_r.close()
+            prov.close()
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket)],
+            env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'worker':

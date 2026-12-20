@@ -51,14 +51,40 @@ struct Line {
     ninfer_at: Option<usize>,
 }
 
+fn other_visible(s: &State, viewer: Side, j: &Job) -> bool {
+    if let Some(ext_id) = &j.assigned_gpu {
+        return s
+            .external_gpus
+            .get(ext_id)
+            .is_some_and(|gpu| gpu.authorized_sides.contains(&viewer));
+    }
+    if !j.allows_local() {
+        return s
+            .external_gpus
+            .values()
+            .any(|gpu| gpu.authorized_sides.contains(&viewer) && gpu.matches_job(j));
+    }
+    true
+}
+
 fn line(s: &State, viewer: Side) -> Line {
     let mut out = Line {
         entries: Vec::new(),
         position: HashMap::new(),
         ninfer_at: None,
     };
-    for (i, (_, entry)) in s.line().into_iter().enumerate() {
-        let position = i + 1;
+    let mut visible_pos = 0usize;
+    for (_, entry) in s.line() {
+        if let Entry::Job(side, id) = entry {
+            if side != viewer
+                && s.job(side, id)
+                    .is_some_and(|j| !other_visible(s, viewer, j))
+            {
+                continue;
+            }
+        }
+        visible_pos += 1;
+        let position = visible_pos;
         let (kind, job) = match entry {
             Entry::Ninfer => {
                 out.ninfer_at = Some(position);
@@ -209,6 +235,8 @@ fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
         share: Some(j.share.clone()),
         reason: j.reason.clone(),
         blocker: j.blocker.clone(),
+        assigned_gpu: j.assigned_gpu_label(),
+        execution_target: j.spec.execution_target.clone(),
     }
 }
 
@@ -229,7 +257,7 @@ pub fn status(
     let own: Vec<&Job> = s.jobs().filter(|j| j.side == viewer).collect();
     let others: Vec<&Job> = s
         .jobs()
-        .filter(|j| j.side != viewer && j.active())
+        .filter(|j| j.side != viewer && j.active() && other_visible(s, viewer, j))
         .collect();
     let own_counts = count(s, &l, &own);
     let other_counts = count(s, &l, &others);
@@ -286,6 +314,12 @@ pub fn status(
         } else {
             None
         },
+        external_gpus: s
+            .external_gpus
+            .values()
+            .filter(|gpu| gpu.authorized_sides.contains(&viewer))
+            .map(|gpu| gpu.view(s, viewer))
+            .collect(),
     }
 }
 

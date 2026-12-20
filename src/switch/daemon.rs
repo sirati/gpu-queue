@@ -339,6 +339,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 Mode::Shared => exclusive_waiting || shared_vram_waiting,
             };
             if job.state == JobState::Running
+                && !job.is_external()
                 && job.spec.cooperative
                 && job.retention.is_none()
                 && !job.yield_sent
@@ -363,6 +364,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     }
 
     abandon_detached(d, s, now);
+    super::external::abandon_detached(d, s, now);
     let empty = s.queue_empty();
     s.empty_since = if empty {
         Some(s.empty_since.unwrap_or(now))
@@ -753,7 +755,7 @@ fn idle_hard_blocker(d: &Daemon, s: &State) -> Option<(Wait, Option<Blocker>)> {
     }
     let running: Vec<&Job> = s
         .jobs()
-        .filter(|j| matches!(j.state, JobState::Running | JobState::Stopping))
+        .filter(|j| matches!(j.state, JobState::Running | JobState::Stopping) && !j.is_external())
         .collect();
     if !running.is_empty() {
         let exclusive_shares: Vec<String> = running
@@ -784,7 +786,7 @@ fn idle_hard_blocker(d: &Daemon, s: &State) -> Option<(Wait, Option<Blocker>)> {
     }
     let normal_queued: Vec<&Job> = s
         .jobs()
-        .filter(|j| j.state == JobState::Queued && !j.spec.idle_only)
+        .filter(|j| j.state == JobState::Queued && !j.spec.idle_only && j.allows_local())
         .collect();
     if !normal_queued.is_empty() {
         let shares: Vec<String> = normal_queued
@@ -867,6 +869,7 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
+    job.assigned_gpu = None;
     job.state = JobState::Running;
     job.started_at = Some(now_unix());
     job.runs += 1;
@@ -889,6 +892,78 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
     job.go();
     d.keep();
     eprintln!("gpu-switch: job {} admitted", job.handle);
+}
+
+fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String, now: Instant) {
+    let Some(assignment) = s.external_gpus.get(&gpu_id).map(|g| g.assignment()) else {
+        return;
+    };
+    let (handle, mode, vram) = {
+        let Some(job) = s.job_mut(side, id) else {
+            return;
+        };
+        job.assigned_gpu = Some(gpu_id.clone());
+        job.state = JobState::Running;
+        job.started_at = Some(now_unix());
+        job.runs += 1;
+        job.admitted_at = Some(now);
+        job.timing
+            .get_or_insert_with(Default::default)
+            .begin(monotonic_ns());
+        job.police = Police::default();
+        job.settled_vram = None;
+        job.gpu_start = None;
+        job.main_phase_started_at = Some(now);
+        job.run_telem_baseline_secs = job.telemetry.summary().map_or(0.0, |s| s.seconds);
+        job.gpu_processes = Vec::new();
+        job.terminal_status = None;
+        job.shutdown = None;
+        job.yield_sent = false;
+        job.reason = None;
+        job.blocker = None;
+        job.requeued = false;
+        job.go_with(Some(assignment));
+        (job.handle.clone(), job.spec.mode, job.reserved_vram())
+    };
+    super::external::notify_assigned(s, &gpu_id, &handle, mode, vram);
+    d.keep();
+    eprintln!("gpu-switch: job {handle} admitted on external GPU {gpu_id}");
+}
+
+/// Scans waiting admissible jobs in line order and assigns eligible external-capable jobs to matching free
+/// external GPUs. When `prefer_external_only` is true (Pass 1, before local admission), only assigns
+/// `prefer_external` jobs onto `prefer_busy` external GPUs; when false (Pass 3, after local admission),
+/// spills any remaining `allow_external` job onto any matching free external GPU.
+fn admit_external_pass(d: &Daemon, s: &mut State, now: Instant, prefer_external_only: bool) {
+    if s.external_gpus.is_empty() {
+        return;
+    }
+    let line = s.line();
+    for (_, entry) in line {
+        let Entry::Job(side, id) = entry else {
+            continue;
+        };
+        let picked = {
+            let Some(job) = s.job(side, id) else {
+                continue;
+            };
+            if job.state != JobState::Queued
+                || !job.admissible()
+                || job.detached().is_some()
+                || job.spec.idle_only
+                || !job.allows_external()
+            {
+                continue;
+            }
+            if prefer_external_only && !job.prefers_external() {
+                continue;
+            }
+            super::external::pick_external_gpu(s, job, prefer_external_only)
+        };
+        if let Some(gpu_id) = picked {
+            admit_external(d, s, side, id, gpu_id, now);
+        }
+    }
 }
 
 /// The running jobs as admission weighs them, recomputed after each admission.
@@ -942,9 +1017,14 @@ fn schedule(d: &Daemon, s: &mut State) {
 fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     admit_members(d, s, now);
     let untold = super::preparation::tell(d, s, now);
+    // Pass 1: assign prefer_external jobs to free prefer_busy external GPUs before local admission.
+    admit_external_pass(d, s, now, true);
+    // Pass 2: normal local GPU admission for allow_local jobs.
     if admit_pass(d, s, now, &untold, true) {
         admit_pass(d, s, now, &untold, false);
     }
+    // Pass 3: spill any remaining allow_external jobs onto still-free matching external GPUs.
+    admit_external_pass(d, s, now, false);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1007,6 +1087,30 @@ fn admit_pass(
     let mut holders = Holders::of(s);
     for (pos, (_, entry)) in line.iter().enumerate() {
         if let Entry::Job(side, id) = *entry {
+            if let Some(job) = s.job(side, id) {
+                if !job.allows_local() {
+                    if let Some(place) = job.place.as_ref().filter(|_| !job.admissible()) {
+                        let reason = Wait::Event(place.reason(pos + 1));
+                        reasons.push((*entry, reason, untold.get(&(side, id)).cloned()));
+                    } else if job.detached().is_some() {
+                        reasons.push((
+                            *entry,
+                            Wait::Event(
+                                "waiting for its client to come back after gpu-switch restarted"
+                                    .into(),
+                            ),
+                            None,
+                        ));
+                    } else {
+                        reasons.push((
+                            *entry,
+                            Wait::Event(super::external::external_wait_reason(s, job)),
+                            None,
+                        ));
+                    }
+                    continue;
+                }
+            }
             if let Some(job) = s.job(side, id).filter(|j| !j.admissible()) {
                 if let Some(place) = job.place.as_ref() {
                     if job.spec.idle_only && !place.told() {
@@ -1765,7 +1869,13 @@ pub fn finish_run(
     exit: Option<i32>,
     sig: Option<i32>,
 ) {
-    s.left_gpu_at = Some(Instant::now());
+    let (external, handle) = match s.job(side, id) {
+        Some(job) => (job.assigned_gpu.clone(), job.handle.clone()),
+        None => return,
+    };
+    if external.is_none() {
+        s.left_gpu_at = Some(Instant::now());
+    }
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
@@ -1790,11 +1900,15 @@ pub fn finish_run(
         let key = placement(s, &s.line(), &job.spec, &job.share, entered_ns);
         let job = s.job_mut(side, id).expect("ending job");
         job.state = JobState::Queued;
+        job.assigned_gpu = None;
         job.entered_ns = entered_ns;
         job.key = key;
         job.requeued = false;
         job.main_phase_started_at = None;
         eprintln!("gpu-switch: job {} yielded (76), re-queued", job.handle);
+        if let Some(gpu_id) = external {
+            super::external::notify_released(s, &gpu_id, &handle, JobState::Yielded);
+        }
         return;
     }
     let (state, error) = match job.end_reason.take() {
@@ -1828,6 +1942,9 @@ pub fn finish_run(
         state.as_str()
     );
     d.t3.finish_job(job, finished_ts);
+    if let Some(gpu_id) = external {
+        super::external::notify_released(s, &gpu_id, &handle, state);
+    }
 }
 
 /// The run stops holding its grant: its timing stops, niceness restores, and the contract judges its working phase.
@@ -1841,27 +1958,36 @@ fn run_ended(d: &Daemon, job: &mut Job) {
 
 /// End a job that never runs again (cancelled, connection gone).
 pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, error: String) {
-    let Some(job) = s.job_mut(side, id) else {
-        return;
+    let (was_running, external, handle) = {
+        let Some(job) = s.job_mut(side, id) else {
+            return;
+        };
+        if job.state.is_terminal() {
+            return;
+        }
+        run_ended(d, job);
+        let was_running = job.state == JobState::Running;
+        let external = job.assigned_gpu.clone();
+        let handle = job.handle.clone();
+        let finished_ts = now_unix();
+        job.state = state;
+        job.error = Some(error);
+        job.finished_at = Some(finished_ts);
+        job.kill = None;
+        super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
+        job.telemetry.seal();
+        if let Err(error) = d.journal.record("terminal_failure", job) {
+            eprintln!("gpu-queue: {error}");
+        }
+        d.t3.finish_job(job, finished_ts);
+        (was_running, external, handle)
     };
-    if job.state.is_terminal() {
-        return;
-    }
-    run_ended(d, job);
-    let was_running = job.state == JobState::Running;
-    let finished_ts = now_unix();
-    job.state = state;
-    job.error = Some(error);
-    job.finished_at = Some(finished_ts);
-    job.kill = None;
-    super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
-    job.telemetry.seal();
-    if let Err(error) = d.journal.record("terminal_failure", job) {
-        eprintln!("gpu-queue: {error}");
-    }
-    d.t3.finish_job(job, finished_ts);
     if was_running {
-        s.left_gpu_at = Some(Instant::now());
+        if let Some(gpu_id) = external {
+            super::external::notify_released(s, &gpu_id, &handle, state);
+        } else {
+            s.left_gpu_at = Some(Instant::now());
+        }
     }
     d.keep();
 }

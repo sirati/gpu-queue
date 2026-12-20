@@ -288,7 +288,7 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
     let mut used = Duration::ZERO;
     loop {
         // Wait for go (also again after a cooperative yield).
-        loop {
+        let assignment = loop {
             let ev = match link.event(false).await {
                 LinkEvent::Line(l) => serde_json::from_str::<RunnerEvent>(&l).ok(),
                 LinkEvent::Resumed => continue,
@@ -298,7 +298,7 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                 }
             };
             match ev {
-                Some(RunnerEvent::Go) => break,
+                Some(RunnerEvent::Go { assignment }) => break assignment,
                 Some(RunnerEvent::Cancel | RunnerEvent::Done) => {
                     let _ = std::fs::remove_dir_all(&lock_dir);
                     return ExitCode::SUCCESS;
@@ -309,7 +309,7 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                 }
                 _ => {}
             }
-        }
+        };
         runs += 1;
         let _ = std::fs::remove_file(&yield_file);
         let spawned = (|| -> std::io::Result<tokio::process::Child> {
@@ -336,6 +336,26 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                 );
             if spec.cooperative {
                 c.env("ML_GPU_YIELD", &yield_file);
+            }
+            let (assigned_id, assigned_loc) = match &assignment {
+                Some(a) => (a.gpu_id.as_str(), a.location.as_str()),
+                None => ("local", "local"),
+            };
+            c.env("GPU_SWITCH_ASSIGNED_GPU_ID", assigned_id)
+                .env("GPU_SWITCH_ASSIGNED_LOCATION", assigned_loc);
+            if let Some(a) = &assignment {
+                if let Some(provider) = &a.provider {
+                    c.env("GPU_SWITCH_ASSIGNED_PROVIDER", provider);
+                }
+                if let Some(ordinal) = a.device_ordinal {
+                    c.env("GPU_SWITCH_ASSIGNED_DEVICE_ORDINAL", ordinal.to_string());
+                }
+                if let Some(endpoint) = &a.endpoint {
+                    c.env(
+                        "GPU_SWITCH_ASSIGNED_ENDPOINT",
+                        serde_json::to_string(endpoint).expect("serializable"),
+                    );
+                }
             }
             c.spawn()
         })();

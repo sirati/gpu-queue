@@ -290,7 +290,9 @@ fn attribute_host(
                 job.cpu_cores = Some(total);
             }
         }
-        super::nice::reconcile_job(job, &owned);
+        if !job.is_external() {
+            super::nice::reconcile_job(job, &owned);
+        }
     }
 }
 
@@ -314,7 +316,7 @@ const TRAIN_EFFICIENCY_POWER_FRACTION: f64 = 0.99;
 fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
     let now_ts = crate::protocol::now_unix();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
-        if job.starting() || job.retention.is_some() {
+        if job.is_external() || job.starting() || job.retention.is_some() {
             continue;
         }
         let Some(window) = job.open_grant() else {
@@ -484,7 +486,7 @@ fn attribute(
         let owned = job
             .pid_host
             .zip(job.process_started)
-            .filter(|_| matches!(job.state, JobState::Running | JobState::Stopping))
+            .filter(|_| !job.is_external() && matches!(job.state, JobState::Running | JobState::Stopping))
             .map(|(root, birth)| tree_while_root_lives(root, birth, parents, births))
             .unwrap_or_default();
         job.gpu_processes = processes
@@ -561,7 +563,7 @@ fn police(
     let cfg = &d.config;
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
-            if job.state != JobState::Running {
+            if job.state != JobState::Running || job.is_external() {
                 continue;
             }
             let Some(root) = job.pid_host else { continue };

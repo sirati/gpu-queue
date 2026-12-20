@@ -62,13 +62,16 @@ fn begin(
     if job.gate_waiting() {
         return Err("finish the pending GPU startup gate before teardown".into());
     }
+    let is_external = job.is_external();
     let retention = Retention::new(seconds, monotonic_ns(), now_unix())?;
     let deadline = retention.deadline;
     super::contract::work_ends(d, job);
     super::nice::restore_job(job);
     job.retention = Some(retention);
     // Admission must see memory allocated before this transition.
-    s.left_gpu_at = Some(std::time::Instant::now());
+    if !is_external {
+        s.left_gpu_at = Some(std::time::Instant::now());
+    }
     Ok(deadline)
 }
 
@@ -98,7 +101,7 @@ fn settle_inner(
     peak_bytes: Option<u64>,
     headroom_bytes: u64,
 ) -> Result<u64, String> {
-    let (pid_host, mode, retention, current_reserved, telemetry_peak) = {
+    let (pid_host, mode, retention, current_reserved, telemetry_peak, is_external) = {
         let job = s.owned_lease(side, peer_pid, resume, "VRAM settle")?;
         (
             job.pid_host,
@@ -106,21 +109,24 @@ fn settle_inner(
             job.retention.is_some(),
             job.reserved_vram(),
             job.telemetry.vram_peak_bytes().unwrap_or(0),
+            job.is_external(),
         )
     };
     if retention || mode != Mode::Shared {
         return Ok(0);
     }
-    let tree = s.tree(pid_host);
     let mut current_nvml = 0u64;
-    if let Some(card) = s.view.card.sample() {
-        for (pid, mem) in &card.compute {
-            if tree.contains(pid) {
-                match mem {
-                    Some(m) => current_nvml = current_nvml.saturating_add(*m),
-                    None => {
-                        // Unverifiable NVML memory on a tree PID: fail closed and keep current reservation.
-                        return Ok(current_reserved);
+    if !is_external {
+        let tree = s.tree(pid_host);
+        if let Some(card) = s.view.card.sample() {
+            for (pid, mem) in &card.compute {
+                if tree.contains(pid) {
+                    match mem {
+                        Some(m) => current_nvml = current_nvml.saturating_add(*m),
+                        None => {
+                            // Unverifiable NVML memory on a tree PID: fail closed and keep current reservation.
+                            return Ok(current_reserved);
+                        }
                     }
                 }
             }
@@ -137,10 +143,12 @@ fn settle_inner(
         if let Some(job) = s.job_mut(side, resume.id) {
             job.settled_vram = Some(new_vram);
         }
-        // Require a fresh post-settle NVML sample before admitting waiting shared jobs into freed room
-        // so room_for sees any memory allocated right before settle_vram was called.
-        s.left_gpu_at = Some(std::time::Instant::now());
-        d.want_sample();
+        if !is_external {
+            // Require a fresh post-settle NVML sample before admitting waiting shared jobs into freed room
+            // so room_for sees any memory allocated right before settle_vram was called.
+            s.left_gpu_at = Some(std::time::Instant::now());
+            d.want_sample();
+        }
     }
     Ok(new_vram)
 }

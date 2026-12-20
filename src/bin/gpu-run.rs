@@ -12,8 +12,9 @@ use gpu_arbiter::live;
 use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
-    build_identity, format_priority, parse_priority_arg, parse_vram, Category, JobSpec, JobState,
-    LeaseRequest, Mode, OwnJob, Request, Status, WatchdogPolicy,
+    build_identity, format_priority, parse_compute_cap, parse_priority_arg, parse_vram, Category,
+    ExecutionTarget, JobSpec, JobState, LeaseRequest, Mode, OwnJob, Request, Status,
+    WatchdogPolicy,
 };
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
@@ -27,7 +28,10 @@ usage: gpu-run [--socket PATH] COMMAND
          [--idle-only [--idle-dwell-secs D]] [--agent T3-UUID|I_AM_NOT_AN_AGENT]
          [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
           | --model-name M --purpose P] [--git-version SHA] [--git-branch BR] [--cluster ID]
-         [--mean-power-alert W] [--mean-usage-alert PCT] [--] CMD...
+         [--mean-power-alert W] [--mean-usage-alert PCT]
+         [--runner R] [--allow-external] [--no-local | --external-only] [--prefer-local]
+         [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
+         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
                                  C: train benchmark accuracy test eval inference other.
@@ -281,6 +285,17 @@ struct SpecFlags {
     cluster: Option<String>,
     mean_power_alert_watts: Option<f64>,
     mean_usage_alert_percent: Option<f64>,
+    runner: Option<String>,
+    allow_external: bool,
+    no_local: bool,
+    prefer_local: bool,
+    min_compute_cap: Option<[u32; 2]>,
+    exact_compute_cap: Option<[u32; 2]>,
+    min_vram_bytes: Option<u64>,
+    min_sm_count: Option<u32>,
+    min_pcie_bw_gbps: Option<f64>,
+    gpu_name_contains: Option<String>,
+    gpu_id: Option<String>,
 }
 
 impl SpecFlags {
@@ -357,6 +372,38 @@ impl SpecFlags {
                         .map_err(|_| format!("--mean-usage-alert needs percent 0..100, not {v:?}"))?,
                 );
             }
+            cli::RUNNER => self.runner = Some(value()?),
+            cli::ALLOW_EXTERNAL => self.allow_external = true,
+            cli::NO_LOCAL => self.no_local = true,
+            cli::EXTERNAL_ONLY => {
+                self.allow_external = true;
+                self.no_local = true;
+            }
+            cli::PREFER_LOCAL => self.prefer_local = true,
+            cli::MIN_COMPUTE_CAP => self.min_compute_cap = Some(parse_compute_cap(&value()?)?),
+            cli::EXACT_COMPUTE_CAP => self.exact_compute_cap = Some(parse_compute_cap(&value()?)?),
+            cli::MIN_VRAM => {
+                let v = value()?;
+                self.min_vram_bytes = Some(parse_vram(&v).ok_or_else(|| {
+                    format!("not a VRAM size for --min-vram: {v:?} (e.g. 24G, 32GiB)")
+                })?);
+            }
+            cli::MIN_SM_COUNT => {
+                let v = value()?;
+                self.min_sm_count = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("--min-sm-count needs a non-negative integer, not {v:?}"))?,
+                );
+            }
+            cli::MIN_PCIE_BW => {
+                let v = value()?;
+                self.min_pcie_bw_gbps = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("--min-pcie-bw needs GB/s, not {v:?}"))?,
+                );
+            }
+            cli::GPU_NAME_CONTAINS => self.gpu_name_contains = Some(value()?),
+            cli::GPU_ID => self.gpu_id = Some(value()?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -390,6 +437,36 @@ impl SpecFlags {
                 }
             }
         }
+        let has_target = self.runner.is_some()
+            || self.allow_external
+            || self.no_local
+            || self.prefer_local
+            || self.min_compute_cap.is_some()
+            || self.exact_compute_cap.is_some()
+            || self.min_vram_bytes.is_some()
+            || self.min_sm_count.is_some()
+            || self.min_pcie_bw_gbps.is_some()
+            || self.gpu_name_contains.is_some()
+            || self.gpu_id.is_some();
+        let execution_target = has_target.then(|| ExecutionTarget {
+            runner: self.runner,
+            allow_local: !self.no_local,
+            allow_external: self.allow_external,
+            prefer_external: if self.prefer_local {
+                Some(false)
+            } else if self.allow_external {
+                Some(true)
+            } else {
+                None
+            },
+            min_compute_cap: self.min_compute_cap,
+            exact_compute_cap: self.exact_compute_cap,
+            min_vram_bytes: self.min_vram_bytes,
+            min_sm_count: self.min_sm_count,
+            min_pcie_bw_gbps: self.min_pcie_bw_gbps,
+            gpu_name_contains: self.gpu_name_contains,
+            gpu_id: self.gpu_id,
+        });
         let agent_id = self.agent_id.or_else(agent_detect::detect_client_agent_id);
         let spec = JobSpec {
             mode,
@@ -413,6 +490,7 @@ impl SpecFlags {
             cluster: self.cluster,
             mean_power_alert_watts: self.mean_power_alert_watts,
             mean_usage_alert_percent: self.mean_usage_alert_percent,
+            execution_target,
         };
         spec.validate()?;
         Ok(spec)
@@ -564,6 +642,7 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             mean_power_alert_watts: spec.mean_power_alert_watts,
             mean_usage_alert_percent: spec.mean_usage_alert_percent,
             continue_job,
+            execution_target: spec.execution_target,
         },
         cancel: CancelFile::new(cancel),
         argv,

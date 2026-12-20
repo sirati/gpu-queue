@@ -139,6 +139,9 @@ pub fn notify_gpu_lost(d: &Daemon, s: &mut State, loss: &DeviceLoss, cause: &str
     let mut last_finished: Option<&Job> = None;
 
     for job in s.sides.values().flat_map(|side| side.jobs.values()) {
+        if job.is_external() {
+            continue;
+        }
         match job.state {
             JobState::Running | JobState::Stopping => running_jobs.push(job),
             JobState::Queued => queued_count += 1,
@@ -280,7 +283,7 @@ fn check_running_jobs<P: ProcProbe>(
     let mut active_keys: HashSet<(Side, u64)> = HashSet::new();
 
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
-        if job.state != JobState::Running {
+        if job.state != JobState::Running || job.is_external() {
             continue;
         }
         let key = (job.side, job.id);
@@ -553,7 +556,7 @@ fn check_foreign_processes<P: ProcProbe>(
 
     let mut managed: HashSet<u32> = HashSet::new();
     for job in s.sides.values().flat_map(|side| side.jobs.values()) {
-        if !matches!(job.state, JobState::Running | JobState::Stopping) {
+        if job.is_external() || !matches!(job.state, JobState::Running | JobState::Stopping) {
             continue;
         }
         managed.extend(job_owned_pids(job, parents, births));

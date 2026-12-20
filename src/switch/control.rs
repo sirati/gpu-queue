@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::procs;
 use crate::protocol::{
-    now_unix, ArbiterEvent, ClientMsg, JobSpec, JobState, LeaseJob, LeaseRequest, PlaceMuxCmd,
-    PlaceMuxEvent, Placement, Reply, Request, Resume, RunnerEvent, RunnerReport, Sig,
-    SubmitRequest,
+    now_unix, ArbiterEvent, ClientMsg, GpuAssignment, JobSpec, JobState, LeaseJob, LeaseRequest,
+    PlaceMuxCmd, PlaceMuxEvent, Placement, ProviderCmd, ProviderEvent, Reply, Request, Resume,
+    RunnerEvent, RunnerReport, Sig, SubmitRequest, EXTERNAL_GPU_PROTOCOL,
 };
 use crate::switch::config::secs;
 use crate::switch::daemon::{
@@ -178,6 +178,15 @@ async fn connection(
             Request::ArbiterAttach => {
                 Reply::error("arbiter_attach is for gpu-arbiter's own socket")
             }
+            Request::ExternalProvider { provider } => match side {
+                Side::Host(peer_uid) => {
+                    external_provider_session(d, peer_uid, provider, lines, w).await;
+                    return;
+                }
+                Side::Container => {
+                    Reply::error("external_provider is only allowed on the host socket")
+                }
+            },
             Request::Status => Reply {
                 status: Some(
                     d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now())),
@@ -799,6 +808,7 @@ fn new_job(
             blocker: None,
             place: prepares.then(super::preparation::Place::default),
             transferred_from: None,
+            assigned_gpu: None,
         },
     );
     id
@@ -1280,7 +1290,7 @@ async fn runner_session(
         d.t3.register_job(j);
         // A resumed runner may have missed its go; a running one ignores it.
         if j.state == JobState::Running {
-            j.go();
+            j.go_with(resume_assignment(s, j));
         }
         j.replay_notices();
         let job = view::own_job_of(s, side, j);
@@ -1457,6 +1467,7 @@ async fn lease_session(
         mean_power_alert_watts,
         mean_usage_alert_percent,
         continue_job,
+        execution_target,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1488,6 +1499,7 @@ async fn lease_session(
         cluster,
         mean_power_alert_watts,
         mean_usage_alert_percent,
+        execution_target,
     };
     if let Err(e) = validate_lease(&spec, &group) {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
@@ -1572,8 +1584,23 @@ async fn lease_session(
         if job.place.as_ref().is_none_or(|place| place.ready.is_none()) {
             job.shutdown_grace_secs = shutdown_grace_secs;
         }
-        if job.state == JobState::Running {
-            job.go();
+        let (is_running, ext_id, has_target) = (
+            job.state == JobState::Running,
+            job.assigned_gpu.clone(),
+            job.spec.execution_target.is_some(),
+        );
+        let replay_assign = if is_running {
+            Some(resume_assignment_fields(
+                ext_id.as_deref(),
+                has_target,
+                &s.external_gpus,
+            ))
+        } else {
+            None
+        };
+        let job = s.job_mut(side, id).expect("inserted");
+        if let Some(assign) = replay_assign {
+            job.go_with(assign);
         }
         if job.place.as_ref().is_some_and(|place| place.told() && place.ready.is_none()) {
             super::preparation::prepare(job);
@@ -1607,6 +1634,7 @@ async fn lease_session(
                 turn_secs,
                 idle_only,
                 idle_dwell_secs,
+                external_gpu_protocol: EXTERNAL_GPU_PROTOCOL,
             },
             preparation,
             reregistered,
@@ -1778,6 +1806,7 @@ fn lease_job_of(s: &State, side: Side, id: u64) -> LeaseJob {
         turn_secs: job.spec.turn_secs,
         idle_only: job.spec.idle_only,
         idle_dwell_secs: job.spec.idle_dwell_secs,
+        external_gpu_protocol: EXTERNAL_GPU_PROTOCOL,
     }
 }
 
@@ -1917,6 +1946,7 @@ async fn place_mux_session(
                                 mean_power_alert_watts,
                                 mean_usage_alert_percent,
                                 continue_job,
+                                execution_target,
                             } = request;
                             if shutdown_grace_secs
                                 .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
@@ -1952,6 +1982,7 @@ async fn place_mux_session(
                                 cluster,
                                 mean_power_alert_watts,
                                 mean_usage_alert_percent,
+                                execution_target,
                             };
                             if let Err(error) = validate_lease(&spec, &group) {
                                 let ev = PlaceMuxEvent::Error { client_id, error };
@@ -2194,6 +2225,236 @@ async fn place_mux_session(
     }
 }
 
+fn resume_assignment(s: &State, job: &Job) -> Option<GpuAssignment> {
+    resume_assignment_fields(
+        job.assigned_gpu.as_deref(),
+        job.spec.execution_target.is_some(),
+        &s.external_gpus,
+    )
+}
+
+fn resume_assignment_fields(
+    assigned_gpu: Option<&str>,
+    has_execution_target: bool,
+    external_gpus: &BTreeMap<String, super::external::ExternalGpu>,
+) -> Option<GpuAssignment> {
+    if let Some(gpu_id) = assigned_gpu {
+        if let Some(gpu) = external_gpus.get(gpu_id) {
+            Some(gpu.assignment())
+        } else {
+            Some(GpuAssignment {
+                gpu_id: gpu_id.to_string(),
+                location: crate::protocol::GpuLocation::External,
+                provider: None,
+                instance_id: None,
+                device_ordinal: None,
+                endpoint: None,
+            })
+        }
+    } else if has_execution_target {
+        Some(GpuAssignment::local())
+    } else {
+        None
+    }
+}
+
+/// Long-lived external GPU provider session on the host socket (`SO_PEERCRED` UID authenticated).
+/// Disconnecting fails closed immediately, unregistering all GPUs owned by this connection and
+/// notifying any running jobs assigned to them with `DeviceLost`.
+async fn external_provider_session(
+    d: Arc<Daemon>,
+    peer_uid: u32,
+    provider_label: Option<String>,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    if let Some(ref p) = provider_label {
+        if p.trim().is_empty() || p.len() > 64 {
+            let _ = write_line(
+                &mut w,
+                &Reply::error("provider name must be 1..=64 non-empty bytes"),
+            )
+            .await;
+            return;
+        }
+    }
+    let conn_id = d.with(|s| {
+        let id = s.next_conn;
+        s.next_conn += 1;
+        id
+    });
+    let handshake = Reply {
+        external_gpu_protocol: Some(EXTERNAL_GPU_PROTOCOL),
+        ..Reply::ok()
+    };
+    if write_line(&mut w, &handshake).await.is_err() {
+        return;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<ProviderEvent>();
+    loop {
+        tokio::select! {
+            Some(ev) = rx.recv() => {
+                if write_line(&mut w, &ev).await.is_err() {
+                    break;
+                }
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(text)) => {
+                    let cmd: ProviderCmd = match serde_json::from_str(&text) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let ack = ProviderEvent::Ack {
+                                op: "unknown".into(),
+                                gpu_id: None,
+                                ok: false,
+                                error: Some(format!("bad provider command: {e}")),
+                            };
+                            if write_line(&mut w, &ack).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let ack = match cmd {
+                        ProviderCmd::RegisterGpu(reg) => {
+                            let gpu_id = reg.gpu_id.clone();
+                            let tx_clone = tx.clone();
+                            let res = d.update(|s| {
+                                super::external::register_gpu(&d, s, conn_id, peer_uid, tx_clone, reg)
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "register_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "register_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UpdateGpuTelemetry {
+                            gpu_id,
+                            state,
+                            gpu_util_pct,
+                            mem_util_pct,
+                            vram_used_bytes,
+                            power_watts,
+                            power_limit_watts,
+                            temp_c,
+                            process_count,
+                            note,
+                        } => {
+                            let state_changed = state.is_some();
+                            let res = if state_changed {
+                                d.update(|s| {
+                                    super::external::update_telemetry(
+                                        s,
+                                        conn_id,
+                                        &gpu_id,
+                                        state,
+                                        gpu_util_pct,
+                                        mem_util_pct,
+                                        vram_used_bytes,
+                                        power_watts,
+                                        power_limit_watts,
+                                        temp_c,
+                                        process_count,
+                                        note,
+                                    )
+                                })
+                            } else {
+                                d.observe(|s| {
+                                    super::external::update_telemetry(
+                                        s,
+                                        conn_id,
+                                        &gpu_id,
+                                        None,
+                                        gpu_util_pct,
+                                        mem_util_pct,
+                                        vram_used_bytes,
+                                        power_watts,
+                                        power_limit_watts,
+                                        temp_c,
+                                        process_count,
+                                        note,
+                                    )
+                                })
+                            };
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "update_gpu_telemetry".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "update_gpu_telemetry".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::DrainGpu { gpu_id, reason } => {
+                            let res = d.update(|s| {
+                                super::external::drain_gpu(&d, s, conn_id, &gpu_id, reason)
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "drain_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "drain_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UnregisterGpu { gpu_id, reason } => {
+                            let res = d.update(|s| {
+                                super::external::unregister_gpu(&d, s, conn_id, &gpu_id, &reason)
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "unregister_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "unregister_gpu".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                    };
+                    if write_line(&mut w, &ack).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+        }
+    }
+    let removed = d.update(|s| super::external::disconnect_provider(&d, s, conn_id));
+    if removed > 0 {
+        eprintln!(
+            "gpu-switch: external provider conn {conn_id} (uid {peer_uid}) disconnected; removed {removed} GPU(s)"
+        );
+    }
+}
+
 /// The arbiter socket takes `arbiter_attach` and nothing else: no side's
 /// jobs, status or serve control go through it.
 async fn arbiter_connection(d: Arc<Daemon>, stream: UnixStream, peer_pid: u32) {
@@ -2406,6 +2667,7 @@ pub(crate) mod tests {
             cluster: None,
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
+            execution_target: None,
         }
     }
 

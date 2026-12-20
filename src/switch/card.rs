@@ -537,6 +537,9 @@ fn mark(d: &Daemon, s: &mut State, loss: &DeviceLoss) -> Vec<String> {
     let mut affected = Vec::new();
     let mut marked = Vec::new();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.is_external() {
+            continue;
+        }
         let association = job.device_lost(loss);
         let key = match association {
             Association::Marked => "marked",

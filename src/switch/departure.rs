@@ -126,7 +126,7 @@ pub async fn settle(d: &Arc<Daemon>, side: Side, id: u64) {
 async fn settled(d: &Arc<Daemon>, side: Side, id: u64) {
     let Some((root, birth, last_parents)) = d.with(|s| {
         let job = s.job(side, id)?;
-        if !matches!(job.state, JobState::Running | JobState::Stopping) {
+        if !matches!(job.state, JobState::Running | JobState::Stopping) || job.is_external() {
             return None;
         }
         Some((job.pid_host?, job.process_started?, s.view.parents.clone()))

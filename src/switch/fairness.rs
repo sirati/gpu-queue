@@ -79,6 +79,7 @@ pub fn reconcile(d: &Daemon, s: &mut State, now: Instant) {
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
             if job.state != JobState::Running
+                || job.is_external()
                 || !job.spec.cooperative
                 || job.retention.is_some()
                 || job.yield_sent

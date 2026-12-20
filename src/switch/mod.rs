@@ -10,6 +10,7 @@ pub mod control;
 pub mod daemon;
 pub mod departure;
 pub mod enforcement;
+pub mod external;
 pub mod fairness;
 mod gpu_start;
 pub mod history;

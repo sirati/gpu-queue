@@ -1223,6 +1223,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             continue;
         };
         let Some(job) = s.job(side, id) else { continue };
+        if !job.allows_local() {
+            continue;
+        }
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
         let shared_share_ahead = shared_by_share.get(&job.share).copied().unwrap_or(0);
         let waiting_untold = job.place.as_ref().is_some_and(|place| !place.told());
@@ -1645,6 +1648,99 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     ready_jobs: usize::from(job_ready),
                 });
             }
+        }
+    }
+    // External GPU lookahead: wake untold allow_external places for ready external GPUs even while the local
+    // GPU is occupied, keeping paid external capacity fed without blocking local waves.
+    if !s.external_gpus.is_empty() && (places > 0 || per_share > 0) {
+        let mut already_told: HashSet<(Side, u64)> =
+            told.iter().map(|(side, id, _)| (*side, *id)).collect();
+        let per_gpu_lookahead = places.max(2);
+        let mut ext_budget: HashMap<String, usize> = s
+            .external_gpus
+            .values()
+            .filter(|gpu| gpu.state.admits_new() && gpu.active_conn().is_some())
+            .map(|gpu| (gpu.gpu_id.clone(), per_gpu_lookahead))
+            .collect();
+        // Count already-told/ready queued places matching external GPUs against their lookahead budgets.
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            let Some(job) = s.job(side, id) else { continue };
+            if !job.allows_external() || job.spec.idle_only {
+                continue;
+            }
+            let counted_place = job.place.as_ref().is_some_and(|p| p.told() && !p.parked && !p.stalled)
+                || already_told.contains(&(side, id));
+            if !counted_place {
+                continue;
+            }
+            if let Some(gpu_id) = s
+                .external_gpus
+                .values()
+                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_job(job))
+                .map(|g| g.gpu_id.clone())
+                .next()
+            {
+                if let Some(rem) = ext_budget.get_mut(&gpu_id) {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+        }
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            if already_told.contains(&(side, id)) {
+                continue;
+            }
+            let Some(job) = s.job(side, id) else { continue };
+            if job.spec.idle_only || !job.allows_external() {
+                continue;
+            }
+            let waiting_untold = job.place.as_ref().is_some_and(|p| !p.told());
+            if !waiting_untold {
+                continue;
+            }
+            let matching_gpu = s
+                .external_gpus
+                .values()
+                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_job(job))
+                .min_by_key(|g| (!g.room_fits(s, job), !g.prefer_busy, g.gpu_id.clone()));
+            let Some(gpu) = matching_gpu else {
+                continue;
+            };
+            let gpu_id = gpu.gpu_id.clone();
+            let is_free_now = gpu.room_fits(s, job);
+            let next_host_bytes = job_host_bytes(job);
+            let eff = if is_free_now { 0 } else { 1 };
+            if !host_budget.allows(eff, next_host_bytes, total_told_host_bytes, total_preparing_host_bytes) {
+                continue;
+            }
+            total_told_host_bytes = total_told_host_bytes.saturating_add(next_host_bytes);
+            total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(next_host_bytes);
+            if let Some(rem) = ext_budget.get_mut(&gpu_id) {
+                *rem = rem.saturating_sub(1);
+            }
+            already_told.insert((side, id));
+            untold.remove(&(side, id));
+            told.push((
+                side,
+                id,
+                Telling {
+                    counted_ahead: 0,
+                    counted_share_ahead: 0,
+                    places: per_gpu_lookahead,
+                    per_share,
+                    wave: 0,
+                    shadow_wait_secs: is_free_now.then_some(0.0),
+                    prepare_lead_secs: job
+                        .spec
+                        .prepare_lead_secs
+                        .unwrap_or(d.config.preparation_lead_secs),
+                },
+            ));
         }
     }
     let mut records = Vec::new();

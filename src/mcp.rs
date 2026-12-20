@@ -410,6 +410,7 @@ impl Server {
             cluster: None,
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
+            execution_target: None,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;

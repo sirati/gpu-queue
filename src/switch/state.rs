@@ -215,6 +215,8 @@ pub struct Job {
     /// The owner a place was transferred from: its resent transfer is acknowledged again, and its resume
     /// is answered with the place's new owner.
     pub transferred_from: Option<crate::protocol::ProcessIdentity>,
+    /// Assigned external GPU ID when admitted to an external GPU; None for local GPU or queued jobs.
+    pub assigned_gpu: Option<String>,
 }
 
 /// Jobs that count as one: a lease group, or a job on its own.
@@ -277,6 +279,42 @@ impl Job {
         self.lease
     }
 
+    pub fn is_external(&self) -> bool {
+        self.assigned_gpu.is_some()
+    }
+
+    pub fn allows_local(&self) -> bool {
+        self.spec
+            .execution_target
+            .as_ref()
+            .is_none_or(|t| t.allow_local)
+    }
+
+    pub fn allows_external(&self) -> bool {
+        self.spec
+            .execution_target
+            .as_ref()
+            .is_some_and(|t| t.allow_external)
+    }
+
+    pub fn prefers_external(&self) -> bool {
+        self.spec
+            .execution_target
+            .as_ref()
+            .is_some_and(|t| t.effective_prefer_external())
+    }
+
+    /// Assigned GPU label for owner status views: None before first admission, `"local"` or external `gpu_id` once admitted.
+    pub fn assigned_gpu_label(&self) -> Option<String> {
+        if let Some(id) = &self.assigned_gpu {
+            Some(id.clone())
+        } else if self.runs > 0 || matches!(self.state, JobState::Running | JobState::Stopping) {
+            Some("local".into())
+        } else {
+            None
+        }
+    }
+
     /// Waiting for its client to resume it, until when.
     pub fn detached(&self) -> Option<Instant> {
         match self.conn {
@@ -303,12 +341,24 @@ impl Job {
     }
 
     pub fn go(&self) {
+        let assignment = self
+            .spec
+            .execution_target
+            .as_ref()
+            .map(|_| crate::protocol::GpuAssignment::local());
+        self.go_with(assignment);
+    }
+
+    pub fn go_with(&self, assignment: Option<crate::protocol::GpuAssignment>) {
         match &self.conn {
             Conn::Runner(tx) => {
-                let _ = tx.send(RunnerEvent::Go);
+                let _ = tx.send(RunnerEvent::Go { assignment });
             }
             Conn::Client(_) | Conn::MuxClient { .. } => {
-                self.send_client(ClientMsg::Granted { granted: true });
+                self.send_client(ClientMsg::Granted {
+                    granted: true,
+                    assignment,
+                });
             }
             Conn::Detached { .. } => {}
         }
@@ -537,6 +587,10 @@ pub struct State {
     pub host_cache_override: Option<u64>,
     pub profile_current: Option<String>,
     pub host_cache_current: Option<u64>,
+    /// External GPUs registered over provider sessions, keyed by `gpu_id`.
+    pub external_gpus: BTreeMap<String, super::external::ExternalGpu>,
+    /// Monotonic sequence number for external GPU loss events.
+    pub external_loss_seq: u64,
 }
 
 impl State {
@@ -580,6 +634,8 @@ impl State {
             host_cache_override: None,
             profile_current: None,
             host_cache_current: None,
+            external_gpus: BTreeMap::new(),
+            external_loss_seq: 0,
         }
     }
 
@@ -693,6 +749,7 @@ impl State {
                 && match e {
                     Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                         !j.spec.idle_only
+                            && j.allows_local()
                             && j.admissible()
                             && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
                     }),
@@ -716,6 +773,7 @@ impl State {
                 && match e {
                     Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                         !j.spec.idle_only
+                            && j.allows_local()
                             && !j.place.as_ref().is_some_and(|p| p.parked)
                             && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
                     }),
@@ -731,6 +789,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
+                    && j.allows_local()
                     && j.mode() == Mode::Shared
                     && j.admissible()
                     && j.blocker
@@ -771,6 +830,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
+                    && j.allows_local()
                     && j.mode() == Mode::Shared
                     && !j.place.as_ref().is_some_and(|p| p.parked)
                     && !running_by_party.contains_key(&j.party())
@@ -793,6 +853,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
+                    && j.allows_local()
                     && j.admissible()
                     && (j.mode() == Mode::Shared
                         || super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0)
@@ -814,6 +875,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
+                    && j.allows_local()
                     && !j.place.as_ref().is_some_and(|p| p.parked)
                     && (j.mode() == Mode::Shared
                         || super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0)
@@ -829,16 +891,30 @@ impl State {
         }
     }
 
-    /// No running job and no non-idle queued job; queued `--idle-only` jobs never block NInfer linger or
-    /// keep the card poller in its active 10 Hz cadence.
+    /// No local-GPU running job and no non-idle local-eligible queued job; queued `--idle-only` jobs
+    /// and external-only jobs never block NInfer linger or keep the local card poller in its active 10 Hz cadence.
     pub fn queue_empty(&self) -> bool {
-        !self
-            .jobs()
-            .any(|j| j.state == JobState::Running || (j.state == JobState::Queued && !j.spec.idle_only))
+        !self.jobs().any(|j| {
+            (j.state == JobState::Running && !j.is_external())
+                || (j.state == JobState::Queued && !j.spec.idle_only && j.allows_local())
+        })
     }
 
+    /// Jobs currently holding the local GPU.
     pub fn running(&self) -> impl Iterator<Item = &Job> {
+        self.jobs()
+            .filter(|j| j.state == JobState::Running && !j.is_external())
+    }
+
+    /// Jobs currently running on any GPU (local or external).
+    pub fn all_running(&self) -> impl Iterator<Item = &Job> {
         self.jobs().filter(|j| j.state == JobState::Running)
+    }
+
+    /// Jobs currently running on one specific external GPU.
+    pub fn external_running<'a>(&'a self, gpu_id: &'a str) -> impl Iterator<Item = &'a Job> {
+        self.jobs()
+            .filter(move |j| j.state == JobState::Running && j.assigned_gpu.as_deref() == Some(gpu_id))
     }
 
     /// Host pids of a job's process tree, from the last poll.

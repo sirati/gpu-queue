@@ -61,6 +61,8 @@ pub fn own(id: u64, state: JobState) -> OwnJob {
         share: None,
         reason: None,
         blocker: None,
+        assigned_gpu: None,
+        execution_target: None,
     }
 }
 
@@ -87,5 +89,6 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
         jobs,
         other_jobs,
         ninfer_error: None,
+        external_gpus: Vec::new(),
     }
 }

@@ -10,6 +10,9 @@ use super::state::Job;
 use crate::protocol::{now_unix, AlertKind, Rule, Violation};
 
 pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
+    if job.is_external() {
+        return;
+    }
     let limits = Thresholds::of(&d.config);
     let violation = Violation {
         rule,
@@ -54,6 +57,9 @@ pub fn violated(d: &Daemon, job: &mut Job, rule: Rule) {
 /// The grant's working phase ends: its run ends, it releases its lease or it begins VRAM retention. The rules
 /// that judge the whole phase are judged now, over everything measured.
 pub fn work_ends(d: &Daemon, job: &mut Job) {
+    if job.is_external() {
+        return;
+    }
     if let Some(rule) = job.police.compute_watchdog.end_span() {
         violated(d, job, rule);
     }

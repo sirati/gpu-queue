@@ -375,6 +375,379 @@ pub struct JobSpec {
     /// Exclusive-only alert threshold: steer agent if mean SM utilization (%) during main `running` phase (>10s) falls below this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_usage_alert_percent: Option<f64>,
+    /// Optional local/external execution routing policy. None = local GPU only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<ExecutionTarget>,
+}
+
+/// Wire protocol version for external GPU providers and dynamic local/external assignment.
+pub const EXTERNAL_GPU_PROTOCOL: u64 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Whether a job grant is assigned to the local GPU or a registered external GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuLocation {
+    Local,
+    External,
+}
+
+impl GpuLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Assignment metadata delivered on grant (`RunnerEvent::Go` / `ClientMsg::Granted`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuAssignment {
+    pub gpu_id: String,
+    pub location: GpuLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<serde_json::Value>,
+}
+
+impl GpuAssignment {
+    pub fn local() -> Self {
+        Self {
+            gpu_id: "local".into(),
+            location: GpuLocation::Local,
+            provider: None,
+            instance_id: None,
+            device_ordinal: None,
+            endpoint: None,
+        }
+    }
+}
+
+/// Optional execution routing policy on a job/lease. Default (absent) is local-only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_local: bool,
+    #[serde(default)]
+    pub allow_external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_compute_cap: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_compute_cap: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sm_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_id: Option<String>,
+}
+
+impl Default for ExecutionTarget {
+    fn default() -> Self {
+        Self {
+            runner: None,
+            allow_local: true,
+            allow_external: false,
+            prefer_external: None,
+            min_compute_cap: None,
+            exact_compute_cap: None,
+            min_vram_bytes: None,
+            min_sm_count: None,
+            min_pcie_bw_gbps: None,
+            gpu_name_contains: None,
+            gpu_id: None,
+        }
+    }
+}
+
+impl ExecutionTarget {
+    /// Whether this target prefers external GPUs when both a `prefer_busy` external GPU and local GPU are free.
+    /// Defaults to `true` whenever `allow_external` is true unless explicitly set to `false`.
+    pub fn effective_prefer_external(&self) -> bool {
+        self.allow_external && self.prefer_external.unwrap_or(self.allow_external)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.allow_local && !self.allow_external {
+            return Err(
+                "execution_target must allow at least local or external execution".into(),
+            );
+        }
+        if let Some(runner) = &self.runner {
+            if runner.is_empty()
+                || runner.len() > 64
+                || !runner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(format!(
+                    "execution_target.runner must be 1..=64 ASCII [A-Za-z0-9._-], not {runner:?}"
+                ));
+            }
+        }
+        if self.allow_external && self.runner.is_none() {
+            return Err("execution_target.allow_external requires a non-empty runner name".into());
+        }
+        if let Some(bw) = self.min_pcie_bw_gbps {
+            if !bw.is_finite() || bw < 0.0 {
+                return Err(
+                    "execution_target.min_pcie_bw_gbps must be a non-negative finite number".into(),
+                );
+            }
+        }
+        if let (Some(min), Some(exact)) = (self.min_compute_cap, self.exact_compute_cap) {
+            if exact < min {
+                return Err(format!(
+                    "execution_target.exact_compute_cap ({}.{}) is lower than min_compute_cap ({}.{})",
+                    exact[0], exact[1], min[0], min[1]
+                ));
+            }
+        }
+        if let Some(sub) = &self.gpu_name_contains {
+            if sub.is_empty() || sub.len() > 128 {
+                return Err(
+                    "execution_target.gpu_name_contains must be 1 to 128 bytes".into(),
+                );
+            }
+        }
+        if let Some(id) = &self.gpu_id {
+            validate_gpu_id_token(id, true)?;
+            if id == "local" {
+                if !self.allow_local || self.allow_external {
+                    return Err(
+                        "execution_target.gpu_id=\"local\" requires allow_local=true and allow_external=false"
+                            .into(),
+                    );
+                }
+            } else if !self.allow_external || self.allow_local {
+                return Err(format!(
+                    "execution_target.gpu_id={id:?} requires allow_external=true and allow_local=false"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a GPU ID token (`1..=128` printable non-whitespace ASCII bytes).
+pub fn validate_gpu_id_token(id: &str, allow_local: bool) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'"' | b'\''))
+    {
+        return Err(format!(
+            "gpu_id must be 1..=128 non-whitespace ASCII characters, not {id:?}"
+        ));
+    }
+    if !allow_local && id == "local" {
+        return Err("external gpu_id cannot be \"local\"".into());
+    }
+    Ok(())
+}
+
+/// Parses a CUDA compute capability string like `"8.9"` or `"12.0"` into `[major, minor]`.
+pub fn parse_compute_cap(text: &str) -> Result<[u32; 2], String> {
+    let trimmed = text.trim();
+    let (maj, min) = trimmed
+        .split_once('.')
+        .ok_or_else(|| format!("compute cap must be MAJOR.MINOR (e.g. 8.9 or 12.0), not {text:?}"))?;
+    let major: u32 = maj
+        .parse()
+        .map_err(|_| format!("invalid compute cap major in {text:?}"))?;
+    let minor: u32 = min
+        .parse()
+        .map_err(|_| format!("invalid compute cap minor in {text:?}"))?;
+    Ok([major, minor])
+}
+
+/// Lifecycle state of a registered external GPU slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalGpuState {
+    Provisioning,
+    #[default]
+    Ready,
+    Draining,
+    Unhealthy,
+}
+
+impl ExternalGpuState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+
+    pub fn admits_new(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+/// Registration payload for one external GPU slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalGpuRegistration {
+    pub gpu_id: String,
+    pub provider: String,
+    pub instance_id: String,
+    pub device_ordinal: u32,
+    pub name: String,
+    pub compute_cap: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_count: Option<u32>,
+    pub vram_total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_hour_usd: Option<f64>,
+    #[serde(default)]
+    pub interruptible: bool,
+    #[serde(default = "default_true")]
+    pub prefer_busy: bool,
+    #[serde(default)]
+    pub authorized_sides: Vec<String>,
+    pub allowed_runners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_categories: Option<Vec<Category>>,
+    #[serde(default)]
+    pub state: ExternalGpuState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub endpoint: serde_json::Value,
+}
+
+/// Provider -> daemon commands on an `external_provider` session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ProviderCmd {
+    RegisterGpu(ExternalGpuRegistration),
+    UpdateGpuTelemetry {
+        gpu_id: String,
+        #[serde(default)]
+        state: Option<ExternalGpuState>,
+        #[serde(default)]
+        gpu_util_pct: Option<u32>,
+        #[serde(default)]
+        mem_util_pct: Option<u32>,
+        #[serde(default)]
+        vram_used_bytes: Option<u64>,
+        #[serde(default)]
+        power_watts: Option<f64>,
+        #[serde(default)]
+        power_limit_watts: Option<f64>,
+        #[serde(default)]
+        temp_c: Option<u32>,
+        #[serde(default)]
+        process_count: Option<usize>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    DrainGpu {
+        gpu_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    UnregisterGpu {
+        gpu_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// Daemon -> provider events on an `external_provider` session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProviderEvent {
+    Ack {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_id: Option<String>,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    JobAssigned {
+        gpu_id: String,
+        handle: String,
+        mode: Mode,
+        vram: u64,
+    },
+    JobReleased {
+        gpu_id: String,
+        handle: String,
+        state: JobState,
+    },
+}
+
+/// Authorized-viewer representation of an external GPU slot in `Status`. Never carries `endpoint`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalGpuView {
+    pub gpu_id: String,
+    pub provider: String,
+    pub instance_id: String,
+    pub device_ordinal: u32,
+    pub name: String,
+    pub compute_cap: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_count: Option<u32>,
+    pub vram_total_bytes: u64,
+    #[serde(default)]
+    pub vram_reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_hour_usd: Option<f64>,
+    #[serde(default)]
+    pub interruptible: bool,
+    #[serde(default = "default_true")]
+    pub prefer_busy: bool,
+    pub allowed_runners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_categories: Option<Vec<Category>>,
+    pub state: ExternalGpuState,
+    pub active_jobs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_util_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_limit_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub registered_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_telemetry_at: Option<f64>,
 }
 
 /// The longest share name a client may give.
@@ -425,6 +798,12 @@ impl JobSpec {
             self.mean_power_alert_watts,
             self.mean_usage_alert_percent,
         )?;
+        if let Some(target) = &self.execution_target {
+            target.validate()?;
+            if self.idle_only && target.allow_external {
+                return Err("--idle-only cannot be combined with allow_external".into());
+            }
+        }
         if self.share.as_ref().is_some_and(|share| {
             share.is_empty()
                 || share.len() > SHARE_MAX
@@ -623,6 +1002,11 @@ pub enum Request {
     },
     /// Container socket only: turns the connection into the arbiter link.
     ArbiterAttach,
+    /// Host socket only: turns the connection into an external GPU provider session.
+    ExternalProvider {
+        #[serde(default)]
+        provider: Option<String>,
+    },
 }
 
 /// Runner -> daemon, after a successful submit.
@@ -668,7 +1052,10 @@ impl Sig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RunnerEvent {
-    Go,
+    Go {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<GpuAssignment>,
+    },
     /// Cancelled while queued: exit without running anything.
     Cancel,
     /// Deliver to the job's process group.
@@ -793,6 +1180,9 @@ pub struct LeaseRequest {
     /// and alert/telemetry history (still using ordinary queue placement).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_job: Option<u64>,
+    /// Optional local/external execution routing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<ExecutionTarget>,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -962,6 +1352,9 @@ pub struct Reply {
     /// The daemon's latest cached card sample (`CardSnapshot` / `WatchCard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_snapshot: Option<CardSnapshot>,
+    /// External GPU provider protocol version (1), returned on `ExternalProvider` handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_gpu_protocol: Option<u64>,
 }
 
 impl Reply {
@@ -1206,6 +1599,12 @@ pub struct OwnJob {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<Blocker>,
+    /// Assigned GPU ID once admitted (`"local"` or an external `gpu_id`); None while queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_gpu: Option<String>,
+    /// Execution routing target declared by this job (owner-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<ExecutionTarget>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1646,6 +2045,9 @@ pub struct Status {
     pub other_jobs: Vec<OtherJob>,
     /// Container side only: NInfer's last error.
     pub ninfer_error: Option<String>,
+    /// External GPUs authorized for this viewer, without endpoint credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_gpus: Vec<ExternalGpuView>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----
@@ -1705,6 +2107,8 @@ pub enum ClientMsg {
     /// Admitted: the grant lasts until `release` or EOF.
     Granted {
         granted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<GpuAssignment>,
     },
     /// Deliver to itself (policing, cross-side kill).
     Signal {
@@ -1933,6 +2337,9 @@ pub struct LeaseJob {
     /// Effective idle dwell window echoed for an `idle_only` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dwell_secs: Option<f64>,
+    /// 1: the service supports external GPU providers and `execution_target` routing.
+    #[serde(default)]
+    pub external_gpu_protocol: u64,
     pub id: u64,
     pub handle: String,
     pub resume: Resume,

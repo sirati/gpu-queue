@@ -1,0 +1,824 @@
+//! External GPU provider registry, ACL enforcement, capability matching, telemetry,
+//! and fail-closed loss notifications.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::protocol::{
+    now_unix, validate_gpu_id_token, Category, DeviceLoss, ExternalGpuRegistration,
+    ExternalGpuState, ExternalGpuView, GpuAssignment, GpuLocation, JobState, Mode, ProviderEvent,
+};
+use crate::switch::daemon::Daemon;
+use crate::switch::state::{Association, Job, Party, Side, State};
+
+/// Live ownership of a registered external GPU slot.
+pub enum ProviderOwner {
+    Active {
+        conn_id: u64,
+        peer_uid: u32,
+        tx: mpsc::UnboundedSender<ProviderEvent>,
+    },
+    /// Restored from `state.json` after a smooth daemon restart; waiting for the provider to reconnect.
+    Detached {
+        peer_uid: u32,
+        until: Instant,
+    },
+}
+
+/// Latest live telemetry snapshot reported by the provider for one external GPU.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternalTelemetry {
+    pub gpu_util_pct: Option<u32>,
+    pub mem_util_pct: Option<u32>,
+    pub vram_used_bytes: Option<u64>,
+    pub power_watts: Option<f64>,
+    pub power_limit_watts: Option<f64>,
+    pub temp_c: Option<u32>,
+    pub process_count: Option<usize>,
+    pub last_telemetry_at: Option<f64>,
+}
+
+/// One registered external GPU slot (e.g. `vast-12345:0`).
+pub struct ExternalGpu {
+    pub gpu_id: String,
+    pub provider: String,
+    pub instance_id: String,
+    pub device_ordinal: u32,
+    pub name: String,
+    pub compute_cap: [u32; 2],
+    pub sm_count: Option<u32>,
+    pub vram_total_bytes: u64,
+    pub pcie_bw_gbps: Option<f64>,
+    pub price_per_hour_usd: Option<f64>,
+    pub interruptible: bool,
+    pub prefer_busy: bool,
+    pub authorized_sides: BTreeSet<Side>,
+    pub allowed_runners: Vec<String>,
+    pub allowed_categories: Option<Vec<Category>>,
+    pub state: ExternalGpuState,
+    pub note: Option<String>,
+    pub endpoint: serde_json::Value,
+    pub registered_at: f64,
+    pub telemetry: ExternalTelemetry,
+    pub owner: ProviderOwner,
+}
+
+/// Serializable checkpoint of an external GPU for smooth daemon restarts (`persist.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedExternalGpu {
+    pub gpu_id: String,
+    pub provider: String,
+    pub instance_id: String,
+    pub device_ordinal: u32,
+    pub name: String,
+    pub compute_cap: [u32; 2],
+    pub sm_count: Option<u32>,
+    pub vram_total_bytes: u64,
+    pub pcie_bw_gbps: Option<f64>,
+    pub price_per_hour_usd: Option<f64>,
+    pub interruptible: bool,
+    pub prefer_busy: bool,
+    pub authorized_sides: BTreeSet<Side>,
+    pub allowed_runners: Vec<String>,
+    pub allowed_categories: Option<Vec<Category>>,
+    pub state: ExternalGpuState,
+    pub note: Option<String>,
+    pub endpoint: serde_json::Value,
+    pub registered_at: f64,
+    pub telemetry: ExternalTelemetry,
+    pub peer_uid: u32,
+}
+
+impl ExternalGpu {
+    pub fn peer_uid(&self) -> u32 {
+        match &self.owner {
+            ProviderOwner::Active { peer_uid, .. } | ProviderOwner::Detached { peer_uid, .. } => {
+                *peer_uid
+            }
+        }
+    }
+
+    pub fn active_conn(&self) -> Option<u64> {
+        match &self.owner {
+            ProviderOwner::Active { conn_id, .. } => Some(*conn_id),
+            ProviderOwner::Detached { .. } => None,
+        }
+    }
+
+    pub fn detached_until(&self) -> Option<Instant> {
+        match &self.owner {
+            ProviderOwner::Detached { until, .. } => Some(*until),
+            ProviderOwner::Active { .. } => None,
+        }
+    }
+
+    pub fn send(&self, event: ProviderEvent) {
+        if let ProviderOwner::Active { tx, .. } = &self.owner {
+            let _ = tx.send(event);
+        }
+    }
+
+    pub fn assignment(&self) -> GpuAssignment {
+        GpuAssignment {
+            gpu_id: self.gpu_id.clone(),
+            location: GpuLocation::External,
+            provider: Some(self.provider.clone()),
+            instance_id: Some(self.instance_id.clone()),
+            device_ordinal: Some(self.device_ordinal),
+            endpoint: Some(self.endpoint.clone()),
+        }
+    }
+
+    pub fn save(&self) -> SavedExternalGpu {
+        SavedExternalGpu {
+            gpu_id: self.gpu_id.clone(),
+            provider: self.provider.clone(),
+            instance_id: self.instance_id.clone(),
+            device_ordinal: self.device_ordinal,
+            name: self.name.clone(),
+            compute_cap: self.compute_cap,
+            sm_count: self.sm_count,
+            vram_total_bytes: self.vram_total_bytes,
+            pcie_bw_gbps: self.pcie_bw_gbps,
+            price_per_hour_usd: self.price_per_hour_usd,
+            interruptible: self.interruptible,
+            prefer_busy: self.prefer_busy,
+            authorized_sides: self.authorized_sides.clone(),
+            allowed_runners: self.allowed_runners.clone(),
+            allowed_categories: self.allowed_categories.clone(),
+            state: self.state,
+            note: self.note.clone(),
+            endpoint: self.endpoint.clone(),
+            registered_at: self.registered_at,
+            telemetry: self.telemetry.clone(),
+            peer_uid: self.peer_uid(),
+        }
+    }
+
+    pub fn restore(saved: SavedExternalGpu, until: Instant) -> Self {
+        Self {
+            gpu_id: saved.gpu_id,
+            provider: saved.provider,
+            instance_id: saved.instance_id,
+            device_ordinal: saved.device_ordinal,
+            name: saved.name,
+            compute_cap: saved.compute_cap,
+            sm_count: saved.sm_count,
+            vram_total_bytes: saved.vram_total_bytes,
+            pcie_bw_gbps: saved.pcie_bw_gbps,
+            price_per_hour_usd: saved.price_per_hour_usd,
+            interruptible: saved.interruptible,
+            prefer_busy: saved.prefer_busy,
+            authorized_sides: saved.authorized_sides,
+            allowed_runners: saved.allowed_runners,
+            allowed_categories: saved.allowed_categories,
+            state: saved.state,
+            note: saved.note,
+            endpoint: saved.endpoint,
+            registered_at: saved.registered_at,
+            telemetry: saved.telemetry,
+            owner: ProviderOwner::Detached {
+                peer_uid: saved.peer_uid,
+                until,
+            },
+        }
+    }
+
+    /// True if this GPU slot is live (`Ready` + active provider connection) and satisfies the job's
+    /// ACL, runner, category, and hardware constraints (ignoring current occupancy).
+    pub fn matches_job(&self, job: &Job) -> bool {
+        if !self.state.admits_new() || self.active_conn().is_none() {
+            return false;
+        }
+        if !self.authorized_sides.contains(&job.side) {
+            return false;
+        }
+        let Some(target) = job.spec.execution_target.as_ref() else {
+            return false;
+        };
+        if !target.allow_external {
+            return false;
+        }
+        let Some(runner) = target.runner.as_deref() else {
+            return false;
+        };
+        if !self.allowed_runners.iter().any(|allowed| allowed == runner) {
+            return false;
+        }
+        if let Some(cats) = &self.allowed_categories {
+            if !cats.contains(&job.spec.category) {
+                return false;
+            }
+        }
+        if let Some(pin) = &target.gpu_id {
+            if pin != &self.gpu_id {
+                return false;
+            }
+        }
+        if let Some(min_cc) = target.min_compute_cap {
+            if self.compute_cap < min_cc {
+                return false;
+            }
+        }
+        if let Some(exact_cc) = target.exact_compute_cap {
+            if self.compute_cap != exact_cc {
+                return false;
+            }
+        }
+        if let Some(min_vram) = target.min_vram_bytes {
+            if self.vram_total_bytes < min_vram {
+                return false;
+            }
+        }
+        if let Some(min_sm) = target.min_sm_count {
+            if !self.sm_count.is_some_and(|sm| sm >= min_sm) {
+                return false;
+            }
+        }
+        if let Some(min_bw) = target.min_pcie_bw_gbps {
+            if !self.pcie_bw_gbps.is_some_and(|bw| bw >= min_bw) {
+                return false;
+            }
+        }
+        if let Some(sub) = &target.gpu_name_contains {
+            if !self
+                .name
+                .to_ascii_lowercase()
+                .contains(&sub.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        if job.mode() == Mode::Shared && job.reserved_vram() > self.vram_total_bytes {
+            return false;
+        }
+        true
+    }
+
+    /// Declared VRAM currently reserved by running jobs on this external GPU (per-party max for shared groups).
+    pub fn reserved_vram_bytes(&self, s: &State) -> u64 {
+        let mut by_party: HashMap<Party, u64> = HashMap::new();
+        for job in s.external_running(&self.gpu_id) {
+            let v = if job.mode() == Mode::Exclusive {
+                self.vram_total_bytes
+            } else {
+                job.reserved_vram()
+            };
+            by_party
+                .entry(job.party())
+                .and_modify(|cur| *cur = (*cur).max(v))
+                .or_insert(v);
+        }
+        by_party.values().copied().fold(0u64, u64::saturating_add)
+    }
+
+    /// True if `job` can be admitted right now onto this external GPU given its currently running jobs.
+    pub fn room_fits(&self, s: &State, job: &Job) -> bool {
+        let running: Vec<&Job> = s.external_running(&self.gpu_id).collect();
+        if running.iter().any(|r| r.mode() == Mode::Exclusive) {
+            return false;
+        }
+        match job.mode() {
+            Mode::Exclusive => running.is_empty(),
+            Mode::Shared => {
+                let mut by_party: HashMap<Party, u64> = HashMap::new();
+                for r in &running {
+                    by_party
+                        .entry(r.party())
+                        .and_modify(|cur| *cur = (*cur).max(r.reserved_vram()))
+                        .or_insert(r.reserved_vram());
+                }
+                let need = job.reserved_vram();
+                by_party
+                    .entry(job.party())
+                    .and_modify(|cur| *cur = (*cur).max(need))
+                    .or_insert(need);
+                let total: u64 = by_party.values().copied().fold(0u64, u64::saturating_add);
+                total <= self.vram_total_bytes
+            }
+        }
+    }
+
+    /// Viewer-safe status projection. Never includes `endpoint`.
+    pub fn view(&self, s: &State, viewer: Side) -> ExternalGpuView {
+        let running: Vec<&Job> = s.external_running(&self.gpu_id).collect();
+        let active_handles = running
+            .iter()
+            .filter(|j| j.side == viewer || self.authorized_sides.contains(&j.side))
+            .map(|j| j.handle.clone())
+            .collect();
+        ExternalGpuView {
+            gpu_id: self.gpu_id.clone(),
+            provider: self.provider.clone(),
+            instance_id: self.instance_id.clone(),
+            device_ordinal: self.device_ordinal,
+            name: self.name.clone(),
+            compute_cap: self.compute_cap,
+            sm_count: self.sm_count,
+            vram_total_bytes: self.vram_total_bytes,
+            vram_reserved_bytes: self.reserved_vram_bytes(s),
+            pcie_bw_gbps: self.pcie_bw_gbps,
+            price_per_hour_usd: self.price_per_hour_usd,
+            interruptible: self.interruptible,
+            prefer_busy: self.prefer_busy,
+            allowed_runners: self.allowed_runners.clone(),
+            allowed_categories: self.allowed_categories.clone(),
+            state: self.state,
+            active_jobs: running.len(),
+            active_handles,
+            gpu_util_pct: self.telemetry.gpu_util_pct,
+            mem_util_pct: self.telemetry.mem_util_pct,
+            vram_used_bytes: self.telemetry.vram_used_bytes,
+            power_watts: self.telemetry.power_watts,
+            power_limit_watts: self.telemetry.power_limit_watts,
+            temp_c: self.telemetry.temp_c,
+            process_count: self.telemetry.process_count,
+            note: self.note.clone(),
+            registered_at: self.registered_at,
+            last_telemetry_at: self.telemetry.last_telemetry_at,
+        }
+    }
+}
+
+/// Validates `authorized_sides` against `peer_uid` fail-closed.
+/// Non-root peers may only authorize `"self"` or `"host:<own_uid>"`.
+pub fn parse_authorized_sides(peer_uid: u32, tokens: &[String]) -> Result<BTreeSet<Side>, String> {
+    let own = Side::Host(peer_uid);
+    if tokens.is_empty() {
+        return Ok(BTreeSet::from([own]));
+    }
+    let mut sides = BTreeSet::new();
+    for raw in tokens {
+        let token = raw.trim();
+        let side = if token == "self" {
+            own
+        } else if token == "container" {
+            Side::Container
+        } else if let Some(rest) = token.strip_prefix("host:") {
+            let uid: u32 = rest
+                .parse()
+                .map_err(|_| format!("invalid authorized_sides entry {raw:?}: expected \"self\", \"host:<uid>\", or \"container\""))?;
+            Side::Host(uid)
+        } else {
+            return Err(format!(
+                "invalid authorized_sides entry {raw:?}: expected \"self\", \"host:<uid>\", or \"container\""
+            ));
+        };
+        if peer_uid != 0 && side != own {
+            return Err(format!(
+                "non-privileged peer uid {peer_uid} cannot authorize side {raw:?}"
+            ));
+        }
+        sides.insert(side);
+    }
+    Ok(sides)
+}
+
+fn validate_runner_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "allowed_runners entries must be 1..=64 ASCII [A-Za-z0-9._-], not {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_registration(
+    peer_uid: u32,
+    reg: &ExternalGpuRegistration,
+) -> Result<BTreeSet<Side>, String> {
+    validate_gpu_id_token(&reg.gpu_id, false)?;
+    if reg.provider.trim().is_empty() || reg.provider.len() > 64 {
+        return Err("provider must be 1..=64 bytes".into());
+    }
+    if reg.instance_id.trim().is_empty() || reg.instance_id.len() > 128 {
+        return Err("instance_id must be 1..=128 bytes".into());
+    }
+    if reg.name.trim().is_empty() || reg.name.len() > 128 {
+        return Err("name must be 1..=128 bytes".into());
+    }
+    if reg.vram_total_bytes == 0 {
+        return Err("vram_total_bytes must be > 0".into());
+    }
+    if let Some(bw) = reg.pcie_bw_gbps {
+        if !bw.is_finite() || bw < 0.0 {
+            return Err("pcie_bw_gbps must be a non-negative finite number".into());
+        }
+    }
+    if let Some(price) = reg.price_per_hour_usd {
+        if !price.is_finite() || price < 0.0 {
+            return Err("price_per_hour_usd must be a non-negative finite number".into());
+        }
+    }
+    if reg.allowed_runners.is_empty() {
+        return Err("allowed_runners must be non-empty".into());
+    }
+    for r in &reg.allowed_runners {
+        validate_runner_name(r)?;
+    }
+    if let Some(note) = &reg.note {
+        if note.len() > 256 {
+            return Err("note must be at most 256 bytes".into());
+        }
+    }
+    parse_authorized_sides(peer_uid, &reg.authorized_sides)
+}
+
+/// Registers or updates an external GPU slot owned by `conn_id`.
+pub fn register_gpu(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    peer_uid: u32,
+    tx: mpsc::UnboundedSender<ProviderEvent>,
+    reg: ExternalGpuRegistration,
+) -> Result<(), String> {
+    let authorized_sides = validate_registration(peer_uid, &reg)?;
+    if let Some(existing) = s.external_gpus.get(&reg.gpu_id) {
+        match &existing.owner {
+            ProviderOwner::Active { conn_id: owner, .. } if *owner != conn_id => {
+                return Err(format!(
+                    "gpu_id {:?} is already registered by another provider connection",
+                    reg.gpu_id
+                ));
+            }
+            ProviderOwner::Detached {
+                peer_uid: prev_uid, ..
+            } if peer_uid != 0 && *prev_uid != peer_uid => {
+                return Err(format!(
+                    "gpu_id {:?} belongs to uid {prev_uid} and cannot be reclaimed by uid {peer_uid}",
+                    reg.gpu_id
+                ));
+            }
+            _ => {}
+        }
+    }
+    let (registered_at, telemetry) = match s.external_gpus.get(&reg.gpu_id) {
+        Some(prev) => (prev.registered_at, prev.telemetry.clone()),
+        None => (now_unix(), ExternalTelemetry::default()),
+    };
+    let gpu_id = reg.gpu_id.clone();
+    let gpu = ExternalGpu {
+        gpu_id: reg.gpu_id,
+        provider: reg.provider,
+        instance_id: reg.instance_id,
+        device_ordinal: reg.device_ordinal,
+        name: reg.name,
+        compute_cap: reg.compute_cap,
+        sm_count: reg.sm_count,
+        vram_total_bytes: reg.vram_total_bytes,
+        pcie_bw_gbps: reg.pcie_bw_gbps,
+        price_per_hour_usd: reg.price_per_hour_usd,
+        interruptible: reg.interruptible,
+        prefer_busy: reg.prefer_busy,
+        authorized_sides,
+        allowed_runners: reg.allowed_runners,
+        allowed_categories: reg.allowed_categories,
+        state: reg.state,
+        note: reg.note.filter(|n| !n.is_empty()),
+        endpoint: reg.endpoint,
+        registered_at,
+        telemetry,
+        owner: ProviderOwner::Active {
+            conn_id,
+            peer_uid,
+            tx,
+        },
+    };
+    s.external_gpus.insert(gpu_id.clone(), gpu);
+    d.keep();
+    eprintln!("gpu-switch: external GPU {gpu_id} registered (uid {peer_uid})");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_telemetry(
+    s: &mut State,
+    conn_id: u64,
+    gpu_id: &str,
+    state: Option<ExternalGpuState>,
+    gpu_util_pct: Option<u32>,
+    mem_util_pct: Option<u32>,
+    vram_used_bytes: Option<u64>,
+    power_watts: Option<f64>,
+    power_limit_watts: Option<f64>,
+    temp_c: Option<u32>,
+    process_count: Option<usize>,
+    note: Option<String>,
+) -> Result<(), String> {
+    if let Some(p) = power_watts {
+        if !p.is_finite() || p < 0.0 {
+            return Err("power_watts must be a non-negative finite number".into());
+        }
+    }
+    if let Some(p) = power_limit_watts {
+        if !p.is_finite() || p < 0.0 {
+            return Err("power_limit_watts must be a non-negative finite number".into());
+        }
+    }
+    if let Some(n) = &note {
+        if n.len() > 256 {
+            return Err("note must be at most 256 bytes".into());
+        }
+    }
+    let gpu = s
+        .external_gpus
+        .get_mut(gpu_id)
+        .ok_or_else(|| format!("unknown external gpu_id {gpu_id:?}"))?;
+    if gpu.active_conn() != Some(conn_id) {
+        return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
+    }
+    if let Some(new_state) = state {
+        gpu.state = new_state;
+    }
+    if let Some(n) = note {
+        gpu.note = if n.is_empty() { None } else { Some(n) };
+    }
+    gpu.telemetry = ExternalTelemetry {
+        gpu_util_pct,
+        mem_util_pct,
+        vram_used_bytes,
+        power_watts,
+        power_limit_watts,
+        temp_c,
+        process_count,
+        last_telemetry_at: Some(now_unix()),
+    };
+    Ok(())
+}
+
+pub fn drain_gpu(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    gpu_id: &str,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let gpu = s
+        .external_gpus
+        .get_mut(gpu_id)
+        .ok_or_else(|| format!("unknown external gpu_id {gpu_id:?}"))?;
+    if gpu.active_conn() != Some(conn_id) {
+        return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
+    }
+    gpu.state = ExternalGpuState::Draining;
+    if let Some(why) = reason.filter(|r| !r.is_empty()) {
+        gpu.note = Some(why.chars().take(256).collect());
+    }
+    d.keep();
+    eprintln!("gpu-switch: external GPU {gpu_id} draining");
+    Ok(())
+}
+
+pub fn unregister_gpu(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    gpu_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let owned = s
+        .external_gpus
+        .get(gpu_id)
+        .ok_or_else(|| format!("unknown external gpu_id {gpu_id:?}"))?
+        .active_conn()
+        == Some(conn_id);
+    if !owned {
+        return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
+    }
+    let why = if reason.trim().is_empty() {
+        "unregistered by provider"
+    } else {
+        reason.trim()
+    };
+    remove_and_notify(d, s, gpu_id, why);
+    Ok(())
+}
+
+/// Fail-closed cleanup when a provider connection drops: immediately unregisters every GPU owned
+/// by `conn_id` and notifies all running jobs assigned to them.
+pub fn disconnect_provider(d: &Daemon, s: &mut State, conn_id: u64) -> usize {
+    let owned: Vec<String> = s
+        .external_gpus
+        .iter()
+        .filter(|(_, gpu)| gpu.active_conn() == Some(conn_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for gpu_id in &owned {
+        remove_and_notify(d, s, gpu_id, "provider connection closed");
+    }
+    owned.len()
+}
+
+/// Expires restored external GPUs whose provider did not reconnect within `reattach_grace_secs`.
+pub fn abandon_detached(d: &Daemon, s: &mut State, now: Instant) {
+    let expired: Vec<String> = s
+        .external_gpus
+        .iter()
+        .filter(|(_, gpu)| gpu.detached_until().is_some_and(|until| until <= now))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for gpu_id in expired {
+        remove_and_notify(
+            d,
+            s,
+            &gpu_id,
+            "provider did not reconnect after gpu-switch restarted",
+        );
+    }
+}
+
+fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
+    let Some(gpu) = s.external_gpus.remove(gpu_id) else {
+        return;
+    };
+    let last_good = gpu.telemetry.last_telemetry_at.or(Some(gpu.registered_at));
+    let now = now_unix();
+    s.external_loss_seq = s.external_loss_seq.saturating_add(1);
+    let loss = DeviceLoss {
+        incarnation: d.incarnation.clone(),
+        // High bit distinguishes external GPU loss sequence numbers from local card loss numbers.
+        number: (1u64 << 63) | s.external_loss_seq,
+        last_good_began: last_good,
+        read_began: now,
+        observed: now,
+        published: now,
+        cause: format!("external GPU {gpu_id} lost: {reason}"),
+    };
+    let mut affected = Vec::new();
+    for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.assigned_gpu.as_deref() != Some(gpu_id) {
+            continue;
+        }
+        if job.device_lost(&loss) == Association::Marked {
+            affected.push((job.side, job.id));
+        }
+    }
+    for (side, id) in affected {
+        if let Some(job) = s.job(side, id) {
+            if let Err(error) = d.journal.device_lost(job, job.runs, &loss) {
+                eprintln!("gpu-queue: {error}");
+            }
+        }
+    }
+    d.keep();
+    eprintln!("gpu-switch: external GPU {gpu_id} unregistered ({reason})");
+}
+
+/// Emits `ProviderEvent::JobAssigned` if `gpu_id` is currently registered.
+pub fn notify_assigned(s: &State, gpu_id: &str, handle: &str, mode: Mode, vram: u64) {
+    if let Some(gpu) = s.external_gpus.get(gpu_id) {
+        gpu.send(ProviderEvent::JobAssigned {
+            gpu_id: gpu_id.to_string(),
+            handle: handle.to_string(),
+            mode,
+            vram,
+        });
+    }
+}
+
+/// Emits `ProviderEvent::JobReleased` if `gpu_id` is currently registered.
+pub fn notify_released(s: &State, gpu_id: &str, handle: &str, state: JobState) {
+    if let Some(gpu) = s.external_gpus.get(gpu_id) {
+        gpu.send(ProviderEvent::JobReleased {
+            gpu_id: gpu_id.to_string(),
+            handle: handle.to_string(),
+            state,
+        });
+    }
+}
+
+/// Chooses the best matching free external GPU for `job`.
+/// When `prefer_busy_only` is true, considers only `prefer_busy` external GPUs.
+/// Deterministic tie-break: `prefer_busy` first, then lower `price_per_hour_usd` (if set), then `gpu_id`.
+pub fn pick_external_gpu(s: &State, job: &Job, prefer_busy_only: bool) -> Option<String> {
+    s.external_gpus
+        .values()
+        .filter(|gpu| !prefer_busy_only || gpu.prefer_busy)
+        .filter(|gpu| gpu.matches_job(job) && gpu.room_fits(s, job))
+        .min_by(|a, b| {
+            b.prefer_busy
+                .cmp(&a.prefer_busy)
+                .then_with(|| {
+                    let pa = a.price_per_hour_usd.unwrap_or(f64::INFINITY);
+                    let pb = b.price_per_hour_usd.unwrap_or(f64::INFINITY);
+                    pa.total_cmp(&pb)
+                })
+                .then_with(|| a.gpu_id.cmp(&b.gpu_id))
+        })
+        .map(|gpu| gpu.gpu_id.clone())
+}
+
+/// Human-readable wait reason for a job that cannot run on the local GPU (`allow_local == false`).
+pub fn external_wait_reason(s: &State, job: &Job) -> String {
+    let runner = job
+        .spec
+        .execution_target
+        .as_ref()
+        .and_then(|t| t.runner.as_deref())
+        .unwrap_or("external");
+    if let Some(pin) = job
+        .spec
+        .execution_target
+        .as_ref()
+        .and_then(|t| t.gpu_id.as_deref())
+    {
+        return match s.external_gpus.get(pin) {
+            Some(gpu) if gpu.authorized_sides.contains(&job.side) => {
+                if !gpu.state.admits_new() {
+                    format!("waiting for external GPU {pin} (state: {})", gpu.state.as_str())
+                } else {
+                    format!("waiting for external GPU {pin} to become free")
+                }
+            }
+            _ => format!("waiting for external GPU {pin} to register"),
+        };
+    }
+    let any_matching = s.external_gpus.values().any(|gpu| gpu.matches_job(job));
+    if any_matching {
+        format!("waiting for a matching external GPU ({runner}) to become free")
+    } else {
+        format!("waiting for a matching external GPU ({runner}) to register")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ExecutionTarget;
+
+    #[test]
+    fn authorized_sides_enforces_peer_uid_boundary() {
+        assert_eq!(
+            parse_authorized_sides(1000, &[]).unwrap(),
+            BTreeSet::from([Side::Host(1000)])
+        );
+        assert_eq!(
+            parse_authorized_sides(1000, &["self".into(), "host:1000".into()]).unwrap(),
+            BTreeSet::from([Side::Host(1000)])
+        );
+        assert!(parse_authorized_sides(1000, &["host:1001".into()]).is_err());
+        assert!(parse_authorized_sides(1000, &["container".into()]).is_err());
+        assert!(parse_authorized_sides(1000, &["sirati".into()]).is_err());
+        assert_eq!(
+            parse_authorized_sides(0, &["host:1000".into(), "container".into()]).unwrap(),
+            BTreeSet::from([Side::Host(1000), Side::Container])
+        );
+    }
+
+    #[test]
+    fn execution_target_validation_catches_contradictions() {
+        assert!(ExecutionTarget::default().validate().is_ok());
+        assert!(ExecutionTarget {
+            allow_local: false,
+            allow_external: false,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(ExecutionTarget {
+            allow_external: true,
+            runner: None,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(ExecutionTarget {
+            allow_external: true,
+            runner: Some("opsec".into()),
+            min_compute_cap: Some([9, 0]),
+            exact_compute_cap: Some([8, 9]),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(ExecutionTarget {
+            allow_local: true,
+            allow_external: true,
+            runner: Some("opsec".into()),
+            gpu_id: Some("vast-1:0".into()),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        let ok = ExecutionTarget {
+            allow_local: false,
+            allow_external: true,
+            runner: Some("opsec".into()),
+            gpu_id: Some("vast-1:0".into()),
+            min_pcie_bw_gbps: Some(16.0),
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+        assert!(ok.effective_prefer_external());
+    }
+}
+

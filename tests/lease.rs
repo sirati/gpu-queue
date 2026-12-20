@@ -1676,6 +1676,7 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
         mean_power_alert_watts: None,
         mean_usage_alert_percent: None,
         continue_job: None,
+        execution_target: None,
     };
 
     // 1) Shared lease declares 24 GiB on a 32 GiB card.
@@ -1803,6 +1804,7 @@ fn cooperative_native_lease_yield_and_retry_keeps_same_task_id_and_ordinary_plac
         mean_power_alert_watts: None,
         mean_usage_alert_percent: None,
         continue_job,
+        execution_target: None,
     };
 
     // 1) Acquire cooperative exclusive lease (turn 1).

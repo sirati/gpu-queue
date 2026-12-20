@@ -76,6 +76,18 @@ pub const CLUSTER: &str = "--cluster";
 pub const MEAN_POWER_ALERT: &str = "--mean-power-alert";
 pub const MEAN_USAGE_ALERT: &str = "--mean-usage-alert";
 pub const CONTINUE_JOB: &str = "--continue-job";
+pub const RUNNER: &str = "--runner";
+pub const ALLOW_EXTERNAL: &str = "--allow-external";
+pub const NO_LOCAL: &str = "--no-local";
+pub const EXTERNAL_ONLY: &str = "--external-only";
+pub const PREFER_LOCAL: &str = "--prefer-local";
+pub const MIN_COMPUTE_CAP: &str = "--min-compute-cap";
+pub const EXACT_COMPUTE_CAP: &str = "--exact-compute-cap";
+pub const MIN_VRAM: &str = "--min-vram";
+pub const MIN_SM_COUNT: &str = "--min-sm-count";
+pub const MIN_PCIE_BW: &str = "--min-pcie-bw";
+pub const GPU_NAME_CONTAINS: &str = "--gpu-name-contains";
+pub const GPU_ID: &str = "--gpu-id";
 pub const END: &str = "--";
 pub const MODES: &[&str] = &[EXCLUSIVE, SHARED];
 pub const SUBMIT_FLAGS: &[&str] = &[
@@ -105,6 +117,18 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     CLUSTER,
     MEAN_POWER_ALERT,
     MEAN_USAGE_ALERT,
+    RUNNER,
+    ALLOW_EXTERNAL,
+    NO_LOCAL,
+    EXTERNAL_ONLY,
+    PREFER_LOCAL,
+    MIN_COMPUTE_CAP,
+    EXACT_COMPUTE_CAP,
+    MIN_VRAM,
+    MIN_SM_COUNT,
+    MIN_PCIE_BW,
+    GPU_NAME_CONTAINS,
+    GPU_ID,
     END,
 ];
 /// Flags followed by a value.
@@ -132,6 +156,14 @@ pub const VALUED: &[&str] = &[
     MEAN_POWER_ALERT,
     MEAN_USAGE_ALERT,
     CONTINUE_JOB,
+    RUNNER,
+    MIN_COMPUTE_CAP,
+    EXACT_COMPUTE_CAP,
+    MIN_VRAM,
+    MIN_SM_COUNT,
+    MIN_PCIE_BW,
+    GPU_NAME_CONTAINS,
+    GPU_ID,
 ];
 
 pub const APPLY_NOW: &str = "--apply-now";
@@ -276,7 +308,8 @@ pub fn complete(
                 VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME
                 | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME | ITERATION_NAME
                 | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER | MEAN_POWER_ALERT
-                | MEAN_USAGE_ALERT => Vec::new(),
+                | MEAN_USAGE_ALERT | RUNNER | MIN_COMPUTE_CAP | EXACT_COMPUTE_CAP | MIN_VRAM
+                | MIN_SM_COUNT | MIN_PCIE_BW | GPU_NAME_CONTAINS | GPU_ID => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     SUBMIT_FLAGS
@@ -405,7 +438,13 @@ mod tests {
     fn submit_flags() {
         assert_eq!(
             at_end("gpu-run submit --e", &down),
-            ["--exclusive", "--expected-secs", "--experiment-name"]
+            [
+                "--exclusive",
+                "--expected-secs",
+                "--experiment-name",
+                "--external-only",
+                "--exact-compute-cap",
+            ]
         );
         let after_mode = at_end("gpu-run submit --shared ", &down);
         assert!(
