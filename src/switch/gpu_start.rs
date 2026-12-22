@@ -150,7 +150,10 @@ fn step(
         }
     }
     let party = job.party();
+    let now = std::time::Instant::now();
+    daemon::reconcile_departing_vram(d, s, now);
     let mut ready = false;
+    let mut need_card_sample = false;
     if let card::Usable::Card(sample) = card::usable(d, s) {
         if sample
             .and_then(|g| g.memory)
@@ -159,14 +162,20 @@ fn step(
             return Err("VRAM request exceeds GPU capacity".into());
         }
         let need_alone = target.is_none() && !is_shared;
+        let departing_blocked = need_alone && daemon::departing_vram_wait(d, s, sample).is_some();
         let alone = !need_alone
             || (s.running().count() == 1
                 && !s.ninfer_owns()
                 && !s.jobs().any(|j| j.state == JobState::Stopping)
-                && daemon::foreign_busy(s, sample, &Default::default()) == 0);
+                && daemon::foreign_busy(s, sample, &Default::default()) == 0
+                && !departing_blocked);
+        need_card_sample = departing_blocked || !s.view.card.fresh_after(s.left_gpu_at);
         ready = s.view.card.fresh_after(s.left_gpu_at)
             && alone
             && daemon::replacement_fits(s, sample, party, required);
+    }
+    if !ready && need_card_sample {
+        d.want_sample();
     }
     if ready || !phase.waiting() {
         let job = s.job_mut(side, resume.id).unwrap();
@@ -195,6 +204,18 @@ fn step(
         d.notify();
     }
     Ok(ready)
+}
+
+#[cfg(test)]
+pub(crate) fn step_for_test(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    pid: u32,
+    resume: &Resume,
+    target: Option<u64>,
+) -> Result<bool, String> {
+    step(d, s, side, pid, resume, target)
 }
 
 /// Long-poll on daemon state changes. Bound each reply below owner_update's

@@ -619,6 +619,23 @@ pub struct View {
     pub watchman: super::watchman::WatchmanState,
 }
 
+/// Tracks recently departed local GPU work while card-wide unattributed VRAM (such as CUDA VMM
+/// `cuMemCreate` physical handles surviving `cuDevicePrimaryCtxReset_v2` until process exit)
+/// drains back to baseline before admitting exclusive or high-VRAM work.
+#[derive(Debug, Clone)]
+pub struct DepartingVram {
+    /// Human-readable label of the most recently departed holder (e.g. `"s5018"` or `"NInfer"`).
+    pub handle: String,
+    /// Monotonic instant when the holder left the GPU.
+    pub departed_at: Instant,
+    /// Host `(pid, birth_ticks)` identities of departed process trees still alive when last sampled.
+    pub identities: HashMap<u32, u64>,
+    /// Monotonic instant when all tracked `identities` were first observed exited.
+    pub all_exited_at: Option<Instant>,
+    /// Pre-departure ambient unattributed card VRAM baseline (bytes).
+    pub baseline_bytes: u64,
+}
+
 /// One waiting entry of the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
@@ -644,6 +661,10 @@ pub struct State {
     pub skip_linger: bool,
     /// Last time a job or NInfer left the GPU: admissions need a newer sample.
     pub left_gpu_at: Option<Instant>,
+    /// Active post-departure unattributed-VRAM drain watch (ephemeral, never persisted across restarts).
+    pub departing_vram: Option<DepartingVram>,
+    /// Observed ambient card-wide unattributed VRAM (`used - sum(processes)` in bytes) when steady.
+    pub ambient_unattributed_vram: Option<u64>,
     pub profile_override: Option<String>,
     pub host_cache_override: Option<u64>,
     pub profile_current: Option<String>,
@@ -695,6 +716,8 @@ impl State {
             idle_since: None,
             skip_linger: false,
             left_gpu_at: None,
+            departing_vram: None,
+            ambient_unattributed_vram: None,
             profile_override: None,
             host_cache_override: None,
             profile_current: None,

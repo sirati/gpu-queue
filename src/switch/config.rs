@@ -168,6 +168,20 @@ pub struct SwitchConfig {
     /// when `gpu-switch` transitions into `GPU LOST`. Set to `null` or `""` to disable.
     #[serde(default = "d_gpu_lost_notify_thread")]
     pub gpu_lost_notify_thread: Option<String>,
+    /// Maximum seconds to wait after a local GPU job departs while card-wide unattributed VRAM
+    /// (e.g. CUDA VMM `cuMemCreate` handles surviving `cuDevicePrimaryCtxReset_v2` until process exit)
+    /// drains back to baseline before admitting exclusive/high-VRAM work; `0.0` disables the wait.
+    #[serde(default = "d_departing_vram_drain_timeout")]
+    pub departing_vram_drain_timeout_secs: f64,
+    /// Maximum seconds to keep waiting for unattributed VRAM drain after all tracked departed PIDs
+    /// have already exited (covers asynchronous kernel RM page reclamation without wedging on static
+    /// ambient VRAM). Clamped to `departing_vram_drain_timeout_secs`.
+    #[serde(default = "d_departing_vram_post_exit_timeout")]
+    pub departing_vram_post_exit_timeout_secs: f64,
+    /// Headroom (bytes) above the ambient unattributed VRAM baseline below which card VRAM is
+    /// considered drained after a local departure (default 256 MiB).
+    #[serde(default = "d_departing_vram_slack_bytes")]
+    pub departing_vram_slack_bytes: u64,
 }
 
 fn d_linger() -> f64 {
@@ -278,6 +292,15 @@ fn d_infinite_spin_renotify() -> f64 {
 fn d_gpu_lost_notify_thread() -> Option<String> {
     Some("T3-a18df683-e78a-48b3-b62a-a97fe505c7b9".to_string())
 }
+fn d_departing_vram_drain_timeout() -> f64 {
+    15.0
+}
+fn d_departing_vram_post_exit_timeout() -> f64 {
+    2.0
+}
+fn d_departing_vram_slack_bytes() -> u64 {
+    256 << 20
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -358,6 +381,14 @@ impl SwitchConfig {
             ("infinite_spin_secs", self.infinite_spin_secs),
             ("infinite_spin_power_watts", self.infinite_spin_power_watts),
             ("infinite_spin_renotify_secs", self.infinite_spin_renotify_secs),
+            (
+                "departing_vram_drain_timeout_secs",
+                self.departing_vram_drain_timeout_secs,
+            ),
+            (
+                "departing_vram_post_exit_timeout_secs",
+                self.departing_vram_post_exit_timeout_secs,
+            ),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {

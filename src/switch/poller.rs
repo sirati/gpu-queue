@@ -29,6 +29,7 @@ fn fast_polling(d: &Daemon) -> bool {
                             && j.place.as_ref().is_some_and(|p| p.told()))
                 })
                 || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
+                || s.departing_vram.is_some()
                 || !s.view.card.is_readable()
         })
 }
@@ -70,6 +71,9 @@ fn process_walk_targets(d: &Daemon, sample: &Option<Observation<Sample>>) -> (Ve
             .collect();
         if let Some(pid) = s.ninfer.host_pid {
             out.push(pid);
+        }
+        if let Some(dep) = &s.departing_vram {
+            out.extend(dep.identities.keys().copied());
         }
         out
     });
@@ -232,6 +236,7 @@ fn apply(
     record(d, s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
     s.view.births = births;
+    super::daemon::observe_unattributed_vram(d, s, &sample, now);
     super::watchman::observe(d, s, &sample, now);
 }
 
