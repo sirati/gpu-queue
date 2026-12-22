@@ -7,8 +7,9 @@ use crate::cells::{printable, width};
 use crate::live::Page;
 use crate::live_config::{ColId, ColumnPref, LivePrefs};
 use crate::protocol::{
-    format_priority, Card, Category, ExternalGpuView, HostMemory, JobKind, JobState, LineKind,
-    Mode, OtherJob, OwnJob, Status, Telemetry, TerminalStatus, ThrottleCause,
+    format_priority, Card, Category, ExternalGpuView, ExternalPluginView, HostMemory, JobKind,
+    JobState, JobTiming, LineKind, Mode, OtherJob, OwnJob, Status, Telemetry, TerminalStatus,
+    ThrottleCause, TurnReceipt,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -194,6 +195,7 @@ pub fn state_short(state: &str) -> String {
         "stopping" => "stop".into(),
         "done" => "done".into(),
         "yielded" => "yield".into(),
+        "preempted" => "preem".into(),
         "failed" => "fail".into(),
         "cancelled" => "cncl".into(),
         "killed" => "kill".into(),
@@ -706,9 +708,44 @@ pub enum Listing {
     Whole,
 }
 
-/// Where a row stands: finished (when, then its ID), running (its ID) or waiting (its place in the line).
+/// Projects a past `TurnReceipt` onto an `OwnJob` row so `status`, `status --live`, and `history`
+/// render yielded/preempted turn receipts through the exact same column and tooltip formatters.
+pub fn receipt_own_job(j: &OwnJob, r: &TurnReceipt) -> OwnJob {
+    OwnJob {
+        gpu_phase: None,
+        requested_vram: None,
+        vram_retention_deadline: None,
+        terminal_status: None,
+        gpu_processes: Vec::new(),
+        timing: Some(r.timing.clone().unwrap_or(JobTiming {
+            gpu_seconds: r.gpu_seconds,
+            ..Default::default()
+        })),
+        telemetry: r.telemetry.clone(),
+        state: r.state,
+        ready_memory_bytes: None,
+        host_memory_used_bytes: None,
+        cpu_cores: None,
+        position: None,
+        behind_ninfer: false,
+        exit_code: r.exit_code,
+        signal: r.signal,
+        error: r.error.clone(),
+        started_at: r.started_at,
+        finished_at: Some(r.finished_at),
+        runs: r.run,
+        preparation: None,
+        reason: None,
+        blocker: None,
+        assigned_gpu: r.assigned_gpu.clone(),
+        turn_receipts: Vec::new(),
+        ..j.clone()
+    }
+}
+
+/// Where a row stands: finished (when, ID, run), running (its ID) or waiting (its place in the line).
 enum Place {
-    Finished(f64, u64),
+    Finished(f64, u64, u32),
     Running(u64),
     Waiting(usize),
 }
@@ -736,9 +773,15 @@ impl Listing {
             (Listing::Recent, Place::Waiting(_)) | (Listing::Whole, Place::Finished(..)) => 2,
         };
         rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
-            (Place::Finished(at, id), Place::Finished(other_at, other_id)) => match self {
-                Listing::Recent => at.total_cmp(other_at).then(id.cmp(other_id)),
-                Listing::Whole => other_at.total_cmp(at).then(other_id.cmp(id)),
+            (Place::Finished(at, id, run), Place::Finished(other_at, other_id, other_run)) => match self {
+                Listing::Recent => at
+                    .total_cmp(other_at)
+                    .then(id.cmp(other_id))
+                    .then(run.cmp(other_run)),
+                Listing::Whole => other_at
+                    .total_cmp(at)
+                    .then(other_id.cmp(id))
+                    .then(other_run.cmp(run)),
             },
             (Place::Running(id), Place::Running(other)) => id.cmp(other),
             (Place::Waiting(position), Place::Waiting(other)) => position.cmp(other),
@@ -751,15 +794,19 @@ fn place(state: JobState, position: Option<usize>, order: u64, finished_at: Opti
     match state {
         JobState::Queued => Place::Waiting(position.unwrap_or(usize::MAX)),
         JobState::Running | JobState::Stopping => Place::Running(order),
-        _ => Place::Finished(finished_at.unwrap_or(0.0), order),
+        _ => Place::Finished(finished_at.unwrap_or(0.0), order, u32::MAX),
     }
 }
 
 fn own_place(j: &OwnJob) -> Place {
-    place(j.state, j.position, j.id, j.finished_at)
+    match j.state {
+        JobState::Queued => Place::Waiting(j.position.unwrap_or(usize::MAX)),
+        JobState::Running | JobState::Stopping => Place::Running(j.id),
+        _ => Place::Finished(j.finished_at.unwrap_or(0.0), j.id, j.runs),
+    }
 }
 
-/// The viewer's own jobs `listing` lists: as many as it takes of those that finished last, and every unfinished one.
+/// The viewer's own jobs `listing` lists (unique jobs, used for contract warnings).
 fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
     let mut finished: Vec<&OwnJob> = s.jobs.iter().filter(|j| j.state.is_terminal()).collect();
     finished.sort_by(|a, b| Listing::Recent.order(&own_place(a), &own_place(b)));
@@ -771,10 +818,55 @@ fn listed(s: &Status, listing: Listing) -> Vec<&OwnJob> {
         .collect()
 }
 
+enum OwnRow<'a> {
+    Job(&'a OwnJob),
+    Receipt(&'a OwnJob, &'a TurnReceipt),
+}
+
+impl OwnRow<'_> {
+    fn place(&self) -> Place {
+        match self {
+            OwnRow::Job(j) => own_place(j),
+            OwnRow::Receipt(j, r) => Place::Finished(r.finished_at, j.id, r.run),
+        }
+    }
+}
+
+/// Own job rows for the job table: includes non-duplicate yielded/preempted `TurnReceipt` rows in the
+/// finished section alongside each job's live or final row (allowing the same job ID to appear in
+/// both past-turn receipts and its current queue/running position).
+fn listed_rows(s: &Status, listing: Listing) -> Vec<OwnRow<'_>> {
+    let mut finished: Vec<OwnRow<'_>> = Vec::new();
+    for j in &s.jobs {
+        if j.state.is_terminal() {
+            finished.push(OwnRow::Job(j));
+        }
+        for r in &j.turn_receipts {
+            if j.state.is_terminal() && j.state == r.state && r.run == j.runs {
+                continue;
+            }
+            finished.push(OwnRow::Receipt(j, r));
+        }
+    }
+    finished.sort_by(|a, b| Listing::Recent.order(&a.place(), &b.place()));
+    let earlier = finished.len().saturating_sub(listing.finished());
+    finished
+        .split_off(earlier)
+        .into_iter()
+        .chain(
+            s.jobs
+                .iter()
+                .filter(|j| !j.state.is_terminal())
+                .map(OwnRow::Job),
+        )
+        .collect()
+}
+
 /// Identifies what a rendered table row represents so hover tooltips can look up full data lazily.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKey {
     Own(u64),
+    TurnReceipt(u64, u32),
     Other(String),
     Ninfer(usize),
     Warning,
@@ -803,11 +895,25 @@ fn build_jobs_table(
         .map(|c| (col_header(c, show_command), col_align(c.id)))
         .collect();
     let mut table = Table::new(&specs);
-    let mut rows: Vec<(Place, RowKey, Vec<Option<String>>)> = listed(s, listing)
+    let mut rows: Vec<(Place, RowKey, Vec<Option<String>>)> = listed_rows(s, listing)
         .into_iter()
-        .map(|j| {
-            let cells = cols.iter().map(|c| own_cell(j, c, show_command)).collect();
-            (own_place(j), RowKey::Own(j.id), cells)
+        .map(|row| match row {
+            OwnRow::Job(j) => {
+                let cells = cols.iter().map(|c| own_cell(j, c, show_command)).collect();
+                (own_place(j), RowKey::Own(j.id), cells)
+            }
+            OwnRow::Receipt(j, r) => {
+                let projected = receipt_own_job(j, r);
+                let cells = cols
+                    .iter()
+                    .map(|c| own_cell(&projected, c, show_command))
+                    .collect();
+                (
+                    Place::Finished(r.finished_at, j.id, r.run),
+                    RowKey::TurnReceipt(j.id, r.run),
+                    cells,
+                )
+            }
         })
         .collect();
     rows.extend(s.other_jobs.iter().enumerate().map(|(order, j)| {
@@ -945,6 +1051,32 @@ fn device_cell(j: &OwnJob, short: bool) -> String {
     }
 }
 
+fn external_plugins_table(plugins: &[ExternalPluginView]) -> Vec<String> {
+    use Align::{Left, Right};
+    let mut table = Table::new(&[
+        ("PLUGIN", Left),
+        ("STATE", Left),
+        ("RUNNERS", Left),
+        ("GPUS", Right),
+        ("SUMMARY", Left),
+    ]);
+    for p in plugins {
+        let runners = if p.watch_runners.is_empty() {
+            "-".into()
+        } else {
+            p.watch_runners.join(",")
+        };
+        table.row(vec![
+            Some(printable(&p.plugin)),
+            Some(printable(p.state.as_deref().unwrap_or("active"))),
+            Some(printable(&runners)),
+            Some(p.gpus.to_string()),
+            (!p.summary.is_empty()).then(|| printable(&p.summary)),
+        ]);
+    }
+    table.lines()
+}
+
 fn external_gpus_table(gpus: &[ExternalGpuView]) -> Vec<String> {
     use Align::{Left, Right};
     let has_note = gpus.iter().any(|g| g.note.as_deref().is_some_and(|n| !n.is_empty()));
@@ -1065,6 +1197,9 @@ pub fn panel(s: &Status) -> Vec<String> {
             vec![printable(&format!("GPU: telemetry unavailable: {error}"))]
         }
     };
+    if !s.external_plugins.is_empty() {
+        lines.extend(external_plugins_table(&s.external_plugins));
+    }
     if !s.external_gpus.is_empty() {
         lines.extend(external_gpus_table(&s.external_gpus));
     }
@@ -1307,6 +1442,50 @@ pub fn cell_tooltip(
         RowKey::Own(id) => {
             let j = s.jobs.iter().find(|o| o.id == *id)?;
             own_cell_tooltip(j, col, show_command)
+        }
+        RowKey::TurnReceipt(id, run) => {
+            let j = s.jobs.iter().find(|o| o.id == *id)?;
+            let r = j.turn_receipts.iter().find(|r| r.run == *run)?;
+            let projected = receipt_own_job(j, r);
+            match col_id {
+                ColId::State => {
+                    let mut lines = vec![format!("state: {} (turn {})", r.state.as_str(), r.run)];
+                    if let Some(gpu) = r.assigned_gpu.as_deref() {
+                        lines.push(format!("device: {gpu}"));
+                    }
+                    if let Some(err) = r.error.as_deref().filter(|e| !e.is_empty()) {
+                        lines.push(format!("reason: {err}"));
+                    }
+                    Some(Tooltip {
+                        title: Some("TURN RECEIPT".into()),
+                        lines,
+                        wrap: true,
+                    })
+                }
+                ColId::Gpu => {
+                    let mut lines = vec![format!("turn {}:      {:.2} s", r.run, r.gpu_seconds)];
+                    if let Some(cum) = r.cumulative_gpu_seconds {
+                        lines.push(format!("cumulative:  {cum:.2} s"));
+                    }
+                    if let Some(t) = &r.timing {
+                        if t.contended_seconds > 0.0 {
+                            lines.push(format!("contended:   {:.2} s", t.contended_seconds));
+                        }
+                    }
+                    if let Some(tel) = &r.telemetry {
+                        lines.push(format!(
+                            "sampled:     {:.1} s ({} samples)",
+                            tel.seconds, tel.samples
+                        ));
+                    }
+                    Some(Tooltip {
+                        title: Some("GPU TIME".into()),
+                        lines,
+                        wrap: false,
+                    })
+                }
+                _ => own_cell_tooltip(&projected, col, show_command),
+            }
         }
     }
 }
@@ -2462,7 +2641,7 @@ mod tests {
 
     #[test]
     fn panel_and_device_column_render_external_gpus() {
-        use crate::protocol::{ExecutionTarget, ExternalGpuState, ExternalGpuView};
+        use crate::protocol::{ExecutionTarget, ExternalGpuState, ExternalGpuView, ExternalPluginView};
 
         let mut running = own(1, JobState::Running);
         running.assigned_gpu = Some("vast-42:0".into());
@@ -2516,7 +2695,17 @@ mod tests {
             registered_at: 100.0,
             last_telemetry_at: Some(105.0),
         });
+        s.external_plugins.push(ExternalPluginView {
+            plugin: "vast".into(),
+            state: Some("active".into()),
+            summary: "budget $1.20/$10.00 cap $0.45/hr mode cheapest".into(),
+            watch_runners: vec!["opsec".into()],
+            gpus: 1,
+            updated_at: 105.0,
+        });
         let p = panel(&s).join("\n");
+        assert!(p.contains("PLUGIN"), "{p}");
+        assert!(p.contains("budget $1.20/$10.00"), "{p}");
         assert!(p.contains("REMOTE GPU"), "{p}");
         assert!(p.contains("vast-42:0"), "{p}");
         assert!(p.contains("H100 SXM"), "{p}");
@@ -2534,5 +2723,94 @@ mod tests {
         let tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(1), ColId::Device).unwrap();
         let body = tip.lines.join("\n");
         assert!(body.contains("assigned: vast-42:0") && body.contains("runner:   opsec"), "{body}");
+    }
+
+    #[test]
+    fn turn_receipts_show_yielded_and_preempted_turns_in_status_and_live_without_duplicates() {
+        use crate::protocol::TurnReceipt;
+
+        let mut coop = own(42, JobState::Queued);
+        coop.position = Some(2);
+        coop.runs = 2;
+        coop.timing = Some(JobTiming {
+            gpu_seconds: 660.0,
+            ..Default::default()
+        });
+        coop.turn_receipts = vec![
+            TurnReceipt {
+                run: 1,
+                state: JobState::Yielded,
+                started_at: Some(100.0),
+                finished_at: 640.0,
+                assigned_gpu: Some("local".into()),
+                gpu_seconds: 540.0,
+                cumulative_gpu_seconds: Some(540.0),
+                timing: Some(JobTiming {
+                    gpu_seconds: 540.0,
+                    ..Default::default()
+                }),
+                telemetry: None,
+                exit_code: Some(76),
+                signal: None,
+                error: Some("exclusive GPU turn ended with another job waiting".into()),
+            },
+            TurnReceipt {
+                run: 2,
+                state: JobState::Preempted,
+                started_at: Some(700.0),
+                finished_at: 820.0,
+                assigned_gpu: Some("vast-99:0".into()),
+                gpu_seconds: 120.0,
+                cumulative_gpu_seconds: Some(660.0),
+                timing: Some(JobTiming {
+                    gpu_seconds: 120.0,
+                    ..Default::default()
+                }),
+                telemetry: None,
+                exit_code: None,
+                signal: None,
+                error: Some("external GPU vast-99:0 preempted: spot reclaimed".into()),
+            },
+        ];
+
+        // While job 42 is Queued, BOTH receipts AND the live queued row appear in status & --live.
+        let s = with_card(status(vec![coop.clone()], Vec::new()));
+        let recent = jobs(&s, false, Listing::Recent).join("\n");
+        assert!(recent.contains("yielded") && recent.contains("540.0s"), "{recent}");
+        assert!(recent.contains("preempted") && recent.contains("120.0s") && recent.contains("vast-99:0"), "{recent}");
+        assert!(recent.contains("ready") && recent.contains("660.0s"), "{recent}");
+        assert_eq!(recent.matches("s42").count(), 3, "{recent}");
+
+        let mut short_prefs = LivePrefs::default();
+        short_prefs.toggle_all_short();
+        let frame = live_frame(&s, false, &short_prefs);
+        assert_eq!(frame.body_rows.len(), 3, "{:?}", frame.body_rows);
+        assert_eq!(
+            frame.body_keys,
+            vec![
+                RowKey::Own(42),
+                RowKey::TurnReceipt(42, 2),
+                RowKey::TurnReceipt(42, 1),
+            ]
+        );
+        assert!(frame.body_rows[1].contains("preem") && frame.body_rows[1].contains("120s"), "{}", frame.body_rows[1]);
+        assert!(frame.body_rows[2].contains("yield") && frame.body_rows[2].contains("540s"), "{}", frame.body_rows[2]);
+        assert_eq!(state_short("preempted"), "preem");
+
+        let state_tip = cell_tooltip(&s, false, &short_prefs, &RowKey::TurnReceipt(42, 2), ColId::State).unwrap();
+        assert!(state_tip.lines.join("\n").contains("preempted (turn 2)"), "{:?}", state_tip.lines);
+        assert!(state_tip.lines.join("\n").contains("spot reclaimed"), "{:?}", state_tip.lines);
+        let gpu_tip = cell_tooltip(&s, false, &short_prefs, &RowKey::TurnReceipt(42, 2), ColId::Gpu).unwrap();
+        let gpu_text = gpu_tip.lines.join("\n");
+        assert!(gpu_text.contains("turn 2:") && gpu_text.contains("120.00 s") && gpu_text.contains("cumulative:  660.00 s"), "{gpu_text}");
+
+        // While job 42 is still in terminal Preempted for run 2 (before rerun), run 2 is NOT duplicated.
+        let mut still_preempted = coop;
+        still_preempted.state = JobState::Preempted;
+        still_preempted.position = None;
+        still_preempted.finished_at = Some(820.0);
+        let s2 = with_card(status(vec![still_preempted], Vec::new()));
+        let frame2 = live_frame(&s2, false, &LivePrefs::default());
+        assert_eq!(frame2.body_rows.len(), 2, "must not duplicate latest terminal receipt: {:?}", frame2.body_rows);
     }
 }

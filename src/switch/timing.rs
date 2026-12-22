@@ -54,12 +54,24 @@ pub struct Timing {
     /// Cumulative `contended.seconds` before the latest run began (`None` only in legacy snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_contended_baseline: Option<f64>,
+    /// Cumulative `preparation_seconds` before the latest run began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_prep_baseline: Option<f64>,
+    /// Cumulative `memory.seconds` (no_vram) before the latest run began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_no_vram_baseline: Option<f64>,
+    /// Cumulative `compute.seconds` (no_utilisation) before the latest run began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_no_util_baseline: Option<f64>,
 }
 
 impl Timing {
     pub fn begin(&mut self, at: u64) {
         self.run_wall_baseline = Some(self.gpu_seconds);
         self.run_contended_baseline = Some(self.contended.seconds);
+        self.run_prep_baseline = Some(self.preparation_seconds);
+        self.run_no_vram_baseline = Some(self.memory.seconds);
+        self.run_no_util_baseline = Some(self.compute.seconds);
         self.running_since = Some(at);
         self.preparation_since = Some(at);
         self.memory.reset();
@@ -197,6 +209,41 @@ impl Timing {
             _ => None,
         }
     }
+
+    /// Per-turn `JobTiming` breakdown for the most recently completed run (`running_since.is_none()`).
+    pub fn last_run_timing(&self, runs: u32) -> Option<JobTiming> {
+        if self.running_since.is_some() {
+            return None;
+        }
+        let gpu_seconds = self.last_run_gpu_seconds(runs)?;
+        let contended_seconds = match self.run_contended_baseline {
+            Some(base) => (self.contended.seconds - base).max(0.0),
+            None if runs <= 1 => self.contended.seconds,
+            None => 0.0,
+        };
+        let preparation_seconds = match self.run_prep_baseline {
+            Some(base) => (self.preparation_seconds - base).max(0.0),
+            None if runs <= 1 => self.preparation_seconds,
+            None => 0.0,
+        };
+        let no_vram_seconds = match self.run_no_vram_baseline {
+            Some(base) => (self.memory.seconds - base).max(0.0),
+            None if runs <= 1 => self.memory.seconds,
+            None => 0.0,
+        };
+        let no_utilisation_seconds = match self.run_no_util_baseline {
+            Some(base) => (self.compute.seconds - base).max(0.0),
+            None if runs <= 1 => self.compute.seconds,
+            None => 0.0,
+        };
+        Some(JobTiming {
+            preparation_seconds,
+            gpu_seconds,
+            no_vram_seconds,
+            no_utilisation_seconds,
+            contended_seconds,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +374,9 @@ mod tests {
         // Finish Turn 2 at 1600s (600s wall, 3s contended => 597s per-turn, 1189s cumulative).
         timing.stop(1600 * S);
         assert!((timing.last_run_gpu_seconds(2).unwrap() - 597.0).abs() < 1e-6);
+        let turn2 = timing.last_run_timing(2).unwrap();
+        assert!((turn2.gpu_seconds - 597.0).abs() < 1e-6);
+        assert!((turn2.contended_seconds - 3.0).abs() < 1e-6);
         assert!((timing.snapshot(1700 * S).gpu_seconds - 1189.0).abs() < 1e-6);
 
         // Legacy finished multi-turn snapshot returns None so callers fall back to wall (fin - st).

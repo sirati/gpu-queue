@@ -490,6 +490,36 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     assert_eq!(d0["requested_compute_caps"], json!([]));
     assert!(d0.get("min_pcie_bw_gbps").is_none());
 
+    // 1b) Plugin status banner is visible to authorized host viewer even with 0 GPUs rented,
+    //     and strictly hidden from container side.
+    if unsafe { libc::geteuid() } != 0 {
+        let bad_plug = p.cmd(&json!({
+            "op": "update_plugin_status",
+            "state": "idle",
+            "summary": "should fail",
+            "authorized_sides": ["container"]
+        }));
+        assert_eq!(bad_plug["ok"], false, "non-root plugin cannot authorize container: {bad_plug}");
+    }
+    let plug_ack = p.cmd(&json!({
+        "op": "update_plugin_status",
+        "state": "idle",
+        "summary": "budget $0.00/$10.00 cap $0.45/hr"
+    }));
+    assert_eq!(plug_ack["ok"], true, "{plug_ack}");
+    let st_idle: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    assert_eq!(st_idle.external_plugins.len(), 1);
+    assert_eq!(st_idle.external_plugins[0].plugin, "vast");
+    assert_eq!(st_idle.external_plugins[0].gpus, 0);
+    let idle_panel = live_frame(&st_idle, false, &LivePrefs::default()).panel.join("\n");
+    assert!(idle_panel.contains("PLUGIN") && idle_panel.contains("budget $0.00/$10.00"), "{idle_panel}");
+    let cont_idle = h.status(Who::Cont);
+    assert!(
+        cont_idle.get("external_plugins").is_none()
+            || cont_idle["external_plugins"].as_array().unwrap().is_empty(),
+        "container must not see host plugin status: {cont_idle}"
+    );
+
     // Occupy local GPU so a queued container job or local-only job does not alter opsec demand.
     let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
     h.wait_job_state(Who::Host, local_hold, "running");
@@ -622,4 +652,196 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     h.run_ok(Who::Host, &["cancel", &other_runner.to_string()]);
     h.run_ok(Who::Cont, &["cancel", &cont_job.to_string()]);
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn external_gpu_preemption_records_receipt_and_preserves_queue_position() {
+    use gpu_arbiter::live_config::LivePrefs;
+    use gpu_arbiter::protocol::{JobState, Status};
+    use gpu_arbiter::status_view::{jobs, live_frame, Listing};
+
+    let h = Harness::start("ext-preempt", Opts::default());
+
+    // Occupy the local GPU so queued jobs stay waiting in line order while we inspect positions.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // Connect a Vast interruptible external GPU provider and register one spot GPU.
+    let (mut p, reply) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut reg = reg_msg("vast-spot-1:0", 0, true);
+    reg["name"] = json!("RTX 4090");
+    reg["compute_cap"] = json!([8, 9]);
+    reg["vram_total_bytes"] = json!(24u64 << 30);
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    // Job A (non-cooperative external-capable test job) gets admitted immediately onto vast-spot-1:0.
+    let target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: true,
+        allow_external: true,
+        prefer_external: Some(true),
+        ..Default::default()
+    };
+    let mut req_a = lease_req(Some(target.clone()), false);
+    req_a.label = Some("opsec-test-cell-1".into());
+    let mut job_a = Lease::acquire(h.sock(Who::Host), req_a.clone(), |_| {}).expect("job A lease");
+    assert_eq!(job_a.assignment.as_ref().unwrap().gpu_id, "vast-spot-1:0");
+    let job_a_id = job_a.id;
+
+    // Job B arrives AFTER Job A and queues behind local_hold.
+    let job_b = h.submit(Who::Host, &["--exclusive"], &["sleep", "1"]);
+    h.wait_job_state(Who::Host, job_b, "queued");
+
+    // Spot GPU gets preempted (`unregister_gpu` with spot eviction reason)!
+    let unreg = p.cmd(&json!({
+        "op": "unregister_gpu",
+        "gpu_id": "vast-spot-1:0",
+        "reason": "vast spot instance preempted"
+    }));
+    assert_eq!(unreg["ok"], true, "{unreg}");
+
+    let deadline = Instant::now() + T;
+    let lost = loop {
+        if let gpu_arbiter::protocol::DeviceLossReport::Lost(loss) = job_a.device_loss() {
+            break loss;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job A must receive device_lost on preemption"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        lost.loss.cause.contains("vast spot instance preempted"),
+        "{lost:?}"
+    );
+    job_a.release();
+
+    // Job A ends turn 1 in `preempted` state with a turn receipt recorded.
+    h.wait_job_state(Who::Host, job_a_id, "preempted");
+    let st_preempted: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let a_preempted = st_preempted.jobs.iter().find(|j| j.id == job_a_id).unwrap();
+    assert_eq!(a_preempted.state, JobState::Preempted);
+    assert_eq!(a_preempted.turn_receipts.len(), 1);
+    assert_eq!(a_preempted.turn_receipts[0].state, JobState::Preempted);
+    assert_eq!(
+        a_preempted.turn_receipts[0].assigned_gpu.as_deref(),
+        Some("vast-spot-1:0")
+    );
+
+    // Job A reruns on a background thread (local GPU still held by local_hold):
+    // it continues under the SAME job ID AND preserves its original queue place AHEAD of Job B!
+    let sock = h.sock(Who::Host).to_path_buf();
+    let retry_req = req_a;
+    let retry_thread = std::thread::spawn(move || {
+        Lease::acquire(&sock, retry_req, |_| {})
+    });
+
+    h.wait_job_state(Who::Host, job_a_id, "queued");
+    let st_requeued: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let a_live = st_requeued.jobs.iter().find(|j| j.id == job_a_id).unwrap();
+    let b_live = st_requeued.jobs.iter().find(|j| j.id == job_b).unwrap();
+    assert_eq!(a_live.state, JobState::Queued);
+    assert!(
+        a_live.position.unwrap() < b_live.position.unwrap(),
+        "preempted job must keep its original place ahead of later job B: A pos={:?}, B pos={:?}",
+        a_live.position,
+        b_live.position
+    );
+    // While Job A is queued again, BOTH its live queued row AND its past `preempted` turn receipt
+    // appear in `gpu-run status` AND `gpu-run status --live`!
+    let status_text = jobs(&st_requeued, false, Listing::Recent).join("\n");
+    assert!(status_text.contains("preempted"), "{status_text}");
+    assert!(status_text.contains("vast-spot-1:0"), "{status_text}");
+    assert_eq!(
+        status_text.matches("opsec-test-cell-1").count(),
+        2,
+        "job must appear once as queued and once as preempted receipt: {status_text}"
+    );
+    let frame = live_frame(&st_requeued, false, &LivePrefs::default());
+    let body_text = frame.body_rows.join("\n");
+    assert!(
+        body_text.contains("preempted") && body_text.contains("vast-spot-1:0"),
+        "{body_text}"
+    );
+    assert!(
+        frame.body_keys.contains(&gpu_arbiter::status_view::RowKey::Own(job_a_id))
+            && frame
+                .body_keys
+                .contains(&gpu_arbiter::status_view::RowKey::TurnReceipt(job_a_id, 1)),
+        "live_frame must include both live Own row and TurnReceipt row: {:?}",
+        frame.body_keys
+    );
+
+    // Release local_hold -> Job A (now position 1, ahead of Job B!) gets the local GPU next!
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+    let mut job_a_retry = retry_thread.join().unwrap().expect("job A rerun granted");
+    assert_eq!(job_a_retry.id, job_a_id, "preempted rerun kept same ID");
+    assert_eq!(
+        job_a_retry.assignment.as_ref().unwrap().gpu_id,
+        "local",
+        "preempted job fell back onto local GPU ahead of Job B"
+    );
+    job_a_retry.release();
+    h.run_ok(Who::Host, &["cancel", &job_b.to_string()]);
+}
+
+#[test]
+fn cooperative_yield_emits_visible_turn_receipt_alongside_queued_job() {
+    use gpu_arbiter::live_config::LivePrefs;
+    use gpu_arbiter::protocol::{JobState, Status};
+    use gpu_arbiter::status_view::{jobs, live_frame, Listing};
+
+    let h = Harness::start("coop-receipt", Opts::default());
+
+    // Submit a cooperative exclusive job that waits for `go_yield`, then yields (exit 76) on turn 1.
+    let go_yield = h.dir.join("go_yield");
+    let marker = h.dir.join("coop_turn1_done");
+    let script = format!(
+        "if [ ! -f '{}' ]; then while [ ! -f '{}' ]; do sleep 0.02; done; touch '{}'; exit 76; else sleep 20; fi",
+        marker.display(),
+        go_yield.display(),
+        marker.display()
+    );
+    let coop_id = h.submit(
+        Who::Host,
+        &["--exclusive", "--cooperative"],
+        &["/bin/sh", "-c", &script],
+    );
+    h.wait_job_state(Who::Host, coop_id, "running");
+    // Queue holder behind coop_id BEFORE turn 1 yields so holder takes the GPU next.
+    let holder_id = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, holder_id, "queued");
+    std::fs::write(&go_yield, b"").unwrap();
+    h.wait_job_state(Who::Host, holder_id, "running");
+    h.wait_job_state(Who::Host, coop_id, "queued");
+
+    let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let coop = st.jobs.iter().find(|j| j.id == coop_id).unwrap();
+    assert_eq!(coop.state, JobState::Queued);
+    assert_eq!(coop.runs, 1);
+    assert_eq!(coop.turn_receipts.len(), 1);
+    assert_eq!(coop.turn_receipts[0].state, JobState::Yielded);
+    assert_eq!(coop.turn_receipts[0].run, 1);
+
+    // Both `gpu-run status` and `gpu-run status --live` show the yielded receipt AND the queued row!
+    let status_text = jobs(&st, false, Listing::Recent).join("\n");
+    assert!(status_text.contains("yielded"), "{status_text}");
+    assert_eq!(
+        status_text.matches(&coop.handle).count(),
+        2,
+        "status must list both the yielded turn receipt and the queued job: {status_text}"
+    );
+    let frame = live_frame(&st, false, &LivePrefs::default());
+    let body_text = frame.body_rows.join("\n");
+    assert!(body_text.contains("yielded"), "{body_text}");
+    assert_eq!(
+        body_text.matches(&coop.handle).count(),
+        2,
+        "live_frame must list both the yielded turn receipt and the queued job: {body_text}"
+    );
+
+    h.run_ok(Who::Host, &["cancel", &coop_id.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &holder_id.to_string()]);
 }

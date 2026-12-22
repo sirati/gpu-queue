@@ -296,7 +296,7 @@ pub fn complete(
             .unwrap_or_default()
     };
     let all = match sub {
-        SUBMIT => {
+        SUBMIT | PLACE => {
             if before.iter().any(|w| w == END) {
                 return Vec::new();
             }
@@ -306,10 +306,12 @@ pub fn complete(
                     .map(|c| c.as_str().to_string())
                     .collect(),
                 VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME
-                | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME | ITERATION_NAME
-                | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER | MEAN_POWER_ALERT
-                | MEAN_USAGE_ALERT | RUNNER | MIN_COMPUTE_CAP | EXACT_COMPUTE_CAP | MIN_VRAM
-                | MIN_SM_COUNT | MIN_PCIE_BW | GPU_NAME_CONTAINS | GPU_ID => Vec::new(),
+                | LABEL | MAX_RUNTIME | SHUTDOWN_GRACE | PREPARE_LEAD | HOST_MEMORY | CANCEL_FILE
+                | CONTINUE_JOB | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME
+                | ITERATION_NAME | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER
+                | MEAN_POWER_ALERT | MEAN_USAGE_ALERT | RUNNER | MIN_COMPUTE_CAP
+                | EXACT_COMPUTE_CAP | MIN_VRAM | MIN_SM_COUNT | MIN_PCIE_BW
+                | GPU_NAME_CONTAINS | GPU_ID => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     SUBMIT_FLAGS

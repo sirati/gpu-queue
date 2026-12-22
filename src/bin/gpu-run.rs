@@ -52,7 +52,10 @@ usage: gpu-run [--socket PATH] COMMAND
         [--host-memory SIZE] [--agent T3-UUID|I_AM_NOT_AN_AGENT] [--cluster ID]
         [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
          | --model-name M --purpose P] [--git-version SHA] [--git-branch BR]
-        [--mean-power-alert W] [--mean-usage-alert PCT] [--cancel-file PATH] -- ARGV
+        [--mean-power-alert W] [--mean-usage-alert PCT]
+        [--runner R] [--allow-external] [--no-local | --external-only] [--prefer-local]
+        [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
+        [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
                                  if PATH appears first, 75 if gpu-switch is unreachable or lacks
@@ -905,6 +908,38 @@ fn print_job(j: &OwnJob, show_command: bool) {
             String::new()
         }
     );
+    if let Some(gpu) = &j.assigned_gpu {
+        println!("device: {gpu}");
+    }
+    if let Some(t) = &j.execution_target {
+        let mut parts = Vec::new();
+        if let Some(r) = &t.runner {
+            parts.push(format!("runner={r}"));
+        }
+        parts.push(format!("local={}", t.allow_local));
+        parts.push(format!("external={}", t.allow_external));
+        if t.allow_external {
+            parts.push(format!("prefer_external={}", t.effective_prefer_external()));
+        }
+        if let Some(cc) = t.exact_compute_cap {
+            parts.push(format!("exact_cc={}.{}", cc[0], cc[1]));
+        } else if let Some(cc) = t.min_compute_cap {
+            parts.push(format!("min_cc={}.{}", cc[0], cc[1]));
+        }
+        if let Some(v) = t.min_vram_bytes {
+            parts.push(format!("min_vram={}", dash(size(v))));
+        }
+        if let Some(sm) = t.min_sm_count {
+            parts.push(format!("min_sm={sm}"));
+        }
+        if let Some(bw) = t.min_pcie_bw_gbps {
+            parts.push(format!("min_pcie_bw={bw:.1}GB/s"));
+        }
+        if let Some(id) = &t.gpu_id {
+            parts.push(format!("gpu_id={id}"));
+        }
+        println!("execution target: {}", parts.join(", "));
+    }
     if let Some(agent) = &j.agent_id {
         let resolved = match (j.parent_agent_name.as_deref(), j.agent_name.as_deref()) {
             (Some(p), Some(a)) => format!(" ({p} / {a})"),
@@ -952,6 +987,24 @@ fn print_job(j: &OwnJob, show_command: bool) {
         println!("reason: {e}");
     }
     println!("runs: {}", j.runs);
+    if !j.turn_receipts.is_empty() {
+        println!("past turns:");
+        for r in &j.turn_receipts {
+            let dev = r.assigned_gpu.as_deref().unwrap_or("local");
+            let why = r
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            println!(
+                "  run {}: {} on {dev} (gpu {:.1}s){why}",
+                r.run,
+                r.state.as_str(),
+                r.gpu_seconds
+            );
+        }
+    }
     let pid = j.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
     println!("runner pid: {}, job pid: {pid}", j.runner_pid);
 }

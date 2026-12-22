@@ -217,7 +217,16 @@ pub struct Job {
     pub transferred_from: Option<crate::protocol::ProcessIdentity>,
     /// Assigned external GPU ID when admitted to an external GPU; None for local GPU or queued jobs.
     pub assigned_gpu: Option<String>,
+    /// Past yielded or preempted turns recorded for this job ID (capped at `MAX_TURN_RECEIPTS`).
+    pub turn_receipts: Vec<crate::protocol::TurnReceipt>,
+    /// Number of entries in `turn_receipts` already written to `history/<side>/*.jsonl`.
+    pub archived_receipts: usize,
+    /// Post-utilization-start 30 s..90 s window accumulator for `train` efficiency notifications.
+    pub train_efficiency: super::poller::TrainEfficiencyWindow,
 }
+
+/// Maximum past turn receipts retained in memory per job ID.
+const MAX_TURN_RECEIPTS: usize = 64;
 
 /// Jobs that count as one: a lease group, or a job on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -304,15 +313,67 @@ impl Job {
             .is_some_and(|t| t.effective_prefer_external())
     }
 
-    /// Assigned GPU label for owner status views: None before first admission, `"local"` or external `gpu_id` once admitted.
+    /// Assigned GPU label for owner status views: None while queued/never run, `"local"` or external `gpu_id` while running or after finishing a run.
     pub fn assigned_gpu_label(&self) -> Option<String> {
         if let Some(id) = &self.assigned_gpu {
             Some(id.clone())
-        } else if self.runs > 0 || matches!(self.state, JobState::Running | JobState::Stopping) {
+        } else if matches!(self.state, JobState::Running | JobState::Stopping)
+            || (self.state.is_terminal() && self.runs > 0)
+        {
             Some("local".into())
         } else {
             None
         }
+    }
+
+    /// Appends a receipt for a turn that just ended via cooperative yield or preemption.
+    pub fn record_turn_receipt(
+        &mut self,
+        state: JobState,
+        finished_at: f64,
+        assigned_gpu: Option<String>,
+        error: Option<String>,
+    ) {
+        if self.runs == 0 {
+            return;
+        }
+        let turn_timing = self
+            .timing
+            .as_ref()
+            .and_then(|t| t.last_run_timing(self.runs));
+        let cumulative_gpu = self.timing.as_ref().map(|t| t.snapshot(0).gpu_seconds);
+        let wall_fallback = self
+            .started_at
+            .map(|st| (finished_at - st).max(0.0))
+            .unwrap_or(0.0);
+        let gpu_seconds = turn_timing
+            .as_ref()
+            .map(|t| t.gpu_seconds)
+            .unwrap_or(wall_fallback);
+        let receipt = crate::protocol::TurnReceipt {
+            run: self.runs,
+            state,
+            started_at: self.started_at,
+            finished_at,
+            assigned_gpu,
+            gpu_seconds,
+            cumulative_gpu_seconds: cumulative_gpu,
+            timing: turn_timing,
+            telemetry: self.telemetry.summary(),
+            exit_code: self.exit_code,
+            signal: self.signal,
+            error,
+        };
+        if let Some(existing) = self.turn_receipts.iter_mut().find(|r| r.run == receipt.run) {
+            *existing = receipt;
+            return;
+        }
+        if self.turn_receipts.len() >= MAX_TURN_RECEIPTS {
+            let drop_n = self.turn_receipts.len() + 1 - MAX_TURN_RECEIPTS;
+            self.turn_receipts.drain(..drop_n);
+            self.archived_receipts = self.archived_receipts.saturating_sub(drop_n);
+        }
+        self.turn_receipts.push(receipt);
     }
 
     /// Waiting for its client to resume it, until when.
@@ -589,6 +650,8 @@ pub struct State {
     pub host_cache_current: Option<u64>,
     /// External GPUs registered over provider sessions, keyed by `gpu_id`.
     pub external_gpus: BTreeMap<String, super::external::ExternalGpu>,
+    /// Active external GPU plugin status entries, keyed by provider `conn_id`.
+    pub external_plugins: BTreeMap<u64, super::external::ExternalPlugin>,
     /// Monotonic sequence number for external GPU loss events.
     pub external_loss_seq: u64,
 }
@@ -635,6 +698,7 @@ impl State {
             profile_current: None,
             host_cache_current: None,
             external_gpus: BTreeMap::new(),
+            external_plugins: BTreeMap::new(),
             external_loss_seq: 0,
         }
     }

@@ -1917,6 +1917,8 @@ pub fn finish_run(
         return;
     };
     run_ended(d, job);
+    let finished_ts = now_unix();
+    let assigned_label = external.clone().or_else(|| Some("local".into()));
     let yielded = job.spec.cooperative && exit == Some(76) && job.end_reason.is_none();
     if job.end_reason.is_none() && exit.is_some_and(|code| code != 0) && !yielded {
         job.terminal_status = Some(crate::protocol::TerminalStatus::NonZeroExit);
@@ -1925,10 +1927,16 @@ pub fn finish_run(
     job.signal = sig.or(job.signal);
     job.kill = None;
     if yielded {
-        // Flush any buffered alerts for non-training jobs or training jobs past the 2-minute check;
-        // pre-2-minute training jobs carry their buffered startup alerts into the next turn.
+        job.record_turn_receipt(
+            JobState::Yielded,
+            finished_ts,
+            assigned_label,
+            Some("cooperative yield (exit 76)".into()),
+        );
+        // Flush any buffered alerts for non-training jobs or training jobs past the efficiency check;
+        // pre-check training jobs carry their buffered startup alerts into the next turn.
         if job.spec.category != crate::protocol::Category::Train || job.train_efficiency_checked {
-            super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_unix(), true);
+            super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
         }
         // The previous turn is still running here, so it cannot count as
         // a waiter when placing its successor.
@@ -1948,6 +1956,42 @@ pub fn finish_run(
         }
         return;
     }
+    let runner_preempted = !job.is_lease()
+        && matches!(&job.conn, Conn::Runner(tx) if !tx.is_closed())
+        && job
+            .end_reason
+            .as_ref()
+            .is_some_and(|(st, _)| *st == JobState::Preempted);
+    if runner_preempted {
+        let (_, why) = job.end_reason.take().expect("preempted reason");
+        job.record_turn_receipt(
+            JobState::Preempted,
+            finished_ts,
+            assigned_label,
+            Some(why.clone()),
+        );
+        if job.spec.category != crate::protocol::Category::Train || job.train_efficiency_checked {
+            super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
+        }
+        // Preserve `job.key` and `job.entered_ns` so a preempted job does not lose its place in line.
+        job.state = JobState::Queued;
+        job.assigned_gpu = None;
+        job.requeued = true;
+        job.exit_code = None;
+        job.signal = None;
+        job.error = None;
+        job.terminal_status = None;
+        job.yield_sent = false;
+        job.main_phase_started_at = None;
+        eprintln!(
+            "gpu-switch: job {} preempted ({why}), re-queued at original position",
+            job.handle
+        );
+        if let Some(gpu_id) = external {
+            super::external::notify_released(s, &gpu_id, &handle, JobState::Preempted);
+        }
+        return;
+    }
     let (state, error) = match job.end_reason.take() {
         Some((st, why)) => (st, Some(why)),
         None if exit == Some(0) => (JobState::Done, None),
@@ -1957,20 +2001,22 @@ pub fn finish_run(
             Some(format!("process exited: code {exit:?}, signal {sig:?}")),
         ),
     };
-    let finished_ts = now_unix();
+    if matches!(state, JobState::Yielded | JobState::Preempted) {
+        job.record_turn_receipt(state, finished_ts, assigned_label, error.clone());
+    }
     job.state = state;
     if error.is_some() {
         job.error = error;
     }
     job.finished_at = Some(finished_ts);
     super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
-    if !matches!(state, JobState::Done | JobState::Yielded) {
+    if !matches!(state, JobState::Done | JobState::Yielded | JobState::Preempted) {
         if let Err(error) = d.journal.record("terminal_failure", job) {
             eprintln!("gpu-queue: {error}");
         }
     }
     job.runner(RunnerEvent::Done);
-    if !(state == JobState::Yielded && job.spec.cooperative) {
+    if !((state == JobState::Yielded && job.spec.cooperative) || state == JobState::Preempted) {
         job.telemetry.seal();
     }
     eprintln!(

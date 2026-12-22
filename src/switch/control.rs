@@ -174,7 +174,8 @@ async fn connection(
             | Request::Cancelled { .. }
             | Request::Ready(_)
             | Request::PreparationWait { .. }
-            | Request::TransferPlace { .. } => Reply::error("request requires a lease session"),
+            | Request::TransferPlace { .. }
+            | Request::Preempted { .. } => Reply::error("request requires a lease session"),
             Request::ArbiterAttach => {
                 Reply::error("arbiter_attach is for gpu-arbiter's own socket")
             }
@@ -813,6 +814,9 @@ fn new_job(
             place: prepares.then(super::preparation::Place::default),
             transferred_from: None,
             assigned_gpu: None,
+            turn_receipts: Vec::new(),
+            archived_receipts: 0,
+            train_efficiency: Default::default(),
         },
     );
     id
@@ -880,9 +884,9 @@ fn sub_names_incrementing_turn(
     same_explicit_label || is_turn_stem(stem_a)
 }
 
-/// Finds a previously `Yielded` cooperative job on `side` that this incoming cooperative lease or
-/// place is continuing, either explicitly (`continue_job`) or automatically via same process,
-/// shared supervisor lineage, or matching structured identity turn stem.
+/// Finds a previously `Preempted` or `Yielded` (cooperative) job on `side` that this incoming
+/// lease or place is continuing, either explicitly (`continue_job`) or automatically via same
+/// process, shared supervisor lineage, or matching structured identity.
 fn find_yielded_continuation(
     s: &State,
     side: Side,
@@ -891,32 +895,125 @@ fn find_yielded_continuation(
     continue_job: Option<u64>,
 ) -> Result<Option<u64>, String> {
     if let Some(target_id) = continue_job {
-        if !new.spec.cooperative {
-            return Err("continue_job requires a cooperative lease".into());
-        }
         let Some(job) = s.job(side, target_id) else {
             return Err(format!("cannot continue job {target_id}: no such job on your side"));
         };
+        if job.state == JobState::Preempted {
+            return Ok(Some(target_id));
+        }
+        if !new.spec.cooperative {
+            return Err("continue_job requires a cooperative lease (or a preempted job)".into());
+        }
         if !job.spec.cooperative {
             return Err(format!("cannot continue job {}: job is not cooperative", job.handle));
         }
         if job.state != JobState::Yielded {
             return Err(format!(
-                "cannot continue job {}: state is {}, expected yielded",
+                "cannot continue job {}: state is {}, expected yielded or preempted",
                 job.handle,
                 job.state.as_str()
             ));
         }
         return Ok(Some(target_id));
     }
-    if !new.spec.cooperative {
-        return Ok(None);
-    }
     let Some(sj) = s.sides.get(&side) else {
         return Ok(None);
     };
     let new_explicit_label = explicit_label(new.label.as_deref(), None);
     let peer_ident = lineage.first().copied();
+    let new_runner = new
+        .spec
+        .execution_target
+        .as_ref()
+        .and_then(|t| t.runner.as_deref());
+
+    // First look for a `Preempted` job on `side` (whether cooperative or not) so a rerun
+    // continues under the same ID and preserves its original place in line.
+    let mut best_preempted: Option<(u8, f64, u64)> = None;
+    for cand in sj.jobs.values() {
+        if cand.state != JobState::Preempted {
+            continue;
+        }
+        let cand_runner = cand
+            .spec
+            .execution_target
+            .as_ref()
+            .and_then(|t| t.runner.as_deref());
+        if cand.spec.mode != new.spec.mode
+            || cand.spec.category != new.spec.category
+            || cand.spec.agent_id != new.spec.agent_id
+            || cand.spec.cluster != new.spec.cluster
+            || cand.group != new.group
+            || cand_runner != new_runner
+        {
+            continue;
+        }
+        let cand_explicit_label = explicit_label(cand.label.as_deref(), Some(&cand.handle));
+        let same_explicit_label =
+            new_explicit_label.is_some() && new_explicit_label == cand_explicit_label;
+        let same_identity = match (&cand.spec.identity, &new.spec.identity) {
+            (Some(a), Some(b)) => {
+                a.kind == b.kind
+                    && a.main_name == b.main_name
+                    && a.sub_name == b.sub_name
+                    && a.git_commit == b.git_commit
+                    && a.git_branch == b.git_branch
+            }
+            _ => false,
+        };
+        let tier = if peer_ident.is_some()
+            && cand.lineage.first().copied() == peer_ident
+            && match (&cand.spec.identity, &new.spec.identity) {
+                (Some(a), Some(b)) => {
+                    a.kind == b.kind && a.main_name == b.main_name && a.sub_name == b.sub_name
+                }
+                (None, None) => {
+                    same_explicit_label
+                        || (new_explicit_label.is_none()
+                            && cand_explicit_label.is_none()
+                            && cand.spec.execution_target == new.spec.execution_target)
+                }
+                _ => false,
+            } {
+            Some(3u8)
+        } else if lineage.len() > 1
+            && cand.lineage.len() > 1
+            && lineage[1..].iter().any(|anc| cand.lineage[1..].contains(anc))
+            && (same_identity || (cand.spec.identity.is_none() && new.spec.identity.is_none() && same_explicit_label))
+        {
+            Some(2u8)
+        } else if same_identity
+            || (matches!(new.arrival, Arrival::Requeued) && same_explicit_label)
+        {
+            Some(1u8)
+        } else {
+            None
+        };
+        let Some(tier) = tier else {
+            continue;
+        };
+        let finished = cand.finished_at.unwrap_or(0.0);
+        let replace = match best_preempted {
+            None => true,
+            Some((bt, bf, bid)) => {
+                (tier > bt)
+                    || (tier == bt && finished.total_cmp(&bf) == std::cmp::Ordering::Greater)
+                    || (tier == bt
+                        && finished.total_cmp(&bf) == std::cmp::Ordering::Equal
+                        && cand.id > bid)
+            }
+        };
+        if replace {
+            best_preempted = Some((tier, finished, cand.id));
+        }
+    }
+    if let Some((_, _, id)) = best_preempted {
+        return Ok(Some(id));
+    }
+
+    if !new.spec.cooperative {
+        return Ok(None);
+    }
     let mut best: Option<(u8, f64, u64)> = None;
     for cand in sj.jobs.values() {
         if cand.state != JobState::Yielded || !cand.spec.cooperative {
@@ -993,10 +1090,12 @@ fn find_yielded_continuation(
     Ok(best.map(|(_, _, id)| id))
 }
 
-/// Re-enters a previously `Yielded` cooperative job under its original ID and handle, keeping
-/// `runs`, `alerts_fired`, `alerts`, `violations`, `device_lost`, `telemetry`, `timing`, and
-/// `train_efficiency_checked` while placing it in line using ordinary queue placement (never a
-/// preferential recovery shortcut).
+/// Re-enters a previously `Yielded` (cooperative) or `Preempted` job under its original ID and
+/// handle, keeping `runs`, `turn_receipts`, `alerts_fired`, `alerts`, `violations`, `device_lost`,
+/// `telemetry`, `timing`, and `train_efficiency_checked`.
+/// - `Preempted` continuations keep their original `key` and `entered_ns` (`requeued = true`) so
+///   preempted jobs do not lose their place in the queue.
+/// - `Yielded` cooperative continuations use ordinary queue placement (no preferential shortcut).
 fn continue_yielded_job(
     s: &mut State,
     secret: &Secret,
@@ -1015,9 +1114,17 @@ fn continue_yielded_job(
         ..
     } = new;
     let share = spec.share.clone().unwrap_or_else(|| side.pool());
-    let entered_ns = super::state::monotonic_ns();
-    // Cooperative continuations always use ordinary placement (no preferential recovery requeue).
-    let key = placement(s, &s.line(), &spec, &share, entered_ns);
+    let (was_preempted, orig_entered_ns, orig_key) = {
+        let prev = s.job(side, id).expect("continued job exists");
+        (prev.state == JobState::Preempted, prev.entered_ns, prev.key)
+    };
+    let (entered_ns, key, requeued) = if was_preempted {
+        (orig_entered_ns, orig_key, true)
+    } else {
+        let now_ns = super::state::monotonic_ns();
+        let k = placement(s, &s.line(), &spec, &share, now_ns);
+        (now_ns, k, false)
+    };
     let token = secret.token(&Claim {
         side,
         spec: &spec,
@@ -1025,7 +1132,7 @@ fn continue_yielded_job(
         key,
     });
     let lease = matches!(conn, Conn::Client(_) | Conn::MuxClient { .. });
-    let job = s.job_mut(side, id).expect("yielded job exists");
+    let job = s.job_mut(side, id).expect("continued job exists");
     let updated_label = label
         .filter(|name| !name.trim().is_empty())
         .or_else(|| spec.identity.as_ref().map(|ident| ident.default_label()));
@@ -1043,6 +1150,7 @@ fn continue_yielded_job(
     job.lease = lease;
     job.token = token;
     job.state = JobState::Queued;
+    job.assigned_gpu = None;
     job.archived = false;
     job.exit_code = None;
     job.signal = None;
@@ -1055,7 +1163,7 @@ fn continue_yielded_job(
     job.finished_at = None;
     job.entered_ns = entered_ns;
     job.key = key;
-    job.requeued = false;
+    job.requeued = requeued;
     job.admitted_at = None;
     job.main_phase_started_at = None;
     job.yield_sent = false;
@@ -1345,6 +1453,7 @@ async fn runner_session(
             }
         }
     }
+    drop(rx);
     super::departure::settle(&d, side, id).await;
     d.update(|s| {
         if s.job(side, id)
@@ -1699,6 +1808,23 @@ async fn lease_session(
                                 answer_release(&d, side, id, &mut w).await;
                                 break;
                             }
+                            Ok(Request::Preempted { reason }) => {
+                                d.update(|s| {
+                                    if let Some(job) = s.job_mut(side, id) {
+                                        let state = if job.is_external() || !job.device_lost.is_empty() {
+                                            JobState::Preempted
+                                        } else {
+                                            JobState::Cancelled
+                                        };
+                                        job.end_reason.get_or_insert((
+                                            state,
+                                            reason.chars().take(4096).collect(),
+                                        ));
+                                    }
+                                });
+                                answer_release(&d, side, id, &mut w).await;
+                                break;
+                            }
                             // A failing process reports before its own teardown;
                             // its grant ends when it releases or exits.
                             Ok(Request::Failed { reason }) => {
@@ -1753,6 +1879,7 @@ async fn lease_session(
             }
         }
     }
+    drop(rx);
     super::departure::settle(&d, side, id).await;
     d.update(|s| match s.job(side, id).map(|j| j.state) {
         Some(JobState::Queued) => end_job(
@@ -2470,6 +2597,41 @@ async fn external_provider_session(
                                 Err(err) => ProviderEvent::Ack {
                                     op: "unregister_gpu".into(),
                                     gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UpdatePluginStatus {
+                            state,
+                            summary,
+                            authorized_sides,
+                        } => {
+                            let plugin_name = provider_label
+                                .as_deref()
+                                .unwrap_or("plugin");
+                            let res = d.observe(|s| {
+                                super::external::update_plugin_status(
+                                    s,
+                                    conn_id,
+                                    peer_uid,
+                                    plugin_name,
+                                    &watch_runners,
+                                    state,
+                                    summary,
+                                    &authorized_sides,
+                                )
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "update_plugin_status".into(),
+                                    gpu_id: None,
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "update_plugin_status".into(),
+                                    gpu_id: None,
                                     ok: false,
                                     error: Some(err),
                                 },

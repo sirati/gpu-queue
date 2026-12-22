@@ -303,16 +303,147 @@ fn max_gap(cfg: &SwitchConfig) -> u64 {
 
 /// Minimum main-phase GPU telemetry duration (seconds) before exclusive mean power/usage alerts fire.
 const MEAN_ALERT_MIN_SECS: f64 = 10.0;
-/// Minimum active main-phase GPU telemetry duration (seconds) before the train efficiency alert fires (2 minutes).
-const TRAIN_EFFICIENCY_MIN_SECS: f64 = 120.0;
-/// Minimum required mean SM utilization (%) for `train` jobs after `TRAIN_EFFICIENCY_MIN_SECS`.
+/// Active GPU compute (VRAM > 0 and utilization > 0) required before the training efficiency clock starts.
+pub const TRAIN_EFFICIENCY_START_COMPUTE_SECS: f64 = 1.0;
+/// Post-utilization-start warmup seconds excluded from the training efficiency notification (0..30 s).
+pub const TRAIN_EFFICIENCY_WINDOW_START_SECS: f64 = 30.0;
+/// Post-utilization-start elapsed seconds at which the training efficiency window closes (30..90 s).
+pub const TRAIN_EFFICIENCY_WINDOW_END_SECS: f64 = 90.0;
+/// Minimum required mean SM utilization (%) for `train` jobs over the 30..90 s window.
 const TRAIN_EFFICIENCY_UTIL_MIN_PERCENT: f64 = 99.0;
 /// Minimum required mean power fraction of the enforced GPU power cap for `train` jobs.
 const TRAIN_EFFICIENCY_POWER_FRACTION: f64 = 0.99;
 
+/// Dedicated per-job accumulator for the `train` efficiency notification:
+/// 1. Excludes initial no-VRAM / no-compute startup offset until active compute accumulates >= 1 s
+///    (non-contiguous blips accumulate without counting idle gaps between them).
+/// 2. Excludes the first 30 s after utilization has started (`[0, 30)` s).
+/// 3. Measures ONLY the `[30, 90]` s window after utilization has started (including any stalls
+///    inside `[30, 90]` s) and evaluates once `elapsed_secs >= 90.0`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TrainEfficiencyWindow {
+    window: Option<u64>,
+    at: Option<u64>,
+    prev_active: bool,
+    active_compute_secs: f64,
+    util_started: bool,
+    elapsed_secs: f64,
+    util_integral: f64,
+    util_secs: f64,
+    power_integral: f64,
+    power_secs: f64,
+    cap_integral: f64,
+    cap_secs: f64,
+}
+
+/// Summary of the `[30, 90]` s post-utilization-start window once complete.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrainWindowSummary {
+    pub mean_util: Option<f64>,
+    pub mean_power_watts: Option<f64>,
+    pub mean_power_limit_watts: Option<f64>,
+    pub measured_secs: f64,
+}
+
+impl TrainEfficiencyWindow {
+    pub fn observe(&mut self, window: u64, at: u64, reading: &Reading, max_gap: u64) {
+        if at < window
+            || self
+                .at
+                .is_some_and(|previous| self.window == Some(window) && at < previous)
+        {
+            return;
+        }
+        if self.window != Some(window) {
+            self.window = Some(window);
+            self.at = None;
+            self.prev_active = false;
+        }
+        let dt = self
+            .at
+            .filter(|&previous| at - previous <= max_gap)
+            .map(|previous| (at - previous) as f64 / 1_000_000_000.0);
+        self.at = Some(at);
+
+        let has_vram = reading.vram.is_none_or(|bytes| bytes > 0);
+        let active = has_vram && reading.used();
+
+        if !self.util_started {
+            if active && self.prev_active {
+                if let Some(dt) = dt {
+                    self.active_compute_secs += dt;
+                    if self.active_compute_secs >= TRAIN_EFFICIENCY_START_COMPUTE_SECS {
+                        self.util_started = true;
+                        self.elapsed_secs = self.active_compute_secs;
+                    }
+                }
+            }
+            self.prev_active = active;
+            return;
+        }
+
+        self.prev_active = active;
+        let Some(dt) = dt else {
+            return;
+        };
+        let prev_e = self.elapsed_secs;
+        let next_e = prev_e + dt;
+        self.elapsed_secs = next_e;
+
+        let lo = prev_e.max(TRAIN_EFFICIENCY_WINDOW_START_SECS);
+        let hi = next_e.min(TRAIN_EFFICIENCY_WINDOW_END_SECS);
+        if hi <= lo {
+            return;
+        }
+        let w = hi - lo;
+        let util = reading
+            .card
+            .utilization
+            .map(f64::from)
+            .unwrap_or_else(|| f64::from(reading.sm));
+        self.util_integral += util * w;
+        self.util_secs += w;
+        if let Some(p) = reading.card.power_draw.filter(|v| v.is_finite()) {
+            self.power_integral += p * w;
+            self.power_secs += w;
+        }
+        if let Some(cap) = reading
+            .card
+            .power_limit
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            self.cap_integral += cap * w;
+            self.cap_secs += w;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.util_started && self.active_compute_secs == 0.0 && self.elapsed_secs == 0.0
+    }
+
+    /// Returns the `[30, 90]` s window summary once `elapsed_secs >= 90.0` with measured data.
+    pub fn completed_summary(&self) -> Option<TrainWindowSummary> {
+        if !self.util_started || self.elapsed_secs < TRAIN_EFFICIENCY_WINDOW_END_SECS {
+            return None;
+        }
+        let measured_secs = self.util_secs.max(self.power_secs);
+        if measured_secs <= 0.0 {
+            return None;
+        }
+        Some(TrainWindowSummary {
+            mean_util: (self.util_secs > 0.0).then(|| self.util_integral / self.util_secs),
+            mean_power_watts: (self.power_secs > 0.0)
+                .then(|| self.power_integral / self.power_secs),
+            mean_power_limit_watts: (self.cap_secs > 0.0)
+                .then(|| self.cap_integral / self.cap_secs),
+            measured_secs,
+        })
+    }
+}
+
 /// Each job in its main `running` phase (not `starting`, not `teardown`) adds the sample to its telemetry,
-/// checks `train` jobs for low mean utilization/power after 2 minutes, and checks exclusive jobs against
-/// any configured `--mean-power-alert` / `--mean-usage-alert`.
+/// checks `train` jobs for low mean utilization/power over the 30..90 s post-utilization-start window, and
+/// checks exclusive jobs against any configured `--mean-power-alert` / `--mean-usage-alert`.
 fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
     let now_ts = crate::protocol::now_unix();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
@@ -338,6 +469,7 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
             && job.end_reason.is_none()
             && !job.train_efficiency_checked
         {
+            job.train_efficiency.observe(window, tick, &reading, max_gap);
             check_train_efficiency(d, job, sample, now_ts);
         }
         if job.state == JobState::Running
@@ -393,31 +525,26 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
     d.t3.flush_due_suites(now_ts);
 }
 
-/// Evaluates a `train` job once after >2 minutes of active main-phase GPU telemetry: if mean
-/// utilization is below 99% or mean power draw is below 99% of the enforced power cap, queues
-/// `TrainLowEfficiency`, marks the 2-minute gate evaluated, and flushes any buffered startup
-/// alerts together in one combined notification.
+/// Evaluates a `train` job once after 90 s have elapsed since GPU utilization started (>= 1 s of
+/// active compute with VRAM allocated), using ONLY the 30 s..90 s window (excluding the initial
+/// no-VRAM / no-compute startup offset and the first 30 s of warmup): if mean utilization is below
+/// 99% or mean power draw is below 99% of the enforced power cap, queues `TrainLowEfficiency`,
+/// marks the efficiency gate evaluated, and flushes any buffered startup alerts together in one
+/// combined notification.
 fn check_train_efficiency(
     d: &Daemon,
     job: &mut super::state::Job,
     sample: &Sample,
     now_ts: f64,
 ) {
-    let Some(summary) = job.telemetry.summary() else {
+    let Some(summary) = job.train_efficiency.completed_summary() else {
         return;
     };
-    if summary.seconds <= TRAIN_EFFICIENCY_MIN_SECS {
-        return;
-    }
     job.train_efficiency_checked = true;
-    let mean_u = summary
-        .gpu_utilization
-        .or(summary.process_sm_utilization)
-        .and_then(|f| f.mean);
-    let mean_w = summary.power_watts.and_then(|f| f.mean);
+    let mean_u = summary.mean_util;
+    let mean_w = summary.mean_power_watts;
     let power_cap = summary
-        .power_limit_watts
-        .and_then(|f| f.mean)
+        .mean_power_limit_watts
         .or(sample.figures.power_limit)
         .filter(|&cap| cap.is_finite() && cap > 0.0);
     let power_target = power_cap.map(|cap| cap * TRAIN_EFFICIENCY_POWER_FRACTION);
@@ -445,7 +572,7 @@ fn check_train_efficiency(
             (false, false) => unreachable!(),
         };
         let body = format!(
-            "{issue}. The human has judged this to be a hard bug that must be investigated immediately. \
+            "{issue} (30s-90s after GPU utilisation started). The human has judged this to be a hard bug that must be investigated immediately. \
              Do not ignore this warning. This warning will not be repeated for this job. \
              The investigation must result in a fix. If no fix is resulting, investigate more till you find what to fix. \
              The human emphasises: 'You must not ignore this message. This is a hard bug. \
@@ -1107,8 +1234,6 @@ mod tests {
             let smp = sample_for(pid, util, power_w, cap_w);
             for sec in 0..=secs {
                 d.with(|s| {
-                    // Only observe the targeted job by temporarily setting others to Queued?
-                    // Simpler: call job.telemetry.observe + check_train_efficiency directly or isolate per daemon.
                     let job = s.job_mut(SIDE, job_id).unwrap();
                     let reading = Reading {
                         card: &smp.figures,
@@ -1118,23 +1243,25 @@ mod tests {
                         shared: false,
                     };
                     job.telemetry.observe(100 * S, (100 + sec) * S, &reading, 5 * S);
-                    if job.spec.category == Category::Train {
+                    if job.spec.category == Category::Train && !job.train_efficiency_checked {
+                        job.train_efficiency
+                            .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
                         check_train_efficiency(&d, job, &smp, crate::protocol::now_unix());
                     }
                 });
             }
         };
 
-        // Up to exactly 120s: must NOT alert yet.
-        feed_job(low_util, 503, 95, 522.0, 525.0, 120);
+        // Up to 89s after utilization starts: must NOT alert yet.
+        feed_job(low_util, 503, 95, 522.0, 525.0, 89);
         assert!(
             d.t3.sent_log.lock().unwrap().is_empty(),
-            "must not fire at <=120s"
+            "must not fire before 90s after utilization started"
         );
 
-        // Past 120s (121s..150s): fires ONCE for low_util, never repeats.
+        // At 90s..120s: fires ONCE for low_util, never repeats.
         let smp_low_util = sample_for(503, 95, 522.0, 525.0);
-        for sec in 121..=150u64 {
+        for sec in 90..=120u64 {
             d.with(|s| {
                 let job = s.job_mut(SIDE, low_util).unwrap();
                 let reading = Reading {
@@ -1146,7 +1273,11 @@ mod tests {
                 };
                 job.telemetry
                     .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
-                check_train_efficiency(&d, job, &smp_low_util, crate::protocol::now_unix());
+                if !job.train_efficiency_checked {
+                    job.train_efficiency
+                        .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
+                    check_train_efficiency(&d, job, &smp_low_util, crate::protocol::now_unix());
+                }
             });
         }
         {
@@ -1155,16 +1286,17 @@ mod tests {
             assert_eq!(log[0].0, "train-low-util");
             assert!(!log[0].2.contains("doggy-low-util"));
             assert!(log[0].2.starts_with("Low utilisation 95.0%/100% (target is >99%)"));
+            assert!(log[0].2.contains("30s-90s after GPU utilisation started"), "{}", log[0].2);
             assert!(log[0].2.contains(
                 "The human emphasises: 'You must not ignore this message. This is a hard bug. You may investigate yourself, but usually it is best to not get distracted, so spawn a subagent or better T3 subthread'"
             ));
         }
 
-        // Healthy train job for 150s (99% util, 521 W / 525 W cap = 99.2%): must NOT alert.
-        feed_job(healthy, 501, 99, 521.0, 525.0, 150);
+        // Healthy train job for 120s (99% util, 521 W / 525 W cap = 99.2%): must NOT alert.
+        feed_job(healthy, 501, 99, 521.0, 525.0, 120);
         assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
 
-        // Non-train job for 150s via full record(): must NOT alert.
+        // Non-train job for 120s via full record(): must NOT alert.
         let smp_bench = sample_for(502, 10, 100.0, 525.0);
         d.with(|s| {
             s.job_mut(SIDE, healthy).unwrap().state = JobState::Done;
@@ -1172,7 +1304,7 @@ mod tests {
             s.job_mut(SIDE, low_power).unwrap().state = JobState::Queued;
             s.job_mut(SIDE, low_power).unwrap().timing = None;
         });
-        for sec in 0..=150u64 {
+        for sec in 0..=120u64 {
             d.with(|s| record(&d, s, &smp_bench, (100 + sec) * S, 5 * S));
         }
         assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
@@ -1186,7 +1318,7 @@ mod tests {
             lp.timing.get_or_insert_with(Default::default).begin(300 * S);
         });
         let smp_low_power = sample_for(504, 100, 490.0, 525.0);
-        for sec in 0..=140u64 {
+        for sec in 0..=110u64 {
             d.with(|s| record(&d, s, &smp_low_power, (300 + sec) * S, 5 * S));
         }
         {
@@ -1219,7 +1351,7 @@ mod tests {
                 .begin(500 * S);
         });
         let smp_both = sample_for(505, 82, 380.0, 525.0);
-        for sec in 0..=130u64 {
+        for sec in 0..=100u64 {
             d.with(|s| record(&d, s, &smp_both, (500 + sec) * S, 5 * S));
         }
         {
@@ -1227,6 +1359,167 @@ mod tests {
             assert_eq!(log.len(), 3);
             assert_eq!(log[2].0, "train-both-low");
             assert!(log[2].2.starts_with("Low utilisation 82.0%/100% (target is >99%) and low power usage 380.0 W/525 W (target is >519.8 W)"));
+        }
+    }
+
+    #[test]
+    fn train_efficiency_window_excludes_startup_offset_and_first_30s_only_measuring_30_to_90s() {
+        use crate::gpu::{Figures, Sample, Use};
+        use crate::protocol::{Category, JobIdentity, JobKind, JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::state::Side;
+        const SIDE: Side = Side::Host(1000);
+        const S: u64 = 1_000_000_000;
+
+        // 1) Initial 15s no-VRAM/no-compute + brief 0.4s blip, then 30s slow warmup (40% / 200 W),
+        //    then 30..90s healthy (100% / 522 W) -> must NOT fire an alert!
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let make_train = |agent: &str, pid: u32, name: &str| {
+            let sp = JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category: Category::Train,
+                agent_id: Some(agent.into()),
+                identity: Some(JobIdentity {
+                    kind: JobKind::Model,
+                    main_name: name.into(),
+                    sub_name: Some("train".into()),
+                    git_commit: None,
+                    git_branch: None,
+                }),
+                ..spec(Some("uid-1000"))
+            };
+            let (id, _rx) = enter(&d, SIDE, sp, false, None);
+            d.with(|s| {
+                let job = s.job_mut(SIDE, id).unwrap();
+                job.state = JobState::Running;
+                job.runs = 1;
+                job.pid_host = Some(pid);
+                job.admitted_at = Some(Instant::now());
+                job.gpu_processes = vec![JobGpuProcess {
+                    pid,
+                    birth: 1000,
+                    bytes: Some(0),
+                    ram_bytes: None,
+                    cpu_cores: None,
+                }];
+                job.timing.get_or_insert_with(Default::default).begin(100 * S);
+            });
+            id
+        };
+
+        let make_sample = |pid: u32, util: u32, power_w: f64| {
+            let mut s = Sample::default();
+            if util > 0 {
+                s.computing.insert(pid);
+                s.utilisation.insert(pid, Use { sm: util, memory: 50 });
+            }
+            s.figures = Figures {
+                power_draw: Some(power_w),
+                power_limit: Some(525.0),
+                utilization: Some(util),
+                ..Figures::default()
+            };
+            s
+        };
+
+        let warmup_ok = make_train("T3-warmup-ok", 601, "warmup-ok");
+        // 0..10s: 0 VRAM, 0% util.
+        for sec in 0..10u64 {
+            let smp = make_sample(601, 0, 30.0);
+            d.with(|s| record(&d, s, &smp, (100 + sec) * S, 5 * S));
+        }
+        // 10..15s: VRAM allocated, still 0% util + one brief 0.4s blip (must NOT latch yet!).
+        d.with(|s| {
+            s.job_mut(SIDE, warmup_ok).unwrap().gpu_processes[0].bytes = Some(8 << 30);
+        });
+        for ms in [10_000u64, 11_000, 12_000, 12_400, 13_000, 14_000] {
+            let active = ms == 12_000 || ms == 12_400;
+            let smp = make_sample(601, if active { 50 } else { 0 }, if active { 250.0 } else { 40.0 });
+            d.with(|s| record(&d, s, &smp, 100 * S + ms * 1_000_000, 5 * S));
+        }
+        assert!(
+            d.with(|s| !s.job(SIDE, warmup_ok).unwrap().train_efficiency.util_started),
+            "0.4s blip must not latch util_started before 1 full second of compute"
+        );
+        // Real compute starts at t=15.0s; remaining 0.6s completes at t=15.6s (elapsed=1.0s).
+        // Run slow warmup (40% / 200W) through elapsed=30.0s (t=44.6s).
+        for tenth in 0..=296u64 {
+            let t_ns = 115 * S + tenth * 100_000_000;
+            let smp = make_sample(601, 40, 200.0);
+            d.with(|s| record(&d, s, &smp, t_ns, 5 * S));
+        }
+        // Now 30..90s (t=44.7s..106.0s) runs at 100% / 522 W: must evaluate cleanly with ZERO alert!
+        for sec in 45..=106u64 {
+            let smp = make_sample(601, 100, 522.0);
+            d.with(|s| record(&d, s, &smp, (100 + sec) * S, 5 * S));
+        }
+        assert!(
+            d.with(|s| s.job(SIDE, warmup_ok).unwrap().train_efficiency_checked),
+            "must finish checking after 90s post-utilization-start"
+        );
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "low util/power during startup offset and first 30s must NOT trigger an alert"
+        );
+
+        // 2) Good 0..30s (100% / 525 W) followed by bad 30..90s (80% / 400 W) ->
+        //    alert MUST report ONLY the 30..90s figures (80.0% and 400.0 W, NOT 86.7% / 441.7 W)!
+        d.with(|s| s.job_mut(SIDE, warmup_ok).unwrap().state = JobState::Done);
+        let bad_after_30 = make_train("T3-bad-30-90", 602, "bad-30-90");
+        d.with(|s| {
+            let j = s.job_mut(SIDE, bad_after_30).unwrap();
+            j.gpu_processes[0].bytes = Some(8 << 30);
+            j.timing.as_mut().unwrap().begin(300 * S);
+        });
+        for sec in 0..=30u64 {
+            let smp = make_sample(602, 100, 525.0);
+            d.with(|s| record(&d, s, &smp, (300 + sec) * S, 5 * S));
+        }
+        for sec in 31..=90u64 {
+            let smp = make_sample(602, 80, 400.0);
+            d.with(|s| record(&d, s, &smp, (300 + sec) * S, 5 * S));
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "bad-30-90");
+            assert!(
+                log[0].2.starts_with("Low utilisation 80.0%/100% (target is >99%) and low power usage 400.0 W/525 W"),
+                "notification must report ONLY the 30..90s window average, got: {}",
+                log[0].2
+            );
+        }
+
+        // 3) Mid-window stall (0% util for 15s inside 30..90s) DOES count as 0% and pulls mean to 75%.
+        d.with(|s| s.job_mut(SIDE, bad_after_30).unwrap().state = JobState::Done);
+        let mid_stall = make_train("T3-mid-stall", 603, "mid-stall");
+        d.with(|s| {
+            let j = s.job_mut(SIDE, mid_stall).unwrap();
+            j.gpu_processes[0].bytes = Some(8 << 30);
+            j.timing.as_mut().unwrap().begin(500 * S);
+        });
+        for sec in 0..=30u64 {
+            let smp = make_sample(603, 100, 522.0);
+            d.with(|s| record(&d, s, &smp, (500 + sec) * S, 5 * S));
+        }
+        for sec in 31..=75u64 {
+            let smp = make_sample(603, 100, 522.0);
+            d.with(|s| record(&d, s, &smp, (500 + sec) * S, 5 * S));
+        }
+        for sec in 76..=90u64 {
+            let smp = make_sample(603, 0, 50.0);
+            d.with(|s| record(&d, s, &smp, (500 + sec) * S, 5 * S));
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].0, "mid-stall");
+            assert!(
+                log[1].2.starts_with("Low utilisation 75.0%/100%"),
+                "mid-window 0% stall must count toward 30..90s mean: {}",
+                log[1].2
+            );
         }
     }
 }

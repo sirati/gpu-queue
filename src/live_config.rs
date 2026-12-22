@@ -248,13 +248,26 @@ pub fn default_columns() -> Vec<ColumnPref> {
 pub fn reconcile_columns(columns: &mut Vec<ColumnPref>) {
     let mut seen = std::collections::HashSet::new();
     columns.retain(|c| seen.insert(c.id));
-    for &id in ColId::ALL {
+    let inherit_short = !columns.is_empty()
+        && columns.iter().filter(|c| c.enabled).all(|c| c.short)
+        && columns.iter().any(|c| c.enabled);
+    for (idx, &id) in ColId::ALL.iter().enumerate() {
         if seen.insert(id) {
-            columns.push(ColumnPref {
+            let pref = ColumnPref {
                 id,
                 enabled: true,
-                short: false,
-            });
+                short: inherit_short,
+            };
+            // Insert newly added columns right after their nearest existing predecessor in
+            // `ColId::ALL` (e.g. `Device` right after `Mode`) instead of pushing them off-screen.
+            let insert_at = ColId::ALL[..idx]
+                .iter()
+                .rev()
+                .find_map(|prev| columns.iter().position(|c| c.id == *prev).map(|pos| pos + 1));
+            match insert_at {
+                Some(pos) => columns.insert(pos, pref),
+                None => columns.push(pref),
+            }
         }
     }
     if !columns.iter().any(|c| c.enabled) {
@@ -561,6 +574,23 @@ mod tests {
         assert_eq!(prefs.columns.len(), ColId::ALL.len());
         assert_eq!(prefs.columns[0].id, ColId::State);
         assert!(prefs.columns[0].short);
+
+        // Existing full pre-Device layout inserts `Device` right after `Mode` and inherits `short`.
+        let mut legacy_cols: Vec<ColumnPref> = ColId::ALL
+            .iter()
+            .copied()
+            .filter(|&id| id != ColId::Device)
+            .map(|id| ColumnPref {
+                id,
+                enabled: true,
+                short: true,
+            })
+            .collect();
+        reconcile_columns(&mut legacy_cols);
+        let mode_pos = legacy_cols.iter().position(|c| c.id == ColId::Mode).unwrap();
+        assert_eq!(legacy_cols[mode_pos + 1].id, ColId::Device);
+        assert!(legacy_cols[mode_pos + 1].enabled);
+        assert!(legacy_cols[mode_pos + 1].short);
     }
 
     #[test]

@@ -9,7 +9,8 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{
     now_unix, validate_gpu_id_token, Category, DeviceLoss, ExternalGpuRegistration,
-    ExternalGpuState, ExternalGpuView, GpuAssignment, GpuLocation, JobState, Mode, ProviderEvent,
+    ExternalGpuState, ExternalGpuView, ExternalPluginView, GpuAssignment, GpuLocation, JobState,
+    Mode, ProviderEvent,
 };
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Association, Job, Party, Side, State};
@@ -39,6 +40,37 @@ pub struct ExternalTelemetry {
     pub temp_c: Option<u32>,
     pub process_count: Option<usize>,
     pub last_telemetry_at: Option<f64>,
+}
+
+/// Latest plugin-level status published by an active `external_provider` connection.
+#[derive(Debug, Clone)]
+pub struct ExternalPlugin {
+    pub conn_id: u64,
+    pub peer_uid: u32,
+    pub plugin: String,
+    pub state: Option<String>,
+    pub summary: String,
+    pub authorized_sides: BTreeSet<Side>,
+    pub watch_runners: Vec<String>,
+    pub updated_at: f64,
+}
+
+impl ExternalPlugin {
+    pub fn view(&self, s: &State, viewer: Side) -> ExternalPluginView {
+        let gpus = s
+            .external_gpus
+            .values()
+            .filter(|g| g.active_conn() == Some(self.conn_id) && g.authorized_sides.contains(&viewer))
+            .count();
+        ExternalPluginView {
+            plugin: self.plugin.clone(),
+            state: self.state.clone(),
+            summary: self.summary.clone(),
+            watch_runners: self.watch_runners.clone(),
+            gpus,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 /// One registered external GPU slot (e.g. `vast-12345:0`).
@@ -735,9 +767,58 @@ pub fn unregister_gpu(
     Ok(())
 }
 
+/// Publishes or updates the live status banner for an external GPU plugin session.
+/// Strictly enforces `parse_authorized_sides` fail-closed.
+#[allow(clippy::too_many_arguments)]
+pub fn update_plugin_status(
+    s: &mut State,
+    conn_id: u64,
+    peer_uid: u32,
+    plugin_name: &str,
+    watch_runners: &[String],
+    state: Option<String>,
+    summary: String,
+    authorized_sides: &[String],
+) -> Result<(), String> {
+    let sides = parse_authorized_sides(peer_uid, authorized_sides)?;
+    let state = match state {
+        Some(st) => {
+            let trimmed = st.trim();
+            if trimmed.len() > 32 {
+                return Err("plugin state must be at most 32 bytes".into());
+            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => None,
+    };
+    if summary.len() > 256 {
+        return Err("plugin summary must be at most 256 bytes".into());
+    }
+    let summary = summary.trim().to_string();
+    if state.is_none() && summary.is_empty() {
+        s.external_plugins.remove(&conn_id);
+        return Ok(());
+    }
+    s.external_plugins.insert(
+        conn_id,
+        ExternalPlugin {
+            conn_id,
+            peer_uid,
+            plugin: plugin_name.to_string(),
+            state,
+            summary,
+            authorized_sides: sides,
+            watch_runners: watch_runners.to_vec(),
+            updated_at: now_unix(),
+        },
+    );
+    Ok(())
+}
+
 /// Fail-closed cleanup when a provider connection drops: immediately unregisters every GPU owned
-/// by `conn_id` and notifies all running jobs assigned to them.
+/// by `conn_id`, clears its plugin status banner, and notifies all running jobs assigned to them.
 pub fn disconnect_provider(d: &Daemon, s: &mut State, conn_id: u64) -> usize {
+    s.external_plugins.remove(&conn_id);
     let owned: Vec<String> = s
         .external_gpus
         .iter()
@@ -789,6 +870,12 @@ fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
         if job.assigned_gpu.as_deref() != Some(gpu_id) {
             continue;
+        }
+        if matches!(job.state, JobState::Running | JobState::Stopping) {
+            job.end_reason.get_or_insert((
+                JobState::Preempted,
+                format!("external GPU {gpu_id} preempted: {reason}"),
+            ));
         }
         if job.device_lost(&loss) == Association::Marked {
             affected.push((job.side, job.id));

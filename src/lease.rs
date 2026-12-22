@@ -1280,6 +1280,18 @@ impl Lease {
         self.send_active(&Request::Cancelled { reason }, Update::Ending)
     }
 
+    /// Report that this lease's run on an interruptible external GPU was preempted, ending the turn
+    /// as `preempted` so the rerun keeps the same ID and queue place.
+    pub fn preempted(&self, reason: String) -> Result<(), String> {
+        self.check_owner()?;
+        let reason = if reason.trim().is_empty() {
+            "external GPU preempted".into()
+        } else {
+            reason
+        };
+        self.send_active(&Request::Preempted { reason }, Update::Ending)
+    }
+
     /// Report the run failed. The grant stays held, and judged, until the release that ends the session.
     pub fn fail(&self, reason: String) -> Result<(), String> {
         self.check_owner()?;

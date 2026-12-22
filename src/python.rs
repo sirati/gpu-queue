@@ -586,6 +586,22 @@ impl PythonLease {
         Self::release(slf, py)
     }
 
+    /// End this grant on an interruptible external GPU as preempted so the rerun keeps its ID and queue place.
+    #[pyo3(signature=(reason="external GPU preempted".to_string()))]
+    fn preempted(slf: &Bound<'_, Self>, py: Python<'_>, reason: String) -> PyResult<()> {
+        let report = {
+            let borrowed = slf.borrow();
+            let native = borrowed
+                .native
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("no active lease"))?;
+            py.detach(|| native.preempted(reason))
+                .map_err(PyRuntimeError::new_err)
+        };
+        report?;
+        Self::release(slf, py)
+    }
+
     #[getter]
     fn job_id(&self) -> Option<u64> {
         self.native.as_ref().map(|native| native.id)

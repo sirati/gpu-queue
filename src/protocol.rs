@@ -673,6 +673,16 @@ pub enum ProviderCmd {
         #[serde(default)]
         reason: String,
     },
+    /// Publishes or updates a plugin-level summary row visible in `gpu-run status` / `status --live`
+    /// even when 0 remote GPUs are currently registered (strictly scoped by `authorized_sides`).
+    UpdatePluginStatus {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        authorized_sides: Vec<String>,
+    },
 }
 
 /// Daemon -> provider events on an `external_provider` session.
@@ -758,6 +768,20 @@ pub struct ExternalGpuView {
     pub registered_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_telemetry_at: Option<f64>,
+}
+
+/// Authorized-viewer representation of an active external GPU plugin session in `Status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalPluginView {
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_runners: Vec<String>,
+    pub gpus: usize,
+    pub updated_at: f64,
 }
 
 /// The longest share name a client may give.
@@ -926,6 +950,10 @@ pub enum Request {
     },
     Cancel {
         id: u64,
+    },
+    /// Lease client reports its run on an interruptible external GPU was preempted.
+    Preempted {
+        reason: String,
     },
     Wait {
         id: u64,
@@ -1414,6 +1442,8 @@ pub enum JobState {
     Done,
     /// Ended its turn cleanly via a cooperative yield.
     Yielded,
+    /// Preempted while running (e.g. an interruptible external GPU was reclaimed or lost).
+    Preempted,
     Failed,
     Cancelled,
     Killed,
@@ -1433,6 +1463,7 @@ impl JobState {
             JobState::Running => "running",
             JobState::Done => "done",
             JobState::Yielded => "yielded",
+            JobState::Preempted => "preempted",
             JobState::Failed => "failed",
             JobState::Cancelled => "cancelled",
             JobState::Killed => "killed",
@@ -1619,9 +1650,41 @@ pub struct OwnJob {
     /// Execution routing target declared by this job (owner-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<ExecutionTarget>,
+    /// Past yielded or preempted turns recorded for this job ID, shown as receipts in `status` and `status --live`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_receipts: Vec<TurnReceipt>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Receipt of a completed turn that ended via cooperative yield or preemption while the job keeps its ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnReceipt {
+    pub run: u32,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<f64>,
+    pub finished_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_gpu: Option<String>,
+    /// Non-contended GPU seconds spent during this turn alone.
+    pub gpu_seconds: f64,
+    /// Cumulative non-contended GPU seconds across all turns up through this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_gpu_seconds: Option<f64>,
+    /// Per-turn timing breakdown for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<JobTiming>,
+    /// Telemetry snapshot captured at the end of this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<JobTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobTiming {
     pub preparation_seconds: f64,
     pub gpu_seconds: f64,
@@ -2062,6 +2125,9 @@ pub struct Status {
     /// External GPUs authorized for this viewer, without endpoint credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_gpus: Vec<ExternalGpuView>,
+    /// External GPU plugins authorized for this viewer that published a status summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_plugins: Vec<ExternalPluginView>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----

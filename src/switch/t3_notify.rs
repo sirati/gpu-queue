@@ -697,9 +697,9 @@ pub fn should_flush_job_alerts(job: &Job, now: Instant, ending: bool) -> bool {
         return false;
     }
     if ending {
-        // If a cooperative training job yields before its 2-minute check, carry startup alerts
-        // into the next turn so they still batch together with the 2-minute check.
-        if job.state == JobState::Yielded
+        // If a cooperative or preempted training job ends a turn before its efficiency check,
+        // carry startup alerts into the next turn so they still batch together with the check.
+        if matches!(job.state, JobState::Yielded | JobState::Preempted)
             && job.spec.category == Category::Train
             && !job.train_efficiency_checked
         {

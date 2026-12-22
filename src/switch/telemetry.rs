@@ -70,7 +70,7 @@ impl Reading<'_> {
     /// processes do or no other process does. A use the driver attributes to no process counts as the job's, the
     /// best a shared card allows. The card's figure decides first: a process's last utilisation sample stays
     /// recent for a while after it stops.
-    fn used(&self) -> bool {
+    pub(crate) fn used(&self) -> bool {
         self.card.utilization.is_none_or(|utilization| utilization > 0) && (self.sm > 0 || !self.shared)
     }
 }

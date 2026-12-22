@@ -237,6 +237,7 @@ fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
         blocker: j.blocker.clone(),
         assigned_gpu: j.assigned_gpu_label(),
         execution_target: j.spec.execution_target.clone(),
+        turn_receipts: j.turn_receipts.clone(),
     }
 }
 
@@ -319,6 +320,12 @@ pub fn status(
             .values()
             .filter(|gpu| gpu.authorized_sides.contains(&viewer))
             .map(|gpu| gpu.view(s, viewer))
+            .collect(),
+        external_plugins: s
+            .external_plugins
+            .values()
+            .filter(|plugin| plugin.authorized_sides.contains(&viewer))
+            .map(|plugin| plugin.view(s, viewer))
             .collect(),
     }
 }

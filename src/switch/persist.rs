@@ -199,6 +199,12 @@ struct SavedJob {
     transferred_from: Option<crate::protocol::ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assigned_gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turn_receipts: Vec<crate::protocol::TurnReceipt>,
+    #[serde(default)]
+    archived_receipts: usize,
+    #[serde(default, skip_serializing_if = "super::poller::TrainEfficiencyWindow::is_empty")]
+    train_efficiency: super::poller::TrainEfficiencyWindow,
 }
 
 /// CLOCK_MONOTONIC instants: the same clock across a restart of this process.
@@ -327,6 +333,9 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         place: j.place.clone(),
                         transferred_from: j.transferred_from,
                         assigned_gpu: j.assigned_gpu.clone(),
+                        turn_receipts: j.turn_receipts.clone(),
+                        archived_receipts: j.archived_receipts,
+                        train_efficiency: j.train_efficiency.clone(),
                         police: SavedPolice {
                             compute_watchdog: j.police.compute_watchdog.clone(),
                             shared_spent: j.police.shared_spent,
@@ -686,6 +695,9 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     place: j.place,
                     transferred_from: j.transferred_from,
                     assigned_gpu: j.assigned_gpu,
+                    turn_receipts: j.turn_receipts,
+                    archived_receipts: j.archived_receipts,
+                    train_efficiency: j.train_efficiency,
                 };
                 (job.id, job)
             })

@@ -63,6 +63,7 @@ pub fn own(id: u64, state: JobState) -> OwnJob {
         blocker: None,
         assigned_gpu: None,
         execution_target: None,
+        turn_receipts: Vec::new(),
     }
 }
 
@@ -90,5 +91,6 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
         other_jobs,
         ninfer_error: None,
         external_gpus: Vec::new(),
+        external_plugins: Vec::new(),
     }
 }

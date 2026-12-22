@@ -118,50 +118,92 @@ impl History {
     }
 }
 
-/// The finished jobs not yet in the history, as their owners' status shows them, in the order they finished.
-fn unwritten(s: &State) -> Vec<(Side, OwnJob)> {
-    let mut jobs: Vec<(Side, OwnJob)> = s
-        .sides
-        .iter()
-        .flat_map(|(side, sj)| sj.jobs.values().map(move |job| (*side, job)))
-        .filter(|(_, job)| job.state.is_terminal() && !job.archived)
-        .map(|(side, job)| (side, view::own_job_of(s, side, job)))
-        .collect();
-    jobs.sort_by(|(_, a), (_, b)| a.finished_at.unwrap_or(0.0).total_cmp(&b.finished_at.unwrap_or(0.0)).then(a.id.cmp(&b.id)));
-    jobs
+struct PendingHistory {
+    lines: Vec<(Side, OwnJob)>,
+    archived_jobs: Vec<(Side, u64)>,
+    archived_receipts: Vec<(Side, u64, usize)>,
 }
 
-/// Maximum age (24 h) and cap for keeping recently yielded cooperative jobs in memory across bursts
-/// of unrelated finished jobs so a returning cooperative slice can continue under the same task ID.
+/// The finished jobs and turn receipts not yet in the history, as their owners' status shows them,
+/// in the order they finished.
+fn unwritten(s: &State) -> PendingHistory {
+    let mut lines: Vec<(Side, OwnJob)> = Vec::new();
+    let mut archived_jobs: Vec<(Side, u64)> = Vec::new();
+    let mut archived_receipts: Vec<(Side, u64, usize)> = Vec::new();
+    for (side, sj) in &s.sides {
+        for job in sj.jobs.values() {
+            let writing_terminal = job.state.is_terminal() && !job.archived;
+            let has_new_receipts = job.archived_receipts < job.turn_receipts.len();
+            if !writing_terminal && !has_new_receipts {
+                continue;
+            }
+            let base = view::own_job_of(s, *side, job);
+            if has_new_receipts {
+                for receipt in &job.turn_receipts[job.archived_receipts..] {
+                    if writing_terminal && job.state == receipt.state && receipt.run == job.runs {
+                        continue;
+                    }
+                    lines.push((*side, crate::status_view::receipt_own_job(&base, receipt)));
+                }
+                archived_receipts.push((*side, job.id, job.turn_receipts.len()));
+            }
+            if writing_terminal {
+                lines.push((*side, base));
+                archived_jobs.push((*side, job.id));
+            }
+        }
+    }
+    lines.sort_by(|(_, a), (_, b)| {
+        a.finished_at
+            .unwrap_or(0.0)
+            .total_cmp(&b.finished_at.unwrap_or(0.0))
+            .then(a.id.cmp(&b.id))
+            .then(a.runs.cmp(&b.runs))
+    });
+    PendingHistory {
+        lines,
+        archived_jobs,
+        archived_receipts,
+    }
+}
+
+/// Maximum age (24 h) and cap for keeping recently yielded cooperative or preempted jobs in memory
+/// across bursts of unrelated finished jobs so a returning slice or rerun can continue under the
+/// same task ID (and preserve queue order on preemption).
 const YIELDED_COOP_KEEP_SECS: f64 = 86_400.0;
 const YIELDED_COOP_KEEP_MAX: usize = 64;
 
 /// The written jobs leave memory but for the `kept` of each side that finished last (plus recently
-/// yielded cooperative jobs that may return for their next turn).
-fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
-    for (side, job) in jobs {
-        if let Some(kept) = s.job_mut(*side, job.id) {
+/// yielded cooperative and preempted jobs that may return for their next turn).
+fn written(s: &mut State, pending: &PendingHistory, kept: usize) {
+    for &(side, id) in &pending.archived_jobs {
+        if let Some(kept) = s.job_mut(side, id) {
             if kept.state.is_terminal() {
                 kept.archived = true;
             }
         }
     }
+    for &(side, id, count) in &pending.archived_receipts {
+        if let Some(kept) = s.job_mut(side, id) {
+            kept.archived_receipts = kept.archived_receipts.max(count);
+        }
+    }
     let now = crate::protocol::now_unix();
     for sj in s.sides.values_mut() {
-        let mut yielded_coop: Vec<(f64, u64)> = sj
+        let mut continuable: Vec<(f64, u64)> = sj
             .jobs
             .values()
             .filter(|job| {
-                job.state == crate::protocol::JobState::Yielded
-                    && job.spec.cooperative
+                ((job.state == crate::protocol::JobState::Yielded && job.spec.cooperative)
+                    || job.state == crate::protocol::JobState::Preempted)
                     && job
                         .finished_at
                         .is_some_and(|at| now - at <= YIELDED_COOP_KEEP_SECS)
             })
             .map(|job| (job.finished_at.unwrap_or(0.0), job.id))
             .collect();
-        yielded_coop.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        let protected: std::collections::HashSet<u64> = yielded_coop
+        continuable.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        let protected: std::collections::HashSet<u64> = continuable
             .into_iter()
             .take(YIELDED_COOP_KEEP_MAX)
             .map(|(_, id)| id)
@@ -183,15 +225,15 @@ fn written(s: &mut State, jobs: &[(Side, OwnJob)], kept: usize) {
     }
 }
 
-/// One pass: the finished jobs not yet written go to the history, then memory keeps what `written` keeps. A failed
-/// write keeps them in memory for the next pass.
+/// One pass: the finished jobs and turn receipts not yet written go to the history, then memory keeps
+/// what `written` keeps. A failed write keeps them in memory for the next pass.
 pub fn archive(d: &Daemon) {
-    let jobs = d.with(|s| unwritten(s));
-    if jobs.is_empty() {
+    let pending = d.with(|s| unwritten(s));
+    if pending.lines.is_empty() {
         return;
     }
-    match d.history.append(jobs.clone()) {
-        Ok(()) => d.update(|s| written(s, &jobs, d.config.finished_kept)),
+    match d.history.append(pending.lines.clone()) {
+        Ok(()) => d.update(|s| written(s, &pending, d.config.finished_kept)),
         Err(error) => eprintln!("gpu-switch: finished jobs stay in memory: the history cannot be written: {error}"),
     }
 }
