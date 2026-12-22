@@ -861,8 +861,13 @@ mod tests {
 
     #[test]
     fn the_reading_namespace_numbers_another_users_process_without_its_namespace_file() {
-        let unreadable = processes().births.into_iter().find(|(pid, _)| {
-            nspid(*pid).is_some_and(|pids| pids.len() == 1) && namespace_file(*pid).is_none()
+        let unreadable = processes().births.into_iter().find(|(pid, birth)| {
+            nspid(*pid).is_some_and(|pids| pids.len() == 1)
+                && matches!(
+                    std::fs::read_link(format!("/proc/{pid}/ns/pid")),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+                )
+                && living(*pid) == Some(*birth)
         });
         let Some((pid, birth)) = unreadable else {
             eprintln!("no process here hides its namespace file; nothing to check");
