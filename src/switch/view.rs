@@ -327,6 +327,12 @@ pub fn status(
             .filter(|plugin| plugin.authorized_sides.contains(&viewer))
             .map(|plugin| plugin.view(s, viewer))
             .collect(),
+        plugin_tabs: s
+            .external_plugin_tabs
+            .values()
+            .filter(|tab| tab.authorized_sides.contains(&viewer))
+            .map(|tab| tab.view())
+            .collect(),
     }
 }
 

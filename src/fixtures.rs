@@ -92,5 +92,6 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
         ninfer_error: None,
         external_gpus: Vec::new(),
         external_plugins: Vec::new(),
+        plugin_tabs: Vec::new(),
     }
 }

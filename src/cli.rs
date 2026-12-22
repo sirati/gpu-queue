@@ -77,6 +77,8 @@ pub const MEAN_POWER_ALERT: &str = "--mean-power-alert";
 pub const MEAN_USAGE_ALERT: &str = "--mean-usage-alert";
 pub const CONTINUE_JOB: &str = "--continue-job";
 pub const RUNNER: &str = "--runner";
+pub const OPSEC: &str = "--opsec";
+pub const NO_OPSEC: &str = "--no-opsec";
 pub const ALLOW_EXTERNAL: &str = "--allow-external";
 pub const NO_LOCAL: &str = "--no-local";
 pub const EXTERNAL_ONLY: &str = "--external-only";
@@ -118,6 +120,8 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     MEAN_POWER_ALERT,
     MEAN_USAGE_ALERT,
     RUNNER,
+    OPSEC,
+    NO_OPSEC,
     ALLOW_EXTERNAL,
     NO_LOCAL,
     EXTERNAL_ONLY,

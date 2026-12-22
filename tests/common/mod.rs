@@ -305,6 +305,8 @@ impl Harness {
                     Who::Cont => "state-cont",
                 }),
             )
+            .env("GPU_QUEUE_COMPILE_STATE_DIR", "off")
+            .env("CUTE_REMOTE_COMPILE_STATUS_URL", "off")
             .env_remove("XDG_RUNTIME_DIR")
             .current_dir(&self.dir);
         if self.fake_gpu {

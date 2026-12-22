@@ -182,9 +182,19 @@ async fn connection(
             Request::ExternalProvider {
                 provider,
                 watch_runners,
+                watch_ui,
             } => match side {
                 Side::Host(peer_uid) => {
-                    external_provider_session(d, peer_uid, provider, watch_runners, lines, w).await;
+                    external_provider_session(
+                        d,
+                        peer_uid,
+                        provider,
+                        watch_runners,
+                        watch_ui,
+                        lines,
+                        w,
+                    )
+                    .await;
                     return;
                 }
                 Side::Container => {
@@ -2399,6 +2409,7 @@ async fn external_provider_session(
     peer_uid: u32,
     provider_label: Option<String>,
     watch_runners: Vec<String>,
+    watch_ui: bool,
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
 ) {
@@ -2440,6 +2451,16 @@ async fn external_provider_session(
     } else {
         None
     };
+    let mut ui_watchers = d.subscribe_live_watchers();
+    let mut last_ui_active = *ui_watchers.borrow_and_update();
+    if watch_ui {
+        if write_line(&mut w, &ProviderEvent::UiWatchers { active: last_ui_active })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<ProviderEvent>();
     loop {
         tokio::select! {
@@ -2458,6 +2479,18 @@ async fn external_provider_session(
                         break;
                     }
                     last_demand = Some(next);
+                }
+            }
+            changed = ui_watchers.changed(), if watch_ui => {
+                if changed.is_err() {
+                    break;
+                }
+                let active = *ui_watchers.borrow_and_update();
+                if active != last_ui_active {
+                    last_ui_active = active;
+                    if write_line(&mut w, &ProviderEvent::UiWatchers { active }).await.is_err() {
+                        break;
+                    }
                 }
             }
             line = lines.next_line() => match line {
@@ -2510,6 +2543,10 @@ async fn external_provider_session(
                             temp_c,
                             process_count,
                             note,
+                            host_ram_used_bytes,
+                            host_ram_total_bytes,
+                            spent_usd,
+                            machine_price_per_hour_usd,
                         } => {
                             let state_changed = state.is_some();
                             let res = if state_changed {
@@ -2528,6 +2565,10 @@ async fn external_provider_session(
                                         temp_c,
                                         process_count,
                                         note,
+                                        host_ram_used_bytes,
+                                        host_ram_total_bytes,
+                                        spent_usd,
+                                        machine_price_per_hour_usd,
                                     )
                                 })
                             } else {
@@ -2546,6 +2587,10 @@ async fn external_provider_session(
                                         temp_c,
                                         process_count,
                                         note,
+                                        host_ram_used_bytes,
+                                        host_ram_total_bytes,
+                                        spent_usd,
+                                        machine_price_per_hour_usd,
                                     )
                                 })
                             };
@@ -2631,6 +2676,50 @@ async fn external_provider_session(
                                 },
                                 Err(err) => ProviderEvent::Ack {
                                     op: "update_plugin_status".into(),
+                                    gpu_id: None,
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UpdatePluginTab {
+                            tab_id,
+                            title,
+                            authorized_sides,
+                            panel,
+                            columns,
+                            running_rows,
+                            body_rows,
+                            warnings,
+                        } => {
+                            let plugin_name = provider_label
+                                .as_deref()
+                                .unwrap_or("plugin");
+                            let res = d.observe(|s| {
+                                super::external::update_plugin_tab(
+                                    s,
+                                    conn_id,
+                                    peer_uid,
+                                    plugin_name,
+                                    tab_id,
+                                    title,
+                                    &authorized_sides,
+                                    panel,
+                                    columns,
+                                    running_rows,
+                                    body_rows,
+                                    warnings,
+                                )
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "update_plugin_tab".into(),
+                                    gpu_id: None,
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "update_plugin_tab".into(),
                                     gpu_id: None,
                                     ok: false,
                                     error: Some(err),

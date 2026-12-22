@@ -379,6 +379,9 @@ impl Client {
     pub async fn health(&self, deadline: Deadline) -> Result<Value, Failure> {
         self.request(json!({"op":"health"}), deadline).await
     }
+    pub async fn live_status(&self, deadline: Deadline) -> Result<Value, Failure> {
+        self.request(json!({"op":"live_status"}), deadline).await
+    }
     /// Identity, capabilities and host-memory protocol without the subqueue or claim tables. A service that
     /// ignores `brief` answers in full.
     pub async fn brief_health(&self, deadline: Deadline) -> Result<Value, Failure> {

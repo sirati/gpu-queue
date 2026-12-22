@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    now_unix, validate_gpu_id_token, Category, DeviceLoss, ExternalGpuRegistration,
-    ExternalGpuState, ExternalGpuView, ExternalPluginView, GpuAssignment, GpuLocation, JobState,
-    Mode, ProviderEvent,
+    now_unix, validate_gpu_id_token, Category, DeviceLoss, ExternalGpuJobSummary,
+    ExternalGpuRegistration, ExternalGpuState, ExternalGpuView, ExternalPluginView, GpuAssignment,
+    GpuLocation, JobState, Mode, PluginTabView, PluginTableColumn, ProviderEvent,
 };
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Association, Job, Party, Side, State};
@@ -40,6 +40,45 @@ pub struct ExternalTelemetry {
     pub temp_c: Option<u32>,
     pub process_count: Option<usize>,
     pub last_telemetry_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<f64>,
+}
+
+/// Plugin-owned UI tab published over an active `external_provider` session.
+#[derive(Debug, Clone)]
+pub struct ExternalPluginTab {
+    pub conn_id: u64,
+    pub peer_uid: u32,
+    pub plugin: String,
+    pub tab_id: String,
+    pub title: String,
+    pub authorized_sides: BTreeSet<Side>,
+    pub panel: Vec<String>,
+    pub columns: Vec<PluginTableColumn>,
+    pub running_rows: Vec<Vec<String>>,
+    pub body_rows: Vec<Vec<String>>,
+    pub warnings: Vec<String>,
+    pub updated_at: f64,
+}
+
+impl ExternalPluginTab {
+    pub fn view(&self) -> PluginTabView {
+        PluginTabView {
+            tab_id: self.tab_id.clone(),
+            plugin: self.plugin.clone(),
+            title: self.title.clone(),
+            panel: self.panel.clone(),
+            columns: self.columns.clone(),
+            running_rows: self.running_rows.clone(),
+            body_rows: self.body_rows.clone(),
+            warnings: self.warnings.clone(),
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 /// Latest plugin-level status published by an active `external_provider` connection.
@@ -85,6 +124,10 @@ pub struct ExternalGpu {
     pub vram_total_bytes: u64,
     pub pcie_bw_gbps: Option<f64>,
     pub price_per_hour_usd: Option<f64>,
+    pub machine_price_per_hour_usd: Option<f64>,
+    pub host_ram_total_bytes: Option<u64>,
+    pub rented_since: Option<f64>,
+    pub untrusted: bool,
     pub interruptible: bool,
     pub prefer_busy: bool,
     pub authorized_sides: BTreeSet<Side>,
@@ -111,6 +154,14 @@ pub struct SavedExternalGpu {
     pub vram_total_bytes: u64,
     pub pcie_bw_gbps: Option<f64>,
     pub price_per_hour_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_price_per_hour_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rented_since: Option<f64>,
+    #[serde(default = "default_untrusted")]
+    pub untrusted: bool,
     pub interruptible: bool,
     pub prefer_busy: bool,
     pub authorized_sides: BTreeSet<Side>,
@@ -122,6 +173,10 @@ pub struct SavedExternalGpu {
     pub registered_at: f64,
     pub telemetry: ExternalTelemetry,
     pub peer_uid: u32,
+}
+
+fn default_untrusted() -> bool {
+    true
 }
 
 impl ExternalGpu {
@@ -176,6 +231,10 @@ impl ExternalGpu {
             vram_total_bytes: self.vram_total_bytes,
             pcie_bw_gbps: self.pcie_bw_gbps,
             price_per_hour_usd: self.price_per_hour_usd,
+            machine_price_per_hour_usd: self.machine_price_per_hour_usd,
+            host_ram_total_bytes: self.host_ram_total_bytes,
+            rented_since: self.rented_since,
+            untrusted: self.untrusted,
             interruptible: self.interruptible,
             prefer_busy: self.prefer_busy,
             authorized_sides: self.authorized_sides.clone(),
@@ -202,6 +261,10 @@ impl ExternalGpu {
             vram_total_bytes: saved.vram_total_bytes,
             pcie_bw_gbps: saved.pcie_bw_gbps,
             price_per_hour_usd: saved.price_per_hour_usd,
+            machine_price_per_hour_usd: saved.machine_price_per_hour_usd,
+            host_ram_total_bytes: saved.host_ram_total_bytes,
+            rented_since: saved.rented_since,
+            untrusted: saved.untrusted,
             interruptible: saved.interruptible,
             prefer_busy: saved.prefer_busy,
             authorized_sides: saved.authorized_sides,
@@ -232,6 +295,9 @@ impl ExternalGpu {
             return false;
         };
         if !target.allow_external {
+            return false;
+        }
+        if self.untrusted && !target.effective_opsec() {
             return false;
         }
         let Some(runner) = target.runner.as_deref() else {
@@ -342,6 +408,35 @@ impl ExternalGpu {
             .filter(|j| j.side == viewer || self.authorized_sides.contains(&j.side))
             .map(|j| j.handle.clone())
             .collect();
+        let active_job_details = running
+            .iter()
+            .filter(|j| j.side == viewer || self.authorized_sides.contains(&j.side))
+            .map(|j| {
+                let name = j
+                    .spec
+                    .identity
+                    .as_ref()
+                    .map(|id| id.default_label())
+                    .or_else(|| j.label.clone().filter(|l| !l.trim().is_empty()))
+                    .unwrap_or_else(|| format!("execution-{}", j.handle));
+                ExternalGpuJobSummary {
+                    id: j.id,
+                    handle: j.handle.clone(),
+                    category: j.spec.category,
+                    name,
+                    runner: j
+                        .spec
+                        .execution_target
+                        .as_ref()
+                        .and_then(|t| t.runner.clone()),
+                    opsec: j
+                        .spec
+                        .execution_target
+                        .as_ref()
+                        .is_some_and(|t| t.effective_opsec()),
+                }
+            })
+            .collect();
         ExternalGpuView {
             gpu_id: self.gpu_id.clone(),
             provider: self.provider.clone(),
@@ -354,6 +449,15 @@ impl ExternalGpu {
             vram_reserved_bytes: self.reserved_vram_bytes(s),
             pcie_bw_gbps: self.pcie_bw_gbps,
             price_per_hour_usd: self.price_per_hour_usd,
+            machine_price_per_hour_usd: self.machine_price_per_hour_usd,
+            host_ram_total_bytes: self
+                .telemetry
+                .host_ram_total_bytes
+                .or(self.host_ram_total_bytes),
+            host_ram_used_bytes: self.telemetry.host_ram_used_bytes,
+            rented_since: self.rented_since,
+            spent_usd: self.telemetry.spent_usd,
+            untrusted: self.untrusted,
             interruptible: self.interruptible,
             prefer_busy: self.prefer_busy,
             allowed_runners: self.allowed_runners.clone(),
@@ -361,6 +465,7 @@ impl ExternalGpu {
             state: self.state,
             active_jobs: running.len(),
             active_handles,
+            active_job_details,
             gpu_util_pct: self.telemetry.gpu_util_pct,
             mem_util_pct: self.telemetry.mem_util_pct,
             vram_used_bytes: self.telemetry.vram_used_bytes,
@@ -531,6 +636,21 @@ fn validate_registration(
             return Err("price_per_hour_usd must be a non-negative finite number".into());
         }
     }
+    if let Some(price) = reg.machine_price_per_hour_usd {
+        if !price.is_finite() || price < 0.0 {
+            return Err("machine_price_per_hour_usd must be a non-negative finite number".into());
+        }
+    }
+    if let Some(spent) = reg.spent_usd {
+        if !spent.is_finite() || spent < 0.0 {
+            return Err("spent_usd must be a non-negative finite number".into());
+        }
+    }
+    if let Some(since) = reg.rented_since {
+        if !since.is_finite() || since < 0.0 {
+            return Err("rented_since must be a non-negative finite unix timestamp".into());
+        }
+    }
     if reg.allowed_runners.is_empty() {
         return Err("allowed_runners must be non-empty".into());
     }
@@ -574,10 +694,19 @@ pub fn register_gpu(
             _ => {}
         }
     }
-    let (registered_at, telemetry) = match s.external_gpus.get(&reg.gpu_id) {
+    let (registered_at, mut telemetry) = match s.external_gpus.get(&reg.gpu_id) {
         Some(prev) => (prev.registered_at, prev.telemetry.clone()),
         None => (now_unix(), ExternalTelemetry::default()),
     };
+    if reg.host_ram_used_bytes.is_some() {
+        telemetry.host_ram_used_bytes = reg.host_ram_used_bytes;
+    }
+    if reg.host_ram_total_bytes.is_some() {
+        telemetry.host_ram_total_bytes = reg.host_ram_total_bytes;
+    }
+    if reg.spent_usd.is_some() {
+        telemetry.spent_usd = reg.spent_usd;
+    }
     let gpu_id = reg.gpu_id.clone();
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
@@ -590,6 +719,10 @@ pub fn register_gpu(
         vram_total_bytes: reg.vram_total_bytes,
         pcie_bw_gbps: reg.pcie_bw_gbps,
         price_per_hour_usd: reg.price_per_hour_usd,
+        machine_price_per_hour_usd: reg.machine_price_per_hour_usd,
+        host_ram_total_bytes: reg.host_ram_total_bytes,
+        rented_since: reg.rented_since,
+        untrusted: reg.untrusted,
         interruptible: reg.interruptible,
         prefer_busy: reg.prefer_busy,
         authorized_sides,
@@ -627,6 +760,10 @@ pub fn update_telemetry(
     temp_c: Option<u32>,
     process_count: Option<usize>,
     note: Option<String>,
+    host_ram_used_bytes: Option<u64>,
+    host_ram_total_bytes: Option<u64>,
+    spent_usd: Option<f64>,
+    machine_price_per_hour_usd: Option<f64>,
 ) -> Result<(), String> {
     if let Some(p) = power_watts {
         if !p.is_finite() || p < 0.0 {
@@ -636,6 +773,16 @@ pub fn update_telemetry(
     if let Some(p) = power_limit_watts {
         if !p.is_finite() || p < 0.0 {
             return Err("power_limit_watts must be a non-negative finite number".into());
+        }
+    }
+    if let Some(spent) = spent_usd {
+        if !spent.is_finite() || spent < 0.0 {
+            return Err("spent_usd must be a non-negative finite number".into());
+        }
+    }
+    if let Some(price) = machine_price_per_hour_usd {
+        if !price.is_finite() || price < 0.0 {
+            return Err("machine_price_per_hour_usd must be a non-negative finite number".into());
         }
     }
     if let Some(n) = &note {
@@ -657,9 +804,18 @@ pub fn update_telemetry(
             persist = true;
         }
     }
+    if let Some(price) = machine_price_per_hour_usd {
+        gpu.machine_price_per_hour_usd = Some(price);
+    }
+    if let Some(total) = host_ram_total_bytes {
+        gpu.host_ram_total_bytes = Some(total);
+    }
     if let Some(n) = note {
         gpu.note = if n.is_empty() { None } else { Some(n) };
     }
+    let prev_ram_used = gpu.telemetry.host_ram_used_bytes;
+    let prev_ram_total = gpu.telemetry.host_ram_total_bytes;
+    let prev_spent = gpu.telemetry.spent_usd;
     gpu.telemetry = ExternalTelemetry {
         gpu_util_pct,
         mem_util_pct,
@@ -669,6 +825,9 @@ pub fn update_telemetry(
         temp_c,
         process_count,
         last_telemetry_at: Some(now_unix()),
+        host_ram_used_bytes: host_ram_used_bytes.or(prev_ram_used),
+        host_ram_total_bytes: host_ram_total_bytes.or(prev_ram_total),
+        spent_usd: spent_usd.or(prev_spent),
     };
     if persist {
         d.keep();
@@ -815,10 +974,68 @@ pub fn update_plugin_status(
     Ok(())
 }
 
+/// Publishes, updates, or removes a plugin-owned UI tab strictly scoped by `authorized_sides`.
+#[allow(clippy::too_many_arguments)]
+pub fn update_plugin_tab(
+    s: &mut State,
+    conn_id: u64,
+    peer_uid: u32,
+    plugin_name: &str,
+    tab_id: String,
+    title: String,
+    authorized_sides: &[String],
+    panel: Vec<String>,
+    columns: Vec<PluginTableColumn>,
+    running_rows: Vec<Vec<String>>,
+    body_rows: Vec<Vec<String>>,
+    warnings: Vec<String>,
+) -> Result<(), String> {
+    let tab_id = tab_id.trim().to_string();
+    if tab_id.is_empty()
+        || tab_id.len() > 64
+        || !tab_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("tab_id must be 1..=64 ASCII [A-Za-z0-9._-]".into());
+    }
+    let sides = parse_authorized_sides(peer_uid, authorized_sides)?;
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        s.external_plugin_tabs.remove(&(conn_id, tab_id));
+        return Ok(());
+    }
+    if title.len() > 64 {
+        return Err("tab title must be at most 64 bytes".into());
+    }
+    if panel.len() > 64 || columns.len() > 32 || running_rows.len() > 256 || body_rows.len() > 2000 || warnings.len() > 64 {
+        return Err("plugin tab exceeds bounded display limits".into());
+    }
+    s.external_plugin_tabs.insert(
+        (conn_id, tab_id.clone()),
+        ExternalPluginTab {
+            conn_id,
+            peer_uid,
+            plugin: plugin_name.to_string(),
+            tab_id,
+            title,
+            authorized_sides: sides,
+            panel,
+            columns,
+            running_rows,
+            body_rows,
+            warnings,
+            updated_at: now_unix(),
+        },
+    );
+    Ok(())
+}
+
 /// Fail-closed cleanup when a provider connection drops: immediately unregisters every GPU owned
-/// by `conn_id`, clears its plugin status banner, and notifies all running jobs assigned to them.
+/// by `conn_id`, clears its plugin status banner and tabs, and notifies all running jobs assigned to them.
 pub fn disconnect_provider(d: &Daemon, s: &mut State, conn_id: u64) -> usize {
     s.external_plugins.remove(&conn_id);
+    s.external_plugin_tabs.retain(|(owner, _), _| *owner != conn_id);
     let owned: Vec<String> = s
         .external_gpus
         .iter()

@@ -652,6 +652,8 @@ pub struct State {
     pub external_gpus: BTreeMap<String, super::external::ExternalGpu>,
     /// Active external GPU plugin status entries, keyed by provider `conn_id`.
     pub external_plugins: BTreeMap<u64, super::external::ExternalPlugin>,
+    /// Plugin-owned UI tabs, keyed by `(conn_id, tab_id)`.
+    pub external_plugin_tabs: BTreeMap<(u64, String), super::external::ExternalPluginTab>,
     /// Monotonic sequence number for external GPU loss events.
     pub external_loss_seq: u64,
 }
@@ -699,6 +701,7 @@ impl State {
             host_cache_current: None,
             external_gpus: BTreeMap::new(),
             external_plugins: BTreeMap::new(),
+            external_plugin_tabs: BTreeMap::new(),
             external_loss_seq: 0,
         }
     }

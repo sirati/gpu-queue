@@ -457,6 +457,10 @@ pub struct ExecutionTarget {
     pub gpu_name_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_id: Option<String>,
+    /// Explicit OpSec clearance flag: only jobs with effective OpSec (`Some(true)` or `None` with
+    /// `runner == "opsec"`) may be scheduled onto untrusted external devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opsec: Option<bool>,
 }
 
 impl Default for ExecutionTarget {
@@ -473,6 +477,7 @@ impl Default for ExecutionTarget {
             min_pcie_bw_gbps: None,
             gpu_name_contains: None,
             gpu_id: None,
+            opsec: None,
         }
     }
 }
@@ -482,6 +487,13 @@ impl ExecutionTarget {
     /// Defaults to `true` whenever `allow_external` is true unless explicitly set to `false`.
     pub fn effective_prefer_external(&self) -> bool {
         self.allow_external && self.prefer_external.unwrap_or(self.allow_external)
+    }
+
+    /// True when this job is cleared to move onto untrusted external devices (either explicit
+    /// `opsec: Some(true)` or `runner == "opsec"` without `opsec: Some(false)`).
+    pub fn effective_opsec(&self) -> bool {
+        self.opsec
+            .unwrap_or_else(|| self.runner.as_deref() == Some("opsec"))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -621,6 +633,24 @@ pub struct ExternalGpuRegistration {
     pub pcie_bw_gbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_per_hour_usd: Option<f64>,
+    /// Whole-machine hourly rental cost in USD when multiple GPUs share `instance_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_price_per_hour_usd: Option<f64>,
+    /// Total host RAM of the remote machine in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_total_bytes: Option<u64>,
+    /// Currently used host RAM of the remote machine in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_used_bytes: Option<u64>,
+    /// Unix timestamp when this remote machine rental began (falls back to `registered_at` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rented_since: Option<f64>,
+    /// Cumulative spend in USD for this remote machine (estimated from hourly rate * rented time if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<f64>,
+    /// True (default) for untrusted external hosts (e.g. rented cloud GPUs): only OpSec-cleared jobs may run.
+    #[serde(default = "default_true")]
+    pub untrusted: bool,
     #[serde(default)]
     pub interruptible: bool,
     #[serde(default = "default_true")]
@@ -662,6 +692,14 @@ pub enum ProviderCmd {
         process_count: Option<usize>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        host_ram_used_bytes: Option<u64>,
+        #[serde(default)]
+        host_ram_total_bytes: Option<u64>,
+        #[serde(default)]
+        spent_usd: Option<f64>,
+        #[serde(default)]
+        machine_price_per_hour_usd: Option<f64>,
     },
     DrainGpu {
         gpu_id: String,
@@ -683,6 +721,59 @@ pub enum ProviderCmd {
         #[serde(default)]
         authorized_sides: Vec<String>,
     },
+    /// Publishes or updates a plugin-owned tab rendered inside `gpu-run status --live`
+    /// (strictly scoped by `authorized_sides`; empty `title` removes `tab_id`).
+    UpdatePluginTab {
+        tab_id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        authorized_sides: Vec<String>,
+        #[serde(default)]
+        panel: Vec<String>,
+        #[serde(default)]
+        columns: Vec<PluginTableColumn>,
+        #[serde(default)]
+        running_rows: Vec<Vec<String>>,
+        #[serde(default)]
+        body_rows: Vec<Vec<String>>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginAlign {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTableColumn {
+    pub title: String,
+    #[serde(default)]
+    pub align: PluginAlign,
+}
+
+/// Authorized-viewer representation of a plugin-owned UI tab in `Status` / `status --live`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginTabView {
+    pub tab_id: String,
+    pub plugin: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<PluginTableColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub updated_at: f64,
 }
 
 /// Daemon -> provider events on an `external_provider` session.
@@ -718,6 +809,24 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_pcie_bw_gbps: Option<f64>,
     },
+    /// Notifies `watch_ui: true` plugins whether any live viewer (`status --live`) is connected
+    /// so plugins only refresh UI tabs while a human is watching (0% idle CPU otherwise).
+    UiWatchers {
+        active: bool,
+    },
+}
+
+/// Summary of an active job running on an external GPU slot (shown in the remote machine/GPU panel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalGpuJobSummary {
+    pub id: u64,
+    pub handle: String,
+    pub category: Category,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub opsec: bool,
 }
 
 /// Authorized-viewer representation of an external GPU slot in `Status`. Never carries `endpoint`.
@@ -738,6 +847,18 @@ pub struct ExternalGpuView {
     pub pcie_bw_gbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_per_hour_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_price_per_hour_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rented_since: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<f64>,
+    #[serde(default = "default_true")]
+    pub untrusted: bool,
     #[serde(default)]
     pub interruptible: bool,
     #[serde(default = "default_true")]
@@ -749,6 +870,8 @@ pub struct ExternalGpuView {
     pub active_jobs: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_job_details: Vec<ExternalGpuJobSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_util_pct: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1171,10 @@ pub enum Request {
         /// the peer UID's own side; zero polling and zero live NVML poller wakeups).
         #[serde(default)]
         watch_runners: Vec<String>,
+        /// When true, pushes `ProviderEvent::UiWatchers { active }` whenever live viewers connect
+        /// or disconnect so plugin-tab publishers use 0% CPU when nobody has `status --live` open.
+        #[serde(default)]
+        watch_ui: bool,
     },
 }
 
@@ -2128,6 +2255,9 @@ pub struct Status {
     /// External GPU plugins authorized for this viewer that published a status summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_plugins: Vec<ExternalPluginView>,
+    /// Plugin-owned UI tabs authorized for this viewer, rendered as clickable tabs in `status --live`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_tabs: Vec<PluginTabView>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----

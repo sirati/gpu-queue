@@ -7,6 +7,7 @@
 //!   scrolled rows fit underneath; on shorter screens they scroll vertically along with the rest of the table.
 //! - Column configuration modal (`c`): reorder, show/hide, per-column or all-column shorthand toggle, and Save button (`s`/`S`)
 //!   persisting to `~/.config/gpu-queue/live.json`.
+use std::collections::HashMap;
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
@@ -26,9 +27,63 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Terminal;
 
 use crate::cells;
+use crate::compile_tab::COMPILE_TAB_ID;
 use crate::live_config::{default_columns, ColId, ColumnPref, LivePrefs};
-use crate::protocol::Status;
+use crate::protocol::{PluginTabView, Status};
 use crate::status_view::{self, LiveFrame, Tooltip};
+
+pub const GPU_TAB_ID: &str = "gpu-queue";
+
+/// One selectable tab in the top bar of `gpu-run status --live`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabEntry {
+    pub id: String,
+    pub title: String,
+}
+
+impl TabEntry {
+    pub fn gpu() -> Self {
+        Self {
+            id: GPU_TAB_ID.into(),
+            title: "GPU Queue".into(),
+        }
+    }
+}
+
+/// Builds the top tab bar line and clickable display-column spans `(tab_index, start_col, end_col)`.
+pub fn tab_bar_spans(
+    tabs: &[TabEntry],
+    active_idx: usize,
+) -> (Line<'static>, Vec<(usize, usize, usize)>) {
+    let mut spans = Vec::with_capacity(tabs.len() * 2 + 2);
+    let mut hit_spans = Vec::with_capacity(tabs.len());
+    let mut col = 0usize;
+    for (idx, tab) in tabs.iter().enumerate() {
+        if idx > 0 {
+            let sep = " │ ";
+            col += cells::width(sep);
+            spans.push(Span::raw(sep));
+        }
+        let label = if idx < 9 {
+            format!(" {}: {} ", idx + 1, cells::printable(&tab.title))
+        } else {
+            format!(" {} ", cells::printable(&tab.title))
+        };
+        let w = cells::width(&label);
+        hit_spans.push((idx, col, col + w));
+        col += w;
+        if idx == active_idx {
+            spans.push(Span::styled(
+                label,
+                Style::new().reversed().add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::raw(label));
+        }
+    }
+    spans.push(Span::raw("   (Tab / Shift+Tab / 1-9 / click)"));
+    (Line::from(spans), hit_spans)
+}
 
 /// Columns one horizontal arrow press moves.
 const COLUMN_STEP: usize = 8;
@@ -82,6 +137,9 @@ pub enum Key {
     OpenConfig,
     ToggleAllShort,
     ToggleShort,
+    TabNext,
+    TabPrev,
+    TabSelect(usize),
     SaveConfig,
     SaveAs,
     LoadLayout,
@@ -126,7 +184,9 @@ fn token(bytes: &[u8]) -> Token {
         [b'G' | b'L', ..] => Token::Read(Some(Key::End), 1),
         [b'c' | b'C', ..] => Token::Read(Some(Key::OpenConfig), 1),
         [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
-        [b't' | b'T' | b'\t', ..] => Token::Read(Some(Key::ToggleShort), 1),
+        [b't' | b'T', ..] => Token::Read(Some(Key::ToggleShort), 1),
+        [b'\t', ..] => Token::Read(Some(Key::TabNext), 1),
+        [b @ b'1'..=b'9', ..] => Token::Read(Some(Key::TabSelect((b - b'1') as usize)), 1),
         [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
         [b'a' | b'A', ..] => Token::Read(Some(Key::SaveAs), 1),
         [b'o' | b'O', ..] => Token::Read(Some(Key::LoadLayout), 1),
@@ -153,7 +213,7 @@ fn meta_control(rest: &[u8]) -> Token {
         }
         Some(_) => Token::Read(None, 3),
         None if rest.len() < SEQUENCE_MAX => Token::Rest,
-        None => Token::Read(None, 3),
+        None => Token::Read(None, rest.len() + 3),
     }
 }
 
@@ -173,7 +233,7 @@ fn control(rest: &[u8]) -> Token {
         }
         Some(_) => Token::Read(None, 2),
         None if rest.len() < SEQUENCE_MAX => Token::Rest,
-        None => Token::Read(None, 2),
+        None => Token::Read(None, rest.len() + 2),
     }
 }
 
@@ -247,6 +307,9 @@ fn control_key(parameters: &[u8], last: u8) -> Option<Key> {
         return parse_sgr_mouse(sgr, last);
     }
     if parameters.is_empty() {
+        if last == b'Z' {
+            return Some(Key::TabPrev);
+        }
         return cursor(last).or_else(|| rxvt_modified_cursor(last));
     }
     let (first, second) = match parameters.iter().position(|&b| b == b';') {
@@ -364,6 +427,7 @@ impl Page {
 /// Computed vertical geometry of a `LiveFrame` on a terminal of `screen_rows` rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveLayout {
+    pub tab_bar_rows: usize,
     pub panel_rows: usize,
     pub header_rows: usize,
     pub header_y: usize,
@@ -375,11 +439,15 @@ pub struct LiveLayout {
 
 impl LiveLayout {
     pub fn compute(frame: &LiveFrame, screen_rows: usize) -> Self {
-        let usable = screen_rows.saturating_sub(1); // 1 row reserved for bottom status bar
+        Self::compute_with_tabs(frame, screen_rows, 0)
+    }
+
+    pub fn compute_with_tabs(frame: &LiveFrame, screen_rows: usize, tab_bar_rows: usize) -> Self {
+        let usable = screen_rows.saturating_sub(1 + tab_bar_rows); // 1 row reserved for bottom status bar
         let panel_rows = frame.panel.len().min(usable);
         let after_panel = usable - panel_rows;
         let header_rows = usize::from(!frame.header.is_empty() && after_panel > 0);
-        let header_y = panel_rows;
+        let header_y = tab_bar_rows + panel_rows;
         let after_header = after_panel - header_rows;
         let pinned_needed = if frame.running_rows.is_empty() {
             0
@@ -401,6 +469,7 @@ impl LiveLayout {
             (0, after_header, total)
         };
         Self {
+            tab_bar_rows,
             panel_rows,
             header_rows,
             header_y,
@@ -550,6 +619,9 @@ pub struct LiveState {
     /// Last `prefs.columns` persisted to `config_path` (for change-only auto-save).
     last_persisted_columns: Vec<ColumnPref>,
     pub window: Window,
+    pub active_tab: String,
+    pub tabs: Vec<TabEntry>,
+    tab_windows: HashMap<String, Window>,
     pub drag_col: Option<ColId>,
     drag_changed: bool,
     pub dialog_mode: DialogMode,
@@ -586,6 +658,9 @@ impl LiveState {
             config_path,
             last_persisted_columns: initial.clone(),
             window: Window::default(),
+            active_tab: GPU_TAB_ID.into(),
+            tabs: vec![TabEntry::gpu()],
+            tab_windows: HashMap::new(),
             drag_col: None,
             drag_changed: false,
             dialog_mode: DialogMode::Closed,
@@ -641,6 +716,67 @@ impl LiveState {
 
     pub fn dialog_open(&self) -> bool {
         self.dialog_mode != DialogMode::Closed
+    }
+
+    pub fn is_gpu_tab(&self) -> bool {
+        self.active_tab == GPU_TAB_ID
+    }
+
+    pub fn tab_bar_rows(&self) -> usize {
+        usize::from(self.tabs.len() > 1)
+    }
+
+    pub fn active_tab_index(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| t.id == self.active_tab)
+            .unwrap_or(0)
+    }
+
+    /// Updates available tabs and falls back cleanly to the GPU Queue tab if the active plugin tab vanished.
+    pub fn sync_tabs(&mut self, tabs: Vec<TabEntry>) -> bool {
+        let tabs = if tabs.is_empty() {
+            vec![TabEntry::gpu()]
+        } else {
+            tabs
+        };
+        let mut changed = self.tabs != tabs;
+        self.tabs = tabs;
+        if !self.tabs.iter().any(|t| t.id == self.active_tab) {
+            self.tab_windows.insert(self.active_tab.clone(), self.window);
+            self.active_tab = self.tabs[0].id.clone();
+            self.window = self
+                .tab_windows
+                .get(&self.active_tab)
+                .copied()
+                .unwrap_or_default();
+            self.drag_col = None;
+            self.active_tooltip = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Switches to `tabs[idx]`, preserving independent scroll position per tab.
+    pub fn switch_tab(&mut self, idx: usize) -> bool {
+        let Some(target) = self.tabs.get(idx) else {
+            return false;
+        };
+        if target.id == self.active_tab {
+            return false;
+        }
+        let next_id = target.id.clone();
+        self.tab_windows.insert(self.active_tab.clone(), self.window);
+        self.active_tab = next_id;
+        self.window = self
+            .tab_windows
+            .get(&self.active_tab)
+            .copied()
+            .unwrap_or_default();
+        self.drag_col = None;
+        self.drag_changed = false;
+        self.active_tooltip = None;
+        true
     }
 
     pub fn is_text_input(&self) -> bool {
@@ -835,22 +971,68 @@ impl LiveState {
         if self.dialog_open() {
             return self.handle_dialog_key(key, rows, cols);
         }
-        let layout = LiveLayout::compute(frame, rows);
+        let tab_rows = self.tab_bar_rows();
+        let layout = LiveLayout::compute_with_tabs(frame, rows, tab_rows);
         match key {
             Key::Quit => return (true, false, false),
+            Key::TabNext => {
+                if self.tabs.len() > 1 {
+                    let next = (self.active_tab_index() + 1) % self.tabs.len();
+                    if self.switch_tab(next) {
+                        return (false, true, true);
+                    }
+                }
+                return (false, false, false);
+            }
+            Key::TabPrev => {
+                if self.tabs.len() > 1 {
+                    let cur = self.active_tab_index();
+                    let prev = if cur == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        cur - 1
+                    };
+                    if self.switch_tab(prev) {
+                        return (false, true, true);
+                    }
+                }
+                return (false, false, false);
+            }
+            Key::TabSelect(idx) => {
+                if self.tabs.len() > 1 && self.switch_tab(idx) {
+                    return (false, true, true);
+                }
+                return (false, false, false);
+            }
             Key::OpenConfig => {
+                if !self.is_gpu_tab() {
+                    self.set_toast("Column settings apply to the GPU Queue tab");
+                    return (false, false, true);
+                }
                 self.open_dialog(DialogMode::Columns);
                 return (false, false, true);
             }
             Key::LoadLayout => {
+                if !self.is_gpu_tab() {
+                    self.set_toast("Column layouts apply to the GPU Queue tab");
+                    return (false, false, true);
+                }
                 self.open_dialog(DialogMode::LoadLayout);
                 return (false, false, true);
             }
             Key::SaveAs => {
+                if !self.is_gpu_tab() {
+                    self.set_toast("Column layouts apply to the GPU Queue tab");
+                    return (false, false, true);
+                }
                 self.open_dialog(DialogMode::SaveAs);
                 return (false, false, true);
             }
             Key::ToggleAllShort => {
+                if !self.is_gpu_tab() {
+                    self.set_toast("Short mode applies to the GPU Queue tab");
+                    return (false, false, true);
+                }
                 self.prefs.toggle_all_short();
                 self.persist_current_columns_if_changed();
                 self.set_toast(if self.prefs.all_short() {
@@ -861,12 +1043,28 @@ impl LiveState {
                 return (false, true, true);
             }
             Key::SaveConfig => {
+                if !self.is_gpu_tab() {
+                    self.set_toast("Column settings apply to the GPU Queue tab");
+                    return (false, false, true);
+                }
                 self.save_current_explicit();
                 return (false, false, true);
             }
             Key::MouseDown { col, row } => {
                 self.hover = Some((col, row));
-                if layout.header_rows > 0 && usize::from(row) == layout.header_y {
+                if tab_rows > 0 && row == 0 {
+                    let (_, hit_spans) = tab_bar_spans(&self.tabs, self.active_tab_index());
+                    let x = usize::from(col);
+                    if let Some((idx, _, _)) =
+                        hit_spans.into_iter().find(|&(_, s, e)| x >= s && x < e)
+                    {
+                        if self.switch_tab(idx) {
+                            return (false, true, true);
+                        }
+                    }
+                    return (false, false, false);
+                }
+                if self.is_gpu_tab() && layout.header_rows > 0 && usize::from(row) == layout.header_y {
                     let x = usize::from(col) + self.window.left;
                     self.drag_col = frame.column_at(x);
                     self.drag_changed = false;
@@ -1127,7 +1325,7 @@ impl LiveState {
                 self.prefs.toggle_enabled(self.dialog_cursor);
                 (false, true, true)
             }
-            Key::ToggleShort | Key::Enter => {
+            Key::ToggleShort | Key::TabNext | Key::Enter => {
                 self.prefs.toggle_short(self.dialog_cursor);
                 (false, true, true)
             }
@@ -1251,14 +1449,15 @@ enum Input {
     Interrupted,
 }
 
-/// Stream update pushed from the status-watcher thread to the live TUI.
+/// Stream update pushed from producer threads to the live TUI.
 #[derive(Debug, Clone)]
 pub enum LiveUpdate {
     Status(Box<Status>),
     Error(String),
+    LocalTab(Option<Box<PluginTabView>>),
 }
 
-/// Delivers pushed status updates to the live view from a producer thread. Returns `false` once closed.
+/// Delivers pushed status or local-tab updates to the live view from a producer thread. Returns `false` once closed.
 pub struct LiveSink {
     made: mpsc::Sender<LiveUpdate>,
     wake: UnixStream,
@@ -1271,6 +1470,17 @@ impl LiveSink {
         }
         let _ = (&self.wake).write_all(&[0]);
         true
+    }
+
+    pub fn try_clone(&self) -> Result<LiveSink, String> {
+        let wake = self
+            .wake
+            .try_clone()
+            .map_err(|e| format!("live view sink clone: {e}"))?;
+        Ok(LiveSink {
+            made: self.made.clone(),
+            wake,
+        })
     }
 }
 
@@ -1295,17 +1505,23 @@ impl Updates {
         Ok(Updates { rx, woken })
     }
 
-    fn newest(&self) -> Result<Option<LiveUpdate>, String> {
+    /// Drains all queued updates, preserving the newest status/error and newest local tab separately
+    /// so a fast status tick never drops a local compile-tab refresh.
+    fn drain_latest(&self) -> Result<(Option<LiveUpdate>, Option<Option<PluginTabView>>), String> {
         let mut announced = [0u8; 64];
         while (&self.woken)
             .read(&mut announced)
             .is_ok_and(|read| read > 0)
         {}
-        let mut newest = None;
+        let mut newest_status = None;
+        let mut newest_local_tab = None;
         loop {
             match self.rx.try_recv() {
-                Ok(frame) => newest = Some(frame),
-                Err(TryRecvError::Empty) => return Ok(newest),
+                Ok(LiveUpdate::LocalTab(tab)) => {
+                    newest_local_tab = Some(tab.map(|b| *b));
+                }
+                Ok(other) => newest_status = Some(other),
+                Err(TryRecvError::Empty) => return Ok((newest_status, newest_local_tab)),
                 Err(TryRecvError::Disconnected) => {
                     return Err("live view: its lines stopped coming".into())
                 }
@@ -1531,11 +1747,12 @@ impl Screen {
         let panel_text = text_lines(&frame.panel);
         let status_text = cells::printable(status_bar);
         let (top, left) = state.window.offset();
+        let tab_rows = state.tab_bar_rows();
         let drawn = self.terminal.draw(|f| {
             let area = f.area();
             let rows = usize::from(area.height);
             let cols = usize::from(area.width);
-            let layout = LiveLayout::compute(frame, rows);
+            let layout = LiveLayout::compute_with_tabs(frame, rows, tab_rows);
             let full_w = frame.table_width().max(cols + usize::from(left));
 
             let mut header_line = cells::printable(&frame.header);
@@ -1550,16 +1767,22 @@ impl Screen {
             };
 
             let constraints = [
+                Constraint::Length(u16::try_from(layout.tab_bar_rows).unwrap_or(0)),
                 Constraint::Length(u16::try_from(layout.panel_rows).unwrap_or(u16::MAX)),
                 Constraint::Length(u16::try_from(layout.header_rows).unwrap_or(0)),
                 Constraint::Length(u16::try_from(layout.pinned_rows).unwrap_or(0)),
                 Constraint::Fill(1),
                 Constraint::Length(1),
             ];
-            let [panel_area, header_area, pinned_area, body_area, bar_area] =
+            let [tab_area, panel_area, header_area, pinned_area, body_area, bar_area] =
                 Layout::vertical(constraints).areas(area);
 
-            // 1. GPU info + active processes: NEVER scrolls horizontally!
+            // 0. Optional top tab bar when plugin / compile-queue tabs are present.
+            if layout.tab_bar_rows > 0 {
+                let (line, _) = tab_bar_spans(&state.tabs, state.active_tab_index());
+                f.render_widget(Paragraph::new(line), tab_area);
+            }
+            // 1. GPU/device panel: NEVER scrolls horizontally!
             if layout.panel_rows > 0 {
                 f.render_widget(Paragraph::new(panel_text).scroll((0, 0)), panel_area);
             }
@@ -1919,7 +2142,22 @@ pub fn resolve_hover_tooltip(
     col: u16,
     row: u16,
 ) -> Option<Tooltip> {
-    let layout = LiveLayout::compute(frame, rows);
+    resolve_hover_tooltip_with_tabs(status, show_command, prefs, frame, window, rows, 0, col, row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_hover_tooltip_with_tabs(
+    status: &Status,
+    show_command: bool,
+    prefs: &LivePrefs,
+    frame: &LiveFrame,
+    window: Window,
+    rows: usize,
+    tab_bar_rows: usize,
+    col: u16,
+    row: u16,
+) -> Option<Tooltip> {
+    let layout = LiveLayout::compute_with_tabs(frame, rows, tab_bar_rows);
     let x = usize::from(col) + window.left;
     let col_id = frame.strict_column_at(x)?;
     let y = usize::from(row);
@@ -1961,18 +2199,64 @@ pub fn resolve_hover_tooltip(
     status_view::cell_tooltip(status, show_command, prefs, row_key, col_id)
 }
 
-fn render_update(
+fn collect_tabs(
     update: Option<&LiveUpdate>,
+    local_tab: Option<&PluginTabView>,
+) -> Vec<TabEntry> {
+    let mut tabs = vec![TabEntry::gpu()];
+    let mut has_compile = false;
+    if let Some(LiveUpdate::Status(s)) = update {
+        for t in &s.plugin_tabs {
+            if t.tab_id == COMPILE_TAB_ID {
+                has_compile = true;
+            }
+            if !tabs.iter().any(|e| e.id == t.tab_id) {
+                tabs.push(TabEntry {
+                    id: t.tab_id.clone(),
+                    title: t.title.clone(),
+                });
+            }
+        }
+    }
+    if !has_compile {
+        if let Some(t) = local_tab {
+            if !tabs.iter().any(|e| e.id == t.tab_id) {
+                tabs.push(TabEntry {
+                    id: t.tab_id.clone(),
+                    title: t.title.clone(),
+                });
+            }
+        }
+    }
+    tabs
+}
+
+fn render_active_tab(
+    active_tab: &str,
+    update: Option<&LiveUpdate>,
+    local_tab: Option<&PluginTabView>,
     show_command: bool,
     prefs: &LivePrefs,
 ) -> LiveFrame {
+    if active_tab != GPU_TAB_ID {
+        if let Some(LiveUpdate::Status(s)) = update {
+            if let Some(tab) = s.plugin_tabs.iter().find(|t| t.tab_id == active_tab) {
+                return status_view::plugin_tab_frame(tab);
+            }
+        }
+        if let Some(tab) = local_tab {
+            if tab.tab_id == active_tab {
+                return status_view::plugin_tab_frame(tab);
+            }
+        }
+    }
     match update {
         Some(LiveUpdate::Status(s)) => status_view::live_frame(s, show_command, prefs),
         Some(LiveUpdate::Error(msg)) => LiveFrame {
             panel: vec![msg.clone()],
             ..LiveFrame::default()
         },
-        None => LiveFrame::default(),
+        Some(LiveUpdate::LocalTab(_)) | None => LiveFrame::default(),
     }
 }
 
@@ -1985,6 +2269,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
         .unwrap_or_default();
     let mut state = LiveState::new_with_path(prefs, config_path);
     let mut last_update: Option<LiveUpdate> = None;
+    let mut local_tab: Option<PluginTabView> = None;
     let mut frame = LiveFrame::default();
     let mut pending: Vec<u8> = Vec::new();
     let mut last_size = (0, 0);
@@ -1995,7 +2280,8 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             last_size = (rows, columns);
             dirty = true;
         }
-        let layout = LiveLayout::compute(&frame, rows);
+        let tab_rows = state.tab_bar_rows();
+        let layout = LiveLayout::compute_with_tabs(&frame, rows, tab_rows);
         let bounded = state.window.within_bounds(
             layout.scroll_total,
             frame.table_width(),
@@ -2006,19 +2292,21 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             state.window = bounded;
             dirty = true;
         }
-        let next_tooltip = if !state.dialog_open() && state.drag_col.is_none() {
+        let next_tooltip = if state.is_gpu_tab() && !state.dialog_open() && state.drag_col.is_none()
+        {
             state.hover.and_then(|(mx, my)| {
                 let status = match last_update.as_ref() {
                     Some(LiveUpdate::Status(s)) => s.as_ref(),
                     _ => return None,
                 };
-                resolve_hover_tooltip(
+                resolve_hover_tooltip_with_tabs(
                     status,
                     show_command,
                     &state.prefs,
                     &frame,
                     state.window,
                     rows,
+                    tab_rows,
                     mx,
                     my,
                 )
@@ -2035,22 +2323,39 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             let status_bar = if let Some(msg) = state.active_toast() {
                 format!(" {msg}")
             } else {
-                let drag_hint = match state.drag_col {
-                    Some(c) => format!("  [dragging {}]", c.display_label()),
-                    None => String::new(),
+                let tabs_hint = if state.tabs.len() > 1 {
+                    "  Tab/1-9 tabs"
+                } else {
+                    ""
                 };
-                let short_hint = if state.prefs.all_short() { "full" } else { "short" };
-                format!(
-                    " q quit  c cols  o load  m {short_hint}  s save  drag hdr  rows {}-{} of {}, col {}{drag_hint}",
-                    if layout.scroll_total == 0 {
-                        0
+                let row_lo = if layout.scroll_total == 0 {
+                    0
+                } else {
+                    state.window.top + 1
+                };
+                let row_hi = (state.window.top + layout.scroll_height).min(layout.scroll_total);
+                if state.is_gpu_tab() {
+                    let drag_hint = match state.drag_col {
+                        Some(c) => format!("  [dragging {}]", c.display_label()),
+                        None => String::new(),
+                    };
+                    let short_hint = if state.prefs.all_short() {
+                        "full"
                     } else {
-                        state.window.top + 1
-                    },
-                    (state.window.top + layout.scroll_height).min(layout.scroll_total),
-                    layout.scroll_total,
-                    state.window.left + 1,
-                )
+                        "short"
+                    };
+                    format!(
+                        " q quit{tabs_hint}  c cols  o load  m {short_hint}  s save  drag hdr  rows {row_lo}-{row_hi} of {}, col {}{drag_hint}",
+                        layout.scroll_total,
+                        state.window.left + 1,
+                    )
+                } else {
+                    format!(
+                        " q quit{tabs_hint}  arrows/wheel scroll  rows {row_lo}-{row_hi} of {}, col {}",
+                        layout.scroll_total,
+                        state.window.left + 1,
+                    )
+                }
             };
             screen.draw_live(&frame, &state, &status_bar)?;
             dirty = false;
@@ -2065,7 +2370,13 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                     pending.clear();
                     let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&bytes);
                     if prefs_changed {
-                        frame = render_update(last_update.as_ref(), show_command, &state.prefs);
+                        frame = render_active_tab(
+                            &state.active_tab,
+                            last_update.as_ref(),
+                            local_tab.as_ref(),
+                            show_command,
+                            &state.prefs,
+                        );
                         dirty = true;
                     } else if text_dirty {
                         dirty = true;
@@ -2079,10 +2390,29 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                 }
             }
             (Input::Refreshed, _) => {
-                if let Some(next) = updates.newest()? {
+                let (next_status, next_local_tab) = updates.drain_latest()?;
+                let mut updated = false;
+                if let Some(next) = next_status {
                     last_update = Some(next);
-                    let next_frame =
-                        render_update(last_update.as_ref(), show_command, &state.prefs);
+                    updated = true;
+                }
+                if let Some(tab) = next_local_tab {
+                    if local_tab != tab {
+                        local_tab = tab;
+                        updated = true;
+                    }
+                }
+                if updated {
+                    if state.sync_tabs(collect_tabs(last_update.as_ref(), local_tab.as_ref())) {
+                        dirty = true;
+                    }
+                    let next_frame = render_active_tab(
+                        &state.active_tab,
+                        last_update.as_ref(),
+                        local_tab.as_ref(),
+                        show_command,
+                        &state.prefs,
+                    );
                     if next_frame != frame {
                         frame = next_frame;
                         dirty = true;
@@ -2116,13 +2446,19 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             }
         };
         for key in pressed {
-            let (quit, prefs_changed, key_dirty) = state.handle_key(key, &frame, rows, columns);
+            let (quit, rerender, key_dirty) = state.handle_key(key, &frame, rows, columns);
             if quit {
                 state.persist_current_columns_if_changed();
                 return Ok(());
             }
-            if prefs_changed {
-                frame = render_update(last_update.as_ref(), show_command, &state.prefs);
+            if rerender {
+                frame = render_active_tab(
+                    &state.active_tab,
+                    last_update.as_ref(),
+                    local_tab.as_ref(),
+                    show_command,
+                    &state.prefs,
+                );
                 dirty = true;
             } else if key_dirty {
                 dirty = true;
@@ -2158,7 +2494,8 @@ mod tests {
                 none
             )
         );
-        assert_eq!(keys(b"x\x1b[Zq"), (vec![Key::Quit], none));
+        assert_eq!(keys(b"x\x1b[Wq"), (vec![Key::Quit], none));
+        assert_eq!(keys(b"\x1b[Z"), (vec![Key::TabPrev], none));
         assert_eq!(keys(b"\x03\x1bx"), (vec![Key::Quit, Key::Quit], none));
     }
 
@@ -2757,5 +3094,95 @@ mod tests {
         assert!(after_restart.layouts.contains_key("compact"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_tab_switching_via_keyboard_and_mouse_preserves_scroll_state_and_handles_tab_bar_layout() {
+        let mut st = LiveState::default();
+        assert_eq!(st.tab_bar_rows(), 0, "single tab hides top tab bar");
+        assert!(st.is_gpu_tab());
+
+        let tabs = vec![
+            TabEntry::gpu(),
+            TabEntry {
+                id: COMPILE_TAB_ID.into(),
+                title: "Compile Queue".into(),
+            },
+            TabEntry {
+                id: "vast-plugin".into(),
+                title: "Vast".into(),
+            },
+        ];
+        assert!(st.sync_tabs(tabs.clone()));
+        assert_eq!(st.tab_bar_rows(), 1);
+
+        let frame = LiveFrame {
+            panel: vec!["panel".into()],
+            header: "ID  STATE".into(),
+            body_rows: (0..40).map(|i| format!("{i}  queued")).collect(),
+            body_keys: vec![status_view::RowKey::Plugin; 40],
+            ..LiveFrame::default()
+        };
+        let layout = LiveLayout::compute_with_tabs(&frame, 20, st.tab_bar_rows());
+        assert_eq!(layout.tab_bar_rows, 1);
+        assert_eq!(layout.header_y, 2); // row 0 = tab bar, row 1 = panel, row 2 = header
+
+        // Scroll GPU tab down 5 rows.
+        for _ in 0..5 {
+            st.handle_key(Key::Down, &frame, 20, 80);
+        }
+        assert_eq!(st.window.top, 5);
+
+        // Parse Tab / Shift+Tab / 1-9 key tokens.
+        assert_eq!(keys(b"\t\x1b[Z123").0, vec![
+            Key::TabNext,
+            Key::TabPrev,
+            Key::TabSelect(0),
+            Key::TabSelect(1),
+            Key::TabSelect(2),
+        ]);
+
+        // Click on tab 2 ("Compile Queue") on row 0.
+        let (_, hit_spans) = tab_bar_spans(&st.tabs, st.active_tab_index());
+        let (_, t2_start, _) = hit_spans[1];
+        let (quit, rerender, dirty) = st.handle_key(
+            Key::MouseDown {
+                col: t2_start as u16,
+                row: 0,
+            },
+            &frame,
+            20,
+            80,
+        );
+        assert!(!quit && rerender && dirty);
+        assert_eq!(st.active_tab, COMPILE_TAB_ID);
+        assert_eq!(st.window.top, 0, "fresh tab starts at top");
+
+        // Column config shortcut on non-GPU tab shows toast instead of opening GPU dialog.
+        st.handle_key(Key::OpenConfig, &frame, 20, 80);
+        assert!(!st.dialog_open());
+        assert!(st.active_toast().is_some());
+
+        // Scroll Compile Queue tab down 3 rows, then TabNext -> Vast, then TabSelect(0) -> GPU Queue.
+        for _ in 0..3 {
+            st.handle_key(Key::Down, &frame, 20, 80);
+        }
+        assert_eq!(st.window.top, 3);
+        st.handle_key(Key::TabNext, &frame, 20, 80);
+        assert_eq!(st.active_tab, "vast-plugin");
+        st.handle_key(Key::TabPrev, &frame, 20, 80);
+        assert_eq!(st.active_tab, COMPILE_TAB_ID);
+        assert_eq!(st.window.top, 3, "compile tab scroll offset preserved");
+        st.handle_key(Key::TabSelect(0), &frame, 20, 80);
+        assert_eq!(st.active_tab, GPU_TAB_ID);
+        assert_eq!(st.window.top, 5, "GPU tab scroll offset preserved");
+
+        // Switch to Vast tab and then remove it (e.g. plugin disconnected) -> falls back to GPU Queue.
+        st.handle_key(Key::TabSelect(2), &frame, 20, 80);
+        assert_eq!(st.active_tab, "vast-plugin");
+        st.sync_tabs(vec![TabEntry::gpu()]);
+        assert_eq!(st.active_tab, GPU_TAB_ID);
+        assert_eq!(st.tab_bar_rows(), 0);
+        assert_eq!(st.window.top, 5);
     }
 }

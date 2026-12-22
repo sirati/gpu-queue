@@ -32,6 +32,8 @@ pub struct Daemon {
     card_bump: watch::Sender<u64>,
     /// Active streaming viewers (`WatchStatus`, `WatchCard`) that keep the daemon's active card sampling cadence.
     live_watchers: AtomicUsize,
+    /// Broadcasts `true` while at least one live viewer is attached, `false` otherwise.
+    live_watch_state: watch::Sender<bool>,
     /// Wakes an idle poller immediately when the first live viewer connects.
     live_notify: Notify,
     /// Bumped by a change worth saving at once; an observation bumps only `bump`.
@@ -108,6 +110,7 @@ impl Daemon {
         let (bump, observed) = watch::channel(0);
         let (card_bump, _) = watch::channel(0);
         let (kept, worth_keeping) = watch::channel(0);
+        let (live_watch_state, _) = watch::channel(false);
         Ok(Arc::new(Daemon {
             config,
             config_path,
@@ -118,6 +121,7 @@ impl Daemon {
             bump,
             card_bump,
             live_watchers: AtomicUsize::new(0),
+            live_watch_state,
             live_notify: Notify::new(),
             kept,
             unsaved: (worth_keeping, observed),
@@ -221,12 +225,17 @@ impl Daemon {
     pub fn watch_live(self: &Arc<Self>) -> LiveWatch {
         if self.live_watchers.fetch_add(1, Ordering::AcqRel) == 0 {
             self.live_notify.notify_one();
+            self.live_watch_state.send_replace(true);
         }
         LiveWatch { daemon: self.clone() }
     }
 
     pub fn has_live_watchers(&self) -> bool {
         self.live_watchers.load(Ordering::Acquire) > 0
+    }
+
+    pub fn subscribe_live_watchers(&self) -> watch::Receiver<bool> {
+        self.live_watch_state.subscribe()
     }
 
     /// Until a live viewer connects while none was active.
@@ -261,7 +270,9 @@ pub struct LiveWatch {
 
 impl Drop for LiveWatch {
     fn drop(&mut self) {
-        self.daemon.live_watchers.fetch_sub(1, Ordering::AcqRel);
+        if self.daemon.live_watchers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.daemon.live_watch_state.send_replace(false);
+        }
     }
 }
 

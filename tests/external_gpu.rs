@@ -845,3 +845,185 @@ fn cooperative_yield_emits_visible_turn_receipt_alongside_queued_job() {
     h.run_ok(Who::Host, &["cancel", &coop_id.to_string()]);
     h.run_ok(Who::Host, &["cancel", &holder_id.to_string()]);
 }
+
+#[test]
+fn opsec_gate_blocks_non_opsec_jobs_on_untrusted_gpu_and_plugin_tabs_are_acl_isolated() {
+    use gpu_arbiter::protocol::Status;
+
+    let h = Harness::start("ext-opsec-tab", Opts::default());
+
+    // Occupy the local GPU so external routing decisions are unambiguous.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // Open a provider connection with `watch_ui: true` so it receives UiWatchers push events.
+    let writer = UnixStream::connect(h.sock(Who::Host)).unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut p = ProviderSession {
+        reader: BufReader::new(writer.try_clone().unwrap()),
+        writer,
+    };
+    p.send(&json!({
+        "op": "external_provider",
+        "provider": "vast",
+        "watch_runners": ["opsec", "custom"],
+        "watch_ui": true
+    }));
+    let hs = p.next(T).expect("handshake");
+    assert_eq!(hs["ok"], true, "{hs}");
+    let ui_init = p.until("initial ui_watchers false", |v| {
+        v["event"] == "ui_watchers" && v["active"] == false
+    });
+    assert_eq!(ui_init["active"], false);
+
+    // Connect a live WatchStatus stream -> provider immediately receives `ui_watchers { active: true }`!
+    let mut watch_stream = UnixStream::connect(h.sock(Who::Host)).unwrap();
+    watch_stream
+        .write_all(b"{\"op\":\"watch_status\"}\n")
+        .unwrap();
+    let ui_on = p.until("ui_watchers true", |v| {
+        v["event"] == "ui_watchers" && v["active"] == true
+    });
+    assert_eq!(ui_on["active"], true);
+
+    // Register an UNTRUSTED external GPU allowing both `opsec` and `custom` runners, with machine RAM/cost.
+    let mut reg_untrusted = reg_msg("vast-untrusted:0", 0, true);
+    reg_untrusted["allowed_runners"] = json!(["opsec", "custom"]);
+    reg_untrusted["untrusted"] = json!(true);
+    reg_untrusted["machine_price_per_hour_usd"] = json!(2.40);
+    reg_untrusted["host_ram_total_bytes"] = json!(64u64 << 30);
+    reg_untrusted["host_ram_used_bytes"] = json!(10u64 << 30);
+    reg_untrusted["spent_usd"] = json!(0.85);
+    assert_eq!(p.cmd(&reg_untrusted)["ok"], true);
+
+    // Non-OpSec custom-runner job MUST stay queued (blocked from untrusted GPU).
+    let blocked_custom = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--runner",
+            "custom",
+            "--external-only",
+        ],
+        &["sleep", "5"],
+    );
+    // Explicit `--no-opsec` job on `opsec` runner MUST also stay queued (blocked from untrusted GPU).
+    let blocked_no_opsec = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--runner",
+            "opsec",
+            "--no-opsec",
+            "--external-only",
+        ],
+        &["sleep", "5"],
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(h.job(Who::Host, blocked_custom)["state"], "queued");
+    assert_eq!(h.job(Who::Host, blocked_no_opsec)["state"], "queued");
+
+    // Explicit `--opsec` job IS admitted onto the untrusted GPU immediately!
+    let mut opsec_req = lease_req(
+        Some(ExecutionTarget {
+            runner: Some("custom".into()),
+            allow_local: false,
+            allow_external: true,
+            opsec: Some(true),
+            ..Default::default()
+        }),
+        false,
+    );
+    opsec_req.label = Some("opsec-cleared-job".into());
+    let mut opsec_lease = Lease::acquire(h.sock(Who::Host), opsec_req, |_| {}).expect("opsec lease");
+    assert_eq!(
+        opsec_lease.assignment.as_ref().unwrap().gpu_id,
+        "vast-untrusted:0"
+    );
+
+    // Check `active_job_details` and machine fields appear in host status.
+    let host_st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let gpu_v = host_st
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "vast-untrusted:0")
+        .expect("untrusted gpu in host status");
+    assert_eq!(gpu_v.machine_price_per_hour_usd, Some(2.40));
+    assert_eq!(gpu_v.host_ram_total_bytes, Some(64u64 << 30));
+    assert_eq!(gpu_v.spent_usd, Some(0.85));
+    assert_eq!(gpu_v.active_job_details.len(), 1);
+    assert_eq!(gpu_v.active_job_details[0].name, "opsec-cleared-job");
+    assert!(gpu_v.active_job_details[0].opsec);
+
+    // Publish a plugin UI tab scoped to host user only (`authorized_sides: ["self"]`).
+    let tab_ack = p.cmd(&json!({
+        "op": "update_plugin_tab",
+        "tab_id": "custom-monitor",
+        "title": "Vast Fleet",
+        "authorized_sides": ["self"],
+        "panel": ["fleet: 1 machine ($2.40/hr)"],
+        "columns": [{"title": "HOST", "align": "left"}, {"title": "GPUS", "align": "right"}],
+        "running_rows": [["vast-inst-42", "1"]],
+        "body_rows": [],
+        "warnings": []
+    }));
+    assert_eq!(tab_ack["ok"], true, "{tab_ack}");
+
+    // Host sees the plugin tab; container (`nointernet`) sees ZERO plugin tabs!
+    let host_st2: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    assert_eq!(host_st2.plugin_tabs.len(), 1);
+    assert_eq!(host_st2.plugin_tabs[0].tab_id, "custom-monitor");
+    assert_eq!(host_st2.plugin_tabs[0].title, "Vast Fleet");
+    let cont_st: Status = serde_json::from_value(h.status(Who::Cont)).unwrap();
+    assert!(
+        cont_st.plugin_tabs.is_empty(),
+        "container must never see host plugin tabs: {:?}",
+        cont_st.plugin_tabs
+    );
+
+    // Register a TRUSTED external GPU (`untrusted: false`) -> blocked_custom is admitted!
+    let mut reg_trusted = reg_msg("hetzner-trusted:0", 0, true);
+    reg_trusted["provider"] = json!("hetzner");
+    reg_trusted["instance_id"] = json!("hz-1");
+    reg_trusted["allowed_runners"] = json!(["custom"]);
+    reg_trusted["untrusted"] = json!(false);
+    assert_eq!(p.cmd(&reg_trusted)["ok"], true);
+    h.wait_job_state(Who::Host, blocked_custom, "running");
+    assert_eq!(
+        h.job(Who::Host, blocked_custom)["assigned_gpu"],
+        "hetzner-trusted:0"
+    );
+
+    // Drop the live watch stream -> provider receives `ui_watchers { active: false }`!
+    drop(watch_stream);
+    let ui_off = p.until("ui_watchers false", |v| {
+        v["event"] == "ui_watchers" && v["active"] == false
+    });
+    assert_eq!(ui_off["active"], false);
+
+    // Release opsec lease and disconnect provider -> fail-closed clears plugin tab immediately!
+    opsec_lease.release();
+    drop(p);
+    let deadline = Instant::now() + T;
+    loop {
+        let st_after: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        if st_after.plugin_tabs.is_empty() && st_after.external_gpus.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "disconnect must fail-closed clear plugin tabs and GPUs"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    h.run_ok(Who::Host, &["cancel", &blocked_custom.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &blocked_no_opsec.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}

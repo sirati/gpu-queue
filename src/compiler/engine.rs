@@ -1896,6 +1896,99 @@ impl Engine {
                     "features":["host-memory-admission","channel-owned-state","direct-compilation","compile-dependencies","compile-group-limit","typed-results","bounded-memory-backfill","admission-reasons","slot-share-fairness","two-thirds-subqueue-cap","separate-process-handoff","push-waits"]}),
                 )
             }
+            "live_status" => {
+                let now_wall = self.clock.wall();
+                let now_mono = self.clock.monotonic();
+                let held = self.holdings();
+                let subqueues: Vec<_> = self.progress.active().map(|id| &self.groups[id])
+                    .map(|g| json!({"group_id":g.group_id,"party":self.parties.of(&g.group_id),"priority":self.parties.priority(&g.group_id),
+                        "party_running":held.party.get(self.parties.of(&g.group_id)).copied().unwrap_or(0),
+                        "running":held.group.get(g.group_id.as_str()).copied().unwrap_or(0),
+                        "concurrency_limit":self.group_limit(g)})).collect();
+                let resources = self.sample.as_ref().map(|sample| {
+                    let (used, reserved) = self.reserved(sample);
+                    json!({"cores":sample.cores,"idle_slots":sample.idle,"assigned_cores":used,
+                        "available_memory_bytes":sample.available,"memory_capacity_bytes":sample.capacity,"reserved_memory_bytes":reserved,
+                        "minimum_memory_bytes":self.config.minimum_ram})
+                });
+                let running_jobs: Vec<_> = self.running.iter().map(|(job_id, r)| {
+                    let group_id = r.record["group_id"].as_str().unwrap_or("");
+                    let elapsed_secs = elapsed(&r.record, &self.instance.boot_id, now_mono);
+                    let label = r.record["job"]["metadata"]["label"]
+                        .as_str()
+                        .or_else(|| r.record["job"]["metadata"]["name"].as_str())
+                        .or_else(|| r.record["job"]["metadata"]["unit"].as_str())
+                        .unwrap_or("");
+                    json!({
+                        "job_id": job_id,
+                        "group_id": group_id,
+                        "party": self.parties.of(group_id),
+                        "priority": self.parties.priority(group_id),
+                        "execution_class": r.execution_class().as_str(),
+                        "memory_bytes": r.effective_memory_bytes(self.config.average_ram),
+                        "expected_memory_bytes": r.record["job"]["expected_memory_bytes"],
+                        "elapsed_seconds": elapsed_secs,
+                        "started_at": r.record["started_at"],
+                        "offloaded": r.offloaded(),
+                        "cpu": r.record["cpu"],
+                        "label": label,
+                    })
+                }).collect();
+                let mut queued_jobs = Vec::new();
+                let mut queued_total = 0usize;
+                for group_id in &self.order {
+                    let Some(group) = self.groups.get(group_id) else {
+                        continue;
+                    };
+                    if self.completed.contains_key(group_id) {
+                        continue;
+                    }
+                    let party = self.parties.of(group_id);
+                    let priority = self.parties.priority(group_id);
+                    let queued_at = self.submitted.get(group_id).copied();
+                    for job in &group.jobs {
+                        if self.running.contains_key(&job.job_id) || self.results.contains_key(&job.job_id) {
+                            continue;
+                        }
+                        queued_total += 1;
+                        if queued_jobs.len() < 200 {
+                            let label = job
+                                .metadata
+                                .get("label")
+                                .or_else(|| job.metadata.get("name"))
+                                .or_else(|| job.metadata.get("unit"))
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let pending_secs = queued_at.map(|t| (now_wall - t).max(0.0));
+                            queued_jobs.push(json!({
+                                "job_id": job.job_id,
+                                "group_id": group_id,
+                                "party": party,
+                                "priority": priority,
+                                "execution_class": job.execution_class.as_str(),
+                                "memory_bytes": job.memory_bytes,
+                                "expected_memory_bytes": job.expected_memory_bytes,
+                                "pending_seconds": pending_secs,
+                                "label": label,
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "protocol": 1,
+                    "pid": self.instance.pid,
+                    "draining": self.draining,
+                    "running": self.running.len(),
+                    "queued_total": queued_total,
+                    "resources": resources,
+                    "subqueues": subqueues,
+                    "host_memory": self.host_memory.health(self.sample.as_ref()),
+                    "host_exclusivity": self.exclusivity.health(),
+                    "lending": self.lending_health(),
+                    "running_jobs": running_jobs,
+                    "queued_jobs": queued_jobs,
+                }))
+            }
             "submit_group" => {
                 let group: Group =
                     serde_json::from_value(request["group"].clone()).map_err(|e| e.to_string())?;

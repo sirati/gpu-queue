@@ -29,7 +29,7 @@ usage: gpu-run [--socket PATH] COMMAND
          [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
           | --model-name M --purpose P] [--git-version SHA] [--git-branch BR] [--cluster ID]
          [--mean-power-alert W] [--mean-usage-alert PCT]
-         [--runner R] [--allow-external] [--no-local | --external-only] [--prefer-local]
+         [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
          [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
          [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
@@ -53,7 +53,7 @@ usage: gpu-run [--socket PATH] COMMAND
         [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
          | --model-name M --purpose P] [--git-version SHA] [--git-branch BR]
         [--mean-power-alert W] [--mean-usage-alert PCT]
-        [--runner R] [--allow-external] [--no-local | --external-only] [--prefer-local]
+        [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
         [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
@@ -289,6 +289,7 @@ struct SpecFlags {
     mean_power_alert_watts: Option<f64>,
     mean_usage_alert_percent: Option<f64>,
     runner: Option<String>,
+    opsec: Option<bool>,
     allow_external: bool,
     no_local: bool,
     prefer_local: bool,
@@ -376,6 +377,11 @@ impl SpecFlags {
                 );
             }
             cli::RUNNER => self.runner = Some(value()?),
+            cli::OPSEC => {
+                self.opsec = Some(true);
+                self.allow_external = true;
+            }
+            cli::NO_OPSEC => self.opsec = Some(false),
             cli::ALLOW_EXTERNAL => self.allow_external = true,
             cli::NO_LOCAL => self.no_local = true,
             cli::EXTERNAL_ONLY => {
@@ -441,6 +447,7 @@ impl SpecFlags {
             }
         }
         let has_target = self.runner.is_some()
+            || self.opsec.is_some()
             || self.allow_external
             || self.no_local
             || self.prefer_local
@@ -451,8 +458,11 @@ impl SpecFlags {
             || self.min_pcie_bw_gbps.is_some()
             || self.gpu_name_contains.is_some()
             || self.gpu_id.is_some();
+        let runner = self.runner.or_else(|| {
+            (self.opsec == Some(true) && self.allow_external).then(|| "opsec".to_string())
+        });
         let execution_target = has_target.then(|| ExecutionTarget {
-            runner: self.runner,
+            runner,
             allow_local: !self.no_local,
             allow_external: self.allow_external,
             prefer_external: if self.prefer_local {
@@ -469,6 +479,7 @@ impl SpecFlags {
             min_pcie_bw_gbps: self.min_pcie_bw_gbps,
             gpu_name_contains: self.gpu_name_contains,
             gpu_id: self.gpu_id,
+            opsec: self.opsec,
         });
         let agent_id = self.agent_id.or_else(agent_detect::detect_client_agent_id);
         let spec = JobSpec {
@@ -824,6 +835,8 @@ fn history(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
 const LIVE_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The queue and the card streamed over one persistent connection to gpu-switch, until the viewer quits.
+/// Also spawns a lightweight companion thread polling the local `doggy-compile` + `cute-remote-broker`
+/// services every 500 ms so the Compile Queue tab stays live (0% CPU when `status --live` is closed).
 fn live_status(
     socket: &Path,
     show_command: bool,
@@ -832,6 +845,22 @@ fn live_status(
     let socket = socket.to_path_buf();
     let refresh = Duration::from_millis(100);
     live::stream(refresh, show_command, move |sink| {
+        if let Ok(compile_sink) = sink.try_clone() {
+            let _ = std::thread::Builder::new()
+                .name("live-compile-tab".into())
+                .spawn(move || {
+                    let Ok(fetcher) = gpu_arbiter::compile_tab::CompileTabClient::new() else {
+                        return;
+                    };
+                    loop {
+                        let tab = fetcher.fetch().map(Box::new);
+                        if !compile_sink.send(live::LiveUpdate::LocalTab(tab)) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
+        }
         client::watch_status(&socket, LIVE_STATUS_TIMEOUT, refresh, |frame| {
             let msg = match frame {
                 Ok(mut s) => {
@@ -916,6 +945,7 @@ fn print_job(j: &OwnJob, show_command: bool) {
         if let Some(r) = &t.runner {
             parts.push(format!("runner={r}"));
         }
+        parts.push(format!("opsec={}", t.effective_opsec()));
         parts.push(format!("local={}", t.allow_local));
         parts.push(format!("external={}", t.allow_external));
         if t.allow_external {
