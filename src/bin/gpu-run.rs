@@ -377,10 +377,7 @@ impl SpecFlags {
                 );
             }
             cli::RUNNER => self.runner = Some(value()?),
-            cli::OPSEC => {
-                self.opsec = Some(true);
-                self.allow_external = true;
-            }
+            cli::OPSEC => self.opsec = Some(true),
             cli::NO_OPSEC => self.opsec = Some(false),
             cli::ALLOW_EXTERNAL => self.allow_external = true,
             cli::NO_LOCAL => self.no_local = true,
@@ -446,9 +443,13 @@ impl SpecFlags {
                 }
             }
         }
+        let allow_external = self.allow_external
+            || (self.opsec == Some(true)
+                && self.gpu_id.as_deref() != Some("local")
+                && !self.idle_only);
         let has_target = self.runner.is_some()
             || self.opsec.is_some()
-            || self.allow_external
+            || allow_external
             || self.no_local
             || self.prefer_local
             || self.min_compute_cap.is_some()
@@ -458,16 +459,16 @@ impl SpecFlags {
             || self.min_pcie_bw_gbps.is_some()
             || self.gpu_name_contains.is_some()
             || self.gpu_id.is_some();
-        let runner = self.runner.or_else(|| {
-            (self.opsec == Some(true) && self.allow_external).then(|| "opsec".to_string())
-        });
+        let runner = self
+            .runner
+            .or_else(|| (self.opsec == Some(true)).then(|| "opsec".to_string()));
         let execution_target = has_target.then(|| ExecutionTarget {
             runner,
             allow_local: !self.no_local,
-            allow_external: self.allow_external,
+            allow_external,
             prefer_external: if self.prefer_local {
                 Some(false)
-            } else if self.allow_external {
+            } else if allow_external {
                 Some(true)
             } else {
                 None
@@ -1114,5 +1115,64 @@ fn logs(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
             std::thread::sleep(Duration::from_millis(250));
         }
         job = find_job(socket, id)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn opsec_cli_flags_build_valid_execution_targets_for_external_local_and_override() {
+        // Default `--opsec` enables external routing with runner="opsec" and opsec=Some(true).
+        let (spec, _, _) = parse_spec(&os(&["--exclusive", "--opsec", "--", "true"])).unwrap();
+        let t = spec.execution_target.expect("execution_target");
+        assert_eq!(t.runner.as_deref(), Some("opsec"));
+        assert_eq!(t.opsec, Some(true));
+        assert!(t.effective_opsec());
+        assert!(t.allow_local);
+        assert!(t.allow_external);
+        assert!(t.effective_prefer_external());
+
+        // `--opsec --gpu-id local` marks OpSec clearance while pinning strictly to local GPU.
+        let (local_spec, _, _) =
+            parse_spec(&os(&["--exclusive", "--opsec", "--gpu-id", "local", "--", "true"]))
+                .unwrap();
+        let lt = local_spec.execution_target.expect("local execution_target");
+        assert_eq!(lt.runner.as_deref(), Some("opsec"));
+        assert_eq!(lt.opsec, Some(true));
+        assert!(lt.effective_opsec());
+        assert!(lt.allow_local);
+        assert!(!lt.allow_external);
+        assert_eq!(lt.gpu_id.as_deref(), Some("local"));
+
+        // `--opsec --idle-only` keeps allow_external=false so idle-only validation succeeds.
+        let (idle_spec, _, _) =
+            parse_spec(&os(&["--exclusive", "--opsec", "--idle-only", "--", "true"])).unwrap();
+        let it = idle_spec.execution_target.expect("idle execution_target");
+        assert!(it.effective_opsec());
+        assert!(!it.allow_external);
+
+        // `--opsec --no-opsec` clears external auto-enable and records opsec=Some(false).
+        let (override_spec, _, _) =
+            parse_spec(&os(&["--exclusive", "--opsec", "--no-opsec", "--", "true"])).unwrap();
+        let ot = override_spec.execution_target.expect("override execution_target");
+        assert_eq!(ot.opsec, Some(false));
+        assert!(!ot.effective_opsec());
+        assert!(!ot.allow_external);
+        assert_eq!(ot.runner, None);
+
+        // `place --opsec --gpu-id local` preserves the same execution_target.
+        let placed =
+            parse_place(&os(&["--exclusive", "--opsec", "--gpu-id", "local", "--", "true"]))
+                .unwrap();
+        let pt = placed.request.execution_target.expect("place execution_target");
+        assert_eq!(pt.runner.as_deref(), Some("opsec"));
+        assert_eq!(pt.opsec, Some(true));
+        assert!(!pt.allow_external);
     }
 }

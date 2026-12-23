@@ -1027,3 +1027,137 @@ fn opsec_gate_blocks_non_opsec_jobs_on_untrusted_gpu_and_plugin_tabs_are_acl_iso
     h.run_ok(Who::Host, &["cancel", &blocked_no_opsec.to_string()]);
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }
+
+#[test]
+fn opsec_scheduled_jobs_populate_json_cli_table_and_live_tui_opsec_column() {
+    use gpu_arbiter::live_config::{reconcile_columns, ColId, ColumnPref, LivePrefs};
+    use gpu_arbiter::protocol::Status;
+    use gpu_arbiter::status_view;
+
+    let h = Harness::start("ext-opsec-ui", Opts::default());
+
+    // Occupy the local GPU with a plain non-OpSec job so subsequent submissions stay queued and inspectable.
+    let plain_id = h.submit(Who::Host, &["--exclusive", "--name", "plain-local"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, plain_id, "running");
+
+    // Submit OpSec jobs via `--opsec`, `--opsec --gpu-id local`, `--runner opsec --external-only`, and `--no-opsec`.
+    let opsec_auto_id = h.submit(
+        Who::Host,
+        &["--exclusive", "--opsec", "--name", "opsec-auto"],
+        &["sleep", "5"],
+    );
+    let opsec_local_id = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--opsec",
+            "--gpu-id",
+            "local",
+            "--name",
+            "opsec-local",
+        ],
+        &["sleep", "5"],
+    );
+    let opsec_runner_id = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--runner",
+            "opsec",
+            "--external-only",
+            "--name",
+            "opsec-runner",
+        ],
+        &["sleep", "5"],
+    );
+    let no_opsec_id = h.submit(
+        Who::Host,
+        &["--exclusive", "--no-opsec", "--name", "no-opsec"],
+        &["sleep", "5"],
+    );
+
+    h.wait_job_state(Who::Host, opsec_auto_id, "queued");
+    h.wait_job_state(Who::Host, opsec_local_id, "queued");
+    h.wait_job_state(Who::Host, opsec_runner_id, "queued");
+    h.wait_job_state(Who::Host, no_opsec_id, "queued");
+
+    // 1. JSON status (`gpu-run status --json`) includes `execution_target` for OpSec/no-opsec and omits it for plain.
+    let raw_status = h.status(Who::Host);
+    let find_raw = |id: u64| -> &Value {
+        raw_status["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"].as_u64() == Some(id))
+            .unwrap()
+    };
+    assert!(find_raw(plain_id).get("execution_target").is_none());
+    assert_eq!(find_raw(opsec_auto_id)["execution_target"]["opsec"], true);
+    assert_eq!(find_raw(opsec_auto_id)["execution_target"]["runner"], "opsec");
+    assert_eq!(find_raw(opsec_local_id)["execution_target"]["opsec"], true);
+    assert_eq!(find_raw(opsec_local_id)["execution_target"]["allow_external"], false);
+    assert_eq!(find_raw(opsec_local_id)["execution_target"]["gpu_id"], "local");
+    assert_eq!(find_raw(opsec_runner_id)["execution_target"]["runner"], "opsec");
+    assert_eq!(find_raw(no_opsec_id)["execution_target"]["opsec"], false);
+
+    // 2. CLI `gpu-run status` table populates OPSEC column accurately.
+    let cli_out = h.run_ok(Who::Host, &["status"]);
+    assert!(cli_out.contains("OPSEC"), "{cli_out}");
+    let status: Status = serde_json::from_value(raw_status).unwrap();
+
+    let cell = |frame: &status_view::LiveFrame, key: status_view::RowKey| -> String {
+        let (_, s, e) = frame
+            .column_spans
+            .iter()
+            .copied()
+            .find(|(id, _, _)| *id == ColId::Opsec)
+            .expect("Opsec span");
+        let line = frame
+            .running_keys
+            .iter()
+            .zip(&frame.running_rows)
+            .chain(frame.body_keys.iter().zip(&frame.body_rows))
+            .find(|(k, _)| **k == key)
+            .map(|(_, l)| l.as_str())
+            .expect("row present");
+        line.get(s..e.min(line.len())).unwrap_or("").trim().to_string()
+    };
+
+    // Full mode TUI frame.
+    let full_frame = status_view::live_frame(&status, false, &LivePrefs::default());
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(plain_id)), "");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_auto_id)), "opsec");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_local_id)), "opsec");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_runner_id)), "opsec");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(no_opsec_id)), "no");
+
+    // Short mode TUI frame reconciled from a pre-OpSec legacy `live.json`.
+    let mut legacy_cols: Vec<ColumnPref> = ColId::ALL
+        .iter()
+        .copied()
+        .filter(|id| !matches!(id, ColId::Device | ColId::Opsec))
+        .map(|id| ColumnPref {
+            id,
+            enabled: true,
+            short: true,
+        })
+        .collect();
+    reconcile_columns(&mut legacy_cols);
+    let short_frame = status_view::live_frame(
+        &status,
+        false,
+        &LivePrefs {
+            columns: legacy_cols,
+            layouts: Default::default(),
+        },
+    );
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(plain_id)), "");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_auto_id)), "Y");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_local_id)), "Y");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_runner_id)), "Y");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(no_opsec_id)), "N");
+
+    for id in [opsec_auto_id, opsec_local_id, opsec_runner_id, no_opsec_id, plain_id] {
+        h.run_ok(Who::Host, &["cancel", &id.to_string()]);
+    }
+}

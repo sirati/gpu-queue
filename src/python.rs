@@ -117,28 +117,53 @@ fn parse_py_continue_job(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u6
 fn parse_py_execution_target(
     py: Python<'_>,
     value: Option<&Bound<'_, PyAny>>,
+    opsec: Option<bool>,
     idle_only: bool,
 ) -> PyResult<Option<ExecutionTarget>> {
-    let Some(obj) = value else {
-        return Ok(None);
+    let mut target = match value {
+        Some(obj) if !obj.is_none() => {
+            let text: String = py
+                .import("json")?
+                .call_method1("dumps", (obj,))
+                .map_err(|_| {
+                    PyValueError::new_err("execution_target must be a JSON-serializable dict")
+                })?
+                .extract()?;
+            Some(
+                serde_json::from_str::<ExecutionTarget>(&text)
+                    .map_err(|e| PyValueError::new_err(format!("invalid execution_target: {e}")))?,
+            )
+        }
+        _ => None,
     };
-    if obj.is_none() {
-        return Ok(None);
+    if let Some(flag) = opsec {
+        match target.as_mut() {
+            Some(t) => {
+                t.opsec = Some(flag);
+                if flag && t.allow_external && t.runner.is_none() {
+                    t.runner = Some("opsec".into());
+                }
+            }
+            None => {
+                target = Some(ExecutionTarget {
+                    runner: flag.then(|| "opsec".into()),
+                    allow_local: true,
+                    allow_external: false,
+                    opsec: Some(flag),
+                    ..Default::default()
+                });
+            }
+        }
     }
-    let text: String = py
-        .import("json")?
-        .call_method1("dumps", (obj,))
-        .map_err(|_| PyValueError::new_err("execution_target must be a JSON-serializable dict"))?
-        .extract()?;
-    let target: ExecutionTarget = serde_json::from_str(&text)
-        .map_err(|e| PyValueError::new_err(format!("invalid execution_target: {e}")))?;
-    target.validate().map_err(PyValueError::new_err)?;
-    if idle_only && target.allow_external {
-        return Err(PyValueError::new_err(
-            "--idle-only cannot be combined with allow_external",
-        ));
+    if let Some(t) = target.as_ref() {
+        t.validate().map_err(PyValueError::new_err)?;
+        if idle_only && t.allow_external {
+            return Err(PyValueError::new_err(
+                "--idle-only cannot be combined with allow_external",
+            ));
+        }
     }
-    Ok(Some(target))
+    Ok(target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,7 +293,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -312,10 +337,11 @@ impl PythonLease {
         mean_usage_alert_percent: Option<f64>,
         continue_job: Option<&Bound<'_, PyAny>>,
         execution_target: Option<&Bound<'_, PyAny>>,
+        opsec: Option<bool>,
     ) -> PyResult<Py<Self>> {
         let (priority, max_priority) = parse_py_priority(priority)?;
         let continue_job = parse_py_continue_job(continue_job)?;
-        let execution_target = parse_py_execution_target(py, execution_target, idle_only)?;
+        let execution_target = parse_py_execution_target(py, execution_target, opsec, idle_only)?;
         let boundary_yields = Arc::new(AtomicBool::new(yields_at_boundaries(yields)?));
         let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
         let category = Category::parse(category)
@@ -933,7 +959,7 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
 /// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
 /// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
 #[pyfunction]
-#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None))]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
 #[allow(clippy::too_many_arguments)]
 fn acquire_place(
     py: Python<'_>,
@@ -973,10 +999,11 @@ fn acquire_place(
     mean_usage_alert_percent: Option<f64>,
     continue_job: Option<&Bound<'_, PyAny>>,
     execution_target: Option<&Bound<'_, PyAny>>,
+    opsec: Option<bool>,
 ) -> PyResult<Py<PythonPlace>> {
     let (priority, max_priority) = parse_py_priority(priority)?;
     let continue_job = parse_py_continue_job(continue_job)?;
-    let execution_target = parse_py_execution_target(py, execution_target, idle_only)?;
+    let execution_target = parse_py_execution_target(py, execution_target, opsec, idle_only)?;
     let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
     let category = Category::parse(category)
         .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
@@ -1257,7 +1284,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -1298,13 +1325,14 @@ impl PythonPlaceWaiter {
         mean_usage_alert_percent: Option<f64>,
         continue_job: Option<&Bound<'_, PyAny>>,
         execution_target: Option<&Bound<'_, PyAny>>,
+        opsec: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
         if client_id.is_empty() {
             return Err(PyValueError::new_err("client_id must not be empty"));
         }
         let (priority, max_priority) = parse_py_priority(priority)?;
         let continue_job = parse_py_continue_job(continue_job)?;
-        let execution_target = parse_py_execution_target(py, execution_target, idle_only)?;
+        let execution_target = parse_py_execution_target(py, execution_target, opsec, idle_only)?;
         let watchdog = WatchdogPolicy::parse(watchdog).map_err(PyValueError::new_err)?;
         let category = Category::parse(category)
             .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;

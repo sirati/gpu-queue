@@ -582,6 +582,9 @@ pub fn compute_demand(s: &State, viewer: Side, watch_runners: &[String]) -> Exte
         if !watch_runners.iter().any(|w| w == runner) {
             continue;
         }
+        if runner == "opsec" && !target.effective_opsec() {
+            continue;
+        }
         if job.state == JobState::Queued && !job.spec.idle_only {
             eligible_queued += 1;
             max_vram_bytes = max_vram_bytes
@@ -1255,6 +1258,147 @@ mod tests {
         };
         assert!(ok.validate().is_ok());
         assert!(ok.effective_prefer_external());
+    }
+
+    #[test]
+    fn compute_demand_ignores_opsec_runner_jobs_with_explicit_no_opsec() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use crate::switch::state::{Conn, Job, SideJobs};
+        use crate::protocol::{JobSpec, Mode, Placement};
+
+        let mut s = State::new(Duration::from_secs(1), false);
+        let side = Side::Host(1000);
+        let mut jobs = BTreeMap::new();
+        let make_job = |id: u64, target: ExecutionTarget| Job {
+            gpu_start: None,
+            retention: None,
+            settled_vram: None,
+            terminal_status: None,
+            violations: Vec::new(),
+            alerts: Vec::new(),
+            alerts_fired: Default::default(),
+            pending_alerts: Vec::new(),
+            train_efficiency_checked: false,
+            alert_batch_flushed_run: 0,
+            main_phase_started_at: None,
+            run_telem_baseline_secs: 0.0,
+            lineage: Vec::new(),
+            boosted_nice: Default::default(),
+            device_lost: Vec::new(),
+            gpu_processes: Vec::new(),
+            host_memory_used_bytes: None,
+            ready_memory: None,
+            cpu_cores: None,
+            timing: None,
+            telemetry: Default::default(),
+            id,
+            handle: format!("s{id}"),
+            side,
+            spec: JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category: crate::protocol::Category::Test,
+                cooperative: false,
+                priority: 0,
+                max_priority: None,
+                max_runtime_secs: None,
+                expected_runtime_secs: None,
+                watchdog: crate::protocol::WatchdogPolicy::Standard,
+                share: None,
+                turn_secs: None,
+                idle_only: false,
+                idle_dwell_secs: None,
+                prepare_lead_secs: None,
+                startup: None,
+                host_memory_bytes: None,
+                agent_id: None,
+                identity: None,
+                cluster: None,
+                mean_power_alert_watts: None,
+                mean_usage_alert_percent: None,
+                execution_target: Some(target),
+            },
+            share: "host-1000".into(),
+            cmd: Vec::new(),
+            label: None,
+            group: None,
+            lease: true,
+            token: String::new(),
+            cwd: String::new(),
+            log: String::new(),
+            state: JobState::Queued,
+            exit_code: None,
+            signal: None,
+            error: None,
+            runner_pid: 1,
+            pid_inner: None,
+            pid_host: Some(1),
+            submitted_at: 0.0,
+            started_at: None,
+            finished_at: None,
+            archived: false,
+            entered_ns: id,
+            key: Placement { class: 1, ns: id },
+            requeued: false,
+            runs: 0,
+            admitted_at: None,
+            yield_sent: false,
+            end_reason: None,
+            police: Default::default(),
+            shutdown_grace_secs: None,
+            shutdown: None,
+            process_started: None,
+            kill: None,
+            departing: false,
+            place: None,
+            reason: None,
+            blocker: None,
+            transferred_from: None,
+            assigned_gpu: None,
+            turn_receipts: Vec::new(),
+            archived_receipts: 0,
+            train_efficiency: Default::default(),
+            conn: Conn::Detached {
+                until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            },
+        };
+        jobs.insert(
+            1,
+            make_job(
+                1,
+                ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    opsec: Some(false),
+                    ..Default::default()
+                },
+            ),
+        );
+        jobs.insert(
+            2,
+            make_job(
+                2,
+                ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    opsec: Some(true),
+                    ..Default::default()
+                },
+            ),
+        );
+        s.sides.insert(
+            side,
+            SideJobs {
+                prefix: "s".into(),
+                next_id: 3,
+                jobs,
+            },
+        );
+        let demand = compute_demand(&s, side, &["opsec".into()]);
+        assert_eq!(demand.eligible_queued, 1);
     }
 }
 

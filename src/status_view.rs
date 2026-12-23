@@ -3181,4 +3181,128 @@ mod tests {
         let frame2 = live_frame(&s2, false, &LivePrefs::default());
         assert_eq!(frame2.body_rows.len(), 2, "must not duplicate latest terminal receipt: {:?}", frame2.body_rows);
     }
+
+    #[test]
+    fn opsec_column_populates_for_explicit_inferred_and_local_pinned_opsec_across_cli_live_and_history() {
+        use crate::live_config::reconcile_columns;
+        use crate::protocol::ExecutionTarget;
+
+        // 1. Explicit --opsec (local + external)
+        let mut explicit_opsec = own(10, JobState::Running);
+        explicit_opsec.assigned_gpu = Some("local".into());
+        explicit_opsec.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            prefer_external: Some(true),
+            opsec: Some(true),
+            ..Default::default()
+        });
+        // 2. Local-pinned OpSec (`--opsec --gpu-id local`)
+        let mut local_opsec = own(11, JobState::Queued);
+        local_opsec.position = Some(1);
+        local_opsec.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: false,
+            gpu_id: Some("local".into()),
+            opsec: Some(true),
+            ..Default::default()
+        });
+        // 3. Inferred OpSec (`--runner opsec`, opsec: None)
+        let mut inferred_opsec = own(12, JobState::Queued);
+        inferred_opsec.position = Some(2);
+        inferred_opsec.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: false,
+            allow_external: true,
+            opsec: None,
+            ..Default::default()
+        });
+        // 4. Explicit --no-opsec
+        let mut no_opsec = own(13, JobState::Queued);
+        no_opsec.position = Some(3);
+        no_opsec.execution_target = Some(ExecutionTarget {
+            allow_local: true,
+            allow_external: false,
+            opsec: Some(false),
+            ..Default::default()
+        });
+        // 5. Ordinary non-OpSec job (no execution_target)
+        let mut plain = own(14, JobState::Done);
+        plain.finished_at = Some(500.0);
+        plain.assigned_gpu = Some("local".into());
+
+        let s = with_card(status(
+            vec![
+                explicit_opsec.clone(),
+                local_opsec.clone(),
+                inferred_opsec.clone(),
+                no_opsec.clone(),
+                plain.clone(),
+            ],
+            Vec::new(),
+        ));
+
+        // CLI full-mode table (`gpu-run status`): OPSEC column shows `opsec`, `no`, or blank.
+        let cli_lines = jobs(&s, false, Listing::Whole);
+        let opsec_span = |line: &str, col_start: usize, col_end: usize| -> String {
+            line.get(col_start..col_end.min(line.len()))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let default_frame = live_frame(&s, false, &LivePrefs::default());
+        let (_, full_start, full_end) = default_frame
+            .column_spans
+            .iter()
+            .copied()
+            .find(|(id, _, _)| *id == ColId::Opsec)
+            .expect("OPSEC column in default layout");
+        assert_eq!(opsec_span(&default_frame.header, full_start, full_end), "OPSEC");
+        assert_eq!(opsec_span(&default_frame.running_rows[0], full_start, full_end), "opsec");
+        assert_eq!(opsec_span(&default_frame.body_rows[0], full_start, full_end), "opsec");
+        assert_eq!(opsec_span(&default_frame.body_rows[1], full_start, full_end), "opsec");
+        assert_eq!(opsec_span(&default_frame.body_rows[2], full_start, full_end), "no");
+        assert_eq!(opsec_span(&default_frame.body_rows[3], full_start, full_end), "");
+        assert!(cli_lines[0].contains("OPSEC"), "{}", cli_lines[0]);
+
+        // Legacy `live.json` (all short=true, missing Device & Opsec) reconciles Opsec into `SEC`
+        // and renders `Y`, `N`, and blank accurately.
+        let mut legacy_cols: Vec<ColumnPref> = ColId::ALL
+            .iter()
+            .copied()
+            .filter(|id| !matches!(id, ColId::Device | ColId::Opsec))
+            .map(|id| ColumnPref {
+                id,
+                enabled: true,
+                short: true,
+            })
+            .collect();
+        reconcile_columns(&mut legacy_cols);
+        let legacy_prefs = LivePrefs {
+            columns: legacy_cols,
+            layouts: Default::default(),
+        };
+        let short_frame = live_frame(&s, false, &legacy_prefs);
+        let (_, short_start, short_end) = short_frame
+            .column_spans
+            .iter()
+            .copied()
+            .find(|(id, _, _)| *id == ColId::Opsec)
+            .expect("SEC column reconciled into legacy live.json layout");
+        assert_eq!(opsec_span(&short_frame.header, short_start, short_end), "SEC");
+        assert_eq!(opsec_span(&short_frame.running_rows[0], short_start, short_end), "Y");
+        assert_eq!(opsec_span(&short_frame.body_rows[0], short_start, short_end), "Y");
+        assert_eq!(opsec_span(&short_frame.body_rows[1], short_start, short_end), "Y");
+        assert_eq!(opsec_span(&short_frame.body_rows[2], short_start, short_end), "N");
+        assert_eq!(opsec_span(&short_frame.body_rows[3], short_start, short_end), "");
+
+        // History table (`gpu-run history`) also preserves OPSEC cell values.
+        let hist = history(&[explicit_opsec, no_opsec, plain], false);
+        assert!(hist[0].contains("OPSEC"), "{}", hist[0]);
+        assert!(hist[1].contains("opsec"), "{}", hist[1]);
+        assert!(hist[2].contains("no"), "{}", hist[2]);
+        assert!(!hist[3].contains("opsec"), "{}", hist[3]);
+    }
 }

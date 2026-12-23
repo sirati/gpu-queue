@@ -234,6 +234,14 @@ impl Server {
                         "cwd": {
                             "type": "string",
                             "description": "working directory, default the current one"
+                        },
+                        "opsec": {
+                            "type": "boolean",
+                            "description": "explicit OpSec clearance flag for untrusted external GPUs"
+                        },
+                        "execution_target": {
+                            "type": "object",
+                            "description": "optional external/local GPU routing target (runner, allow_local, allow_external, opsec, ...)"
                         }
                     },
                     "required": ["command", "mode", "timeout_secs"]
@@ -381,6 +389,40 @@ impl Server {
                 Some(p.to_path_buf())
             }
         };
+        let opsec = match args.get("opsec") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err("opsec must be a boolean".into()),
+        };
+        let mut execution_target: Option<crate::protocol::ExecutionTarget> =
+            match args.get("execution_target") {
+                None | Some(Value::Null) => None,
+                Some(v) if v.is_object() => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("invalid execution_target: {e}"))?,
+                ),
+                Some(_) => return Err("execution_target must be an object".into()),
+            };
+        if let Some(flag) = opsec {
+            match execution_target.as_mut() {
+                Some(t) => {
+                    t.opsec = Some(flag);
+                    if flag && t.allow_external && t.runner.is_none() {
+                        t.runner = Some("opsec".into());
+                    }
+                }
+                None => {
+                    execution_target = Some(crate::protocol::ExecutionTarget {
+                        runner: flag.then(|| "opsec".into()),
+                        allow_local: true,
+                        allow_external: flag,
+                        prefer_external: flag.then_some(true),
+                        opsec: Some(flag),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let spec = JobSpec {
             mode,
             vram,
@@ -410,7 +452,7 @@ impl Server {
             cluster: None,
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
-            execution_target: None,
+            execution_target,
         };
         spec.validate()?;
         let reply = client::submit(socket, &spec, &command, cwd.as_deref())?;
@@ -1029,6 +1071,9 @@ mod tests {
             (json!({"priority": 128}), "priority"),
             (json!({"priority": -129}), "priority"),
             (json!({"cwd": "/nonexistent-dir"}), "not a directory"),
+            (json!({"opsec": "yes"}), "opsec must be a boolean"),
+            (json!({"execution_target": "opsec"}), "execution_target must be an object"),
+            (json!({"execution_target": {"allow_local": false, "allow_external": false}}), "allow at least local or external"),
         ] {
             let mut args = ok.clone();
             for (k, v) in patch.as_object().unwrap() {
