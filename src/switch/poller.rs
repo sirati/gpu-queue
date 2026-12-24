@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::gpu::Sample;
 use crate::procs;
@@ -53,9 +53,25 @@ pub(crate) fn job_measures_host(j: &Job) -> bool {
     false
 }
 
-/// Collects the root PIDs of active/preparing jobs and NInfer plus any GPU PIDs reported by NVML
-/// so the poller can perform a targeted `/proc` walk instead of scanning every process on the host.
-fn process_walk_targets(d: &Daemon, sample: &Option<Observation<Sample>>) -> (Vec<u32>, Vec<u32>) {
+/// Minimum spacing between full `/proc/<pid>/task/*/children` host-tree walks for host RAM, CPU
+/// core usage, and nice reconciliation. GPU process attribution and root liveness run on every poll
+/// using lightweight upward-only `/proc/<pid>/stat` reads (`procs::processes_for_fast`).
+const HOST_WALK_INTERVAL: Duration = Duration::from_secs(1);
+
+struct WalkTargets {
+    /// Roots needing full descendant tree walks for host RAM/CPU/nice (running, stopping, preparing/ready leases).
+    host_roots: Vec<u32>,
+    /// Roots needing lightweight per-poll liveness/ppid checks (running/stopping local jobs, NInfer, departing PIDs).
+    fast_roots: Vec<u32>,
+    /// True when any host-measured job has not yet received an initial host RSS reading.
+    need_initial_host: bool,
+    /// GPU PIDs reported by the latest NVML sample.
+    gpu_pids: Vec<u32>,
+}
+
+/// Collects process-walk targets split between 1 Hz full host-tree walks and per-poll fast GPU
+/// attribution walks.
+fn process_walk_targets(d: &Daemon, sample: &Option<Observation<Sample>>) -> WalkTargets {
     let mut gpu_pids: Vec<u32> = Vec::new();
     if let Some(Answer::Read(s)) = sample.as_ref().map(|o| &o.answer) {
         gpu_pids.extend(s.compute.iter().map(|(pid, _)| *pid));
@@ -63,21 +79,45 @@ fn process_walk_targets(d: &Daemon, sample: &Option<Observation<Sample>>) -> (Ve
         gpu_pids.extend(s.computing.iter().copied());
         gpu_pids.extend(s.utilisation.keys().copied());
     }
-    let roots: Vec<u32> = d.with(|s| {
-        let mut out: Vec<u32> = s
-            .jobs()
-            .filter(|j| job_measures_host(j))
-            .filter_map(|j| j.pid_host)
-            .collect();
+    gpu_pids.sort_unstable();
+    gpu_pids.dedup();
+    let (host_roots, fast_roots, need_initial_host) = d.with(|s| {
+        let mut host: Vec<u32> = Vec::new();
+        let mut fast: Vec<u32> = Vec::new();
+        let mut need_initial = false;
+        for j in s.jobs() {
+            if job_measures_host(j) {
+                if let Some(pid) = j.pid_host {
+                    host.push(pid);
+                    if j.host_memory_used_bytes.is_none() {
+                        need_initial = true;
+                    }
+                    if !j.is_external() && matches!(j.state, JobState::Running | JobState::Stopping) {
+                        fast.push(pid);
+                    }
+                }
+            }
+        }
         if let Some(pid) = s.ninfer.host_pid {
-            out.push(pid);
+            host.push(pid);
+            fast.push(pid);
         }
         if let Some(dep) = &s.departing_vram {
-            out.extend(dep.identities.keys().copied());
+            host.extend(dep.identities.keys().copied());
+            fast.extend(dep.identities.keys().copied());
         }
-        out
+        host.sort_unstable();
+        host.dedup();
+        fast.sort_unstable();
+        fast.dedup();
+        (host, fast, need_initial)
     });
-    (roots, gpu_pids)
+    WalkTargets {
+        host_roots,
+        fast_roots,
+        need_initial_host,
+        gpu_pids,
+    }
 }
 
 /// Samples every `gpu_poll_interval_secs` while active or watched, every `gpu_idle_poll_interval_secs` while
@@ -89,6 +129,8 @@ pub async fn run(d: Arc<Daemon>) {
     let idle_interval = secs(d.config.gpu_idle_poll_interval_secs).max(active_interval);
     let wanted = secs(d.config.gpu_wanted_poll_interval_secs);
     let mut bump = d.subscribe();
+    let mut last_host_walk: Option<Instant> = None;
+    let mut last_host_roots: Vec<u32> = Vec::new();
     loop {
         let started = Instant::now();
         let tick = super::state::monotonic_ns();
@@ -102,15 +144,45 @@ pub async fn run(d: Arc<Daemon>) {
         };
         #[cfg(test)]
         d.hooks.before_walk.pass().await;
-        let (roots, gpu_pids) = process_walk_targets(&d, &sample);
-        let processes = match !roots.is_empty() || !gpu_pids.is_empty() {
-            true => tokio::task::spawn_blocking(move || procs::processes_for(&roots, &gpu_pids))
-                .await
-                .ok(),
-            false => Some(procs::Processes::default()),
+        let targets = process_walk_targets(&d, &sample);
+        let full_host_walk = if targets.host_roots.is_empty() {
+            let had = !last_host_roots.is_empty();
+            last_host_roots.clear();
+            last_host_walk = None;
+            had
+        } else {
+            last_host_walk.is_none_or(|t| started.saturating_duration_since(t) >= HOST_WALK_INTERVAL)
+                || targets.host_roots != last_host_roots
+                || targets.need_initial_host
+        };
+        let (processes, probed_pids) = if full_host_walk {
+            last_host_walk = (!targets.host_roots.is_empty()).then_some(started);
+            last_host_roots = targets.host_roots.clone();
+            let host_roots = targets.host_roots;
+            let gpu_pids = targets.gpu_pids;
+            let walked = match !host_roots.is_empty() || !gpu_pids.is_empty() {
+                true => tokio::task::spawn_blocking(move || procs::processes_for(&host_roots, &gpu_pids))
+                    .await
+                    .ok(),
+                false => Some(procs::Processes::default()),
+            };
+            (walked, Vec::new())
+        } else {
+            let fast_roots = targets.fast_roots;
+            let gpu_pids = targets.gpu_pids;
+            let mut probed = Vec::with_capacity(fast_roots.len() + gpu_pids.len());
+            probed.extend_from_slice(&fast_roots);
+            probed.extend_from_slice(&gpu_pids);
+            let walked = match !fast_roots.is_empty() || !gpu_pids.is_empty() {
+                true => tokio::task::spawn_blocking(move || procs::processes_for_fast(&fast_roots, &gpu_pids))
+                    .await
+                    .ok(),
+                false => Some(procs::Processes::default()),
+            };
+            (walked, probed)
         };
         if let Some(processes) = processes {
-            d.observe(|s| apply(&d, s, sample, processes, started, tick));
+            d.observe(|s| apply(&d, s, sample, processes, full_host_walk, &probed_pids, started, tick));
         }
         tokio::time::sleep(wanted).await;
         bump.borrow_and_update();
@@ -159,65 +231,94 @@ pub async fn run(d: Arc<Daemon>) {
 const MIN_CPU_SAMPLE_NS: u64 = 50_000_000;
 
 /// The walk's tree, then the sample: policing and attribution see a sample only when the card's owner applied
-/// it.
+/// it. On lightweight intermediate ticks (`!full_host_walk`), fresh GPU-PID ancestor links and active root
+/// liveness are merged into the cached 1 Hz host process table without walking `/proc/*/task/*/children`.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     d: &Daemon,
     s: &mut State,
     sample: Option<Observation<Sample>>,
     processes: procs::Processes,
+    full_host_walk: bool,
+    probed_pids: &[u32],
     now: Instant,
     tick: u64,
 ) {
-    let dt_secs = (!processes.births.is_empty())
-        .then(|| {
-            s.view
-                .prev_cpu_tick_ns
-                .and_then(|prev| tick.checked_sub(prev))
-                .filter(|&ns| ns >= MIN_CPU_SAMPLE_NS)
-                .map(|ns| ns as f64 / 1e9)
-        })
-        .flatten();
     let mut pid_cores: HashMap<u32, f64> = HashMap::new();
-    if let Some(dt) = dt_secs {
-        let clk_tck = procs::clk_tck();
-        for (&pid, &ticks) in &processes.cpu_ticks {
-            if let Some(&birth) = processes.births.get(&pid) {
-                if let Some(&prev) = s.view.prev_cpu_ticks.get(&(pid, birth)) {
-                    let delta = ticks.saturating_sub(prev) as f64;
-                    pid_cores.insert(pid, delta / (clk_tck * dt));
+    let has_cpu_delta;
+    let rss_bytes = processes.rss_bytes;
+
+    if full_host_walk {
+        let dt_secs = (!processes.births.is_empty())
+            .then(|| {
+                s.view
+                    .prev_cpu_tick_ns
+                    .and_then(|prev| tick.checked_sub(prev))
+                    .filter(|&ns| ns >= MIN_CPU_SAMPLE_NS)
+                    .map(|ns| ns as f64 / 1e9)
+            })
+            .flatten();
+        if let Some(dt) = dt_secs {
+            let clk_tck = procs::clk_tck();
+            for (&pid, &ticks) in &processes.cpu_ticks {
+                if let Some(&birth) = processes.births.get(&pid) {
+                    if let Some(&prev) = s.view.prev_cpu_ticks.get(&(pid, birth)) {
+                        let delta = ticks.saturating_sub(prev) as f64;
+                        pid_cores.insert(pid, delta / (clk_tck * dt));
+                    }
                 }
             }
         }
-    }
-    if processes.births.is_empty() {
-        s.view.prev_cpu_ticks.clear();
-        s.view.prev_cpu_tick_ns = None;
-    } else if s
-        .view
-        .prev_cpu_tick_ns
-        .is_none_or(|prev| tick.saturating_sub(prev) >= MIN_CPU_SAMPLE_NS)
-    {
-        s.view.prev_cpu_ticks.clear();
-        for (&pid, &ticks) in &processes.cpu_ticks {
-            if let Some(&birth) = processes.births.get(&pid) {
-                s.view.prev_cpu_ticks.insert((pid, birth), ticks);
+        has_cpu_delta = dt_secs.is_some();
+        if processes.births.is_empty() {
+            s.view.prev_cpu_ticks.clear();
+            s.view.prev_cpu_tick_ns = None;
+        } else if s
+            .view
+            .prev_cpu_tick_ns
+            .is_none_or(|prev| tick.saturating_sub(prev) >= MIN_CPU_SAMPLE_NS)
+        {
+            s.view.prev_cpu_ticks.clear();
+            for (&pid, &ticks) in &processes.cpu_ticks {
+                if let Some(&birth) = processes.births.get(&pid) {
+                    s.view.prev_cpu_ticks.insert((pid, birth), ticks);
+                }
+            }
+            s.view.prev_cpu_tick_ns = Some(tick);
+        }
+        attribute_host(
+            s,
+            &processes.parents,
+            &processes.births,
+            &rss_bytes,
+            &pid_cores,
+            has_cpu_delta,
+        );
+        s.view.parents = processes.parents;
+        s.view.births = processes.births;
+    } else {
+        has_cpu_delta = false;
+        // Remove exited probed roots/GPU PIDs immediately and overlay fresh ancestor/birth links.
+        for &pid in probed_pids {
+            if !processes.births.contains_key(&pid) {
+                s.view.parents.remove(&pid);
+                s.view.births.remove(&pid);
             }
         }
-        s.view.prev_cpu_tick_ns = Some(tick);
+        s.view.parents.extend(processes.parents);
+        s.view.births.extend(processes.births);
+        // Clear host metrics for jobs that stopped being measured between 1 Hz full walks.
+        for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+            if !job_measures_host(job) {
+                job.ready_memory = None;
+                job.host_memory_used_bytes = None;
+                job.cpu_cores = None;
+            } else if job.state != JobState::Queued || !job.admissible() {
+                job.ready_memory = None;
+            }
+        }
     }
 
-    let rss_bytes = processes.rss_bytes;
-    attribute_host(
-        s,
-        &processes.parents,
-        &processes.births,
-        &rss_bytes,
-        &pid_cores,
-        dt_secs.is_some(),
-    );
-
-    s.view.parents = processes.parents;
-    s.view.births = processes.births;
     let Some(Heard::Read(sample)) = sample.map(|sample| card::observe(d, s, sample)) else {
         return;
     };
@@ -231,7 +332,7 @@ fn apply(
         &births,
         &rss_bytes,
         &pid_cores,
-        dt_secs.is_some(),
+        has_cpu_delta,
     );
     record(d, s, &sample, tick, max_gap(&d.config));
     s.view.parents = parents;
@@ -981,7 +1082,7 @@ mod tests {
         };
 
         // First poll establishes CPU tick baseline and populates RSS immediately.
-        d.with(|s| apply(&d, s, None, walk(10 * clk, 20 * clk, 5 * clk), now, 10 * S));
+        d.with(|s| apply(&d, s, None, walk(10 * clk, 20 * clk, 5 * clk), true, &[], now, 10 * S));
         // Second poll 1.0s later: running tree uses 1.5 cores (1.0 + 0.5), preparing place uses 0.5 cores.
         d.with(|s| {
             apply(
@@ -989,6 +1090,8 @@ mod tests {
                 s,
                 None,
                 walk(11 * clk, 20 * clk + clk / 2, 5 * clk + clk / 2),
+                true,
+                &[],
                 now + std::time::Duration::from_secs(1),
                 11 * S,
             );

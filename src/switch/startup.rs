@@ -29,8 +29,11 @@ fn observed(job: &Job) -> bool {
 
 /// Fast polling interval while any grant is awaiting initial VRAM allocation, missing VRAM, or shutting down.
 const FAST_INTERVAL: Duration = Duration::from_millis(50);
-/// Steady-state polling interval once every running grant already holds VRAM (woken immediately on state changes).
-const STEADY_INTERVAL: Duration = Duration::from_millis(250);
+
+fn steady_interval(d: &Daemon) -> Duration {
+    secs(d.config.gpu_poll_interval_secs * 2.0)
+        .clamp(Duration::from_millis(100), Duration::from_millis(500))
+}
 
 fn needs_fast_cadence(job: &Job) -> bool {
     job.state == JobState::Stopping
@@ -169,7 +172,7 @@ pub async fn run(d: Arc<Daemon>) {
                 if any_fast || now_fast {
                     tokio::time::sleep(FAST_INTERVAL).await;
                 } else {
-                    let deadline = tokio::time::Instant::now() + STEADY_INTERVAL;
+                    let deadline = tokio::time::Instant::now() + steady_interval(&d);
                     loop {
                         tokio::select! {
                             _ = tokio::time::sleep_until(deadline) => break,
@@ -188,7 +191,12 @@ pub async fn run(d: Arc<Daemon>) {
                 continue;
             }
         }
-        tokio::time::sleep(if any_fast { FAST_INTERVAL } else { STEADY_INTERVAL }).await;
+        tokio::time::sleep(if any_fast {
+            FAST_INTERVAL
+        } else {
+            steady_interval(&d)
+        })
+        .await;
     }
 }
 

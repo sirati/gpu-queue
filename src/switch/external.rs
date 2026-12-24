@@ -1359,6 +1359,7 @@ mod tests {
             turn_receipts: Vec::new(),
             archived_receipts: 0,
             train_efficiency: Default::default(),
+            cached_terminal_json: None,
             conn: Conn::Detached {
                 until: std::time::Instant::now() + std::time::Duration::from_secs(60),
             },

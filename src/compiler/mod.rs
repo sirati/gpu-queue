@@ -338,15 +338,34 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     };
     let (sender, mut messages) = mpsc::channel(1024);
     let (sampled, mut samples) = tokio::sync::watch::channel(None);
+    let (sampler_mode_tx, mut sampler_mode_rx) =
+        tokio::sync::watch::channel(resources::SamplerMode::Active);
+    let sampler_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let sampler_wake_bg = sampler_wake.clone();
     let sampler_task = tokio::spawn(async move {
         let mut sampler = resources::Sampler::default();
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut first = true;
         loop {
-            tick.tick().await;
+            if !first {
+                let wait = (*sampler_mode_rx.borrow_and_update()).interval();
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = sampler_wake_bg.notified() => {}
+                    changed = sampler_mode_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if *sampler_mode_rx.borrow_and_update() == resources::SamplerMode::Idle {
+                            continue;
+                        }
+                    }
+                }
+            }
+            first = false;
+            let include_processes = (*sampler_mode_rx.borrow_and_update()).include_processes();
             let at = std::time::Instant::now();
             let measured = tokio::task::spawn_blocking(move || {
-                let result = sampler.sample();
+                let result = sampler.sample_with_processes(include_processes);
                 (sampler, result)
             })
             .await;
@@ -369,6 +388,17 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         handoff::ready(stream, sender.clone()).await?;
     }
     let mut engine = restored.activated().await?;
+    let sync_sampler = |engine: &engine::Engine| {
+        let next = engine.sampler_mode();
+        let prev = *sampler_mode_tx.borrow();
+        if next != prev {
+            let _ = sampler_mode_tx.send(next);
+            if next == resources::SamplerMode::Active {
+                sampler_wake.notify_one();
+            }
+        }
+    };
+    sync_sampler(&engine);
     notify("READY=1\nSTATUS=Serving compiler requests through the channel actor");
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
@@ -399,6 +429,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                         }else{Err("upgrade requires an absolute successor executable".into())};
                         let _=reply.send(answer);
                     } else { engine.serve(request, peer, reply).await; store.serving()?; }
+                    sync_sampler(&engine);
                 }
                 Some(Message::MuxOpen { peer, tx, reply }) => {
                     let _ = reply.send(engine.mux_open(peer, tx));
@@ -406,13 +437,21 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                 Some(Message::MuxCommand { mux_id, request, reply }) => {
                     engine.mux_command(mux_id, request, reply).await?;
                     store.serving()?;
+                    sync_sampler(&engine);
                 }
                 Some(Message::MuxClosed { mux_id }) => {
                     engine.mux_closed(mux_id).await?;
                     store.serving()?;
+                    sync_sampler(&engine);
                 }
-                Some(Message::Exit(id,code))=>engine.external_exit(&id,code).await?,
-                Some(Message::ReaperGone)=>engine.reaper_gone(),
+                Some(Message::Exit(id,code))=>{
+                    engine.external_exit(&id,code).await?;
+                    sync_sampler(&engine);
+                }
+                Some(Message::ReaperGone)=>{
+                    engine.reaper_gone();
+                    sync_sampler(&engine);
+                }
                 Some(Message::CommitUpgrade(path))=>{
                     if pending_upgrade.as_ref()==Some(&path) {
                         pending_upgrade=None;
@@ -444,6 +483,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                 let latest = samples.borrow_and_update().clone();
                 if let Some((_, snapshot)) = latest.filter(|(at, _)| at.elapsed() <= std::time::Duration::from_secs(1)) {
                     engine.tick(snapshot).await?;
+                    sync_sampler(&engine);
                     if engine.drained() { break; }
                     if trimmed.elapsed() >= std::time::Duration::from_secs(60) {
                         heap::trim();
@@ -451,8 +491,8 @@ pub async fn run(mut config: Config) -> Result<(), String> {
                     }
                 }
             },
-            _ = terminate.recv() => { engine.drain(); notify("STOPPING=1\nSTATUS=Draining compiler commands"); }
-            _ = tokio::signal::ctrl_c() => { engine.drain(); notify("STOPPING=1\nSTATUS=Draining compiler commands"); }
+            _ = terminate.recv() => { engine.drain(); sync_sampler(&engine); notify("STOPPING=1\nSTATUS=Draining compiler commands"); }
+            _ = tokio::signal::ctrl_c() => { engine.drain(); sync_sampler(&engine); notify("STOPPING=1\nSTATUS=Draining compiler commands"); }
         }
         // Liveness is progress through the loop: a request awaiting slow disk
         // still returns here, a hung actor never does.

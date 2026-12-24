@@ -188,7 +188,7 @@ fn d_linger() -> f64 {
     60.0
 }
 fn d_poll() -> f64 {
-    0.1
+    0.25
 }
 fn d_idle_poll() -> f64 {
     1.0

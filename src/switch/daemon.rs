@@ -278,12 +278,36 @@ impl Drop for LiveWatch {
 
 pub async fn run(d: Arc<Daemon>) {
     let mut rx = d.subscribe();
-    let tick = Duration::from_millis(100);
+    let fast_tick = Duration::from_millis(100);
+    let steady_tick = Duration::from_millis(250);
+    let idle_tick = Duration::from_secs(1);
     loop {
         rx.borrow_and_update();
         let now = Instant::now();
-        d.with(|s| reconcile(&d, s, now));
-        let _ = tokio::time::timeout(tick, rx.changed()).await;
+        let wait = d.with(|s| {
+            reconcile(&d, s, now);
+            let needs_fast = s.departing_vram.is_some()
+                || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
+                || s.jobs().any(|j| {
+                    j.kill.is_some()
+                        || j.retention.is_some()
+                        || j.gpu_start.is_some()
+                        || j.state == JobState::Stopping
+                        || j.detached().is_some()
+                });
+            if needs_fast {
+                fast_tick
+            } else if s.queue_empty()
+                && s.all_running().next().is_none()
+                && !s.serve_wanted
+                && !s.jobs().any(|j| j.state == JobState::Queued)
+            {
+                idle_tick
+            } else {
+                steady_tick
+            }
+        });
+        let _ = tokio::time::timeout(wait, rx.changed()).await;
     }
 }
 
@@ -1169,6 +1193,7 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
     job.reason = None;
     job.blocker = None;
     job.requeued = false;
+    job.cached_terminal_json = None;
     job.go();
     d.keep();
     eprintln!("gpu-switch: job {} admitted", job.handle);
@@ -1202,6 +1227,7 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
         job.reason = None;
         job.blocker = None;
         job.requeued = false;
+        job.cached_terminal_json = None;
         job.go_with(Some(assignment));
         (job.handle.clone(), job.spec.mode, job.reserved_vram())
     };
@@ -2327,8 +2353,20 @@ pub fn finish_run(
         }
     }
     job.runner(RunnerEvent::Done);
+    job.cached_terminal_json = None;
+    job.gpu_processes.clear();
+    job.gpu_processes.shrink_to_fit();
+    job.boosted_nice.clear();
+    job.boosted_nice.shrink_to_fit();
+    job.ready_memory = None;
+    job.host_memory_used_bytes = None;
+    job.cpu_cores = None;
     if !((state == JobState::Yielded && job.spec.cooperative) || state == JobState::Preempted) {
         job.telemetry.seal();
+        job.pending_alerts.clear();
+        job.pending_alerts.shrink_to_fit();
+        job.lineage.clear();
+        job.lineage.shrink_to_fit();
     }
     eprintln!(
         "gpu-switch: job {} {}: exit {exit:?} signal {sig:?}",
@@ -2373,6 +2411,18 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
         job.kill = None;
         super::t3_notify::flush_job_alerts(d, job, Instant::now(), finished_ts, true);
         job.telemetry.seal();
+        job.cached_terminal_json = None;
+        job.gpu_processes.clear();
+        job.gpu_processes.shrink_to_fit();
+        job.boosted_nice.clear();
+        job.boosted_nice.shrink_to_fit();
+        job.pending_alerts.clear();
+        job.pending_alerts.shrink_to_fit();
+        job.lineage.clear();
+        job.lineage.shrink_to_fit();
+        job.ready_memory = None;
+        job.host_memory_used_bytes = None;
+        job.cpu_cores = None;
         if let Err(error) = d.journal.record("terminal_failure", job) {
             eprintln!("gpu-queue: {error}");
         }

@@ -2,15 +2,20 @@
 //! handle, state, position, mode, VRAM, cooperative, priority.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
+
+use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::procs::PidNamespace;
 use crate::protocol::{
-    Counts, GpuProcess, HostMemory, JobState, LineEntry, LineKind, OtherJob, OwnJob, ServeStatus,
-    Status,
+    Counts, DeviceLoss, ExternalGpuView, ExternalPluginView, GpuProcess, HostMemory, JobState,
+    LineEntry, LineKind, OtherJob, OwnJob, PluginTabView, ServeStatus, Status, Telemetry,
 };
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{Conn, Entry, Job, NPhase, Side, State};
+use crate::switch::state::{Conn, Entry, Job, NPhase, Side, State, TerminalJsonCache};
+use crate::switch::t3_notify::ThreadTitleInfo;
 
 pub fn serve_word(s: &State, now: Instant) -> &'static str {
     match s.ninfer.phase {
@@ -149,11 +154,14 @@ fn viewed_processes(j: &Job, requester: Option<&PidNamespace>) -> Vec<GpuProcess
         .collect()
 }
 
-fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
-    let title_info = d.and_then(|d| d.t3.cached_title(j.spec.agent_id.as_deref()));
-    let agent_name = title_info.as_ref().map(|info| info.title.clone());
+fn own_job_with_title(
+    title_info: Option<&ThreadTitleInfo>,
+    s: &State,
+    l: &Line,
+    j: &Job,
+) -> OwnJob {
+    let agent_name = title_info.map(|info| info.title.clone());
     let parent_agent_name = title_info
-        .as_ref()
         .filter(|info| info.is_subagent)
         .and_then(|info| info.parent.as_ref())
         .and_then(|p| p.title.clone());
@@ -241,8 +249,266 @@ fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
     }
 }
 
+fn own_job(d: Option<&Daemon>, s: &State, l: &Line, j: &Job) -> OwnJob {
+    let title_info = d.and_then(|d| d.t3.cached_title(j.spec.agent_id.as_deref()));
+    own_job_with_title(title_info.as_ref(), s, l, j)
+}
+
 pub fn own_job_of(s: &State, viewer: Side, j: &Job) -> OwnJob {
     own_job(None, s, &line(s, viewer), j)
+}
+
+/// Resolves T3 thread titles once per distinct `agent_id` across a status snapshot so 200+ jobs
+/// sharing a handful of agent threads do not repeatedly lock the title cache mutex.
+fn lookup_title<'a>(
+    d: &Daemon,
+    cache: &'a mut HashMap<String, Option<ThreadTitleInfo>>,
+    agent_id: Option<&str>,
+) -> Option<&'a ThreadTitleInfo> {
+    let id = agent_id?;
+    if !cache.contains_key(id) {
+        let resolved = d.t3.cached_title(Some(id));
+        cache.insert(id.to_string(), resolved);
+    }
+    cache.get(id).and_then(|opt| opt.as_ref())
+}
+
+/// Wire representation of one `OwnJob` in `StatusWire`: immutable terminal jobs reuse their
+/// pre-serialized JSON bytes via `Arc<Box<RawValue>>` without cloning or re-formatting.
+enum OwnJobWire {
+    Live(Box<OwnJob>),
+    Cached(Arc<Box<RawValue>>),
+}
+
+impl Serialize for OwnJobWire {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            OwnJobWire::Live(job) => job.serialize(serializer),
+            OwnJobWire::Cached(raw) => raw.as_ref().serialize(serializer),
+        }
+    }
+}
+
+/// Wire-compatible twin of `protocol::Status` whose `jobs` list may reuse pre-serialized JSON for
+/// immutable terminal jobs. Serializes identically to `Reply { status: Some(Status), ..Reply::ok() }`.
+#[derive(Serialize)]
+pub struct StatusWire {
+    summary: String,
+    serve: ServeStatus,
+    serve_wanted: bool,
+    owner: String,
+    profiles: Vec<String>,
+    host_cache_current_mib: Option<u64>,
+    host_cache_pending_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_memory: Option<HostMemory>,
+    gpu_processes: usize,
+    card: Telemetry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_lost: Option<DeviceLoss>,
+    own: Counts,
+    others: Counts,
+    line: Vec<LineEntry>,
+    jobs: Vec<OwnJobWire>,
+    other_jobs: Vec<OtherJob>,
+    ninfer_error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    external_gpus: Vec<ExternalGpuView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    external_plugins: Vec<ExternalPluginView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plugin_tabs: Vec<PluginTabView>,
+}
+
+/// Wire-compatible twin of `Reply { ok: true, status: Some(status), .. }`.
+#[derive(Serialize)]
+pub struct StatusReplyWire {
+    ok: bool,
+    status: StatusWire,
+}
+
+impl StatusReplyWire {
+    pub fn ok(status: StatusWire) -> Self {
+        Self { ok: true, status }
+    }
+}
+
+fn cacheable_terminal(j: &Job) -> bool {
+    j.state.is_terminal()
+        && j.retention.is_none()
+        && j.gpu_start.is_none()
+        && j.gpu_processes.is_empty()
+}
+
+/// Builds a wire-compatible `StatusWire`, caching serialized JSON on immutable terminal jobs so
+/// streaming `WatchStatus` frames avoid cloning and formatting 200 finished jobs on every push.
+pub fn status_wire(
+    d: &Daemon,
+    s: &mut State,
+    viewer: Side,
+    requester: Option<&PidNamespace>,
+    now: Instant,
+) -> StatusWire {
+    let l = line(s, viewer);
+    let own_ids: Vec<u64> = s
+        .sides
+        .get(&viewer)
+        .map(|sj| sj.jobs.keys().copied().collect())
+        .unwrap_or_default();
+    let own_counts = {
+        let own_refs: Vec<&Job> = s
+            .sides
+            .get(&viewer)
+            .map(|sj| sj.jobs.values().collect())
+            .unwrap_or_default();
+        count(s, &l, &own_refs)
+    };
+    let others: Vec<&Job> = s
+        .jobs()
+        .filter(|j| j.side != viewer && j.active() && other_visible(s, viewer, j))
+        .collect();
+    let other_counts = count(s, &l, &others);
+    let other_jobs: Vec<OtherJob> = others
+        .iter()
+        .map(|j| OtherJob {
+            handle: j.handle.clone(),
+            state: j.state,
+            position: l.position.get(&(j.side, j.id)).copied(),
+            mode: j.spec.mode,
+            vram: j.reserved_vram(),
+            cooperative: j.spec.cooperative,
+            priority: j.spec.priority,
+            max_priority: j.spec.max_priority,
+        })
+        .collect();
+    let serve = serve_status(d, s, now);
+    let next_cache = s.host_cache_next(d.config.host_context_mib);
+    let summary = s
+        .view
+        .card
+        .summary(summary(d, s, &serve.phase, &own_counts, &other_counts, now));
+    let host_memory = super::preparation::current_meminfo_kib(d).map(|(total_kib, avail_kib)| {
+        HostMemory {
+            used_mib: total_kib.saturating_sub(avail_kib) / 1024,
+            total_mib: total_kib / 1024,
+        }
+    });
+    let owner = if s.ninfer_owns() { "ninfer" } else { "queue" }.into();
+    let host_cache_current_mib = s.host_cache_current;
+    let host_cache_pending_mib = if next_cache != s.host_cache_current {
+        next_cache
+    } else {
+        None
+    };
+    let gpu_processes = s.view.card.processes();
+    let card = super::card::telemetry(d, s);
+    let device_lost = s.view.card.loss().cloned();
+    let ninfer_error = if viewer == Side::Container {
+        s.ninfer.error.clone()
+    } else {
+        None
+    };
+    let external_gpus: Vec<ExternalGpuView> = s
+        .external_gpus
+        .values()
+        .filter(|gpu| gpu.authorized_sides.contains(&viewer))
+        .map(|gpu| gpu.view(s, viewer))
+        .collect();
+    let external_plugins: Vec<ExternalPluginView> = s
+        .external_plugins
+        .values()
+        .filter(|plugin| plugin.authorized_sides.contains(&viewer))
+        .map(|plugin| plugin.view(s, viewer))
+        .collect();
+    let plugin_tabs: Vec<PluginTabView> = s
+        .external_plugin_tabs
+        .values()
+        .filter(|tab| tab.authorized_sides.contains(&viewer))
+        .map(|tab| tab.view())
+        .collect();
+
+    let title_ver = d.t3.title_version();
+    let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
+    let mut jobs = Vec::with_capacity(own_ids.len());
+    let mut new_caches: Vec<(u64, TerminalJsonCache)> = Vec::new();
+    for id in own_ids {
+        let Some(j) = s.job(viewer, id) else {
+            continue;
+        };
+        if cacheable_terminal(j) {
+            let receipts_len = j.turn_receipts.len();
+            let alerts_len = j.alerts.len();
+            if let Some(hit) = j.cached_terminal_json.as_ref().filter(|c| {
+                c.title_version == title_ver
+                    && c.state == j.state
+                    && c.runs == j.runs
+                    && c.receipts_len == receipts_len
+                    && c.alerts_len == alerts_len
+            }) {
+                // Keep stale-while-revalidate title prefetch alive for missing titles without rebuilding JSON.
+                if j.spec.agent_id.is_some() {
+                    let _ = lookup_title(d, &mut title_cache, j.spec.agent_id.as_deref());
+                }
+                jobs.push(OwnJobWire::Cached(Arc::clone(&hit.raw)));
+                continue;
+            }
+            let title_info = lookup_title(d, &mut title_cache, j.spec.agent_id.as_deref());
+            let built = own_job_with_title(title_info, s, &l, j);
+            let encoded = serde_json::to_string(&built).expect("serializable");
+            let raw = Arc::new(RawValue::from_string(encoded).expect("valid json"));
+            new_caches.push((
+                id,
+                TerminalJsonCache {
+                    title_version: title_ver,
+                    state: j.state,
+                    runs: j.runs,
+                    receipts_len,
+                    alerts_len,
+                    raw: Arc::clone(&raw),
+                },
+            ));
+            jobs.push(OwnJobWire::Cached(raw));
+        } else {
+            let title_info = lookup_title(d, &mut title_cache, j.spec.agent_id.as_deref());
+            jobs.push(OwnJobWire::Live(Box::new(OwnJob {
+                gpu_processes: viewed_processes(j, requester),
+                ..own_job_with_title(title_info, s, &l, j)
+            })));
+        }
+    }
+    if let Some(sj) = s.sides.get_mut(&viewer) {
+        for (id, entry) in new_caches {
+            if let Some(j) = sj.jobs.get_mut(&id) {
+                j.cached_terminal_json = Some(entry);
+            }
+        }
+    }
+
+    StatusWire {
+        summary,
+        serve,
+        serve_wanted: s.serve_wanted,
+        owner,
+        profiles: d.config.profiles.clone(),
+        host_cache_current_mib,
+        host_cache_pending_mib,
+        host_memory,
+        gpu_processes,
+        card,
+        device_lost,
+        jobs,
+        other_jobs,
+        own: own_counts,
+        others: other_counts,
+        line: l.entries,
+        ninfer_error,
+        external_gpus,
+        external_plugins,
+        plugin_tabs,
+    }
 }
 
 /// The status `viewer` may see; its own running jobs list their GPU processes as `requester`, the asking
@@ -271,6 +537,7 @@ pub fn status(
             total_mib: total_kib / 1024,
         }
     });
+    let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
     Status {
         summary,
         serve,
@@ -289,9 +556,12 @@ pub fn status(
         device_lost: s.view.card.loss().cloned(),
         jobs: own
             .iter()
-            .map(|j| OwnJob {
-                gpu_processes: viewed_processes(j, requester),
-                ..own_job(Some(d), s, &l, j)
+            .map(|j| {
+                let title_info = lookup_title(d, &mut title_cache, j.spec.agent_id.as_deref());
+                OwnJob {
+                    gpu_processes: viewed_processes(j, requester),
+                    ..own_job_with_title(title_info, s, &l, j)
+                }
             })
             .collect(),
         other_jobs: others
@@ -385,5 +655,101 @@ fn summary(
             "WAITING_ARBITER: serving is on, gpu-arbiter (NInfer's supervisor) is not connected; {running}; {queued}"
         ),
         _ => word.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Mode, Reply};
+    use crate::switch::control::tests::{daemon, enter, spec};
+    use crate::switch::t3_notify::ThreadTitleInfo;
+
+    const SIDE: Side = Side::Host(1000);
+
+    #[test]
+    fn status_wire_matches_status_and_caches_immutable_terminal_jobs() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let mut sp = spec(Some("uid-1000"));
+        sp.mode = Mode::Exclusive;
+        sp.vram = 0;
+        sp.agent_id = Some("T3-cache-test-thread".into());
+        let (done_id, _) = enter(&d, SIDE, sp.clone(), false, None);
+        let (queued_id, _) = enter(&d, SIDE, sp, false, None);
+
+        let now = Instant::now();
+        d.with(|s| {
+            let job = s.job_mut(SIDE, done_id).unwrap();
+            job.state = JobState::Done;
+            job.finished_at = Some(1_800_000_000.0);
+            job.exit_code = Some(0);
+            job.telemetry.seal();
+        });
+
+        // 1. Wire reply deserializes identically to `view::status` and populates cache for terminal job.
+        let (plain_val, wire_val) = d.with(|s| {
+            let plain = Reply {
+                ok: true,
+                status: Some(status(&d, s, SIDE, None, now)),
+                ..Reply::default()
+            };
+            let wire = StatusReplyWire::ok(status_wire(&d, s, SIDE, None, now));
+            assert!(
+                s.job(SIDE, done_id).unwrap().cached_terminal_json.is_some(),
+                "terminal job should populate wire JSON cache"
+            );
+            assert!(
+                s.job(SIDE, queued_id).unwrap().cached_terminal_json.is_none(),
+                "queued job must not populate terminal wire cache"
+            );
+            (
+                serde_json::to_value(&plain).unwrap(),
+                serde_json::to_value(&wire).unwrap(),
+            )
+        });
+        assert_eq!(wire_val, plain_val);
+
+        // 2. Second call reuses the exact cached Arc pointer.
+        let ptr_before = d.with(|s| {
+            Arc::as_ptr(&s.job(SIDE, done_id).unwrap().cached_terminal_json.as_ref().unwrap().raw)
+        });
+        let ptr_after = d.with(|s| {
+            let _ = status_wire(&d, s, SIDE, None, now);
+            Arc::as_ptr(&s.job(SIDE, done_id).unwrap().cached_terminal_json.as_ref().unwrap().raw)
+        });
+        assert_eq!(ptr_before, ptr_after, "second status_wire call should reuse cached Arc");
+
+        // 3. Updating T3 title cache bumps title_version and invalidates the cached JSON cleanly.
+        d.t3.seed_title(
+            "cache-test-thread",
+            ThreadTitleInfo {
+                thread_id: "cache-test-thread".into(),
+                title: "Resolved Agent Name".into(),
+                is_subagent: false,
+                parent: None,
+            },
+        );
+        let (wire_after_title, plain_after_title) = d.with(|s| {
+            let wire = StatusReplyWire::ok(status_wire(&d, s, SIDE, None, now));
+            let plain = Reply {
+                ok: true,
+                status: Some(status(&d, s, SIDE, None, now)),
+                ..Reply::default()
+            };
+            (
+                serde_json::to_value(&wire).unwrap(),
+                serde_json::to_value(&plain).unwrap(),
+            )
+        });
+        assert_eq!(wire_after_title, plain_after_title);
+        let decoded: Reply = serde_json::from_value(wire_after_title).unwrap();
+        let done_view = decoded
+            .status
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.id == done_id)
+            .unwrap();
+        assert_eq!(done_view.agent_name.as_deref(), Some("Resolved Agent Name"));
     }
 }

@@ -3,7 +3,7 @@
 //! structured `LiveFrame` whose GPU panel never scrolls horizontally, whose column header bar is inverted,
 //! whose running rows stay pinned above a dashed separator when >= 8 scrolled rows fit, and whose columns can
 //! be reordered, toggled, or switched to minimal/shorthand formatting via `LivePrefs`.
-use crate::cells::{printable, width};
+use crate::cells::{printable, printable_cow, width};
 use crate::live::Page;
 use crate::live_config::{ColId, ColumnPref, LivePrefs};
 use crate::protocol::{
@@ -1377,7 +1377,7 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     let table_w = std::iter::once(&header)
         .chain(&running_rows)
         .chain(&body_rows)
-        .map(|l| width(&printable(l)))
+        .map(|l| width(&printable_cow(l)))
         .max()
         .unwrap_or(0);
     let separator = if running_rows.is_empty() {
@@ -1394,6 +1394,7 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
         separator,
         body_rows,
         body_keys,
+        table_width: table_w,
     }
 }
 
@@ -1509,15 +1510,20 @@ pub struct LiveFrame {
     pub body_rows: Vec<String>,
     /// Row keys matching `body_rows` 1:1.
     pub body_keys: Vec<RowKey>,
+    /// Cached widest table line's display width (computed once at frame build; 0 falls back to scanning).
+    pub table_width: usize,
 }
 
 impl LiveFrame {
     /// Widest table line's display width (panel never scrolls horizontally, so excluded).
     pub fn table_width(&self) -> usize {
+        if self.table_width > 0 {
+            return self.table_width;
+        }
         std::iter::once(&self.header)
             .chain(&self.running_rows)
             .chain(&self.body_rows)
-            .map(|line| width(&printable(line)))
+            .map(|line| width(&printable_cow(line)))
             .max()
             .unwrap_or(0)
     }
@@ -1574,7 +1580,7 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
     let table_w = std::iter::once(&header)
         .chain(&running_rows)
         .chain(&body_rows)
-        .map(|l| width(&printable(l)))
+        .map(|l| width(&printable_cow(l)))
         .max()
         .unwrap_or(0);
     let separator = if running_rows.is_empty() {
@@ -1591,6 +1597,7 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
         separator,
         body_rows,
         body_keys,
+        table_width: table_w,
     }
 }
 

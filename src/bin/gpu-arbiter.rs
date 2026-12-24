@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use gpu_arbiter::arbiter::config::ArbiterConfig;
 use gpu_arbiter::arbiter::link;
@@ -12,6 +13,7 @@ use tokio::signal::unix::{signal, SignalKind};
 const USAGE: &str = "usage: gpu-arbiter --config FILE [--check]";
 
 fn main() -> ExitCode {
+    gpu_arbiter::heap::configure();
     let mut config_path: Option<PathBuf> = None;
     let mut check = false;
     let mut args = std::env::args_os().skip(1);
@@ -44,6 +46,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()
     {

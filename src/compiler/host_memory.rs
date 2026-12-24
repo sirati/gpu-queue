@@ -782,6 +782,12 @@ impl HostMemory {
     pub fn empty(&self) -> bool {
         self.state.claims.is_empty()
     }
+    pub fn has_pending(&self) -> bool {
+        self.state
+            .claims
+            .values()
+            .any(|c| !c.granted && c.failure.is_none())
+    }
     pub async fn request(
         &mut self,
         request: &Value,

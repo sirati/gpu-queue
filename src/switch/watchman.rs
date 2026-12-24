@@ -594,6 +594,9 @@ fn check_foreign_processes<P: ProcProbe>(
 
     let grace = secs(d.config.foreign_gpu_grace_secs);
     let cooldown = secs(d.config.foreign_gpu_alert_cooldown_secs);
+    watchman
+        .foreign_thread_last_alerted
+        .retain(|_, prev| now.saturating_duration_since(*prev) < cooldown);
 
     let mut by_thread: BTreeMap<String, Vec<(u32, u64, Option<u64>, u64, String)>> = BTreeMap::new();
     let mut keys: Vec<(u32, u64)> = foreign.keys().copied().collect();

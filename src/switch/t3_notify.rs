@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,12 @@ use crate::switch::daemon::Daemon;
 use crate::switch::state::{Job, Side, State};
 
 const TITLE_CACHE_TTL: Duration = Duration::from_secs(300);
+const TITLE_CACHE_EXPIRE: Duration = Duration::from_secs(1200);
+const TITLE_CACHE_MAX_ENTRIES: usize = 512;
+const INFLIGHT_EXPIRE: Duration = Duration::from_secs(60);
+const CLUSTER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const CLUSTER_MAX_INACTIVE: usize = 512;
+const EXPLICIT_CLUSTER_IDLE_EXPIRE_SECS: f64 = 7.0 * 86_400.0;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-job startup alert batching delay for non-training jobs (and post-2-min training resumes).
 pub const NON_TRAIN_ALERT_BATCH_SECS: f64 = 10.0;
@@ -196,10 +203,43 @@ pub enum NotifyTask {
 pub struct T3Notifier {
     tx: Option<mpsc::UnboundedSender<NotifyTask>>,
     titles: Arc<Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>>,
+    title_version: Arc<AtomicU64>,
     inflight_fetches: Mutex<HashMap<String, Instant>>,
     clusters: Mutex<HashMap<String, ClusterState>>,
+    last_prune: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub sent_log: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+fn insert_title_bounded(
+    titles: &Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>,
+    version: &AtomicU64,
+    thread_id: String,
+    info: ThreadTitleInfo,
+) {
+    let now = Instant::now();
+    let mut guard = titles.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = guard
+        .get(&thread_id)
+        .is_none_or(|(_, prev)| prev != &info);
+    guard.insert(thread_id, (now, info));
+    if guard.len() > TITLE_CACHE_MAX_ENTRIES / 2 {
+        guard.retain(|_, (at, _)| now.saturating_duration_since(*at) < TITLE_CACHE_EXPIRE);
+    }
+    if guard.len() > TITLE_CACHE_MAX_ENTRIES {
+        let mut by_age: Vec<(Instant, String)> = guard
+            .iter()
+            .map(|(k, (at, _))| (*at, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(at, _)| *at);
+        let drop_n = guard.len() - TITLE_CACHE_MAX_ENTRIES;
+        for (_, key) in by_age.into_iter().take(drop_n) {
+            guard.remove(&key);
+        }
+    }
+    if changed {
+        version.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl T3Notifier {
@@ -207,18 +247,27 @@ impl T3Notifier {
         Self {
             tx: None,
             titles: Arc::new(Mutex::new(HashMap::new())),
+            title_version: Arc::new(AtomicU64::new(0)),
             inflight_fetches: Mutex::new(HashMap::new()),
             clusters: Mutex::new(HashMap::new()),
+            last_prune: Mutex::new(None),
             #[cfg(test)]
             sent_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
+    /// Monotonic counter incremented whenever a resolved T3 thread title is added or changes.
+    pub fn title_version(&self) -> u64 {
+        self.title_version.load(Ordering::Acquire)
+    }
+
     pub fn spawn(base_url: Option<String>, token_file: Option<PathBuf>) -> Self {
         let titles: Arc<Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let title_version = Arc::new(AtomicU64::new(0));
         let inflight_fetches = Mutex::new(HashMap::new());
         let clusters = Mutex::new(HashMap::new());
+        let last_prune = Mutex::new(None);
         #[cfg(test)]
         let sent_log = Arc::new(Mutex::new(Vec::new()));
 
@@ -226,14 +275,17 @@ impl T3Notifier {
             return Self {
                 tx: None,
                 titles,
+                title_version,
                 inflight_fetches,
                 clusters,
+                last_prune,
                 #[cfg(test)]
                 sent_log,
             };
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<NotifyTask>();
         let titles_bg = Arc::clone(&titles);
+        let version_bg = Arc::clone(&title_version);
         let url_bg = url.trim_end_matches('/').to_string();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -245,10 +297,7 @@ impl T3Notifier {
                     match task {
                         NotifyTask::ResolveTitle { thread_id } => {
                             if let Some(info) = fetch_title(&url_bg, &token, &thread_id).await {
-                                titles_bg
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(thread_id, (Instant::now(), info));
+                                insert_title_bounded(&titles_bg, &version_bg, thread_id, info);
                             }
                         }
                         NotifyTask::Steer {
@@ -258,7 +307,9 @@ impl T3Notifier {
                             job_label,
                             body,
                         } => {
-                            let info = lookup_or_fetch(&titles_bg, &url_bg, &token, &thread_id).await;
+                            let info =
+                                lookup_or_fetch(&titles_bg, &version_bg, &url_bg, &token, &thread_id)
+                                    .await;
                             let who = info
                                 .as_ref()
                                 .map(ThreadTitleInfo::display)
@@ -283,8 +334,10 @@ impl T3Notifier {
         Self {
             tx: Some(tx),
             titles,
+            title_version,
             inflight_fetches,
             clusters,
+            last_prune,
             #[cfg(test)]
             sent_log,
         }
@@ -481,8 +534,72 @@ impl T3Notifier {
         *self.clusters.lock().unwrap_or_else(|e| e.into_inner()) = restored;
     }
 
+    /// Evicts stale inactive suite/cluster entries and expired title/fetch cache entries so
+    /// long-running daemons never leak unbounded map entries into memory or `state.json`.
+    pub fn prune_stale(&self, now_ts: f64, cooldown_secs: f64) {
+        let non_explicit_ttl = cooldown_secs.max(3600.0);
+        let mut guard = self.clusters.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            if !entry.active_jobs.is_empty() || !entry.pending_batch.is_empty() {
+                return true;
+            }
+            if entry.last_activity <= 0.0 || now_ts <= entry.last_activity {
+                return true;
+            }
+            let idle = now_ts - entry.last_activity;
+            if entry.explicit_cluster {
+                idle <= EXPLICIT_CLUSTER_IDLE_EXPIRE_SECS
+            } else {
+                idle <= non_explicit_ttl
+            }
+        });
+        let inactive_count = guard
+            .values()
+            .filter(|e| e.active_jobs.is_empty() && e.pending_batch.is_empty())
+            .count();
+        if inactive_count > CLUSTER_MAX_INACTIVE {
+            let mut inactive: Vec<(f64, String)> = guard
+                .iter()
+                .filter(|(_, e)| e.active_jobs.is_empty() && e.pending_batch.is_empty())
+                .map(|(k, e)| (e.last_activity, k.clone()))
+                .collect();
+            inactive.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let drop_n = inactive_count - CLUSTER_MAX_INACTIVE;
+            for (_, key) in inactive.into_iter().take(drop_n) {
+                guard.remove(&key);
+            }
+        }
+        drop(guard);
+
+        let now = Instant::now();
+        self.inflight_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, prev| now.saturating_duration_since(*prev) < INFLIGHT_EXPIRE);
+        self.titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < TITLE_CACHE_EXPIRE);
+    }
+
+    pub fn maybe_prune_stale(&self, now: Instant, now_ts: f64, cooldown_secs: f64) {
+        let should_prune = {
+            let mut last = self.last_prune.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|prev| now.saturating_duration_since(prev) >= CLUSTER_PRUNE_INTERVAL)
+            {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_prune {
+            self.prune_stale(now_ts, cooldown_secs);
+        }
+    }
+
     /// Returns cached title info for `agent_id` (stale-while-revalidate; triggers at most one
-    /// background fetch per 15s on cache miss or expiry so 10 Hz live views never spam T3).
+    /// background fetch per 15s on cache miss or expiry so live views never spam T3).
     pub fn cached_title(&self, agent_id: Option<&str>) -> Option<ThreadTitleInfo> {
         let tid = agent_id.and_then(t3_thread_id)?;
         let stale_or_cached = {
@@ -500,6 +617,9 @@ impl T3Notifier {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
+            if inflight.len() > 64 {
+                inflight.retain(|_, prev| now.saturating_duration_since(*prev) < INFLIGHT_EXPIRE);
+            }
             match inflight.get(tid) {
                 Some(&prev) if now.duration_since(prev) < Duration::from_secs(15) => false,
                 _ => {
@@ -556,10 +676,12 @@ impl T3Notifier {
 
     #[cfg(test)]
     pub fn seed_title(&self, thread_id: &str, info: ThreadTitleInfo) {
-        self.titles
-            .lock()
-            .unwrap()
-            .insert(thread_id.to_string(), (Instant::now(), info));
+        insert_title_bounded(
+            &self.titles,
+            &self.title_version,
+            thread_id.to_string(),
+            info,
+        );
     }
 }
 
@@ -774,6 +896,7 @@ pub fn flush_due(d: &Daemon, s: &mut State, now: Instant, now_ts: f64) {
         }
     }
     d.t3.flush_due_suites(now_ts);
+    d.t3.maybe_prune_stale(now, now_ts, d.config.cluster_alert_cooldown_secs);
 }
 
 /// Formats deduplicated alert summaries without repeating text: `<text>` for 1, `<text> xN` for N > 1.
@@ -885,6 +1008,7 @@ async fn fetch_title(base_url: &str, token: &str, thread_id: &str) -> Option<Thr
 
 async fn lookup_or_fetch(
     cache: &Mutex<HashMap<String, (Instant, ThreadTitleInfo)>>,
+    version: &AtomicU64,
     base_url: &str,
     token: &str,
     thread_id: &str,
@@ -898,10 +1022,7 @@ async fn lookup_or_fetch(
         }
     }
     let info = fetch_title(base_url, token, thread_id).await?;
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(thread_id.to_string(), (Instant::now(), info.clone()));
+    insert_title_bounded(cache, version, thread_id.to_string(), info.clone());
     Some(info)
 }
 
@@ -1419,5 +1540,78 @@ mod tests {
             2,
             "new git commit must be treated as a new suite and alert once"
         );
+    }
+
+    #[test]
+    fn stale_inactive_clusters_and_titles_are_bounded() {
+        let notifier = T3Notifier::disabled();
+        let ts0 = 1_800_000_000.0;
+        {
+            let mut clusters = notifier.clusters.lock().unwrap();
+            // Old non-explicit cluster (idle 2h > 1h floor) -> should be pruned.
+            clusters.insert(
+                "old-auto".into(),
+                ClusterState {
+                    last_activity: ts0 - 7200.0,
+                    active_jobs: HashSet::new(),
+                    explicit_cluster: false,
+                    ..ClusterState::default()
+                },
+            );
+            // Active cluster -> must be kept even with old last_activity.
+            clusters.insert(
+                "still-active".into(),
+                ClusterState {
+                    last_activity: ts0 - 999_999.0,
+                    active_jobs: HashSet::from([(Side::Host(1000), 1)]),
+                    explicit_cluster: false,
+                    ..ClusterState::default()
+                },
+            );
+            // Recent explicit cluster (idle 2h < 7d) -> must be kept.
+            clusters.insert(
+                "recent-explicit".into(),
+                ClusterState {
+                    last_activity: ts0 - 7200.0,
+                    active_jobs: HashSet::new(),
+                    explicit_cluster: true,
+                    ..ClusterState::default()
+                },
+            );
+            // Ancient explicit cluster (idle 10d > 7d) -> should be pruned.
+            clusters.insert(
+                "ancient-explicit".into(),
+                ClusterState {
+                    last_activity: ts0 - 10.0 * 86_400.0,
+                    active_jobs: HashSet::new(),
+                    explicit_cluster: true,
+                    ..ClusterState::default()
+                },
+            );
+        }
+        notifier.prune_stale(ts0, 600.0);
+        let clusters = notifier.clusters.lock().unwrap();
+        assert!(!clusters.contains_key("old-auto"));
+        assert!(!clusters.contains_key("ancient-explicit"));
+        assert!(clusters.contains_key("still-active"));
+        assert!(clusters.contains_key("recent-explicit"));
+        drop(clusters);
+
+        // Title cache stays bounded at TITLE_CACHE_MAX_ENTRIES and bumps title_version.
+        let v0 = notifier.title_version();
+        for i in 0..(TITLE_CACHE_MAX_ENTRIES + 40) {
+            let tid = format!("tid-{i}");
+            notifier.seed_title(
+                &tid,
+                ThreadTitleInfo {
+                    thread_id: tid.clone(),
+                    title: format!("Thread {i}"),
+                    is_subagent: false,
+                    parent: None,
+                },
+            );
+        }
+        assert!(notifier.title_version() > v0);
+        assert!(notifier.titles.lock().unwrap().len() <= TITLE_CACHE_MAX_ENTRIES);
     }
 }

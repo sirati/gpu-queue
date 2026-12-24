@@ -194,9 +194,65 @@ fn percentile(samples: &[(f64, f64)], pct: f64) -> Option<f64> {
     vals.get(idx).copied()
 }
 
+/// Zero-allocation fingerprint of the state fields `RuntimeProfile::from_state` depends on.
+/// Avoids rebuilding 7 HashMaps and cloning hundreds of strings on every steady reconcile tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProfileFingerprint {
+    jobs: usize,
+    finished: usize,
+    ready: usize,
+    settled_running: usize,
+    digest: u64,
+}
+
+impl ProfileFingerprint {
+    fn of(s: &State) -> Self {
+        let mut jobs = 0usize;
+        let mut finished = 0usize;
+        let mut ready = 0usize;
+        let mut settled_running = 0usize;
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            digest ^= v;
+            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for j in s.jobs() {
+            jobs += 1;
+            mix(j.id);
+            mix(j.runs as u64);
+            mix(j.state as u64);
+            if matches!(j.state, JobState::Done | JobState::Yielded) && j.runs > 0 {
+                finished += 1;
+                mix(j.finished_at.unwrap_or(0.0).to_bits());
+                mix(j.settled_vram.unwrap_or(0));
+            } else if j.state == JobState::Running && j.spec.mode == Mode::Shared && j.spec.vram > 0 {
+                if let Some(sv) = j.settled_vram {
+                    settled_running += 1;
+                    mix(sv);
+                    mix(j.telemetry.vram_peak_bytes().unwrap_or(0));
+                }
+            }
+            if let Some(place) = &j.place {
+                if let (Some(told), Some(r)) = (place.told_at, place.ready_at) {
+                    ready += 1;
+                    mix(told.to_bits());
+                    mix(r.to_bits());
+                }
+            }
+        }
+        Self {
+            jobs,
+            finished,
+            ready,
+            settled_running,
+            digest,
+        }
+    }
+}
+
 /// Recent observed GPU runtimes, pre-GPU preparation times, and settled VRAM reservations across jobs in `State`.
 #[derive(Default)]
-struct RuntimeProfile {
+pub(crate) struct RuntimeProfile {
     gpu_exact: HashMap<ExactKey, Vec<(f64, f64)>>,
     gpu_cat_exp: HashMap<CatExpKey, Vec<(f64, f64)>>,
     gpu_cat: HashMap<CatKey, Vec<(f64, f64)>>,
@@ -852,6 +908,31 @@ fn queued_settle_event(
 /// window.
 pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blocker> {
     let (places, per_share) = (d.config.preparation_places, d.config.preparation_places_per_share);
+    let has_untold_normal = s.line().iter().any(|(_, entry)| match *entry {
+        Entry::Job(side, id) => s.job(side, id).is_some_and(|j| {
+            !j.spec.idle_only && j.place.as_ref().is_some_and(|place| !place.told())
+        }),
+        Entry::Ninfer => false,
+    });
+    if has_untold_normal {
+        let fp = ProfileFingerprint::of(s);
+        let needs_rebuild = s.cached_profile.as_ref().is_none_or(|(prev, _)| *prev != fp);
+        if needs_rebuild {
+            let built = RuntimeProfile::from_state(s);
+            s.cached_profile = Some((fp, built));
+        }
+    }
+    let cached_profile = if has_untold_normal {
+        s.cached_profile.take()
+    } else {
+        None
+    };
+    let empty_profile = RuntimeProfile::default();
+    let profile = cached_profile
+        .as_ref()
+        .map(|(_, p)| p)
+        .unwrap_or(&empty_profile);
+
     let fresh_card = if s.view.card.fresh_after(s.left_gpu_at) {
         match super::card::usable(d, s) {
             super::card::Usable::Card(Some(card)) => Some(card),
@@ -868,18 +949,6 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         super::daemon::foreign_busy(s, Some(card), &HashSet::new()) > 0
     });
     let foreign_active = foreign_card.is_some();
-
-    let has_untold_normal = s.line().iter().any(|(_, entry)| match *entry {
-        Entry::Job(side, id) => s.job(side, id).is_some_and(|j| {
-            !j.spec.idle_only && j.place.as_ref().is_some_and(|place| !place.told())
-        }),
-        Entry::Ninfer => false,
-    });
-    let profile = if has_untold_normal {
-        RuntimeProfile::from_state(s)
-    } else {
-        RuntimeProfile::default()
-    };
 
     let ninfer_holds_indefinitely = s.ninfer_owns()
         && !s.switch_requested
@@ -1829,6 +1898,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let job = s.job(side, id).expect("waiting job");
         prepare(job);
         eprintln!("gpu-switch: place {} told", job.handle);
+    }
+    if let Some(cp) = cached_profile {
+        s.cached_profile = Some(cp);
     }
     untold
 }

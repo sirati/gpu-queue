@@ -53,9 +53,16 @@ fn run() -> Result<i32, String> {
         }
     }
     if mode == "daemon" {
+        gpu_arbiter::heap::configure();
         let path = config.ok_or("daemon requires --config FILE")?;
         let config = gpu_arbiter::switch::config::SwitchConfig::load(&path)?;
-        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
+            .thread_keep_alive(Duration::from_secs(10))
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
         rt.block_on(gpu_arbiter::switch::service::run(config, path))?;
         return Ok(0);
     }

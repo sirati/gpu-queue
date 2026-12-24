@@ -1,8 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
+
+/// Cached serialized JSON for an immutable terminal `OwnJob`, keyed so any state/title mutation
+/// automatically invalidates the entry.
+#[derive(Clone)]
+pub struct TerminalJsonCache {
+    pub title_version: u64,
+    pub state: JobState,
+    pub runs: u32,
+    pub receipts_len: usize,
+    pub alerts_len: usize,
+    pub raw: Arc<Box<RawValue>>,
+}
 
 use crate::protocol::{
     ArbiterCmd, ClientMsg, JobSpec, JobState, Mode, Placement, RunnerEvent, Sig,
@@ -223,6 +237,8 @@ pub struct Job {
     pub archived_receipts: usize,
     /// Post-utilization-start 30 s..90 s window accumulator for `train` efficiency notifications.
     pub train_efficiency: super::poller::TrainEfficiencyWindow,
+    /// Cached serialized `OwnJob` JSON once terminal (ephemeral; invalidated on state/title change).
+    pub cached_terminal_json: Option<TerminalJsonCache>,
 }
 
 /// Maximum past turn receipts retained in memory per job ID.
@@ -677,6 +693,12 @@ pub struct State {
     pub external_plugin_tabs: BTreeMap<(u64, String), super::external::ExternalPluginTab>,
     /// Monotonic sequence number for external GPU loss events.
     pub external_loss_seq: u64,
+    /// Cached preparation `RuntimeProfile`, keyed by a zero-allocation structural fingerprint so
+    /// steady reconcile ticks do not rebuild 7 HashMaps over all kept jobs.
+    pub(crate) cached_profile: Option<(
+        super::preparation::ProfileFingerprint,
+        super::preparation::RuntimeProfile,
+    )>,
 }
 
 impl State {
@@ -726,6 +748,7 @@ impl State {
             external_plugins: BTreeMap::new(),
             external_plugin_tabs: BTreeMap::new(),
             external_loss_seq: 0,
+            cached_profile: None,
         }
     }
 

@@ -2,9 +2,10 @@
 //! once, as its owner's status shows it (its outcome, timing and telemetry figures, no per-sample data), to its side's
 //! file of the day it finished, `history/<side>/<YYYY-MM-DD>.jsonl` beside the state; memory then keeps only the
 //! `finished_kept` jobs that finished last (200). A query for a job memory no longer holds reads it back from here.
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -88,17 +89,24 @@ impl History {
     }
 
     /// The jobs of `side` in the history that `keep` keeps, the last written first, until `enough` says so.
+    /// Reads each file backwards in bounded 64 KiB chunks so large daily history logs never spike daemon RAM.
     fn read(&self, side: Side, keep: impl Fn(&str) -> bool, enough: impl Fn(usize) -> bool) -> Vec<OwnJob> {
         let mut found = Vec::new();
         for path in self.files(side) {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            for line in text.lines().rev().filter(|line| keep(line)) {
-                if let Ok(line) = serde_json::from_str::<Line>(line) {
-                    found.push(line.job);
+            let Ok(mut file) = std::fs::File::open(&path) else { continue };
+            let done = for_each_line_rev(&mut file, |line| {
+                if keep(line) {
+                    if let Ok(parsed) = serde_json::from_str::<Line>(line) {
+                        found.push(parsed.job);
+                        if enough(found.len()) {
+                            return true;
+                        }
+                    }
                 }
-                if enough(found.len()) {
-                    return found;
-                }
+                false
+            });
+            if done {
+                return found;
             }
         }
         found
@@ -259,9 +267,11 @@ impl Archiver {
 }
 
 /// Archives every `history_interval_secs`, until stopped or the daemon is dropped.
+/// Also trims free glibc arena pages once per minute so heap RSS stays flat across long uptimes.
 async fn run(d: Arc<Daemon>, mut stopped: tokio::sync::oneshot::Receiver<()>) {
     let mut period = tokio::time::interval(secs(d.config.history_interval_secs));
     period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_trim = Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -269,10 +279,84 @@ async fn run(d: Arc<Daemon>, mut stopped: tokio::sync::oneshot::Receiver<()>) {
             _ = period.tick() => {}
         }
         let pass = d.clone();
-        if tokio::task::spawn_blocking(move || archive(&pass)).await.is_err() {
+        let do_trim = last_trim.elapsed() >= Duration::from_secs(60);
+        if do_trim {
+            last_trim = Instant::now();
+        }
+        if tokio::task::spawn_blocking(move || {
+            archive(&pass);
+            if do_trim {
+                crate::heap::trim_for("gpu-switch");
+            }
+        })
+        .await
+        .is_err()
+        {
             return;
         }
     }
+}
+
+/// Visits lines of `file` from last to first in bounded 64 KiB chunks. Stops early and returns `true`
+/// if `visit` returns `true`.
+fn for_each_line_rev(file: &mut std::fs::File, mut visit: impl FnMut(&str) -> bool) -> bool {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let Ok(mut pos) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    if pos == 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut at_eof = true;
+    while pos > 0 {
+        let to_read = (pos as usize).min(CHUNK_SIZE);
+        pos -= to_read as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            return false;
+        }
+        if file.read_exact(&mut buf[..to_read]).is_err() {
+            return false;
+        }
+        let mut combined = Vec::with_capacity(to_read + carry.len());
+        combined.extend_from_slice(&buf[..to_read]);
+        combined.extend_from_slice(&carry);
+        carry.clear();
+
+        let mut slice = combined.as_slice();
+        if at_eof {
+            at_eof = false;
+            if slice.ends_with(b"\n") {
+                slice = &slice[..slice.len() - 1];
+            }
+        }
+        while let Some(nl) = slice.iter().rposition(|&b| b == b'\n') {
+            let mut raw = &slice[nl + 1..];
+            if raw.ends_with(b"\r") {
+                raw = &raw[..raw.len() - 1];
+            }
+            if let Ok(line) = std::str::from_utf8(raw) {
+                if visit(line) {
+                    return true;
+                }
+            }
+            slice = &slice[..nl];
+        }
+        carry.extend_from_slice(slice);
+    }
+    if !carry.is_empty() {
+        let mut raw = carry.as_slice();
+        if raw.ends_with(b"\r") {
+            raw = &raw[..raw.len() - 1];
+        }
+        if let Ok(line) = std::str::from_utf8(raw) {
+            if visit(line) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -314,5 +398,50 @@ mod tests {
         assert_eq!(ids, [3, 8, 7], "(d) the last written first, across days");
         assert_eq!(history.recent(Side::Host(1000), 2).len(), 2, "(d) as many as asked");
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn reverse_chunk_reader_handles_multi_chunk_crlf_and_no_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!("gpu-switch-rev-chunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multi.jsonl");
+
+        // Build > 140 KiB of lines (spans 3 x 64 KiB chunks) with mixed LF, CRLF, UTF-8, and no final LF.
+        let mut expected = Vec::new();
+        let mut raw = String::new();
+        for i in 0..1600 {
+            let line = format!("line-{i:04}-héllo-{}", "x".repeat(80));
+            raw.push_str(&line);
+            if i == 1599 {
+                // intentionally no trailing newline
+            } else if i % 7 == 0 {
+                raw.push_str("\r\n");
+            } else {
+                raw.push('\n');
+            }
+            expected.push(line);
+        }
+        assert!(raw.len() > 140 * 1024);
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut got = Vec::new();
+        for_each_line_rev(&mut file, |line| {
+            got.push(line.to_string());
+            false
+        });
+        expected.reverse();
+        assert_eq!(got, expected);
+
+        // Early-stop after 5 lines.
+        let mut first5 = Vec::new();
+        assert!(for_each_line_rev(&mut file, |line| {
+            first5.push(line.to_string());
+            first5.len() == 5
+        }));
+        assert_eq!(first5, expected[..5]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

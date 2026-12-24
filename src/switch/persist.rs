@@ -609,6 +609,10 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
             .jobs
             .into_iter()
             .map(|j| {
+                let seal_empty_telemetry = j.state.is_terminal()
+                    && !((j.state == JobState::Yielded && j.spec.cooperative)
+                        || j.state == JobState::Preempted)
+                    && j.telemetry.is_empty();
                 let job = Job {
                     gpu_start: j.gpu_start,
                     retention: j.retention,
@@ -689,7 +693,11 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                         reported: j.police.reported,
                     },
                     timing: j.timing,
-                    telemetry: super::telemetry::Telemetry::Recording(j.telemetry),
+                    telemetry: if seal_empty_telemetry {
+                        super::telemetry::Telemetry::Sealed(None)
+                    } else {
+                        super::telemetry::Telemetry::Recording(j.telemetry)
+                    },
                     reason: None,
                     blocker: None,
                     place: j.place,
@@ -698,6 +706,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     turn_receipts: j.turn_receipts,
                     archived_receipts: j.archived_receipts,
                     train_efficiency: j.train_efficiency,
+                    cached_terminal_json: None,
                 };
                 (job.id, job)
             })

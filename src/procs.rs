@@ -110,7 +110,7 @@ pub fn processes() -> Processes {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        if let Ok((ppid, birth, cpu_ticks, rss_pages)) = stat_into(pid, &mut path, &mut buffer) {
+        if let Ok((ppid, birth, cpu_ticks, rss_pages, _)) = stat_into(pid, &mut path, &mut buffer) {
             out.parents.insert(pid, ppid);
             out.births.insert(pid, birth);
             out.cpu_ticks.insert(pid, cpu_ticks);
@@ -134,17 +134,42 @@ fn proc_children_available() -> bool {
 }
 
 /// Read child PIDs from `/proc/<pid>/task/*/children`, appending to `out`.
-/// Returns `Ok(task_reads)` on success (including `ENOENT`/`ESRCH` for exiting processes),
+/// When `num_threads == 1`, reads `/proc/<pid>/task/<pid>/children` directly without opening the
+/// `/proc/<pid>/task` directory (halving syscalls for single-threaded processes).
+/// Returns `Ok(())` on success (including `ENOENT`/`ESRCH` for exiting processes),
 /// or `Err(())` if a permission or kernel error prevents targeted traversal (caller falls back
 /// to a full `/proc` walk).
 fn append_children(
     pid: u32,
+    num_threads: u64,
     path: &mut String,
     buffer: &mut Vec<u8>,
     out: &mut Vec<u32>,
     budget: &mut usize,
 ) -> Result<(), ()> {
     use std::fmt::Write as _;
+    if num_threads <= 1 {
+        if *budget == 0 {
+            return Err(());
+        }
+        *budget -= 1;
+        path.clear();
+        let _ = write!(path, "/proc/{pid}/task/{pid}/children");
+        match read_whole(std::path::Path::new(path.as_str()), buffer) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    for tok in text.split_whitespace() {
+                        if let Ok(child) = tok.parse::<u32>() {
+                            out.push(child);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => return Ok(()),
+            Err(_) => return Err(()),
+        }
+    }
     path.clear();
     let _ = write!(path, "/proc/{pid}/task");
     let dir = match std::fs::read_dir(path.as_str()) {
@@ -201,8 +226,61 @@ pub fn processes_for(roots: &[u32], extra_pids: &[u32]) -> Processes {
     targeted
 }
 
+/// Lightweight `/proc` snapshot for high-frequency GPU polls: reads only `/proc/<pid>/stat` for each
+/// PID in `roots` and the upward ancestor chain of each PID in `extra_pids` (no `/task/*/children`
+/// enumeration). Sufficient for GPU process attribution, policing, watchman, and root liveness checks
+/// between slower 1 Hz full host-tree walks.
+pub fn processes_for_fast(roots: &[u32], extra_pids: &[u32]) -> Processes {
+    const MAX_ANCESTOR_DEPTH: usize = 64;
+
+    if roots.is_empty() && extra_pids.is_empty() {
+        return Processes::default();
+    }
+    let mut out = Processes::default();
+    let page = page_size();
+    let mut path = String::with_capacity(48);
+    let mut buffer = Vec::with_capacity(4096);
+    let mut visited: HashSet<u32> = HashSet::with_capacity(roots.len() + extra_pids.len() * 4);
+
+    for &root in roots {
+        if root == 0 || !visited.insert(root) {
+            continue;
+        }
+        if let Ok((ppid, birth, cpu_ticks, rss_pages, _)) = stat_into(root, &mut path, &mut buffer) {
+            out.parents.insert(root, ppid);
+            out.births.insert(root, birth);
+            out.cpu_ticks.insert(root, cpu_ticks);
+            out.rss_bytes.insert(root, rss_pages.saturating_mul(page));
+        }
+    }
+
+    for &start_pid in extra_pids {
+        let mut cur = start_pid;
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            if cur == 0 || !visited.insert(cur) {
+                break;
+            }
+            match stat_into(cur, &mut path, &mut buffer) {
+                Ok((ppid, birth, cpu_ticks, rss_pages, _)) => {
+                    out.parents.insert(cur, ppid);
+                    out.births.insert(cur, birth);
+                    out.cpu_ticks.insert(cur, cpu_ticks);
+                    out.rss_bytes.insert(cur, rss_pages.saturating_mul(page));
+                    if ppid <= 1 || ppid == cur {
+                        break;
+                    }
+                    cur = ppid;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    out
+}
+
 fn try_processes_for(roots: &[u32], extra_pids: &[u32]) -> Option<Processes> {
-    const MAX_TASK_READS: usize = 512;
+    const MAX_TASK_READS: usize = 2048;
     const MAX_ANCESTOR_DEPTH: usize = 64;
 
     let mut out = Processes::default();
@@ -225,13 +303,23 @@ fn try_processes_for(roots: &[u32], extra_pids: &[u32]) -> Option<Processes> {
     }
 
     while let Some(pid) = stack.pop() {
-        if let Ok((ppid, birth, cpu_ticks, rss_pages)) = stat_into(pid, &mut path, &mut buffer) {
+        if let Ok((ppid, birth, cpu_ticks, rss_pages, num_threads)) =
+            stat_into(pid, &mut path, &mut buffer)
+        {
             out.parents.insert(pid, ppid);
             out.births.insert(pid, birth);
             out.cpu_ticks.insert(pid, cpu_ticks);
             out.rss_bytes.insert(pid, rss_pages.saturating_mul(page));
             children_buf.clear();
-            append_children(pid, &mut path, &mut buffer, &mut children_buf, &mut budget).ok()?;
+            append_children(
+                pid,
+                num_threads,
+                &mut path,
+                &mut buffer,
+                &mut children_buf,
+                &mut budget,
+            )
+            .ok()?;
             for &child in &children_buf {
                 if visited.insert(child) {
                     stack.push(child);
@@ -247,7 +335,7 @@ fn try_processes_for(roots: &[u32], extra_pids: &[u32]) -> Option<Processes> {
                 break;
             }
             match stat_into(cur, &mut path, &mut buffer) {
-                Ok((ppid, birth, cpu_ticks, rss_pages)) => {
+                Ok((ppid, birth, cpu_ticks, rss_pages, _)) => {
                     out.parents.insert(cur, ppid);
                     out.births.insert(cur, birth);
                     out.cpu_ticks.insert(cur, cpu_ticks);
@@ -281,7 +369,7 @@ pub fn ancestors_of(pids: &[u32]) -> HashMap<u32, u32> {
                 break;
             }
             match stat_into(cur, &mut path, &mut buffer) {
-                Ok((ppid, _, _, _)) => {
+                Ok((ppid, _, _, _, _)) => {
                     parents.insert(cur, ppid);
                     if ppid <= 1 || ppid == cur {
                         break;
@@ -360,7 +448,7 @@ pub fn read_whole<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::i
 /// complete line ending in `\n` in one `read(2)` when the buffer is large enough, halving syscall
 /// overhead compared to probing for EOF. Falls back to reading until EOF if the line fills the
 /// buffer or does not end in `\n`.
-fn read_proc_line<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+pub(crate) fn read_proc_line<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
     use std::io::Read;
     if buffer.len() < 4096 {
         buffer.resize(4096, 0);
@@ -385,9 +473,9 @@ fn read_proc_line<'b>(path: &std::path::Path, buffer: &'b mut Vec<u8>) -> std::i
     }
 }
 
-/// The parent, start time, CPU ticks (`utime + stime`), and RSS pages of `pid`, reusing caller-owned `path`
-/// and `buffer` with no per-PID heap allocations.
-fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64, u64, u64), Unread> {
+/// The parent, start time, CPU ticks (`utime + stime`), RSS pages, and thread count of `pid`,
+/// reusing caller-owned `path` and `buffer` with no per-PID heap allocations.
+fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, u64, u64, u64, u64), Unread> {
     use std::fmt::Write as _;
     path.clear();
     let _ = write!(path, "/proc/{pid}/stat");
@@ -398,7 +486,7 @@ fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, 
         .and_then(|end| stat.get(end + 2..))
         .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
     let mut fields = tail.split_whitespace();
-    // Fields after `(comm) `: 0=state, 1=ppid, 11=utime, 12=stime, 19=starttime, 21=rss (pages).
+    // Fields after `(comm) `: 0=state, 1=ppid, 11=utime, 12=stime, 17=num_threads, 19=starttime, 21=rss (pages).
     let ppid: u32 = fields
         .nth(1)
         .and_then(|v| v.parse().ok())
@@ -411,8 +499,13 @@ fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, 
         .next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
+    let num_threads: u64 = fields
+        .nth(4)
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|n| n.max(1) as u64)
+        .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
     let birth: u64 = fields
-        .nth(6)
+        .nth(1)
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
     let rss_pages: u64 = fields
@@ -420,7 +513,7 @@ fn stat_into(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Result<(u32, 
         .and_then(|v| v.parse::<i64>().ok())
         .map(|pages| pages.max(0) as u64)
         .ok_or_else(|| Unread::Failed(format!("{path}: unparsable")))?;
-    Ok((ppid, birth, utime.saturating_add(stime), rss_pages))
+    Ok((ppid, birth, utime.saturating_add(stime), rss_pages, num_threads))
 }
 
 /// What `parse` takes from the fields of `/proc/<pid>/stat` after its command name, its state first, from one read.
@@ -1042,6 +1135,12 @@ mod tests {
         assert!(targeted.births.contains_key(&grandchild));
         assert!(targeted.rss_bytes.get(&child_pid).copied().unwrap_or(0) > 0);
         assert!(targeted.cpu_ticks.contains_key(&grandchild));
+
+        let fast = processes_for_fast(&[child_pid], &[grandchild]);
+        assert_eq!(fast.parents.get(&grandchild), Some(&child_pid));
+        assert!(fast.births.contains_key(&child_pid));
+        assert!(fast.births.contains_key(&grandchild));
+        assert!(fast.rss_bytes.get(&grandchild).copied().unwrap_or(0) > 0);
 
         let ancestors = ancestors_of(&[grandchild]);
         assert_eq!(ancestors.get(&grandchild), Some(&child_pid));

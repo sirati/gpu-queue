@@ -142,13 +142,23 @@ pub fn watch_status(
         match first {
             Ok(reply) if reply.ok => match status_of(reply) {
                 Ok(status) => {
+                    let mut last_line = line.clone();
+                    let mut last_status = status.clone();
                     if !on_status(Ok(status)) {
                         return;
                     }
                     loop {
                         line.clear();
                         let next = match reader.read_line(&mut line) {
-                            Ok(_) => reply_of(&line).and_then(status_of),
+                            Ok(_) if !line.is_empty() && line == last_line => {
+                                Ok(last_status.clone())
+                            }
+                            Ok(_) => reply_of(&line).and_then(status_of).map(|s| {
+                                last_line.clear();
+                                last_line.push_str(&line);
+                                last_status = s.clone();
+                                s
+                            }),
                             Err(error) => Err(read_error(error, timeout)),
                         };
                         match next {

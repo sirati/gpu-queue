@@ -9,6 +9,7 @@
 //! stretch, and the idle at a grant's end, leave every figure.
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -297,6 +298,9 @@ pub struct Record {
     /// The samples since `used_at` that showed no use, while they may still count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle: Option<Totals>,
+    /// Cached summary computed from `totals`; invalidated whenever `totals` changes.
+    #[serde(skip)]
+    cached_summary: OnceLock<Option<JobTelemetry>>,
 }
 
 impl Record {
@@ -325,6 +329,7 @@ impl Record {
                 self.totals.merge(idle.unwrap_or_default());
                 self.totals.merge(sample);
                 self.used_at = Some(at);
+                self.cached_summary = OnceLock::new();
             }
             false if resumed => self.idle.get_or_insert_default().merge(sample),
             false => self.idle = None,
@@ -347,7 +352,9 @@ impl Record {
 
     /// The figures so far; none before the first counted sample.
     pub fn summary(&self) -> Option<JobTelemetry> {
-        self.totals.summary()
+        self.cached_summary
+            .get_or_init(|| self.totals.summary())
+            .clone()
     }
 }
 
@@ -678,5 +685,23 @@ mod tests {
         let mut empty = Telemetry::default();
         empty.seal();
         assert_eq!(empty.summary(), None);
+    }
+
+    #[test]
+    fn cached_record_summary_matches_and_invalidates_on_new_observations() {
+        let mut record = Record::default();
+        assert_eq!(record.summary(), None);
+        let first = card(300.0, 1_000, vec![IDLE]);
+        let second = card(500.0, 2_000, vec![POWER_CAP]);
+        record.observe(S, S, &reading(&first, 50, false), GAP);
+        let s1 = record.summary().unwrap();
+        assert_eq!(s1.samples, 1);
+        // Second call hits the cache and returns the identical summary.
+        assert_eq!(record.summary().unwrap(), s1);
+        record.observe(S, 2 * S, &reading(&second, 95, false), GAP);
+        let s2 = record.summary().unwrap();
+        assert_eq!(s2.samples, 2);
+        assert_eq!(s2.power_watts.unwrap().peak, 500.0);
+        assert_eq!(record.summary().unwrap(), s2);
     }
 }

@@ -11,6 +11,7 @@ pub mod front_end;
 pub mod fixtures;
 pub mod git_meta;
 pub mod gpu;
+pub mod heap;
 pub mod hook;
 pub mod http;
 pub mod independent;

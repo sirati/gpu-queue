@@ -86,6 +86,17 @@ async fn write_line<T: serde::Serialize>(w: &mut OwnedWriteHalf, v: &T) -> std::
     w.write_all(&line).await
 }
 
+async fn write_line_buf<T: serde::Serialize>(
+    w: &mut OwnedWriteHalf,
+    v: &T,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, v).expect("serializable");
+    buf.push(b'\n');
+    w.write_all(buf).await
+}
+
 async fn write_lease<T: serde::Serialize>(w: &mut OwnedWriteHalf, v: &T) -> std::io::Result<()> {
     let mut v = serde_json::to_value(v).expect("serializable");
     if let Some(o) = v.as_object_mut() {
@@ -201,12 +212,15 @@ async fn connection(
                     Reply::error("external_provider is only allowed on the host socket")
                 }
             },
-            Request::Status => Reply {
-                status: Some(
-                    d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now())),
-                ),
-                ..Reply::ok()
-            },
+            Request::Status => {
+                let wire = view::StatusReplyWire::ok(
+                    d.with(|s| view::status_wire(&d, s, side, namespace.as_ref(), Instant::now())),
+                );
+                if write_line(&mut w, &wire).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             Request::WatchStatus => {
                 watch_status_session(d, side, namespace, lines, w).await;
                 return;
@@ -263,9 +277,10 @@ async fn connection(
     }
 }
 
-/// Minimum spacing between pushed `WatchStatus` frames so bursts of state changes coalesce while preserving the
-/// live view's 10 Hz cadence.
-const LIVE_STATUS_PUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Bounds for `WatchStatus` frame spacing so bursts coalesce and steady streams match the daemon's
+/// active poll interval (100 ms when polling at <=100 ms, up to 250 ms at default 4 Hz).
+const LIVE_STATUS_PUSH_MIN: Duration = Duration::from_millis(100);
+const LIVE_STATUS_PUSH_MAX: Duration = Duration::from_millis(250);
 /// Keepalive spacing when an idle cardless daemon has no changes, staying well under the client's 5 s timeout.
 const LIVE_STATUS_KEEPALIVE: Duration = Duration::from_secs(1);
 
@@ -277,13 +292,15 @@ async fn watch_status_session(
     mut w: OwnedWriteHalf,
 ) {
     let _live = d.watch_live();
+    let push_interval = secs(d.config.gpu_poll_interval_secs)
+        .clamp(LIVE_STATUS_PUSH_MIN, LIVE_STATUS_PUSH_MAX);
     let mut changes = d.subscribe();
     changes.borrow_and_update();
-    let initial = Reply {
-        status: Some(d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now()))),
-        ..Reply::ok()
-    };
-    if write_line(&mut w, &initial).await.is_err() {
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let initial = view::StatusReplyWire::ok(
+        d.with(|s| view::status_wire(&d, s, side, namespace.as_ref(), Instant::now())),
+    );
+    if write_line_buf(&mut w, &initial, &mut buf).await.is_err() {
         return;
     }
     let mut last_sent = Instant::now();
@@ -298,7 +315,7 @@ async fn watch_status_session(
                     || s.jobs().any(|j| j.state == JobState::Queued)
             })
         {
-            true => LIVE_STATUS_PUSH_INTERVAL,
+            true => push_interval,
             false => LIVE_STATUS_KEEPALIVE,
         };
         tokio::select! {
@@ -313,7 +330,7 @@ async fn watch_status_session(
             }
             _ = tokio::time::sleep(tick) => {}
         }
-        let wait = LIVE_STATUS_PUSH_INTERVAL.saturating_sub(last_sent.elapsed());
+        let wait = push_interval.saturating_sub(last_sent.elapsed());
         if !wait.is_zero() {
             tokio::select! {
                 line = lines.next_line() => match line {
@@ -324,11 +341,10 @@ async fn watch_status_session(
             }
         }
         changes.borrow_and_update();
-        let reply = Reply {
-            status: Some(d.with(|s| view::status(&d, s, side, namespace.as_ref(), Instant::now()))),
-            ..Reply::ok()
-        };
-        if write_line(&mut w, &reply).await.is_err() {
+        let reply = view::StatusReplyWire::ok(
+            d.with(|s| view::status_wire(&d, s, side, namespace.as_ref(), Instant::now())),
+        );
+        if write_line_buf(&mut w, &reply, &mut buf).await.is_err() {
             return;
         }
         last_sent = Instant::now();
@@ -827,6 +843,7 @@ fn new_job(
             turn_receipts: Vec::new(),
             archived_receipts: 0,
             train_efficiency: Default::default(),
+            cached_terminal_json: None,
         },
     );
     id
@@ -1195,6 +1212,7 @@ fn continue_yielded_job(
     job.blocker = None;
     job.place = prepares.then(super::preparation::Place::default);
     job.transferred_from = None;
+    job.cached_terminal_json = None;
     id
 }
 

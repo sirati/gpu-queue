@@ -1741,11 +1741,7 @@ impl Screen {
     }
 
     fn draw_live(&mut self, frame: &LiveFrame, state: &LiveState, status_bar: &str) -> Result<(), String> {
-        let text_lines = |lines: &[String]| {
-            Text::from_iter(lines.iter().map(|line| Line::raw(cells::printable(line))))
-        };
-        let panel_text = text_lines(&frame.panel);
-        let status_text = cells::printable(status_bar);
+        let status_text = cells::printable_cow(status_bar);
         let (top, left) = state.window.offset();
         let tab_rows = state.tab_bar_rows();
         let drawn = self.terminal.draw(|f| {
@@ -1784,6 +1780,12 @@ impl Screen {
             }
             // 1. GPU/device panel: NEVER scrolls horizontally!
             if layout.panel_rows > 0 {
+                let panel_h = usize::from(panel_area.height).min(frame.panel.len());
+                let panel_text = Text::from_iter(
+                    frame.panel[..panel_h]
+                        .iter()
+                        .map(|line| Line::raw(cells::printable_cow(line))),
+                );
                 f.render_widget(Paragraph::new(panel_text).scroll((0, 0)), panel_area);
             }
             // 2. Column titles: visually separated with inverted foreground/background colors!
@@ -1799,38 +1801,50 @@ impl Screen {
                     header_area,
                 );
             }
-            // 3 & 4. Running rows + dashed separator + body rows.
+            // 3 & 4. Running rows + dashed separator + viewport-sliced body rows.
+            let body_h = usize::from(body_area.height);
+            let top_idx = usize::from(top);
             if layout.pin_running {
-                let mut pinned: Vec<Line<'static>> = frame
+                let mut pinned: Vec<Line<'_>> = frame
                     .running_rows
                     .iter()
-                    .map(|l| Line::raw(cells::printable(l)))
+                    .map(|l| Line::raw(cells::printable_cow(l)))
                     .collect();
-                pinned.push(Line::raw(sep_line));
+                pinned.push(Line::raw(sep_line.as_str()));
                 f.render_widget(Paragraph::new(Text::from(pinned)).scroll((0, left)), pinned_area);
-                let body_text = text_lines(&frame.body_rows);
-                f.render_widget(Paragraph::new(body_text).scroll((top, left)), body_area);
+                let end = top_idx.saturating_add(body_h).min(frame.body_rows.len());
+                let visible = if top_idx < end {
+                    &frame.body_rows[top_idx..end]
+                } else {
+                    &[]
+                };
+                let body_text =
+                    Text::from_iter(visible.iter().map(|l| Line::raw(cells::printable_cow(l))));
+                f.render_widget(Paragraph::new(body_text).scroll((0, left)), body_area);
             } else {
-                let mut combined: Vec<Line<'static>> = frame
-                    .running_rows
-                    .iter()
-                    .map(|l| Line::raw(cells::printable(l)))
-                    .collect();
-                if !sep_line.is_empty() {
-                    combined.push(Line::raw(sep_line));
+                let run_len = frame.running_rows.len();
+                let has_sep = !sep_line.is_empty();
+                let sep_len = usize::from(has_sep);
+                let total = run_len + sep_len + frame.body_rows.len();
+                let end = top_idx.saturating_add(body_h).min(total);
+                let mut visible: Vec<Line<'_>> = Vec::with_capacity(end.saturating_sub(top_idx));
+                for idx in top_idx..end {
+                    if idx < run_len {
+                        visible.push(Line::raw(cells::printable_cow(&frame.running_rows[idx])));
+                    } else if has_sep && idx == run_len {
+                        visible.push(Line::raw(sep_line.as_str()));
+                    } else {
+                        visible.push(Line::raw(cells::printable_cow(
+                            &frame.body_rows[idx - run_len - sep_len],
+                        )));
+                    }
                 }
-                combined.extend(
-                    frame
-                        .body_rows
-                        .iter()
-                        .map(|l| Line::raw(cells::printable(l))),
-                );
-                f.render_widget(Paragraph::new(Text::from(combined)).scroll((top, left)), body_area);
+                f.render_widget(Paragraph::new(Text::from(visible)).scroll((0, left)), body_area);
             }
 
             // 5. Status bar
             f.render_widget(
-                Paragraph::new(status_text).style(Style::new().reversed()),
+                Paragraph::new(Line::raw(status_text.as_ref())).style(Style::new().reversed()),
                 bar_area,
             );
 
@@ -2391,31 +2405,36 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             }
             (Input::Refreshed, _) => {
                 let (next_status, next_local_tab) = updates.drain_latest()?;
-                let mut updated = false;
+                let mut status_updated = false;
+                let mut local_tab_updated = false;
                 if let Some(next) = next_status {
                     last_update = Some(next);
-                    updated = true;
+                    status_updated = true;
                 }
                 if let Some(tab) = next_local_tab {
                     if local_tab != tab {
                         local_tab = tab;
-                        updated = true;
+                        local_tab_updated = true;
                     }
                 }
-                if updated {
-                    if state.sync_tabs(collect_tabs(last_update.as_ref(), local_tab.as_ref())) {
+                if status_updated || local_tab_updated {
+                    let tab_changed =
+                        state.sync_tabs(collect_tabs(last_update.as_ref(), local_tab.as_ref()));
+                    if tab_changed {
                         dirty = true;
                     }
-                    let next_frame = render_active_tab(
-                        &state.active_tab,
-                        last_update.as_ref(),
-                        local_tab.as_ref(),
-                        show_command,
-                        &state.prefs,
-                    );
-                    if next_frame != frame {
-                        frame = next_frame;
-                        dirty = true;
+                    if status_updated || tab_changed || !state.is_gpu_tab() {
+                        let next_frame = render_active_tab(
+                            &state.active_tab,
+                            last_update.as_ref(),
+                            local_tab.as_ref(),
+                            show_command,
+                            &state.prefs,
+                        );
+                        if next_frame != frame {
+                            frame = next_frame;
+                            dirty = true;
+                        }
                     }
                 }
                 Vec::new()

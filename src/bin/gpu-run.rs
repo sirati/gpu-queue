@@ -84,6 +84,7 @@ usage: gpu-run [--socket PATH] COMMAND
 The socket comes from --socket or $GPU_SWITCH_SOCKET.";
 
 fn main() -> ExitCode {
+    gpu_arbiter::heap::configure();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "__runner") {
         return gpu_arbiter::runner::main(args.split_off(1));
@@ -837,7 +838,7 @@ const LIVE_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The queue and the card streamed over one persistent connection to gpu-switch, until the viewer quits.
 /// Also spawns a lightweight companion thread polling the local `doggy-compile` + `cute-remote-broker`
-/// services every 500 ms so the Compile Queue tab stays live (0% CPU when `status --live` is closed).
+/// services every 1000 ms so the Compile Queue tab stays live (0% CPU when `status --live` is closed).
 fn live_status(
     socket: &Path,
     show_command: bool,
@@ -858,7 +859,7 @@ fn live_status(
                         if !compile_sink.send(live::LiveUpdate::LocalTab(tab)) {
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(500));
+                        std::thread::sleep(Duration::from_millis(1000));
                     }
                 });
         }

@@ -1515,6 +1515,22 @@ impl Engine {
     pub fn drained(&self) -> bool {
         self.draining && self.running.is_empty() && self.host_memory.empty()
     }
+    /// Selects how often the background resource sampler ticks and whether it needs a full `/proc` walk.
+    pub fn sampler_mode(&self) -> super::resources::SamplerMode {
+        if self.draining
+            || !self.running.is_empty()
+            || !self.order.is_empty()
+            || self.host_memory.has_pending()
+            || self.host_memory.protecting()
+            || self.exclusivity.active()
+        {
+            super::resources::SamplerMode::Active
+        } else if !self.host_memory.empty() {
+            super::resources::SamplerMode::Quiet
+        } else {
+            super::resources::SamplerMode::Idle
+        }
+    }
     /// End any active host-exclusive window and drop waiters without promoting them, before shutdown or handover.
     pub fn release_exclusivity_for_handover(&mut self) {
         self.release_exclusivity(false);
