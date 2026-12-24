@@ -93,5 +93,7 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
         external_gpus: Vec::new(),
         external_plugins: Vec::new(),
         plugin_tabs: Vec::new(),
+        restart_drain: None,
+        pending_work: Vec::new(),
     }
 }

@@ -227,6 +227,9 @@ mod tests {
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
             execution_target: None,
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
         };
         let key = Placement { class: 1, ns: 42 };
         let claim = Claim {
@@ -279,6 +282,9 @@ mod tests {
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
             execution_target: None,
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
         };
         let key = Placement { class: 1, ns: 42 };
         // The canonical form of gpu-switch 6d54736, which knew no shares.

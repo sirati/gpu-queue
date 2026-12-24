@@ -1677,6 +1677,9 @@ fn vram_settle_shrinks_shared_reservation_monotonically_admits_waiter_and_surviv
         mean_usage_alert_percent: None,
         continue_job: None,
         execution_target: None,
+        notify_on_complete: false,
+        notify_message: None,
+        work_id: None,
     };
 
     // 1) Shared lease declares 24 GiB on a 32 GiB card.
@@ -1805,6 +1808,9 @@ fn cooperative_native_lease_yield_and_retry_keeps_same_task_id_and_ordinary_plac
         mean_usage_alert_percent: None,
         continue_job,
         execution_target: None,
+        notify_on_complete: false,
+        notify_message: None,
+        work_id: None,
     };
 
     // 1) Acquire cooperative exclusive lease (turn 1).
@@ -1917,6 +1923,9 @@ fn cooperative_multi_turn_max_runtime_resets_per_turn() {
         mean_usage_alert_percent: None,
         continue_job: None,
         execution_target: None,
+        notify_on_complete: false,
+        notify_message: None,
+        work_id: None,
     };
 
     // Turn 1: run ~1.2s (< 2s max_runtime_secs) while holding GPU VRAM + SM compute,

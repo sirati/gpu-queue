@@ -269,7 +269,7 @@ impl GpuStartup {
 }
 
 /// What a submit declares; shared by the CLI, the runner and the daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<GpuStartup>,
@@ -333,6 +333,15 @@ pub struct JobSpec {
     /// Optional local/external execution routing policy. None = local GPU only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<ExecutionTarget>,
+    /// Send a direct T3 thread message when this job completes (zero waiter process required).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_complete: bool,
+    /// Optional context note included in the T3 completion message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_message: Option<String>,
+    /// Linked persistent `PendingWork` ID (`w<N>`) when resumed from disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
 }
 
 /// The longest share name a client may give.
@@ -598,6 +607,51 @@ pub enum Request {
         #[serde(default)]
         watch_ui: bool,
     },
+    /// Subscribe a T3 thread to direct completion notification for one or more jobs (or a cluster)
+    /// without keeping any client waiter process alive.
+    WatchNotify {
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default)]
+        cluster: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        fail_fast: bool,
+    },
+    /// Queue a job on durable disk (`state_dir/pending_work.json`) with zero live process while waiting.
+    DeferWork(DeferWorkRequest),
+    /// List caller's own saved/deferred/checkpointed pending work items.
+    ListPendingWork,
+    /// Claim one saved/ready `PendingWork` item for execution under the caller's UID/environment.
+    ClaimPendingWork {
+        work_id: String,
+    },
+    /// Cancel and remove one saved/deferred `PendingWork` item belonging to the caller.
+    CancelPendingWork {
+        work_id: String,
+    },
+    /// Push stream of `PendingWorkView` items for the caller's side as they become `ReadyToLaunch`.
+    WatchPendingWork,
+    /// Host socket only: freeze new GPU admissions, persist queued work to durable disk, and signal
+    /// every active GPU process with `ShutdownKind::Restart` so PyTorch/ML jobs checkpoint to disk.
+    PrepareRestart {
+        #[serde(default)]
+        grace_secs: Option<f64>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        checkpoint_dir: Option<String>,
+        #[serde(default)]
+        notify_thread: Option<String>,
+    },
+    /// Host socket only: abort a pending restart drain and reopen GPU admissions.
+    CancelRestart,
+    /// Active lease session: report that this process saved a restart checkpoint to disk so
+    /// `gpu-switch` records it in durable `pending_work.json` for post-restart resume.
+    ReportCheckpoint(CheckpointReport),
 }
 
 /// Runner -> daemon, after a successful submit.
@@ -615,6 +669,8 @@ pub enum RunnerReport {
     Failed {
         reason: String,
     },
+    /// The child process saved a restart checkpoint to disk and reported its manifest.
+    Checkpoint(CheckpointReport),
     Finished {
         exit_code: Option<i32>,
         signal: Option<i32>,
@@ -655,6 +711,17 @@ pub enum RunnerEvent {
     },
     /// Cooperative job: create `$ML_GPU_YIELD`.
     Yield,
+    /// Host restart preparation: notify the child to save a checkpoint to disk and exit cleanly.
+    PrepareRestart {
+        reason: String,
+        deadline: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_dir: Option<String>,
+    },
+    /// Queued job was durably persisted to disk for restart; exit cleanly without running.
+    RestartSuspended {
+        work_id: String,
+    },
     /// The grant broke a rule of the GPU usage contract; the command keeps running (`switch::contract`).
     Violation {
         violation: Violation,
@@ -683,7 +750,7 @@ pub struct SubmitRequest {
 
 /// A job a client held before gpu-switch restarted: re-attached if gpu-switch
 /// kept it, re-registered at its place if the token proves that place.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resume {
     pub id: u64,
     pub token: String,
@@ -774,6 +841,15 @@ pub struct LeaseRequest {
     /// Optional local/external execution routing policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<ExecutionTarget>,
+    /// See `JobSpec::notify_on_complete`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_complete: bool,
+    /// See `JobSpec::notify_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_message: Option<String>,
+    /// See `JobSpec::work_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -946,6 +1022,18 @@ pub struct Reply {
     /// External GPU provider protocol version (2), returned on `ExternalProvider` handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_gpu_protocol: Option<u64>,
+    /// Viewer's saved/deferred/checkpointed work items (`ListPendingWork` / `DeferWork`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_work: Option<Vec<PendingWorkView>>,
+    /// One claimed `PendingWork` item (`ClaimPendingWork` / `WatchPendingWork` push event).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_work: Option<PendingWorkView>,
+    /// Active restart-drain snapshot (`PrepareRestart` / `CancelRestart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_drain: Option<RestartDrainView>,
+    /// Registered direct T3 completion watch (`WatchNotify`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_watch: Option<NotifyWatchView>,
 }
 
 impl Reply {
@@ -1665,6 +1753,12 @@ pub struct Status {
     /// Plugin-owned UI tabs authorized for this viewer, rendered as clickable tabs in `status --live`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_tabs: Vec<PluginTabView>,
+    /// Active restart-drain state when `gpu-run prepare-restart` is in progress or ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_drain: Option<RestartDrainView>,
+    /// Viewer's own disk-backed pending/deferred/checkpointed work items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_work: Vec<PendingWorkView>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----
@@ -1908,6 +2002,32 @@ impl Violation {
     }
 }
 
+/// Exit code returned by a process that saved its state cleanly for a host restart.
+pub const RESTART_EXIT: i32 = 77;
+
+/// Why `gpu-switch` asked an active lease client to shut down or yield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownKind {
+    #[default]
+    Yield,
+    Cancel,
+    Limit,
+    /// Host restart preparation: save state to disk, call `ReportCheckpoint`, and exit cleanly.
+    Restart,
+}
+
+impl ShutdownKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yield => "yield",
+            Self::Cancel => "cancel",
+            Self::Limit => "limit",
+            Self::Restart => "restart",
+        }
+    }
+}
+
 /// The deadline is fixed when enforcement starts. An acknowledgement does not renew it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShutdownRequest {
@@ -1917,6 +2037,140 @@ pub struct ShutdownRequest {
     pub permanent: bool,
     #[serde(default)]
     pub handler_started: bool,
+    #[serde(default)]
+    pub kind: ShutdownKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<String>,
+}
+
+/// Origin of a disk-backed `PendingWork` entry in `state_dir/pending_work.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingWorkOrigin {
+    Deferred,
+    RestartSuspended,
+}
+
+impl PendingWorkOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::RestartSuspended => "restart_suspended",
+        }
+    }
+}
+
+/// Lifecycle state of a disk-backed `PendingWork` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingWorkStatus {
+    Saved,
+    ReadyToLaunch,
+    Running,
+}
+
+impl PendingWorkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::ReadyToLaunch => "ready",
+            Self::Running => "running",
+        }
+    }
+}
+
+/// Payload for `Request::DeferWork`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferWorkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub cmd: Vec<String>,
+    pub cwd: String,
+    pub spec: JobSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_meta: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_thread: Option<String>,
+}
+
+/// Payload for `Request::ReportCheckpoint` / `RunnerReport::Checkpoint`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointReport {
+    /// Optional lease identity when reporting over an independent authenticated owner connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+    pub checkpoint_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_meta: Option<serde_json::Value>,
+}
+
+/// Viewer-facing representation of one disk-backed pending/deferred/checkpointed work item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingWorkView {
+    pub work_id: String,
+    pub origin: PendingWorkOrigin,
+    pub status: PendingWorkStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub cmd: Vec<String>,
+    pub cwd: String,
+    pub spec: JobSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_meta: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_gpu: Option<String>,
+    pub saved_at: f64,
+    pub updated_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Live status of an active `gpu-run prepare-restart` drain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestartDrainView {
+    pub active: bool,
+    pub ready: bool,
+    pub reason: String,
+    pub requested_at: f64,
+    pub deadline: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<String>,
+    pub active_jobs_remaining: usize,
+    pub checkpointed_jobs: usize,
+    pub saved_queued_jobs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpointed_work_ids: Vec<String>,
+}
+
+/// Viewer-facing representation of a registered direct T3 completion watch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotifyWatchView {
+    pub sub_id: u64,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub job_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    pub fail_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub created_at: f64,
 }
 
 /// The job a lease reply names, and how to resume it.

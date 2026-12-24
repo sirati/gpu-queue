@@ -134,6 +134,9 @@ fn lease_req(target: Option<ExecutionTarget>, prepares: bool) -> LeaseRequest {
         mean_usage_alert_percent: None,
         continue_job: None,
         execution_target: target,
+        notify_on_complete: false,
+        notify_message: None,
+        work_id: None,
     }
 }
 

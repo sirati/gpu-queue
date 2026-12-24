@@ -448,6 +448,17 @@ pub fn submit_named(
     cwd: Option<&Path>,
     name: Option<&str>,
 ) -> Result<Reply, String> {
+    submit_named_with_env(socket, spec, cmd, cwd, name, &[])
+}
+
+pub fn submit_named_with_env(
+    socket: &Path,
+    spec: &JobSpec,
+    cmd: &[OsString],
+    cwd: Option<&Path>,
+    name: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Result<Reply, String> {
     let mut runner = std::process::Command::new("/proc/self/exe");
     runner
         .arg0("gpu-run-runner")
@@ -462,6 +473,9 @@ pub fn submit_named(
     runner.env_remove(crate::runner::NAME_ENV);
     if let Some(name) = name {
         runner.env(crate::runner::NAME_ENV, name);
+    }
+    for (k, v) in extra_env {
+        runner.env(k, v);
     }
     if let Some(cwd) = cwd {
         runner.current_dir(cwd);

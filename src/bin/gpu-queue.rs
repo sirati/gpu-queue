@@ -117,6 +117,9 @@ fn run() -> Result<i32, String> {
             mean_usage_alert_percent: None,
             continue_job: None,
             execution_target: None,
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
         },
         |reason| eprintln!("gpu-queue: {}", reason.reason),
     )?;

@@ -28,6 +28,7 @@ buildPythonPackage {
     export GPU_QUEUE_TEST_EXTENSION=$(find "$out" -name '_native*.so' -print -quit)
     ${python.interpreter} -m unittest discover -s tests -p test_python_shutdown.py -v
     ${python.interpreter} -m unittest discover -s tests -p test_python_compiler.py -v
+    ${python.interpreter} -m unittest discover -s tests -p test_python_restart.py -v
     runHook postCheck
   '';
   pythonImportsCheck = [ "gpu_queue" ];

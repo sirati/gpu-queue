@@ -9,6 +9,12 @@ use crate::protocol::{Category, Status};
 pub const SOCKET: &str = "--socket";
 
 pub const SUBMIT: &str = "submit";
+pub const DEFER: &str = "defer";
+pub const RESUME: &str = "resume";
+pub const PENDING: &str = "pending";
+pub const NOTIFY: &str = "notify";
+pub const PREPARE_RESTART: &str = "prepare-restart";
+pub const CANCEL_RESTART: &str = "cancel-restart";
 pub const PLACE: &str = "place";
 pub const STATUS: &str = "status";
 pub const SWITCH_GPU: &str = "switch-gpu";
@@ -26,6 +32,12 @@ pub const COMPLETIONS: &str = "completions";
 
 pub const SUBCOMMANDS: &[&str] = &[
     SUBMIT,
+    DEFER,
+    RESUME,
+    PENDING,
+    NOTIFY,
+    PREPARE_RESTART,
+    CANCEL_RESTART,
     PLACE,
     STATUS,
     SWITCH_GPU,
@@ -94,6 +106,19 @@ pub const MAX_SM_COUNT: &str = "--max-sm-count";
 pub const MIN_PCIE_BW: &str = "--min-pcie-bw";
 pub const GPU_NAME_CONTAINS: &str = "--gpu-name-contains";
 pub const GPU_ID: &str = "--gpu-id";
+pub const NOTIFY_T3: &str = "--notify-t3";
+pub const NOTIFY_MESSAGE: &str = "--notify-message";
+pub const NOTIFY_THREAD: &str = "--thread";
+pub const FAIL_FAST: &str = "--fail-fast";
+pub const CHECKPOINT: &str = "--checkpoint";
+pub const CHECKPOINT_DIR: &str = "--checkpoint-dir";
+pub const GRACE: &str = "--grace";
+pub const REASON: &str = "--reason";
+pub const WAIT_FLAG: &str = "--wait";
+pub const ALL: &str = "--all";
+pub const WATCH: &str = "--watch";
+pub const DRY_RUN: &str = "--dry-run";
+pub const WORK_ID: &str = "--work-id";
 pub const END: &str = "--";
 pub const MODES: &[&str] = &[EXCLUSIVE, SHARED];
 pub const SUBMIT_FLAGS: &[&str] = &[
@@ -141,6 +166,9 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     MIN_PCIE_BW,
     GPU_NAME_CONTAINS,
     GPU_ID,
+    NOTIFY_T3,
+    NOTIFY_MESSAGE,
+    WORK_ID,
     END,
 ];
 /// Flags followed by a value.
@@ -180,6 +208,13 @@ pub const VALUED: &[&str] = &[
     MIN_PCIE_BW,
     GPU_NAME_CONTAINS,
     GPU_ID,
+    NOTIFY_MESSAGE,
+    NOTIFY_THREAD,
+    CHECKPOINT,
+    CHECKPOINT_DIR,
+    GRACE,
+    REASON,
+    WORK_ID,
 ];
 
 pub const APPLY_NOW: &str = "--apply-now";
@@ -312,7 +347,7 @@ pub fn complete(
             .unwrap_or_default()
     };
     let all = match sub {
-        SUBMIT | PLACE => {
+        SUBMIT | PLACE | DEFER => {
             if before.iter().any(|w| w == END) {
                 return Vec::new();
             }
@@ -327,16 +362,71 @@ pub fn complete(
                 | ITERATION_NAME | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER
                 | MEAN_POWER_ALERT | MEAN_USAGE_ALERT | RUNNER | MIN_COMPUTE_CAP
                 | EXACT_COMPUTE_CAP | MIN_VRAM | MIN_SM_COUNT | MIN_PCIE_BW
-                | GPU_NAME_CONTAINS | GPU_ID => Vec::new(),
+                | GPU_NAME_CONTAINS | GPU_ID | NOTIFY_MESSAGE | NOTIFY_THREAD | CHECKPOINT
+                | WORK_ID => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
-                    SUBMIT_FLAGS
+                    let mut flags: Vec<String> = SUBMIT_FLAGS
                         .iter()
                         .filter(|f| !(has_mode && MODES.contains(f)))
                         .filter(|f| **f == END || !before.iter().any(|w| w == *f))
                         .map(|f| f.to_string())
-                        .collect()
+                        .collect();
+                    if sub == DEFER {
+                        for extra in [CHECKPOINT, NOTIFY_THREAD] {
+                            if !before.iter().any(|w| w == extra) {
+                                flags.push(extra.to_string());
+                            }
+                        }
+                    }
+                    flags
                 }
+            }
+        }
+        NOTIFY => {
+            if matches!(prev, CLUSTER | NOTIFY_THREAD | NOTIFY_MESSAGE) {
+                Vec::new()
+            } else {
+                let mut v = own_ids(false);
+                for f in [CLUSTER, NOTIFY_THREAD, NOTIFY_MESSAGE, FAIL_FAST] {
+                    if !before.iter().any(|w| w == f) {
+                        v.push(f.to_string());
+                    }
+                }
+                v
+            }
+        }
+        PENDING => {
+            if before.is_empty() {
+                vec![JSON.into(), CANCEL.into()]
+            } else if before.first().map(String::as_str) == Some(CANCEL) {
+                status()
+                    .map(|s| s.pending_work.into_iter().map(|w| w.work_id).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+        RESUME => {
+            let mut v = status()
+                .map(|s| s.pending_work.into_iter().map(|w| w.work_id).collect::<Vec<_>>())
+                .unwrap_or_default();
+            for f in [ALL, WATCH, DRY_RUN] {
+                if !before.iter().any(|w| w == f) {
+                    v.push(f.to_string());
+                }
+            }
+            v
+        }
+        PREPARE_RESTART => {
+            if matches!(prev, GRACE | REASON | CHECKPOINT_DIR | NOTIFY_THREAD) {
+                Vec::new()
+            } else {
+                [GRACE, REASON, CHECKPOINT_DIR, NOTIFY_T3, NOTIFY_THREAD, WAIT_FLAG, JSON]
+                    .into_iter()
+                    .filter(|f| !before.iter().any(|w| w == f))
+                    .map(str::to_string)
+                    .collect()
             }
         }
         STATUS => {

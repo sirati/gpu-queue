@@ -3,8 +3,9 @@
 //! acknowledgement API. All enforcement remains in the existing daemon engine.
 use crate::notices::{Capability, Notice, Notices};
 use crate::protocol::{
-    ClientMsg, DeviceLossReport, JobTiming, LeaseJob, LeaseRequest, PlaceMuxCmd, PlaceMuxEvent,
-    ProcessIdentity, ReadyFigures, Request, ShutdownRequest,
+    CheckpointReport, ClientMsg, DeviceLossReport, JobTiming, LeaseJob, LeaseRequest,
+    PendingWorkView, PlaceMuxCmd, PlaceMuxEvent, ProcessIdentity, ReadyFigures, Request,
+    ShutdownKind, ShutdownRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -607,6 +608,8 @@ impl Session {
                                 deadline: crate::protocol::now_unix(),
                                 permanent: true,
                                 handler_started: false,
+                                kind: ShutdownKind::Limit,
+                                checkpoint_dir: None,
                             });
                             unsafe {
                                 libc::kill(std::process::id() as i32, libc::SIGTERM);
@@ -1204,6 +1207,18 @@ impl Lease {
         let text: String = self.owner_rpc(&Request::Timing { resume }, "grant timing")?;
         serde_json::from_str::<JobTiming>(&text)
             .map_err(|e| format!("invalid grant timing reply: {e}"))
+    }
+
+    /// Report that this active lease saved a checkpoint to disk (typically in response to
+    /// `ShutdownKind::Restart`) so `gpu-switch` records it durably in `state_dir/pending_work.json`
+    /// for post-restart resume. Uses an independent authenticated owner RPC so it never races the
+    /// lease watcher thread.
+    pub fn report_checkpoint(&self, mut report: CheckpointReport) -> Result<PendingWorkView, String> {
+        report.resume = Some(self.identity.clone());
+        let text: String =
+            self.owner_rpc(&Request::ReportCheckpoint(report), "report checkpoint")?;
+        serde_json::from_str::<PendingWorkView>(&text)
+            .map_err(|e| format!("invalid report_checkpoint reply: {e}"))
     }
 
     fn owner_rpc<T: std::str::FromStr>(&self, request: &Request, what: &str) -> Result<T, String> {
@@ -2288,6 +2303,9 @@ mod place_tests {
             mean_usage_alert_percent: None,
             continue_job: None,
             execution_target: None,
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
         }
     }
 

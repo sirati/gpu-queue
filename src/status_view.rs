@@ -1592,6 +1592,42 @@ pub fn panel(s: &Status) -> Vec<String> {
     if !s.external_gpus.is_empty() {
         lines.extend(external_gpus_table(&s.external_gpus, &s.jobs));
     }
+    if let Some(drain) = &s.restart_drain {
+        let status_word = if drain.ready {
+            "READY TO RESTART"
+        } else {
+            "DRAINING"
+        };
+        let left = (drain.deadline - now_unix()).max(0.0);
+        let mut msg = format!(
+            "RESTART DRAIN [{status_word}]: {} (active: {}, checkpointed: {}, saved queued: {}",
+            printable(&drain.reason),
+            drain.active_jobs_remaining,
+            drain.checkpointed_jobs,
+            drain.saved_queued_jobs
+        );
+        if !drain.ready {
+            msg.push_str(&format!(", deadline in {left:.0}s"));
+        }
+        msg.push(')');
+        lines.push(msg);
+    }
+    if !s.pending_work.is_empty() {
+        let total = s.pending_work.len();
+        let ready = s
+            .pending_work
+            .iter()
+            .filter(|w| w.status == crate::protocol::PendingWorkStatus::ReadyToLaunch)
+            .count();
+        let ckpts = s
+            .pending_work
+            .iter()
+            .filter(|w| w.checkpoint_path.is_some())
+            .count();
+        lines.push(format!(
+            "Pending (disk): {total} item(s) ({ready} ready, {ckpts} checkpointed) — run `gpu-run pending` or `gpu-run resume --all`"
+        ));
+    }
     lines
 }
 

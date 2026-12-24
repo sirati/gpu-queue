@@ -1136,7 +1136,20 @@ mod tests {
         assert!(targeted.rss_bytes.get(&child_pid).copied().unwrap_or(0) > 0);
         assert!(targeted.cpu_ticks.contains_key(&grandchild));
 
-        let fast = processes_for_fast(&[child_pid], &[grandchild]);
+        // Wait briefly for `exec sleep 30` in the forked grandchild to finish swapping its `mm_struct`
+        // so `/proc/<grandchild>/statm` reports non-zero RSS even under heavy parallel test load.
+        let fast = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                let sample = processes_for_fast(&[child_pid], &[grandchild]);
+                if sample.rss_bytes.get(&grandchild).copied().unwrap_or(0) > 0
+                    || std::time::Instant::now() >= deadline
+                {
+                    break sample;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
         assert_eq!(fast.parents.get(&grandchild), Some(&child_pid));
         assert!(fast.births.contains_key(&child_pid));
         assert!(fast.births.contains_key(&grandchild));

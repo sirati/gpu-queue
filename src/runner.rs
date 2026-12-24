@@ -282,6 +282,8 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
     };
     let lock_dir = private_lock_dir(job.id);
     let yield_file = lock_dir.join("yield");
+    let restart_file = lock_dir.join("restart.json");
+    let restart_saved_file = lock_dir.join("restart_saved.json");
     let mut runs = 0u32;
     let mut notices = Notices::default();
     // Running time spent by earlier runs of a cooperative job.
@@ -303,6 +305,16 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                     let _ = std::fs::remove_dir_all(&lock_dir);
                     return ExitCode::SUCCESS;
                 }
+                Some(RunnerEvent::RestartSuspended { work_id }) => {
+                    note_in_log(
+                        &job.log,
+                        &format!(
+                            "gpu-run: queued job suspended to durable disk as {work_id} for host restart"
+                        ),
+                    );
+                    let _ = std::fs::remove_dir_all(&lock_dir);
+                    return ExitCode::from(crate::protocol::RESTART_EXIT as u8);
+                }
                 Some(RunnerEvent::Violation { violation }) => tell(&job, &mut notices, Notice::Violation(violation)),
                 Some(RunnerEvent::DeviceLost { device_lost }) => {
                     tell(&job, &mut notices, Notice::DeviceLost(device_lost))
@@ -312,6 +324,8 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
         };
         runs += 1;
         let _ = std::fs::remove_file(&yield_file);
+        let _ = std::fs::remove_file(&restart_file);
+        let _ = std::fs::remove_file(&restart_saved_file);
         let spawned = (|| -> std::io::Result<tokio::process::Child> {
             std::fs::create_dir_all(&lock_dir)?;
             let log = open_log(Path::new(&job.log), runs == 1)?;
@@ -324,6 +338,8 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                 .process_group(0)
                 .env("GPU_SWITCH_GRANTED", job.id.to_string())
                 .env("ML_GPU_LOCK", lock_dir.join("ml-gpu.lock"))
+                .env("GPU_QUEUE_RESTART_FILE", &restart_file)
+                .env("GPU_QUEUE_RESTART_SAVED_FILE", &restart_saved_file)
                 .env("ML_GPU_LEASE_MODE", spec.mode.as_str())
                 .env(
                     "ML_GPU_VRAM",
@@ -421,6 +437,37 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                         Ok(RunnerEvent::Yield) => {
                             let _ = std::fs::write(&yield_file, b"");
                         }
+                        Ok(RunnerEvent::PrepareRestart {
+                            reason,
+                            deadline,
+                            checkpoint_dir,
+                        }) => {
+                            let payload = serde_json::json!({
+                                "reason": reason,
+                                "deadline": deadline,
+                                "checkpoint_dir": checkpoint_dir,
+                                "saved_report_path": restart_saved_file.display().to_string(),
+                            });
+                            let tmp = lock_dir.join("restart.json.tmp");
+                            if std::fs::write(
+                                &tmp,
+                                serde_json::to_vec(&payload).expect("serializable"),
+                            )
+                            .is_ok()
+                            {
+                                let _ = std::fs::rename(&tmp, &restart_file);
+                            }
+                            if spec.cooperative {
+                                let _ = std::fs::write(&yield_file, b"restart\n");
+                            }
+                            note_in_log(
+                                &job.log,
+                                &format!(
+                                    "gpu-run: host restart requested ({reason}); checkpoint request written to {}",
+                                    restart_file.display()
+                                ),
+                            );
+                        }
                         Ok(RunnerEvent::Violation { violation }) => {
                             tell(&job, &mut notices, Notice::Violation(violation))
                         }
@@ -448,6 +495,12 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
         if killed {
             // Nothing of the group may outlive a kill.
             signal_group(pgid, libc::SIGKILL);
+        }
+        // If the child wrote a restart checkpoint report before exiting, forward it before Finished.
+        if let Ok(text) = std::fs::read_to_string(&restart_saved_file) {
+            if let Ok(report) = serde_json::from_str::<crate::protocol::CheckpointReport>(&text) {
+                ending.push(RunnerReport::Checkpoint(report));
+            }
         }
         // Before reporting: whoever waits on the job may look at once.
         let _ = std::fs::remove_dir_all(&lock_dir);

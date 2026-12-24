@@ -214,12 +214,24 @@ fn format_secs_short(secs: f64) -> String {
 }
 
 /// Uniform GPU hardware & trust affinity check enforced identically for BOTH the local GPU and
-/// every external GPU.
-pub fn match_gpu_hardware(gpu: &GpuHardwareProfile, job: &Job) -> Result<(), String> {
-    if !gpu.trusted && !job.is_opsec() {
+/// every external GPU, operating on a `JobSpec` directly (used by both live jobs and deferred work).
+pub fn match_gpu_hardware_spec(
+    gpu: &GpuHardwareProfile,
+    spec: &crate::protocol::JobSpec,
+) -> Result<(), String> {
+    let is_opsec = spec
+        .execution_target
+        .as_ref()
+        .is_some_and(|t| t.effective_opsec());
+    if !gpu.trusted && !is_opsec {
         return Err(format!("untrusted GPU {} requires --opsec", gpu.gpu_id));
     }
-    let req_vram = job.required_vram_bytes();
+    let min_target = spec
+        .execution_target
+        .as_ref()
+        .and_then(|t| t.min_vram_bytes)
+        .unwrap_or(0);
+    let req_vram = spec.vram.max(min_target);
     if req_vram > 0 && gpu.vram_total_bytes > 0 && gpu.vram_total_bytes < req_vram {
         return Err(format!(
             "requires {} VRAM, GPU {} ({}) has {}",
@@ -229,7 +241,7 @@ pub fn match_gpu_hardware(gpu: &GpuHardwareProfile, job: &Job) -> Result<(), Str
             format_bytes_short(gpu.vram_total_bytes)
         ));
     }
-    let Some(target) = job.spec.execution_target.as_ref() else {
+    let Some(target) = spec.execution_target.as_ref() else {
         return Ok(());
     };
     if let Some(pin) = &target.gpu_id {
@@ -332,6 +344,12 @@ pub fn match_gpu_hardware(gpu: &GpuHardwareProfile, job: &Job) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Uniform GPU hardware & trust affinity check enforced identically for BOTH the local GPU and
+/// every external GPU.
+pub fn match_gpu_hardware(gpu: &GpuHardwareProfile, job: &Job) -> Result<(), String> {
+    match_gpu_hardware_spec(gpu, &job.spec)
 }
 
 /// Builds the `GpuHardwareProfile` of the local GPU from its latest NVML sample (`None` if no sample yet).
@@ -569,13 +587,13 @@ impl ExternalGpu {
         Ok(())
     }
 
-    /// True if this GPU satisfies the job's ACL, runner, category, trust/OpSec, and hardware constraints
+    /// True if this GPU satisfies a `JobSpec`'s ACL, runner, category, trust/OpSec, and hardware constraints
     /// (independent of current GPU state, occupancy, or remaining budget).
-    pub fn matches_job_constraints(&self, job: &Job) -> bool {
-        if !self.authorized_sides.contains(&job.side) {
+    pub fn matches_spec_constraints(&self, side: Side, spec: &crate::protocol::JobSpec) -> bool {
+        if !self.authorized_sides.contains(&side) {
             return false;
         }
-        let Some(target) = job.spec.execution_target.as_ref() else {
+        let Some(target) = spec.execution_target.as_ref() else {
             return false;
         };
         if !target.allow_external {
@@ -591,11 +609,17 @@ impl ExternalGpu {
             }
         }
         if let Some(cats) = &self.allowed_categories {
-            if !cats.contains(&job.spec.category) {
+            if !cats.contains(&spec.category) {
                 return false;
             }
         }
-        match_gpu_hardware(&self.hardware_profile(), job).is_ok()
+        match_gpu_hardware_spec(&self.hardware_profile(), spec).is_ok()
+    }
+
+    /// True if this GPU satisfies the job's ACL, runner, category, trust/OpSec, and hardware constraints
+    /// (independent of current GPU state, occupancy, or remaining budget).
+    pub fn matches_job_constraints(&self, job: &Job) -> bool {
+        self.matches_spec_constraints(job.side, &job.spec)
     }
 
     /// True if this GPU slot is live (`Ready` + active provider connection), satisfies constraints,
@@ -1876,6 +1900,9 @@ mod tests {
                 mean_power_alert_watts: None,
                 mean_usage_alert_percent: None,
                 execution_target: Some(target),
+                notify_on_complete: false,
+                notify_message: None,
+                work_id: None,
             },
             share: "host-1000".into(),
             cmd: Vec::new(),
@@ -1917,6 +1944,7 @@ mod tests {
             turn_receipts: Vec::new(),
             archived_receipts: 0,
             train_efficiency: Default::default(),
+            checkpoint_saved: false,
             cached_terminal_json: None,
             conn: Conn::Detached {
                 until: std::time::Instant::now() + std::time::Duration::from_secs(60),

@@ -196,6 +196,12 @@ pub enum NotifyTask {
         job_label: String,
         body: String,
     },
+    /// Direct non-alert event notification (job completion, deferred work ready, restart ready).
+    Direct {
+        thread_id: String,
+        request_id: String,
+        message: String,
+    },
 }
 
 /// Shared handle held by `Daemon` for non-blocking T3 title lookups, steering notifications,
@@ -324,6 +330,21 @@ impl T3Notifier {
                             {
                                 eprintln!(
                                     "gpu-switch: T3 notify for {thread_id} ({job_handle}) failed: {err}"
+                                );
+                            }
+                        }
+                        NotifyTask::Direct {
+                            thread_id,
+                            request_id,
+                            message,
+                        } => {
+                            eprintln!("gpu-switch: T3 direct notify ({thread_id}): {message}");
+                            if let Err(err) =
+                                post_notification(&url_bg, &token, &thread_id, &request_id, &message)
+                                    .await
+                            {
+                                eprintln!(
+                                    "gpu-switch: T3 direct notify for {thread_id} failed: {err}"
                                 );
                             }
                         }
@@ -670,6 +691,30 @@ impl T3Notifier {
                 job_handle,
                 job_label,
                 body,
+            });
+        }
+    }
+
+    /// Enqueues a direct T3 message (completion, ready-to-resume, or restart-ready) to a raw
+    /// T3 thread UUID (also accepting `"T3-<uuid>"`).
+    pub fn send_direct(&self, thread_id: &str, request_id: String, message: String) {
+        let tid = t3_thread_id(thread_id).unwrap_or(thread_id).trim();
+        if tid.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.sent_log.lock().unwrap().push((
+                tid.to_string(),
+                request_id.clone(),
+                message.clone(),
+            ));
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(NotifyTask::Direct {
+                thread_id: tid.to_string(),
+                request_id,
+                message,
             });
         }
     }

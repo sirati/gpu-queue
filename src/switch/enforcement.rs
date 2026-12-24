@@ -4,7 +4,7 @@
 use super::config::secs;
 use super::daemon::{schedule_kill, Daemon};
 use super::state::Job;
-use crate::protocol::{now_unix, Reply, ShutdownRequest, Sig};
+use crate::protocol::{now_unix, JobState, Reply, RunnerEvent, ShutdownKind, ShutdownRequest, Sig};
 use std::time::Duration;
 
 fn record(d: &Daemon, event: &str, job: &Job) {
@@ -21,16 +21,20 @@ pub fn signal(d: &Daemon, job: &mut Job, sig: Sig) {
     if job.shutdown.is_none() && job.end_reason.is_some() {
         if let Some(client_grace) = job.shutdown_grace_secs {
             let (grace, tail) = (secs(client_grace), secs(d.config.sigterm_to_sigkill_secs));
-            let reason = job.end_reason.as_ref().expect("checked").1.clone();
+            let (end_state, reason) = job.end_reason.as_ref().expect("checked").clone();
+            let kind = match end_state {
+                JobState::Yielded => ShutdownKind::Yield,
+                JobState::Cancelled => ShutdownKind::Cancel,
+                _ => ShutdownKind::Limit,
+            };
             let shutdown = ShutdownRequest {
                 request_id: format!("{}-{}-{}", job.handle, job.runs, now_unix()),
                 reason,
                 deadline: now_unix() + grace.as_secs_f64(),
-                permanent: matches!(
-                    job.end_reason.as_ref().expect("checked").0,
-                    crate::protocol::JobState::Failed | crate::protocol::JobState::Killed
-                ),
+                permanent: matches!(end_state, JobState::Failed | JobState::Killed),
                 handler_started: false,
+                kind,
+                checkpoint_dir: None,
             };
             job.shutdown = Some(shutdown.clone());
             // With no allocation left, CPU checkpoint cleanup does not own the GPU.
@@ -71,6 +75,47 @@ pub fn signal(d: &Daemon, job: &mut Job, sig: Sig) {
                 schedule_kill(job, &[(Duration::from_secs(1), sig)]);
             }
         }
+    }
+}
+
+/// Signals an active running job (lease or runner) to save a checkpoint to disk for an upcoming
+/// host restart and exit cleanly before `grace` elapses, after which SIGTERM -> SIGKILL enforces
+/// the drain deadline.
+pub fn signal_restart(
+    d: &Daemon,
+    job: &mut Job,
+    grace: Duration,
+    reason: &str,
+    checkpoint_dir: Option<String>,
+) {
+    let tail = secs(d.config.sigterm_to_sigkill_secs);
+    let deadline = now_unix() + grace.as_secs_f64();
+    job.end_reason.get_or_insert((
+        JobState::Yielded,
+        format!("host restart checkpoint: {reason}"),
+    ));
+    if job.is_lease() {
+        let shutdown = ShutdownRequest {
+            request_id: format!("restart-{}-{}-{}", job.handle, job.runs, now_unix()),
+            reason: reason.to_string(),
+            deadline,
+            permanent: false,
+            handler_started: false,
+            kind: ShutdownKind::Restart,
+            checkpoint_dir,
+        };
+        job.shutdown = Some(shutdown.clone());
+        record(d, "restart_checkpoint_requested", job);
+        schedule_kill(job, &[(grace, Sig::Term), (tail, Sig::Kill)]);
+        job.shutdown_notice(shutdown);
+    } else {
+        record(d, "restart_checkpoint_requested", job);
+        schedule_kill(job, &[(grace, Sig::Term), (tail, Sig::Kill)]);
+        job.runner(RunnerEvent::PrepareRestart {
+            reason: reason.to_string(),
+            deadline,
+            checkpoint_dir,
+        });
     }
 }
 

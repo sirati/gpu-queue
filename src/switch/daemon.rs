@@ -287,6 +287,7 @@ pub async fn run(d: Arc<Daemon>) {
         let wait = d.with(|s| {
             reconcile(&d, s, now);
             let needs_fast = s.departing_vram.is_some()
+                || s.restart_drain.is_some()
                 || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
                 || s.jobs().any(|j| {
                     j.kill.is_some()
@@ -452,8 +453,10 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
 
     match s.ninfer.phase {
         NPhase::Idle => {
-            let ready =
-                s.serve_wanted && s.arbiter.is_some() && s.ninfer.retry_at.is_none_or(|t| now >= t);
+            let ready = s.restart_drain.is_none()
+                && s.serve_wanted
+                && s.arbiter.is_some()
+                && s.ninfer.retry_at.is_none_or(|t| now >= t);
             let lingered = empty
                 && (s.skip_linger
                     || s.empty_since
@@ -475,13 +478,16 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             }
         }
         NPhase::Queued => {
-            if !s.serve_wanted || s.arbiter.is_none() {
+            if !s.serve_wanted || s.arbiter.is_none() || s.restart_drain.is_some() {
                 s.ninfer.phase = NPhase::Idle;
                 d.keep();
             }
         }
         NPhase::Starting | NPhase::Serving => {
-            let stop = !s.serve_wanted || s.switch_requested || s.restart_requested;
+            let stop = !s.serve_wanted
+                || s.switch_requested
+                || s.restart_requested
+                || s.restart_drain.is_some();
             if link_gone(s, now, grace) {
                 // The arbiter stops NInfer itself when its link stays down.
                 s.ninfer.phase = NPhase::Releasing;
@@ -489,7 +495,10 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 s.ninfer.restart = false;
                 d.keep();
             } else if stop && s.arbiter.is_some() {
-                s.ninfer.restart = s.restart_requested && s.serve_wanted && !s.switch_requested;
+                s.ninfer.restart = s.restart_requested
+                    && s.serve_wanted
+                    && !s.switch_requested
+                    && s.restart_drain.is_none();
                 s.switch_requested = false;
                 s.restart_requested = false;
                 s.ninfer.phase = NPhase::Stopping;
@@ -512,7 +521,11 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             }
         }
         NPhase::Releasing => {
-            let restart = s.ninfer.restart && s.serve_wanted && s.arbiter.is_some() && !s.ninfer.failed;
+            let restart = s.ninfer.restart
+                && s.serve_wanted
+                && s.arbiter.is_some()
+                && !s.ninfer.failed
+                && s.restart_drain.is_none();
             match (ninfer_off_gpu(d, s), restart) {
                 (false, _) => d.want_sample(),
                 // A restart starts work: it asks the card again, at the decision.
@@ -558,6 +571,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
         s.idle_since = Some(s.idle_since.unwrap_or(now));
     }
     schedule_at(d, s, now);
+    super::durable::reconcile(d, s, now);
 }
 
 fn start_ninfer(d: &Daemon, s: &mut State) {
@@ -1399,6 +1413,9 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
             let sample = sample.clone();
             update_ambient_unattributed_vram(s, &sample);
         }
+    }
+    if s.restart_drain.is_some() {
+        return;
     }
     admit_members(d, s, now);
     let untold = super::preparation::tell(d, s, now);
@@ -2311,7 +2328,12 @@ pub fn finish_run(
     let finished_ts = now_unix();
     let assigned_label = external.clone().or_else(|| Some("local".into()));
     let yielded = job.spec.cooperative && exit == Some(76) && job.end_reason.is_none();
-    if job.end_reason.is_none() && exit.is_some_and(|code| code != 0) && !yielded {
+    let restart_saved = job.checkpoint_saved || exit == Some(crate::protocol::RESTART_EXIT);
+    if job.end_reason.is_none()
+        && exit.is_some_and(|code| code != 0)
+        && !yielded
+        && !restart_saved
+    {
         job.terminal_status = Some(crate::protocol::TerminalStatus::NonZeroExit);
     }
     job.exit_code = exit;
@@ -2385,6 +2407,10 @@ pub fn finish_run(
     }
     let (state, error) = match job.end_reason.take() {
         Some((st, why)) => (st, Some(why)),
+        None if restart_saved => (
+            JobState::Yielded,
+            Some("saved restart checkpoint to disk".into()),
+        ),
         None if exit == Some(0) => (JobState::Done, None),
         None if job.is_lease() && exit.is_none() && sig.is_none() => (JobState::Done, None),
         None => (
@@ -2431,6 +2457,7 @@ pub fn finish_run(
     if let Some(gpu_id) = external {
         super::external::notify_released(s, &gpu_id, &handle, state);
     }
+    super::durable::on_job_finished(d, s, side, id);
 }
 
 /// The run stops holding its grant: its timing stops, niceness restores, and the contract judges its working phase.
@@ -2492,6 +2519,7 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             record_departing_vram(d, s, handle, pid_host.zip(process_started), &gpu_pids, now);
         }
     }
+    super::durable::on_job_finished(d, s, side, id);
     d.keep();
 }
 

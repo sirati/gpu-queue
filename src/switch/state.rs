@@ -237,6 +237,8 @@ pub struct Job {
     pub archived_receipts: usize,
     /// Post-utilization-start 30 s..90 s window accumulator for `train` efficiency notifications.
     pub train_efficiency: super::poller::TrainEfficiencyWindow,
+    /// True once this job recorded a durable checkpoint to disk (`ReportCheckpoint` / restart suspend).
+    pub checkpoint_saved: bool,
     /// Cached serialized `OwnJob` JSON once terminal (ephemeral; invalidated on state/title change).
     pub cached_terminal_json: Option<TerminalJsonCache>,
 }
@@ -497,6 +499,13 @@ impl Job {
         self.send_client(ClientMsg::Shutdown { shutdown: request });
     }
 
+    pub fn revoke_for_restart(&mut self, reason: String) {
+        self.send_client(ClientMsg::Revoked {
+            revoked: reason.clone(),
+        });
+        super::control::hang_up_with_reason(self, &reason);
+    }
+
     /// The holder reports that its run failed, before its own teardown: the run ends when it releases or exits.
     pub fn failure_reported(&mut self, reason: &str) {
         self.end_reason
@@ -733,6 +742,10 @@ pub struct State {
     pub external_plugin_tabs: BTreeMap<(u64, String), super::external::ExternalPluginTab>,
     /// Monotonic sequence number for external GPU loss events.
     pub external_loss_seq: u64,
+    /// Reboot-durable pending work queue and zero-process T3 completion watches (`state_dir/pending_work.json`).
+    pub durable: super::durable::DurableState,
+    /// Active `gpu-run prepare-restart` drain freezing admissions until all jobs and NInfer exit.
+    pub restart_drain: Option<super::durable::RestartDrain>,
     /// Cached preparation `RuntimeProfile`, keyed by a zero-allocation structural fingerprint so
     /// steady reconcile ticks do not rebuild 7 HashMaps over all kept jobs.
     pub(crate) cached_profile: Option<(
@@ -788,6 +801,8 @@ impl State {
             external_plugins: BTreeMap::new(),
             external_plugin_tabs: BTreeMap::new(),
             external_loss_seq: 0,
+            durable: super::durable::DurableState::default(),
+            restart_drain: None,
             cached_profile: None,
         }
     }
@@ -825,6 +840,29 @@ impl State {
             return Err(format!("{what} requires a healthy running lease"));
         }
         Ok(job)
+    }
+
+    /// An active lease (including one already shutting down or checkpointing for restart),
+    /// authenticated by its owner PID, token, and process birth time.
+    pub fn authenticate_active_lease(
+        &self,
+        side: Side,
+        peer_pid: u32,
+        resume: &crate::protocol::Resume,
+        what: &str,
+    ) -> Result<u64, String> {
+        let job = self.job(side, resume.id).ok_or("no such GPU lease")?;
+        if !job.lease
+            || job.runner_pid != peer_pid
+            || job.token != resume.token
+            || job.process_started != crate::procs::started(peer_pid)
+        {
+            return Err(format!("{what} requires the authenticated lease owner"));
+        }
+        if job.state.is_terminal() {
+            return Err(format!("{what} requires an active lease"));
+        }
+        Ok(job.id)
     }
 
     pub fn jobs(&self) -> impl Iterator<Item = &Job> {

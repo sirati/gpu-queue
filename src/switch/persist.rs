@@ -72,6 +72,8 @@ struct Saved {
     external_gpus: Vec<super::external::SavedExternalGpu>,
     #[serde(default)]
     external_loss_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_drain: Option<super::durable::RestartDrain>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,6 +207,8 @@ struct SavedJob {
     archived_receipts: usize,
     #[serde(default, skip_serializing_if = "super::poller::TrainEfficiencyWindow::is_empty")]
     train_efficiency: super::poller::TrainEfficiencyWindow,
+    #[serde(default)]
+    checkpoint_saved: bool,
 }
 
 /// CLOCK_MONOTONIC instants: the same clock across a restart of this process.
@@ -336,6 +340,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         turn_receipts: j.turn_receipts.clone(),
                         archived_receipts: j.archived_receipts,
                         train_efficiency: j.train_efficiency.clone(),
+                        checkpoint_saved: j.checkpoint_saved,
                         police: SavedPolice {
                             compute_watchdog: j.police.compute_watchdog.clone(),
                             shared_spent: j.police.shared_spent,
@@ -365,6 +370,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
         clusters,
         external_gpus: s.external_gpus.values().map(|g| g.save()).collect(),
         external_loss_seq: s.external_loss_seq,
+        restart_drain: s.restart_drain.clone(),
     }
 }
 
@@ -460,6 +466,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             Optional::Present(saved) => saved,
             Optional::Absent => {
                 eprintln!("gpu-switch: no saved state at {}; starting empty", file.display());
+                super::durable::restore_durable(d, true)?;
                 return Ok(());
             }
             Optional::Failed(error) => return Err(error),
@@ -469,6 +476,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             d.t3.restore_clusters(saved.clusters.clone());
         }
         d.with(|s| apply(s, saved, same_boot, grace));
+        super::durable::restore_durable(d, !same_boot)?;
         eprintln!("gpu-switch: state restored from {}", file.display());
         return Ok(());
     }
@@ -487,6 +495,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
                 d.t3.restore_clusters(saved.clusters.clone());
             }
             d.with(|s| apply(s, saved, same_boot, grace));
+            super::durable::restore_durable(d, !same_boot)?;
             // Seed `last_prefs` from disk if `prefs.json` already exists so we do not rewrite it unless changed.
             if let Optional::Present(disk_prefs) = saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
                 *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_prefs);
@@ -506,6 +515,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
                 d.t3.restore_clusters(saved.clusters.clone());
             }
             d.with(|s| apply(s, saved, same_boot, grace));
+            super::durable::restore_durable(d, !same_boot)?;
             save(d);
             if runtime_file.exists() && prefs_file.exists() {
                 let _ = std::fs::remove_file(&legacy_file);
@@ -526,11 +536,13 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
         Optional::Present(prefs) => {
             d.with(|s| apply_prefs(s, &prefs));
             *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+            super::durable::restore_durable(d, true)?;
             eprintln!("gpu-switch: preferences restored from {}", prefs_file.display());
             Ok(())
         }
         Optional::Failed(error) => Err(error),
         Optional::Absent => {
+            super::durable::restore_durable(d, true)?;
             eprintln!(
                 "gpu-switch: no saved state at {} or {}; starting empty",
                 runtime_file.display(),
@@ -585,6 +597,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
     s.switch_requested = saved.switch_requested;
     s.restart_requested = saved.restart_requested;
     s.switch_to_ninfer = saved.switch_to_ninfer;
+    s.restart_drain = saved.restart_drain;
     s.left_gpu_at = Some(clock.now);
     let n = saved.ninfer;
     s.ninfer.phase = n.phase;
@@ -706,6 +719,7 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     turn_receipts: j.turn_receipts,
                     archived_receipts: j.archived_receipts,
                     train_efficiency: j.train_efficiency,
+                    checkpoint_saved: j.checkpoint_saved,
                     cached_terminal_json: None,
                 };
                 (job.id, job)

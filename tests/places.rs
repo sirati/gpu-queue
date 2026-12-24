@@ -316,6 +316,9 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         mean_usage_alert_percent: None,
         continue_job: None,
         execution_target: None,
+        notify_on_complete: false,
+        notify_message: None,
+        work_id: None,
     };
 
     let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
@@ -643,6 +646,9 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 mean_usage_alert_percent: None,
                 continue_job: None,
                 execution_target: None,
+                notify_on_complete: false,
+                notify_message: None,
+                work_id: None,
             },
         )
         .unwrap();

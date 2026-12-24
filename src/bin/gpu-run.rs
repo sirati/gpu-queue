@@ -13,8 +13,8 @@ use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
     build_identity, format_priority, normalize_gpu_class, parse_compute_cap, parse_priority_arg,
-    parse_vram, Category, ExecutionTarget, JobSpec, JobState, LeaseRequest, Mode, OwnJob, Request,
-    Status, WatchdogPolicy,
+    parse_vram, Category, DeferWorkRequest, ExecutionTarget, JobSpec, JobState, LeaseRequest,
+    Mode, OwnJob, PendingWorkView, Request, Status, WatchdogPolicy,
 };
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
@@ -32,7 +32,8 @@ usage: gpu-run [--socket PATH] COMMAND
          [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
          [--gpu-class C[,C...]] [--arch sm_XYZ[,...]] [--compute-cap M.m[,...]]
          [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N] [--max-sm-count N]
-         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--] CMD...
+         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID]
+         [--notify-t3] [--notify-message TEXT] [--work-id ID] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
                                  C: train benchmark accuracy test eval inference other.
@@ -47,6 +48,25 @@ usage: gpu-run [--socket PATH] COMMAND
                                  --idle-only: strictly behind all normal work and NInfer;
                                  starts only after the GPU stays continuously empty for D s
                                  (default: gpu-switch's idle_only_dwell_secs)
+                                 --notify-t3: send a direct T3 message when the job finishes
+                                 (zero waiter process needed)
+  defer [submit-flags...] [--checkpoint PATH] [--thread T3-UUID] [--] CMD...
+                                 save work to durable disk (state_dir/pending_work.json) with
+                                 zero live process while waiting; survives reboots and wakes
+                                 the owning T3 thread when a matching GPU is ready
+  pending [--json] | pending cancel WORK_ID
+                                 list or cancel saved/deferred/checkpointed work on disk
+  resume [WORK_ID... | --all | --watch] [--dry-run]
+                                 claim saved/checkpointed work from disk and submit it under
+                                 your UID/env with GPU_QUEUE_CHECKPOINT_PATH set
+  notify [ID[,ID...]] [--cluster ID] [--thread T3-UUID] [--message TEXT] [--fail-fast]
+                                 register a zero-process direct T3 completion watch for one or
+                                 more jobs or a cluster (exits immediately)
+  prepare-restart [--grace SECS] [--reason TEXT] [--checkpoint-dir DIR]
+                  [--notify-t3] [--thread T3-UUID] [--wait] [--json]
+                                 freeze new admissions, persist queued jobs to durable disk,
+                                 and signal active GPU processes to save checkpoints and exit
+  cancel-restart                 abort an active prepare-restart drain and reopen admissions
   place (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]] [--expected-secs SECS]
         [--max-runtime-secs SECS] [--shutdown-grace-secs F] [--priority N|maxN] [--label L]
         [--watchdog W] [--share S] [--idle-only [--idle-dwell-secs D]] [--prepare-lead-secs L]
@@ -152,6 +172,12 @@ fn main() -> ExitCode {
         .collect();
     let result = match cmd.as_str() {
         cli::SUBMIT => submit(&socket, rest),
+        cli::DEFER => defer_cmd(&socket, rest),
+        cli::PENDING => pending_cmd(&socket, &rest_str),
+        cli::RESUME => resume_cmd(&socket, &rest_str),
+        cli::NOTIFY => notify_cmd(&socket, &rest_str),
+        cli::PREPARE_RESTART => prepare_restart_cmd(&socket, &rest_str),
+        cli::CANCEL_RESTART if rest.is_empty() => simple(&socket, Request::CancelRestart),
         cli::PLACE => Ok(place(&socket, rest)),
         cli::STATUS => status(&socket, &rest_str),
         cli::SWITCH_GPU if rest.is_empty() => simple(&socket, Request::SwitchGpu),
@@ -306,6 +332,9 @@ struct SpecFlags {
     min_pcie_bw_gbps: Option<f64>,
     gpu_name_contains: Option<String>,
     gpu_id: Option<String>,
+    notify_on_complete: bool,
+    notify_message: Option<String>,
+    work_id: Option<String>,
 }
 
 impl SpecFlags {
@@ -452,6 +481,12 @@ impl SpecFlags {
             }
             cli::GPU_NAME_CONTAINS => self.gpu_name_contains = Some(value()?),
             cli::GPU_ID => self.gpu_id = Some(value()?),
+            cli::NOTIFY_T3 => self.notify_on_complete = true,
+            cli::NOTIFY_MESSAGE => {
+                self.notify_message = Some(value()?);
+                self.notify_on_complete = true;
+            }
+            cli::WORK_ID => self.work_id = Some(value()?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -531,6 +566,12 @@ impl SpecFlags {
             opsec: self.opsec,
         });
         let agent_id = self.agent_id.or_else(agent_detect::detect_client_agent_id);
+        let work_id = self.work_id.or_else(|| {
+            std::env::var("GPU_QUEUE_WORK_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
         let spec = JobSpec {
             mode,
             vram: self.vram.unwrap_or(0),
@@ -554,6 +595,9 @@ impl SpecFlags {
             mean_power_alert_watts: self.mean_power_alert_watts,
             mean_usage_alert_percent: self.mean_usage_alert_percent,
             execution_target,
+            notify_on_complete: self.notify_on_complete,
+            notify_message: self.notify_message,
+            work_id,
         };
         spec.validate()?;
         Ok(spec)
@@ -706,6 +750,9 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             mean_usage_alert_percent: spec.mean_usage_alert_percent,
             continue_job,
             execution_target: spec.execution_target,
+            notify_on_complete: spec.notify_on_complete,
+            notify_message: spec.notify_message,
+            work_id: spec.work_id,
         },
         cancel: CancelFile::new(cancel),
         argv,
@@ -761,6 +808,429 @@ fn submit(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
     println!("{}", job.id);
     if let Some(m) = reply.message {
         eprintln!("{m}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn defer_cmd(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
+    let mut flags = SpecFlags::default();
+    let mut name: Option<String> = None;
+    let mut max_runtime_secs: Option<u64> = None;
+    let mut checkpoint_path: Option<String> = None;
+    let mut notify_thread: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        let mut value = || -> Result<String, String> {
+            i += 1;
+            args.get(i)
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a.as_ref() {
+            cli::END => {
+                i += 1;
+                break;
+            }
+            cli::TIMEOUT => max_runtime_secs = Some(seconds(&value()?)?),
+            cli::NAME => name = Some(value()?),
+            cli::CHECKPOINT => checkpoint_path = Some(value()?),
+            cli::NOTIFY_THREAD => notify_thread = Some(value()?),
+            flag if flags.take(flag, &mut value)? => {}
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => break,
+        }
+        i += 1;
+    }
+    let cmd_os = &args[i..];
+    if cmd_os.is_empty() {
+        return Err("defer requires a command".into());
+    }
+    let spec = flags.spec(max_runtime_secs)?;
+    let cwd = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    let req = DeferWorkRequest {
+        label: name,
+        cmd: cmd_os
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+        cwd,
+        spec,
+        checkpoint_path,
+        resume_meta: None,
+        notify_thread,
+    };
+    let reply = checked(request(socket, &Request::DeferWork(req))?)?;
+    let item = reply
+        .claimed_work
+        .ok_or("reply without deferred work item")?;
+    println!("{}", item.work_id);
+    if let Some(m) = reply.message {
+        eprintln!("{m}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pending_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    if let Some(first) = args.first().map(String::as_str) {
+        if first == cli::CANCEL {
+            let Some(work_id) = args.get(1) else {
+                return Err("pending cancel requires WORK_ID".into());
+            };
+            if args.len() != 2 {
+                return Err("usage: gpu-run pending cancel WORK_ID".into());
+            }
+            let reply = checked(request(
+                socket,
+                &Request::CancelPendingWork {
+                    work_id: work_id.clone(),
+                },
+            )?)?;
+            if let Some(m) = reply.message {
+                println!("{m}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let json = match args {
+        [] => false,
+        [f] if f == cli::JSON => true,
+        _ => return Err("usage: gpu-run pending [--json] | gpu-run pending cancel WORK_ID".into()),
+    };
+    let reply = checked(request(socket, &Request::ListPendingWork)?)?;
+    let items = reply.pending_work.unwrap_or_default();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).expect("serializable")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if items.is_empty() {
+        println!("no pending work saved on disk");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for item in &items {
+        let label = item
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        let ckpt = item.checkpoint_path.as_deref().unwrap_or("-");
+        let ready = item.ready_gpu.as_deref().unwrap_or("-");
+        println!(
+            "{}\t{}\t{}\tgpu={}\tlabel={}\tckpt={}\tcmd={}",
+            item.work_id,
+            item.status.as_str(),
+            item.origin.as_str(),
+            ready,
+            label,
+            ckpt,
+            command_line(&item.cmd, 80)
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn launch_claimed_work(
+    socket: &Path,
+    item: &PendingWorkView,
+    dry_run: bool,
+) -> Result<(), String> {
+    if item.cmd.is_empty() {
+        return Err(format!(
+            "pending work {} has no command recorded (checkpoint: {:?}); resume it manually",
+            item.work_id, item.checkpoint_path
+        ));
+    }
+    let mut env_owned: Vec<(String, String)> = vec![("GPU_QUEUE_WORK_ID".into(), item.work_id.clone())];
+    if let Some(ckpt) = &item.checkpoint_path {
+        env_owned.push(("GPU_QUEUE_CHECKPOINT_PATH".into(), ckpt.clone()));
+        env_owned.push(("GPU_QUEUE_RESUME_FILE".into(), ckpt.clone()));
+    }
+    if let Some(meta) = &item.resume_meta {
+        env_owned.push((
+            "GPU_QUEUE_RESUME_META".into(),
+            serde_json::to_string(meta).expect("serializable"),
+        ));
+    }
+    if dry_run {
+        println!(
+            "[dry-run] resume {} (cwd={}) ckpt={:?}: {}",
+            item.work_id,
+            item.cwd,
+            item.checkpoint_path,
+            item.cmd.join(" ")
+        );
+        return Ok(());
+    }
+    let claimed = checked(request(
+        socket,
+        &Request::ClaimPendingWork {
+            work_id: item.work_id.clone(),
+        },
+    )?)?
+    .claimed_work
+    .ok_or("claim_pending_work reply missing item")?;
+    let mut spec = claimed.spec.clone();
+    spec.work_id = Some(claimed.work_id.clone());
+    let cmd_os: Vec<OsString> = claimed.cmd.iter().map(OsString::from).collect();
+    let cwd_path = (!claimed.cwd.is_empty()).then(|| PathBuf::from(&claimed.cwd));
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let reply = client::submit_named_with_env(
+        socket,
+        &spec,
+        &cmd_os,
+        cwd_path.as_deref(),
+        claimed.label.as_deref(),
+        &env_refs,
+    )?;
+    let job = reply.job.ok_or("submit reply without job")?;
+    println!("resumed {} -> job {} ({})", claimed.work_id, job.id, job.handle);
+    Ok(())
+}
+
+fn resume_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let mut all = false;
+    let mut watch = false;
+    let mut dry_run = false;
+    let mut ids: Vec<String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            cli::ALL => all = true,
+            cli::WATCH => watch = true,
+            cli::DRY_RUN => dry_run = true,
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => ids.push(a.clone()),
+        }
+    }
+    if watch {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        loop {
+            let mut stream = match UnixStream::connect(socket) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("gpu-run resume --watch: waiting for gpu-switch ({e})");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let mut line = serde_json::to_vec(&Request::WatchPendingWork).expect("serializable");
+            line.push(b'\n');
+            if stream.write_all(&line).is_err() {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut buf = String::new();
+            while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+                if let Ok(reply) = serde_json::from_str::<gpu_arbiter::protocol::Reply>(&buf) {
+                    if let Some(items) = reply.pending_work {
+                        for item in items {
+                            if let Err(e) = launch_claimed_work(socket, &item, dry_run) {
+                                eprintln!("gpu-run resume --watch: {}: {e}", item.work_id);
+                            }
+                        }
+                    }
+                    if let Some(item) = reply.claimed_work {
+                        if let Err(e) = launch_claimed_work(socket, &item, dry_run) {
+                            eprintln!("gpu-run resume --watch: {}: {e}", item.work_id);
+                        }
+                    }
+                }
+                buf.clear();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    let items = checked(request(socket, &Request::ListPendingWork)?)?
+        .pending_work
+        .unwrap_or_default();
+    let targets: Vec<PendingWorkView> = if all {
+        items
+            .into_iter()
+            .filter(|i| i.status != gpu_arbiter::protocol::PendingWorkStatus::Running)
+            .collect()
+    } else if !ids.is_empty() {
+        let mut out = Vec::new();
+        for wid in &ids {
+            let found = items
+                .iter()
+                .find(|i| &i.work_id == wid)
+                .cloned()
+                .ok_or_else(|| format!("unknown pending work {wid:?}"))?;
+            out.push(found);
+        }
+        out
+    } else {
+        return Err("usage: gpu-run resume (WORK_ID... | --all | --watch) [--dry-run]".into());
+    };
+    if targets.is_empty() {
+        println!("no saved pending work to resume");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut any_err = false;
+    for item in &targets {
+        if let Err(e) = launch_claimed_work(socket, item, dry_run) {
+            eprintln!("gpu-run resume: {}: {e}", item.work_id);
+            any_err = true;
+        }
+    }
+    Ok(if any_err {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn notify_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let mut ids: Vec<u64> = Vec::new();
+    let mut cluster: Option<String> = None;
+    let mut thread_id: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut fail_fast = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut val = || -> Result<String, String> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a {
+            cli::CLUSTER => cluster = Some(val()?),
+            cli::NOTIFY_THREAD => thread_id = Some(val()?),
+            cli::NOTIFY_MESSAGE | "--message" => message = Some(val()?),
+            cli::FAIL_FAST => fail_fast = true,
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            raw => {
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let id = gpu_arbiter::protocol::parse_job_id_or_handle(tok)?;
+                    ids.push(id);
+                }
+            }
+        }
+        i += 1;
+    }
+    if thread_id.is_none() {
+        thread_id = agent_detect::detect_client_agent_id()
+            .filter(|id| id.starts_with(agent_detect::T3_PREFIX));
+    }
+    let reply = checked(request(
+        socket,
+        &Request::WatchNotify {
+            ids,
+            cluster,
+            thread_id,
+            message,
+            fail_fast,
+        },
+    )?)?;
+    if let Some(m) = reply.message {
+        println!("{m}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn prepare_restart_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let mut grace_secs: Option<f64> = None;
+    let mut reason: Option<String> = None;
+    let mut checkpoint_dir: Option<String> = None;
+    let mut notify_thread: Option<String> = None;
+    let mut notify_t3 = false;
+    let mut wait_ready = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut val = || -> Result<String, String> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a {
+            cli::GRACE => {
+                let raw = val()?;
+                grace_secs = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("--grace needs seconds, not {raw:?}"))?,
+                );
+            }
+            cli::REASON => reason = Some(val()?),
+            cli::CHECKPOINT_DIR => checkpoint_dir = Some(val()?),
+            cli::NOTIFY_THREAD => {
+                notify_thread = Some(val()?);
+                notify_t3 = true;
+            }
+            cli::NOTIFY_T3 => notify_t3 = true,
+            cli::WAIT_FLAG => wait_ready = true,
+            cli::JSON => json = true,
+            s => return Err(format!("unknown option {s}")),
+        }
+        i += 1;
+    }
+    if notify_t3 && notify_thread.is_none() {
+        notify_thread = agent_detect::detect_client_agent_id()
+            .filter(|id| id.starts_with(agent_detect::T3_PREFIX));
+    }
+    let reply = checked(request(
+        socket,
+        &Request::PrepareRestart {
+            grace_secs,
+            reason,
+            checkpoint_dir,
+            notify_thread,
+        },
+    )?)?;
+    let mut drain = reply
+        .restart_drain
+        .ok_or("prepare_restart reply missing restart_drain")?;
+    if wait_ready && !drain.ready {
+        eprintln!(
+            "gpu-run: draining {} active job(s) for host restart (saved {} queued)...",
+            drain.active_jobs_remaining, drain.saved_queued_jobs
+        );
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let st = get_status(socket)?;
+            let Some(cur) = st.restart_drain else {
+                return Err("restart drain was cancelled while waiting".into());
+            };
+            drain = cur;
+            if drain.ready {
+                break;
+            }
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&drain).expect("serializable")
+        );
+    } else if drain.ready {
+        println!(
+            "READY FOR RESTART: {} checkpointed [{}], {} queued job(s) saved to disk",
+            drain.checkpointed_jobs,
+            drain.checkpointed_work_ids.join(", "),
+            drain.saved_queued_jobs
+        );
+    } else {
+        println!(
+            "DRAINING: {} active job(s) remaining [{}], {} checkpointed, {} queued saved",
+            drain.active_jobs_remaining,
+            drain.pending_handles.join(", "),
+            drain.checkpointed_jobs,
+            drain.saved_queued_jobs
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

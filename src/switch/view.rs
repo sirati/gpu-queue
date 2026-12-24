@@ -11,7 +11,8 @@ use serde_json::value::RawValue;
 use crate::procs::PidNamespace;
 use crate::protocol::{
     Counts, DeviceLoss, ExternalGpuView, ExternalPluginView, GpuProcess, HostMemory, JobState,
-    LineEntry, LineKind, OtherJob, OwnJob, PluginTabView, ServeStatus, Status, Telemetry,
+    LineEntry, LineKind, OtherJob, OwnJob, PendingWorkView, PluginTabView, RestartDrainView,
+    ServeStatus, Status, Telemetry,
 };
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Conn, Entry, Job, NPhase, Side, State, TerminalJsonCache};
@@ -334,6 +335,10 @@ pub struct StatusWire {
     external_plugins: Vec<ExternalPluginView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     plugin_tabs: Vec<PluginTabView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart_drain: Option<RestartDrainView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_work: Vec<PendingWorkView>,
 }
 
 /// Wire-compatible twin of `Reply { ok: true, status: Some(status), .. }`.
@@ -442,6 +447,8 @@ pub fn status_wire(
         .filter(|tab| tab.authorized_sides.contains(&viewer))
         .map(|tab| tab.view())
         .collect();
+    let restart_drain = super::durable::restart_drain_view(s);
+    let pending_work = super::durable::list_pending(s, viewer);
 
     let title_ver = d.t3.title_version();
     let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
@@ -521,6 +528,8 @@ pub fn status_wire(
         external_gpus,
         external_plugins,
         plugin_tabs,
+        restart_drain,
+        pending_work,
     }
 }
 
@@ -616,6 +625,8 @@ pub fn status(
             .filter(|tab| tab.authorized_sides.contains(&viewer))
             .map(|tab| tab.view())
             .collect(),
+        restart_drain: super::durable::restart_drain_view(s),
+        pending_work: super::durable::list_pending(s, viewer),
     }
 }
 

@@ -10,8 +10,9 @@ use crate::client::{CardError, CardStream};
 use crate::lease::{PlaceError, PlaceHandover, PlaceMux, Told, PLACE_HANDOVER};
 use crate::protocol::{
     build_identity, parse_priority_arg, validate_alerts, CardProcess, CardSample, Category,
-    ExecutionTarget, GpuAssignment, JobIdentity, LeaseRequest, Mode, PlaceMuxEvent, PriorityArg,
-    ReadyFigures, ShutdownRequest, WatchdogPolicy, PRIORITY_MAX, PRIORITY_MIN,
+    CheckpointReport, DeferWorkRequest, ExecutionTarget, GpuAssignment, JobIdentity, JobSpec,
+    LeaseRequest, Mode, PlaceMuxEvent, PriorityArg, ReadyFigures, Request, ShutdownKind,
+    ShutdownRequest, WatchdogPolicy, PRIORITY_MAX, PRIORITY_MIN, RESTART_EXIT,
 };
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyStopIteration, PyValueError};
@@ -231,7 +232,19 @@ fn interrupted(py: Python<'_>, request: &ShutdownRequest) -> PyResult<PyErr> {
     value.setattr("request_id", &request.request_id)?;
     value.setattr("deadline", request.deadline)?;
     value.setattr("permanent", request.permanent)?;
+    value.setattr("kind", request.kind.as_str())?;
+    value.setattr("is_restart", request.kind == ShutdownKind::Restart)?;
+    value.setattr("checkpoint_dir", request.checkpoint_dir.as_deref())?;
     Ok(error)
+}
+
+fn default_work_id(explicit: Option<String>) -> Option<String> {
+    explicit.or_else(|| {
+        std::env::var("GPU_QUEUE_WORK_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 #[pyfunction]
@@ -293,7 +306,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -338,6 +351,9 @@ impl PythonLease {
         continue_job: Option<&Bound<'_, PyAny>>,
         execution_target: Option<&Bound<'_, PyAny>>,
         opsec: Option<bool>,
+        notify_on_complete: bool,
+        notify_message: Option<String>,
+        work_id: Option<String>,
     ) -> PyResult<Py<Self>> {
         let (priority, max_priority) = parse_py_priority(priority)?;
         let continue_job = parse_py_continue_job(continue_job)?;
@@ -423,6 +439,9 @@ impl PythonLease {
                     mean_usage_alert_percent,
                     continue_job,
                     execution_target,
+                    notify_on_complete: notify_on_complete || notify_message.is_some(),
+                    notify_message,
+                    work_id: default_work_id(work_id),
                 },
                 native: None,
                 notices: Default::default(),
@@ -755,6 +774,64 @@ impl PythonLease {
             .transpose()
     }
 
+    /// True if `gpu-switch` has asked this lease to save a restart checkpoint (`ShutdownKind::Restart`).
+    #[getter]
+    fn restart_requested(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|req| req.kind == ShutdownKind::Restart)
+    }
+
+    /// Report that this active lease wrote a durable restart checkpoint to `checkpoint_path` so
+    /// `gpu-switch` records it in `state_dir/pending_work.json` for post-restart resume.
+    #[pyo3(signature = (checkpoint_path, *, resume_cmd=None, cwd=None, metadata=None))]
+    fn report_checkpoint<'py>(
+        &self,
+        py: Python<'py>,
+        checkpoint_path: String,
+        resume_cmd: Option<Vec<String>>,
+        cwd: Option<String>,
+        metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let native = self
+            .native
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("no active lease"))?;
+        let resume_meta = match metadata {
+            Some(obj) if !obj.is_none() => {
+                let text: String = py
+                    .import("json")?
+                    .call_method1("dumps", (obj,))
+                    .map_err(|_| PyValueError::new_err("metadata must be JSON-serializable"))?
+                    .extract()?;
+                Some(
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .map_err(|e| PyValueError::new_err(format!("invalid metadata: {e}")))?,
+                )
+            }
+            _ => None,
+        };
+        let cwd = cwd.or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|d| d.display().to_string())
+        });
+        let report = CheckpointReport {
+            resume: None,
+            checkpoint_path,
+            resume_cmd: resume_cmd.unwrap_or_default(),
+            cwd,
+            resume_meta,
+        };
+        let view = py
+            .detach(|| native.report_checkpoint(report))
+            .map_err(PyRuntimeError::new_err)?;
+        let text = serde_json::to_string(&view).expect("serializable");
+        py.import("json")?.call_method1("loads", (text,))
+    }
+
     fn shutdown_started(&self, py: Python<'_>, request_id: &str) -> PyResult<()> {
         let native = self
             .native
@@ -959,7 +1036,7 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
 /// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
 /// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
 #[pyfunction]
-#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
 #[allow(clippy::too_many_arguments)]
 fn acquire_place(
     py: Python<'_>,
@@ -1000,6 +1077,9 @@ fn acquire_place(
     continue_job: Option<&Bound<'_, PyAny>>,
     execution_target: Option<&Bound<'_, PyAny>>,
     opsec: Option<bool>,
+    notify_on_complete: bool,
+    notify_message: Option<String>,
+    work_id: Option<String>,
 ) -> PyResult<Py<PythonPlace>> {
     let (priority, max_priority) = parse_py_priority(priority)?;
     let continue_job = parse_py_continue_job(continue_job)?;
@@ -1081,6 +1161,9 @@ fn acquire_place(
         mean_usage_alert_percent,
         continue_job,
         execution_target,
+        notify_on_complete: notify_on_complete || notify_message.is_some(),
+        notify_message,
+        work_id: default_work_id(work_id),
     };
     let path = PathBuf::from(socket);
     let interruption = Arc::new(Mutex::new(None));
@@ -1284,7 +1367,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -1326,6 +1409,9 @@ impl PythonPlaceWaiter {
         continue_job: Option<&Bound<'_, PyAny>>,
         execution_target: Option<&Bound<'_, PyAny>>,
         opsec: Option<bool>,
+        notify_on_complete: bool,
+        notify_message: Option<String>,
+        work_id: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         if client_id.is_empty() {
             return Err(PyValueError::new_err("client_id must not be empty"));
@@ -1410,6 +1496,9 @@ impl PythonPlaceWaiter {
             mean_usage_alert_percent,
             continue_job,
             execution_target,
+            notify_on_complete: notify_on_complete || notify_message.is_some(),
+            notify_message,
+            work_id: default_work_id(work_id),
         };
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
@@ -1866,6 +1955,234 @@ impl PythonCardWatcher {
     }
 }
 
+fn py_json<'py, T: serde::Serialize>(py: Python<'py>, value: &T) -> PyResult<Bound<'py, PyAny>> {
+    let text = serde_json::to_string(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+/// Subscribe a T3 thread to direct completion notification for one or more jobs (or a cluster)
+/// without keeping any waiter process alive.
+#[pyfunction]
+#[pyo3(signature = (job_ids=vec![], *, cluster=None, thread_id=None, message=None, fail_fast=false, socket="/run/gpu-switch/host.sock"))]
+fn notify_on_complete<'py>(
+    py: Python<'py>,
+    job_ids: Vec<u64>,
+    cluster: Option<String>,
+    thread_id: Option<String>,
+    message: Option<String>,
+    fail_fast: bool,
+    socket: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let thread_id = thread_id.or_else(|| {
+        crate::agent_detect::detect_client_agent_id()
+            .filter(|id| id.starts_with(crate::agent_detect::T3_PREFIX))
+    });
+    let path = PathBuf::from(socket);
+    let req = Request::WatchNotify {
+        ids: job_ids,
+        cluster,
+        thread_id,
+        message,
+        fail_fast,
+    };
+    let reply = py
+        .detach(|| crate::client::request(&path, &req).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    let watch = reply
+        .notify_watch
+        .ok_or_else(|| PyRuntimeError::new_err("reply missing notify_watch"))?;
+    py_json(py, &watch)
+}
+
+/// Begin a host-restart drain: freeze admissions, persist queued work to durable disk, and signal
+/// active GPU processes with `ShutdownKind::Restart`.
+#[pyfunction]
+#[pyo3(signature = (*, grace_secs=120.0, reason=None, checkpoint_dir=None, notify_thread=None, socket="/run/gpu-switch/host.sock"))]
+fn prepare_restart<'py>(
+    py: Python<'py>,
+    grace_secs: f64,
+    reason: Option<String>,
+    checkpoint_dir: Option<String>,
+    notify_thread: Option<String>,
+    socket: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path = PathBuf::from(socket);
+    let req = Request::PrepareRestart {
+        grace_secs: Some(grace_secs),
+        reason,
+        checkpoint_dir,
+        notify_thread,
+    };
+    let reply = py
+        .detach(|| crate::client::request(&path, &req).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    let drain = reply
+        .restart_drain
+        .ok_or_else(|| PyRuntimeError::new_err("reply missing restart_drain"))?;
+    py_json(py, &drain)
+}
+
+/// Abort an active host-restart drain and reopen GPU admissions.
+#[pyfunction]
+#[pyo3(signature = (*, socket="/run/gpu-switch/host.sock"))]
+fn cancel_restart(py: Python<'_>, socket: &str) -> PyResult<String> {
+    let path = PathBuf::from(socket);
+    let reply = py
+        .detach(|| crate::client::request(&path, &Request::CancelRestart).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(reply.message.unwrap_or_else(|| "restart drain cancelled".into()))
+}
+
+/// Save deferred GPU work to durable disk (`state_dir/pending_work.json`) with zero live process.
+#[pyfunction]
+#[pyo3(signature = (cmd, *, mode="exclusive", vram=0, category="other", priority=None, label="", expected_runtime_secs=None, cwd=None, checkpoint_path=None, metadata=None, notify_on_complete=true, notify_message=None, notify_thread=None, cluster=None, agent=None, execution_target=None, opsec=None, socket="/run/gpu-switch/host.sock"))]
+#[allow(clippy::too_many_arguments)]
+fn defer_work<'py>(
+    py: Python<'py>,
+    cmd: Vec<String>,
+    mode: &str,
+    vram: u64,
+    category: &str,
+    priority: Option<&Bound<'py, PyAny>>,
+    label: &str,
+    expected_runtime_secs: Option<i64>,
+    cwd: Option<String>,
+    checkpoint_path: Option<String>,
+    metadata: Option<&Bound<'py, PyAny>>,
+    notify_on_complete: bool,
+    notify_message: Option<String>,
+    notify_thread: Option<String>,
+    cluster: Option<String>,
+    agent: Option<String>,
+    execution_target: Option<&Bound<'py, PyAny>>,
+    opsec: Option<bool>,
+    socket: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (priority, max_priority) = parse_py_priority(priority)?;
+    let execution_target = parse_py_execution_target(py, execution_target, opsec, false)?;
+    let category = Category::parse(category)
+        .ok_or_else(|| PyValueError::new_err("unknown GPU task category"))?;
+    let mode = match mode {
+        "exclusive" => Mode::Exclusive,
+        "shared" => Mode::Shared,
+        _ => return Err(PyValueError::new_err("mode must be exclusive or shared")),
+    };
+    let resume_meta = match metadata {
+        Some(obj) if !obj.is_none() => {
+            let text: String = py
+                .import("json")?
+                .call_method1("dumps", (obj,))
+                .map_err(|_| PyValueError::new_err("metadata must be JSON-serializable"))?
+                .extract()?;
+            Some(
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| PyValueError::new_err(format!("invalid metadata: {e}")))?,
+            )
+        }
+        _ => None,
+    };
+    let agent_id = agent.or_else(crate::agent_detect::detect_client_agent_id);
+    let cwd = cwd.unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default()
+    });
+    let spec = JobSpec {
+        mode,
+        vram,
+        category,
+        cooperative: false,
+        priority,
+        max_priority,
+        max_runtime_secs: None,
+        expected_runtime_secs,
+        watchdog: WatchdogPolicy::Standard,
+        share: None,
+        turn_secs: None,
+        idle_only: false,
+        idle_dwell_secs: None,
+        prepare_lead_secs: None,
+        startup: None,
+        host_memory_bytes: None,
+        agent_id,
+        identity: None,
+        cluster,
+        mean_power_alert_watts: None,
+        mean_usage_alert_percent: None,
+        execution_target,
+        notify_on_complete,
+        notify_message,
+        work_id: None,
+    };
+    spec.validate().map_err(PyValueError::new_err)?;
+    let req = Request::DeferWork(DeferWorkRequest {
+        label: (!label.is_empty()).then(|| label.to_string()),
+        cmd,
+        cwd,
+        spec,
+        checkpoint_path,
+        resume_meta,
+        notify_thread,
+    });
+    let path = PathBuf::from(socket);
+    let reply = py
+        .detach(|| crate::client::request(&path, &req).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    let view = reply
+        .claimed_work
+        .ok_or_else(|| PyRuntimeError::new_err("reply missing deferred work"))?;
+    py_json(py, &view)
+}
+
+/// List caller's own saved/deferred/checkpointed work items persisted in `state_dir/pending_work.json`.
+#[pyfunction]
+#[pyo3(signature = (*, socket="/run/gpu-switch/host.sock"))]
+fn pending_work<'py>(py: Python<'py>, socket: &str) -> PyResult<Bound<'py, PyAny>> {
+    let path = PathBuf::from(socket);
+    let reply = py
+        .detach(|| crate::client::request(&path, &Request::ListPendingWork).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    py_json(py, &reply.pending_work.unwrap_or_default())
+}
+
+/// Claim one saved/ready `PendingWork` item for execution under caller's UID/env.
+#[pyfunction]
+#[pyo3(signature = (work_id, *, socket="/run/gpu-switch/host.sock"))]
+fn claim_pending_work<'py>(
+    py: Python<'py>,
+    work_id: String,
+    socket: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path = PathBuf::from(socket);
+    let req = Request::ClaimPendingWork { work_id };
+    let reply = py
+        .detach(|| crate::client::request(&path, &req).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    let view = reply
+        .claimed_work
+        .ok_or_else(|| PyRuntimeError::new_err("reply missing claimed_work"))?;
+    py_json(py, &view)
+}
+
+/// Cancel and remove one saved `PendingWork` item belonging to the caller.
+#[pyfunction]
+#[pyo3(signature = (work_id, *, socket="/run/gpu-switch/host.sock"))]
+fn cancel_pending_work<'py>(
+    py: Python<'py>,
+    work_id: String,
+    socket: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path = PathBuf::from(socket);
+    let req = Request::CancelPendingWork { work_id };
+    let reply = py
+        .detach(|| crate::client::request(&path, &req).and_then(crate::client::checked))
+        .map_err(PyRuntimeError::new_err)?;
+    let view = reply
+        .claimed_work
+        .ok_or_else(|| PyRuntimeError::new_err("reply missing cancelled work"))?;
+    py_json(py, &view)
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::compiler::python::register(py, module)?;
@@ -1890,6 +2207,14 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(inherited_place, module)?)?;
     module.add_function(wrap_pyfunction!(acquire_place, module)?)?;
     module.add_function(wrap_pyfunction!(card_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(notify_on_complete, module)?)?;
+    module.add_function(wrap_pyfunction!(prepare_restart, module)?)?;
+    module.add_function(wrap_pyfunction!(cancel_restart, module)?)?;
+    module.add_function(wrap_pyfunction!(defer_work, module)?)?;
+    module.add_function(wrap_pyfunction!(pending_work, module)?)?;
+    module.add_function(wrap_pyfunction!(claim_pending_work, module)?)?;
+    module.add_function(wrap_pyfunction!(cancel_pending_work, module)?)?;
+    module.add("RESTART_EXIT", RESTART_EXIT)?;
     // A package build names its executables; a development build has none to name.
     let executables = pyo3::types::PyDict::new(py);
     if let Some(bin) = option_env!("GPU_QUEUE_BIN") {

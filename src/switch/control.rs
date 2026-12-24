@@ -270,6 +270,177 @@ async fn connection(
                     })
                 }
             }
+            Request::WatchNotify {
+                ids,
+                cluster,
+                thread_id,
+                message,
+                fail_fast,
+            } => d.update(|s| {
+                match super::durable::register_watch(
+                    &d,
+                    s,
+                    side,
+                    ids,
+                    cluster,
+                    thread_id,
+                    message,
+                    fail_fast,
+                ) {
+                    Ok((watch, immediate)) => {
+                        let msg = if immediate {
+                            format!(
+                                "watch #{}: target job(s) already terminal; T3 notification dispatched to {}",
+                                watch.sub_id, watch.thread_id
+                            )
+                        } else {
+                            format!(
+                                "watch #{}: T3 thread {} will be notified directly on completion",
+                                watch.sub_id, watch.thread_id
+                            )
+                        };
+                        Reply {
+                            ok: true,
+                            message: Some(msg),
+                            notify_watch: Some(watch),
+                            ..Reply::default()
+                        }
+                    }
+                    Err(e) => Reply::error(e),
+                }
+            }),
+            Request::DeferWork(req) => d.update(|s| {
+                match super::durable::defer_work(&d, s, side, req) {
+                    Ok(view) => {
+                        let wid = view.work_id.clone();
+                        Reply {
+                            ok: true,
+                            message: Some(format!(
+                                "deferred work {wid} saved to disk; run `gpu-run resume {wid}` or wait for T3 wake"
+                            )),
+                            claimed_work: Some(view.clone()),
+                            pending_work: Some(vec![view]),
+                            ..Reply::default()
+                        }
+                    }
+                    Err(e) => Reply::error(e),
+                }
+            }),
+            Request::ListPendingWork => Reply {
+                ok: true,
+                pending_work: Some(d.with(|s| super::durable::list_pending(s, side))),
+                ..Reply::default()
+            },
+            Request::ClaimPendingWork { work_id } => d.update(|s| {
+                match super::durable::claim_pending(&d, s, side, &work_id) {
+                    Ok(view) => Reply {
+                        ok: true,
+                        message: Some(format!("claimed pending work {}", view.work_id)),
+                        claimed_work: Some(view),
+                        ..Reply::default()
+                    },
+                    Err(e) => Reply::error(e),
+                }
+            }),
+            Request::CancelPendingWork { work_id } => d.update(|s| {
+                match super::durable::cancel_pending(&d, s, side, &work_id) {
+                    Ok(view) => Reply {
+                        ok: true,
+                        message: Some(format!("cancelled pending work {}", view.work_id)),
+                        claimed_work: Some(view),
+                        ..Reply::default()
+                    },
+                    Err(e) => Reply::error(e),
+                }
+            }),
+            Request::WatchPendingWork => {
+                watch_pending_work_session(d, side, lines, w).await;
+                return;
+            }
+            Request::PrepareRestart {
+                grace_secs,
+                reason,
+                checkpoint_dir,
+                notify_thread,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::durable::prepare_restart(
+                        &d,
+                        s,
+                        grace_secs,
+                        reason,
+                        checkpoint_dir,
+                        notify_thread,
+                    ) {
+                        Ok(view) => {
+                            let msg = if view.ready {
+                                format!(
+                                    "restart drain ready immediately (saved {} queued job(s))",
+                                    view.saved_queued_jobs
+                                )
+                            } else {
+                                format!(
+                                    "restart drain started: waiting for {} active job(s) to checkpoint (saved {} queued job(s))",
+                                    view.active_jobs_remaining, view.saved_queued_jobs
+                                )
+                            };
+                            Reply {
+                                ok: true,
+                                message: Some(msg),
+                                restart_drain: Some(view),
+                                ..Reply::default()
+                            }
+                        }
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("prepare_restart is only allowed on the host socket")
+                }
+            },
+            Request::CancelRestart => match side {
+                Side::Host(_) => d.update(|s| match super::durable::cancel_restart(&d, s) {
+                    Ok(()) => Reply::message("restart drain cancelled; GPU admissions resumed"),
+                    Err(e) => Reply::error(e),
+                }),
+                Side::Container => {
+                    Reply::error("cancel_restart is only allowed on the host socket")
+                }
+            },
+            Request::ReportCheckpoint(mut report) => {
+                let Some(resume) = report.resume.take() else {
+                    if write_line(
+                        &mut w,
+                        &Reply::error("report_checkpoint outside a lease session requires resume credentials"),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                };
+                d.update(|s| {
+                    let id = match s.authenticate_active_lease(
+                        side,
+                        peer_pid,
+                        &resume,
+                        "report_checkpoint",
+                    ) {
+                        Ok(id) => id,
+                        Err(e) => return Reply::error(e),
+                    };
+                    match super::durable::report_checkpoint(&d, s, side, id, report) {
+                        Ok(view) => Reply {
+                            ok: true,
+                            message: Some(serde_json::to_string(&view).expect("serializable")),
+                            claimed_work: Some(view),
+                            ..Reply::default()
+                        },
+                        Err(e) => Reply::error(e),
+                    }
+                })
+            }
         };
         if write_line(&mut w, &reply).await.is_err() {
             return;
@@ -389,6 +560,46 @@ async fn watch_card_session(
             return;
         }
     }
+}
+
+async fn watch_pending_work_session(
+    d: Arc<Daemon>,
+    side: Side,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    let (watcher_id, initial, mut rx) = d.with(|s| super::durable::attach_work_watcher(s, side));
+    let hello = Reply {
+        ok: true,
+        pending_work: Some(initial),
+        ..Reply::default()
+    };
+    if write_line(&mut w, &hello).await.is_err() {
+        d.with(|s| super::durable::detach_work_watcher(s, watcher_id));
+        return;
+    }
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            },
+            item = rx.recv() => match item {
+                Some(view) => {
+                    let reply = Reply {
+                        ok: true,
+                        claimed_work: Some(view),
+                        ..Reply::default()
+                    };
+                    if write_line(&mut w, &reply).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    d.with(|s| super::durable::detach_work_watcher(s, watcher_id));
 }
 
 /// Phase words only: the host user reads this.
@@ -869,6 +1080,7 @@ fn new_job(
             turn_receipts: Vec::new(),
             archived_receipts: 0,
             train_efficiency: Default::default(),
+            checkpoint_saved: false,
             cached_terminal_json: None,
         },
     );
@@ -1238,6 +1450,7 @@ fn continue_yielded_job(
     job.blocker = None;
     job.place = prepares.then(super::preparation::Place::default);
     job.transferred_from = None;
+    job.checkpoint_saved = false;
     job.cached_terminal_json = None;
     id
 }
@@ -1446,12 +1659,21 @@ async fn runner_session(
         prepares: false,
     };
     let created = d.update(|s| {
+        if resume.is_none() && s.restart_drain.is_some() {
+            return Err(
+                "host restart drain is active; use 'gpu-run defer' to save work on disk across restart, or 'gpu-run cancel-restart'"
+                    .into(),
+            );
+        }
         let id = match &resume {
             Some(resume) => {
                 resume_job(&d, s, side, runner_pid, Conn::Runner(tx), new, resume)?.id
             }
             None => new_job(s, &d.secret, side, runner_pid, Conn::Runner(tx), new),
         };
+        if let Some(wid) = s.job(side, id).and_then(|j| j.spec.work_id.clone()) {
+            super::durable::link_active_job(&d, s, side, id, &wid);
+        }
         let j = s.job(side, id).expect("inserted");
         d.t3.register_job(j);
         // A resumed runner may have missed its go; a running one ignores it.
@@ -1569,6 +1791,11 @@ async fn report(d: &Arc<Daemon>, side: Side, id: u64, line: &str) {
                 end_job(&d, s, side, id, JobState::Failed, error);
             }
             RunnerReport::Failed { reason } => job.failure_reported(&reason),
+            RunnerReport::Checkpoint(report) => {
+                if let Err(e) = super::durable::report_checkpoint(&d, s, side, id, report) {
+                    eprintln!("gpu-switch: runner checkpoint report failed: {e}");
+                }
+            }
             RunnerReport::Finished { exit_code, signal } => {
                 if job.state.is_terminal() {
                     job.runner(RunnerEvent::Done);
@@ -1635,6 +1862,9 @@ async fn lease_session(
         mean_usage_alert_percent,
         continue_job,
         execution_target,
+        notify_on_complete,
+        notify_message,
+        work_id,
     } = request;
     if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
         let _ = write_lease(
@@ -1667,6 +1897,9 @@ async fn lease_session(
         mean_power_alert_watts,
         mean_usage_alert_percent,
         execution_target,
+        notify_on_complete,
+        notify_message,
+        work_id,
     };
     if let Err(e) = validate_lease(&spec, &group) {
         let _ = write_lease(&mut w, &Reply::error(e)).await;
@@ -1708,6 +1941,12 @@ async fn lease_session(
     };
     let lineage = crate::agent_detect::capture_supervisor_lineage(peer_pid);
     let created = d.update(|s| {
+        if resume.is_none() && s.restart_drain.is_some() {
+            return Err(Gone::Refused(
+                "host restart drain is active; use 'gpu-run defer' to save work on disk across restart, or 'gpu-run cancel-restart'"
+                    .into(),
+            ));
+        }
         let Resumed { id, reregistered, transferred, revoked } = match &resume {
             Some(resume) => resume_job(&d, s, side, peer_pid, Conn::Client(tx), new, resume)?,
             None => {
@@ -1744,6 +1983,9 @@ async fn lease_session(
         }
         if let Some(reason) = revoked {
             return Err(Gone::Revoked(reason));
+        }
+        if let Some(wid) = s.job(side, id).and_then(|j| j.spec.work_id.clone()) {
+            super::durable::link_active_job(&d, s, side, id, &wid);
         }
         let job = s.job_mut(side, id).expect("inserted");
         d.t3.register_job(job);
@@ -1922,6 +2164,23 @@ async fn lease_session(
                                 let answer = d.update(|s| {
                                     let job = s.job_mut(side, id).expect("session job");
                                     crate::switch::enforcement::acknowledge(&d, job, &request_id)
+                                });
+                                if write_lease(&mut w, &answer).await.is_err() { break; }
+                            }
+                            Ok(Request::ReportCheckpoint(report)) => {
+                                let answer = d.update(|s| {
+                                    match super::durable::report_checkpoint(&d, s, side, id, report)
+                                    {
+                                        Ok(view) => Reply {
+                                            ok: true,
+                                            message: Some(
+                                                serde_json::to_string(&view).expect("serializable"),
+                                            ),
+                                            claimed_work: Some(view),
+                                            ..Reply::default()
+                                        },
+                                        Err(e) => Reply::error(e),
+                                    }
                                 });
                                 if write_lease(&mut w, &answer).await.is_err() { break; }
                             }
@@ -2132,6 +2391,9 @@ async fn place_mux_session(
                                 mean_usage_alert_percent,
                                 continue_job,
                                 execution_target,
+                                notify_on_complete,
+                                notify_message,
+                                work_id,
                             } = request;
                             if shutdown_grace_secs
                                 .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
@@ -2168,6 +2430,9 @@ async fn place_mux_session(
                                 mean_power_alert_watts,
                                 mean_usage_alert_percent,
                                 execution_target,
+                                notify_on_complete,
+                                notify_message,
+                                work_id,
                             };
                             if let Err(error) = validate_lease(&spec, &group) {
                                 let ev = PlaceMuxEvent::Error { client_id, error };
@@ -2220,6 +2485,12 @@ async fn place_mux_session(
                             };
                             let lineage = crate::agent_detect::capture_supervisor_lineage(peer_pid);
                             let created = d.update(|s| {
+                                if resume.is_none() && s.restart_drain.is_some() {
+                                    return Err(Gone::Refused(
+                                        "host restart drain is active; use 'gpu-run defer' to save work on disk across restart, or 'gpu-run cancel-restart'"
+                                            .into(),
+                                    ));
+                                }
                                 let Resumed {
                                     id,
                                     reregistered,
@@ -2271,6 +2542,11 @@ async fn place_mux_session(
                                 }
                                 if let Some(reason) = revoked {
                                     return Err(Gone::Revoked(reason));
+                                }
+                                if let Some(wid) =
+                                    s.job(side, id).and_then(|j| j.spec.work_id.clone())
+                                {
+                                    super::durable::link_active_job(&d, s, side, id, &wid);
                                 }
                                 let preparation = {
                                     let job = s.job_mut(side, id).expect("inserted");
@@ -2946,6 +3222,9 @@ pub(crate) mod tests {
             mean_power_alert_watts: None,
             mean_usage_alert_percent: None,
             execution_target: None,
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
         }
     }
 
