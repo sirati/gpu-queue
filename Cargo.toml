@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/gpu-switch-provider"]
+
 [package]
 name = "gpu-arbiter"
 version = "0.1.0"
@@ -21,6 +24,7 @@ path = "src/bin/ninfer-mock.rs"
 
 [dependencies]
 bytes = "1"
+gpu-switch-provider = { path = "crates/gpu-switch-provider" }
 hmac = "0.12"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }

@@ -312,6 +312,7 @@ name = "gpu-arbiter"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "gpu-switch-provider",
  "hmac",
  "http-body-util",
  "hyper",
@@ -326,6 +327,15 @@ dependencies = [
  "sha2",
  "tokio",
  "unicode-width",
+]
+
+[[package]]
+name = "gpu-switch-provider"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

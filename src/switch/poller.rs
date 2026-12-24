@@ -351,6 +351,14 @@ fn attribute_host(
     has_cpu_delta: bool,
 ) {
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.is_external()
+            && matches!(job.state, JobState::Running | JobState::Stopping)
+            && !job.gpu_processes.is_empty()
+        {
+            // Remote worker RAM/CPU cores come from remote provider process telemetry.
+            job.ready_memory = None;
+            continue;
+        }
         if !job_measures_host(job) {
             job.ready_memory = None;
             job.host_memory_used_bytes = None;
@@ -711,6 +719,10 @@ fn attribute(
 ) {
     let processes = sample.processes();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.is_external() && matches!(job.state, JobState::Running | JobState::Stopping) {
+            // Active external jobs receive their GPU process table from remote provider telemetry.
+            continue;
+        }
         let prev_cores: HashMap<(u32, u64), f64> = job
             .gpu_processes
             .iter()

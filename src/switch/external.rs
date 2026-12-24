@@ -815,6 +815,7 @@ pub struct ExternalDemand {
     pub eligible_running_external: usize,
     pub max_vram_bytes: u64,
     pub requested_compute_caps: Vec<[u32; 2]>,
+    pub requested_gpu_classes: Vec<String>,
     min_pcie_bw_bits: Option<u64>,
     pub max_expected_runtime_secs: Option<u64>,
 }
@@ -826,6 +827,7 @@ impl ExternalDemand {
             eligible_running_external: self.eligible_running_external,
             max_vram_bytes: self.max_vram_bytes,
             requested_compute_caps: self.requested_compute_caps.clone(),
+            requested_gpu_classes: self.requested_gpu_classes.clone(),
             min_pcie_bw_gbps: self.min_pcie_bw_bits.map(f64::from_bits),
             max_expected_runtime_secs: self.max_expected_runtime_secs,
         }
@@ -838,6 +840,7 @@ pub fn compute_demand(s: &State, viewer: Side, watch_runners: &[String]) -> Exte
     let mut eligible_running_external = 0usize;
     let mut max_vram_bytes = 0u64;
     let mut caps = BTreeSet::<[u32; 2]>::new();
+    let mut classes = BTreeSet::<String>::new();
     let mut min_pcie_bw: Option<f64> = None;
     let mut max_expected_runtime_secs: Option<u64> = None;
     let watches_any = watch_runners.iter().any(|w| w == "*");
@@ -870,6 +873,12 @@ pub fn compute_demand(s: &State, viewer: Side, watch_runners: &[String]) -> Exte
             } else if let Some(cc) = target.exact_compute_cap.or(target.min_compute_cap) {
                 caps.insert(cc);
             }
+            for cls in &target.allowed_gpu_classes {
+                let norm = normalize_gpu_class(cls);
+                if !norm.is_empty() {
+                    classes.insert(norm);
+                }
+            }
             if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
                 min_pcie_bw = Some(min_pcie_bw.map_or(bw, |cur| cur.max(bw)));
             }
@@ -886,6 +895,7 @@ pub fn compute_demand(s: &State, viewer: Side, watch_runners: &[String]) -> Exte
         eligible_running_external,
         max_vram_bytes,
         requested_compute_caps: caps.into_iter().collect(),
+        requested_gpu_classes: classes.into_iter().collect(),
         min_pcie_bw_bits: min_pcie_bw.map(f64::to_bits),
         max_expected_runtime_secs,
     }
@@ -1365,15 +1375,20 @@ pub fn unregister_gpu(
     d: &Daemon,
     s: &mut State,
     conn_id: u64,
+    peer_uid: u32,
     gpu_id: &str,
     reason: &str,
 ) -> Result<(), String> {
-    let owned = s
+    let gpu = s
         .external_gpus
         .get(gpu_id)
-        .ok_or_else(|| format!("unknown external gpu_id {gpu_id:?}"))?
-        .active_conn()
-        == Some(conn_id);
+        .ok_or_else(|| format!("unknown external gpu_id {gpu_id:?}"))?;
+    let owned = match &gpu.owner {
+        ProviderOwner::Active { conn_id: owner, .. } => *owner == conn_id,
+        ProviderOwner::Detached {
+            peer_uid: prev_uid, ..
+        } => peer_uid == 0 || *prev_uid == peer_uid,
+    };
     if !owned {
         return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
     }

@@ -1,0 +1,724 @@
+//! Multi-backend `gpu-switch` provider hub with automatic reconnect, slot resync, and
+//! per-GPU event routing.
+//!
+//! A single daemon (for example `opsec-gpu-provider` hosting Colab, Vast, Nebius, GCP, and
+//! NVIDIA backends) registers each [`ExternalGpuBackend`] into one [`ProviderHub`]. The hub
+//! maintains one `external_gpu_protocol: 2` session, transparently reconnects across `gpu-switch`
+//! smooth reloads, re-registers all live slots and plugin metadata, routes `JobAssigned`,
+//! `JobReleased` (including automatic `Cleaning -> Ready/Unhealthy` publication), and `JobSignal`
+//! events to the owning backend without blocking other backends, and fans out `Demand` and
+//! `UiWatchers` updates.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::backend::ExternalGpuBackend;
+use crate::error::ProviderError;
+use crate::protocol::{
+    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalJobEvent,
+    ExternalPluginStatusUpdate, ExternalPluginTabUpdate, QueueDemand,
+};
+use crate::session::{ProviderPushEvent, ProviderSession, ProviderSessionConfig};
+
+const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
+const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
+
+/// Configuration for [`ProviderHub`].
+#[derive(Debug, Clone)]
+pub struct ProviderHubConfig {
+    pub session: ProviderSessionConfig,
+    pub reconnect_initial: Duration,
+    pub reconnect_max: Duration,
+    pub plugin_authorized_sides: Vec<String>,
+}
+
+impl ProviderHubConfig {
+    pub fn new(session: ProviderSessionConfig) -> Self {
+        Self {
+            session,
+            reconnect_initial: DEFAULT_RECONNECT_INITIAL,
+            reconnect_max: DEFAULT_RECONNECT_MAX,
+            plugin_authorized_sides: vec!["self".into()],
+        }
+    }
+
+    pub fn reconnect_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.reconnect_initial = initial.max(Duration::from_millis(10));
+        self.reconnect_max = max.max(self.reconnect_initial);
+        self
+    }
+
+    pub fn plugin_authorized_sides(mut self, sides: Vec<String>) -> Self {
+        self.plugin_authorized_sides = sides;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSlot {
+    registration: ExternalGpuRegistration,
+    synced_session_id: u64,
+}
+
+#[derive(Default)]
+struct HubSharedInner {
+    active_session: Option<(u64, Arc<ProviderSession>)>,
+    next_session_id: u64,
+    tracked_slots: BTreeMap<String, TrackedSlot>,
+    gpu_owner: HashMap<String, String>,
+    plugin_status: Option<ExternalPluginStatusUpdate>,
+    plugin_tabs: BTreeMap<String, ExternalPluginTabUpdate>,
+}
+
+struct HubShared {
+    enforce_untrusted_registrations: bool,
+    plugin_authorized_sides: Vec<String>,
+    inner: StdMutex<HubSharedInner>,
+    backends: StdMutex<HashMap<String, Arc<dyn ExternalGpuBackend>>>,
+    connected_tx: watch::Sender<bool>,
+    connected_rx: watch::Receiver<bool>,
+    demand_tx: watch::Sender<Option<QueueDemand>>,
+    demand_rx: watch::Receiver<Option<QueueDemand>>,
+    ui_watchers_tx: watch::Sender<bool>,
+    ui_watchers_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Signal handle that stops [`ProviderHub::run`] cleanly.
+#[derive(Clone)]
+pub struct ProviderHubShutdown {
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl ProviderHubShutdown {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Cloneable, thread-safe command and state handle into a running [`ProviderHub`].
+///
+/// Backends can safely invoke methods on `ProviderHubHandle` from any task, including directly
+/// inside [`ExternalGpuBackend`] callbacks, without deadlocking the hub's event loop.
+#[derive(Clone)]
+pub struct ProviderHubHandle {
+    shared: Arc<HubShared>,
+}
+
+impl ProviderHubHandle {
+    fn current_session(&self) -> Option<(u64, Arc<ProviderSession>)> {
+        self.shared.inner.lock().unwrap().active_session.clone()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        *self.shared.connected_rx.borrow()
+    }
+
+    pub fn connected_watch(&self) -> watch::Receiver<bool> {
+        self.shared.connected_rx.clone()
+    }
+
+    pub fn demand_watch(&self) -> watch::Receiver<Option<QueueDemand>> {
+        self.shared.demand_rx.clone()
+    }
+
+    pub fn latest_demand(&self) -> Option<QueueDemand> {
+        self.shared.demand_rx.borrow().clone()
+    }
+
+    pub fn ui_watchers(&self) -> watch::Receiver<bool> {
+        self.shared.ui_watchers_rx.clone()
+    }
+
+    pub fn has_ui_watchers(&self) -> bool {
+        *self.shared.ui_watchers_rx.borrow()
+    }
+
+    pub fn tracked_gpu_ids(&self) -> Vec<String> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap()
+            .tracked_slots
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Registers or updates one external GPU slot, recording it for automatic reconnect resync
+    /// and per-GPU event routing.
+    pub async fn register_gpu(&self, reg: ExternalGpuRegistration) -> Result<(), ProviderError> {
+        if self.shared.enforce_untrusted_registrations {
+            reg.validate_untrusted_opsec()
+                .map_err(ProviderError::InvalidRegistration)?;
+        }
+        let gpu_id = reg.gpu_id.clone();
+        let provider = reg.provider.clone();
+        let session = {
+            let mut guard = self.shared.inner.lock().unwrap();
+            guard.gpu_owner.insert(gpu_id.clone(), provider);
+            guard.tracked_slots.insert(
+                gpu_id.clone(),
+                TrackedSlot {
+                    registration: reg.clone(),
+                    synced_session_id: 0,
+                },
+            );
+            guard.active_session.clone()
+        };
+        let Some((session_id, session)) = session else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected; slot cached for reconnect resync".into(),
+            ));
+        };
+        session.register_gpu(&reg).await?;
+        let mut guard = self.shared.inner.lock().unwrap();
+        if let Some(entry) = guard.tracked_slots.get_mut(&gpu_id) {
+            if entry.registration == reg {
+                entry.synced_session_id = session_id;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes live telemetry, state, process list, host RAM, or billing updates for a GPU.
+    pub async fn update_gpu_telemetry(
+        &self,
+        update: ExternalGpuTelemetryUpdate,
+    ) -> Result<(), ProviderError> {
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            if let Some(entry) = guard.tracked_slots.get_mut(&update.gpu_id) {
+                if let Some(st) = update.state {
+                    entry.registration.state = st;
+                }
+                if let Some(ref billing) = update.billing {
+                    entry.registration.billing = Some(billing.clone());
+                }
+                if let Some(total) = update.host_ram_total_bytes {
+                    entry.registration.host_ram_total_bytes = Some(total);
+                }
+                if let Some(used) = update.host_ram_used_bytes {
+                    entry.registration.host_ram_used_bytes = Some(used);
+                }
+                if let Some(ref note) = update.note {
+                    entry.registration.note = Some(note.clone());
+                }
+            }
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.update_gpu_telemetry(&update).await
+    }
+
+    /// Marks an external GPU slot as draining in both cached state and `gpu-switch`.
+    pub async fn drain_gpu(
+        &self,
+        gpu_id: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<(), ProviderError> {
+        let gpu_id = gpu_id.into();
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            if let Some(entry) = guard.tracked_slots.get_mut(&gpu_id) {
+                entry.registration.state = ExternalGpuState::Draining;
+            }
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.drain_gpu(gpu_id, reason).await
+    }
+
+    /// Unregisters an external GPU slot and removes it from reconnect resync state.
+    pub async fn unregister_gpu(
+        &self,
+        gpu_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), ProviderError> {
+        let gpu_id = gpu_id.into();
+        let reason = reason.into();
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            guard.tracked_slots.remove(&gpu_id);
+            guard.gpu_owner.remove(&gpu_id);
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected; slot removed from reconnect cache".into(),
+            ));
+        };
+        session.unregister_gpu(gpu_id, reason).await
+    }
+
+    /// Relays an autonomous secondary-queue job event (`preempted`, `killed`, `failed`, `alert`).
+    pub async fn report_job_event(&self, event: ExternalJobEvent) -> Result<(), ProviderError> {
+        if let Some(next_state) = event.gpu_state {
+            let mut guard = self.shared.inner.lock().unwrap();
+            if let Some(entry) = guard.tracked_slots.get_mut(&event.gpu_id) {
+                entry.registration.state = next_state;
+            }
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.report_job_event(&event).await
+    }
+
+    /// Publishes an explicit plugin-level status row and caches it for reconnect resync.
+    pub async fn update_plugin_status(
+        &self,
+        update: ExternalPluginStatusUpdate,
+    ) -> Result<(), ProviderError> {
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            guard.plugin_status = Some(update.clone());
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected; plugin status cached for reconnect".into(),
+            ));
+        };
+        session.update_plugin_status(&update).await
+    }
+
+    /// Collects [`ExternalGpuBackend::status_summary`] from every registered backend and publishes
+    /// a unified plugin status row.
+    pub async fn refresh_plugin_status(&self, state: Option<String>) -> Result<(), ProviderError> {
+        let backends: Vec<(String, Arc<dyn ExternalGpuBackend>)> = {
+            let guard = self.shared.backends.lock().unwrap();
+            let mut list: Vec<_> = guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        };
+        let mut parts = Vec::new();
+        for (name, backend) in backends {
+            if let Some(summary) = backend.status_summary().await {
+                let trimmed = summary.trim();
+                if !trimmed.is_empty() {
+                    parts.push(format!("{name}: {trimmed}"));
+                }
+            }
+        }
+        let update = ExternalPluginStatusUpdate {
+            state,
+            summary: parts.join(" | "),
+            authorized_sides: self.shared.plugin_authorized_sides.clone(),
+        };
+        self.update_plugin_status(update).await
+    }
+
+    /// Publishes or removes (empty `title`) a plugin UI tab and caches it for reconnect resync.
+    pub async fn update_plugin_tab(
+        &self,
+        update: ExternalPluginTabUpdate,
+    ) -> Result<(), ProviderError> {
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            if update.title.trim().is_empty() {
+                guard.plugin_tabs.remove(&update.tab_id);
+            } else {
+                guard
+                    .plugin_tabs
+                    .insert(update.tab_id.clone(), update.clone());
+            }
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected; plugin tab cached for reconnect".into(),
+            ));
+        };
+        session.update_plugin_tab(&update).await
+    }
+}
+
+/// Multi-backend `gpu-switch` external provider orchestrator.
+pub struct ProviderHub {
+    config: ProviderHubConfig,
+    shared: Arc<HubShared>,
+}
+
+impl ProviderHub {
+    pub fn new(config: ProviderHubConfig) -> Self {
+        let (connected_tx, connected_rx) = watch::channel(false);
+        let (demand_tx, demand_rx) = watch::channel(None);
+        let (ui_watchers_tx, ui_watchers_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(HubShared {
+            enforce_untrusted_registrations: config.session.enforce_untrusted_registrations,
+            plugin_authorized_sides: config.plugin_authorized_sides.clone(),
+            inner: StdMutex::new(HubSharedInner::default()),
+            backends: StdMutex::new(HashMap::new()),
+            connected_tx,
+            connected_rx,
+            demand_tx,
+            demand_rx,
+            ui_watchers_tx,
+            ui_watchers_rx,
+            shutdown_tx,
+            shutdown_rx,
+        });
+        Self { config, shared }
+    }
+
+    /// Registers one [`ExternalGpuBackend`] by its unique [`ExternalGpuBackend::provider_name`].
+    pub fn add_backend(
+        &mut self,
+        backend: Arc<dyn ExternalGpuBackend>,
+    ) -> Result<&mut Self, ProviderError> {
+        let name = backend.provider_name().trim().to_string();
+        if name.is_empty() {
+            return Err(ProviderError::BackendConflict(
+                "backend provider_name() must not be empty".into(),
+            ));
+        }
+        {
+            let mut guard = self.shared.backends.lock().unwrap();
+            if guard.contains_key(&name) {
+                return Err(ProviderError::BackendConflict(format!(
+                    "duplicate backend registered for provider {name:?}"
+                )));
+            }
+            guard.insert(name, backend);
+        }
+        Ok(self)
+    }
+
+    pub fn handle(&self) -> ProviderHubHandle {
+        ProviderHubHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> ProviderHubShutdown {
+        ProviderHubShutdown {
+            shutdown_tx: self.shared.shutdown_tx.clone(),
+        }
+    }
+
+    fn all_backends(&self) -> Vec<Arc<dyn ExternalGpuBackend>> {
+        let guard = self.shared.backends.lock().unwrap();
+        let mut items: Vec<_> = guard
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.into_iter().map(|(_, b)| b).collect()
+    }
+
+    fn backend_for_gpu(&self, gpu_id: &str) -> Option<Arc<dyn ExternalGpuBackend>> {
+        let owner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap()
+            .gpu_owner
+            .get(gpu_id)
+            .cloned()?;
+        self.shared.backends.lock().unwrap().get(&owner).cloned()
+    }
+
+    /// Runs the connect / resync / event-dispatch / reconnect loop until shutdown is signalled.
+    pub async fn run(self) -> Result<(), ProviderError> {
+        let mut shutdown_rx = self.shared.shutdown_rx.clone();
+        let mut backoff = self.config.reconnect_initial;
+        let handle = self.handle();
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let connect_res = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = ProviderSession::connect(self.config.session.clone()) => res,
+            };
+
+            let (session, mut events) = match connect_res {
+                Ok(pair) => {
+                    backoff = self.config.reconnect_initial;
+                    pair
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(self.config.reconnect_max);
+                    continue;
+                }
+            };
+
+            let session = Arc::new(session);
+            let session_id = {
+                let mut guard = self.shared.inner.lock().unwrap();
+                guard.next_session_id = guard.next_session_id.wrapping_add(1).max(1);
+                let id = guard.next_session_id;
+                guard.active_session = Some((id, Arc::clone(&session)));
+                id
+            };
+
+            // Resync authoritative backend snapshots + dynamically tracked slots onto the fresh session.
+            let resync_ok = self.resync_session(session_id, &session).await;
+            if !resync_ok {
+                self.mark_disconnected(session_id).await;
+                continue;
+            }
+
+            let _ = self.shared.connected_tx.send(true);
+            let mut tasks = JoinSet::new();
+            for backend in self.all_backends() {
+                tasks.spawn(async move {
+                    backend.on_connection_state(true).await;
+                });
+            }
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            tasks.abort_all();
+                            self.mark_disconnected(session_id).await;
+                            return Ok(());
+                        }
+                    }
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                    ev = events.recv() => {
+                        match ev {
+                            Some(ProviderPushEvent::JobAssigned(ev)) => {
+                                if let Some(backend) = self.backend_for_gpu(&ev.gpu_id) {
+                                    tasks.spawn(async move {
+                                        backend.on_job_assigned(ev).await;
+                                    });
+                                }
+                            }
+                            Some(ProviderPushEvent::JobReleased(ev)) => {
+                                if let Some(backend) = self.backend_for_gpu(&ev.gpu_id) {
+                                    let handle_clone = handle.clone();
+                                    tasks.spawn(async move {
+                                        let gpu_id = ev.gpu_id.clone();
+                                        if let Some(next_state) = backend.on_job_released(ev).await {
+                                            let _ = handle_clone
+                                                .update_gpu_telemetry(
+                                                    ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                                                        .with_state(next_state),
+                                                )
+                                                .await;
+                                        }
+                                    });
+                                }
+                            }
+                            Some(ProviderPushEvent::JobSignal(ev)) => {
+                                if let Some(backend) = self.backend_for_gpu(&ev.gpu_id) {
+                                    tasks.spawn(async move {
+                                        backend.on_job_signal(ev).await;
+                                    });
+                                }
+                            }
+                            Some(ProviderPushEvent::Demand(demand)) => {
+                                let _ = self.shared.demand_tx.send(Some(demand.clone()));
+                                for backend in self.all_backends() {
+                                    let d = demand.clone();
+                                    tasks.spawn(async move {
+                                        backend.on_demand(d).await;
+                                    });
+                                }
+                            }
+                            Some(ProviderPushEvent::UiWatchers { active }) => {
+                                let _ = self.shared.ui_watchers_tx.send(active);
+                                for backend in self.all_backends() {
+                                    tasks.spawn(async move {
+                                        backend.on_ui_watchers(active).await;
+                                    });
+                                }
+                            }
+                            Some(ProviderPushEvent::Disconnected(_)) | None => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            tasks.abort_all();
+            self.mark_disconnected(session_id).await;
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(self.config.reconnect_max);
+        }
+
+        Ok(())
+    }
+
+    async fn resync_session(&self, session_id: u64, session: &ProviderSession) -> bool {
+        let backends = self.all_backends();
+        let mut authoritative: Vec<(String, Vec<ExternalGpuRegistration>)> = Vec::new();
+        for backend in &backends {
+            let expected_provider = backend.provider_name().to_string();
+            if let Some(mut regs) = backend.snapshot_registrations().await {
+                for reg in &mut regs {
+                    if reg.provider.trim().is_empty() {
+                        reg.provider = expected_provider.clone();
+                    }
+                }
+                authoritative.push((expected_provider, regs));
+            }
+        }
+
+        let (pruned_ids, to_register, cached_status, cached_tabs) = {
+            let mut guard = self.shared.inner.lock().unwrap();
+            let mut pruned_ids = Vec::new();
+            for (provider_name, regs) in authoritative {
+                let next_ids: std::collections::HashSet<&str> =
+                    regs.iter().map(|r| r.gpu_id.as_str()).collect();
+                // Prune any stale slots previously owned by this authoritative backend.
+                let stale_ids: Vec<String> = guard
+                    .tracked_slots
+                    .iter()
+                    .filter(|(_, slot)| slot.registration.provider == provider_name)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in stale_ids {
+                    if !next_ids.contains(id.as_str()) {
+                        pruned_ids.push(id.clone());
+                    }
+                    guard.tracked_slots.remove(&id);
+                    guard.gpu_owner.remove(&id);
+                }
+                for reg in regs {
+                    let gpu_id = reg.gpu_id.clone();
+                    guard.gpu_owner.insert(gpu_id.clone(), reg.provider.clone());
+                    guard.tracked_slots.insert(
+                        gpu_id,
+                        TrackedSlot {
+                            registration: reg,
+                            synced_session_id: 0,
+                        },
+                    );
+                }
+            }
+            let regs: Vec<ExternalGpuRegistration> = guard
+                .tracked_slots
+                .values()
+                .filter(|slot| slot.synced_session_id != session_id)
+                .map(|slot| slot.registration.clone())
+                .collect();
+            let status = guard.plugin_status.clone();
+            let tabs: Vec<ExternalPluginTabUpdate> = guard.plugin_tabs.values().cloned().collect();
+            (pruned_ids, regs, status, tabs)
+        };
+
+        for stale_id in pruned_ids {
+            if matches!(
+                session
+                    .unregister_gpu(stale_id, "pruned on reconnect")
+                    .await,
+                Err(ProviderError::Disconnected(_))
+                    | Err(ProviderError::Io(_))
+                    | Err(ProviderError::Timeout { .. })
+            ) {
+                return false;
+            }
+        }
+
+        for reg in to_register {
+            let gpu_id = reg.gpu_id.clone();
+            match session.register_gpu(&reg).await {
+                Ok(()) => {
+                    let mut guard = self.shared.inner.lock().unwrap();
+                    if let Some(entry) = guard.tracked_slots.get_mut(&gpu_id) {
+                        if entry.registration == reg {
+                            entry.synced_session_id = session_id;
+                        }
+                    }
+                }
+                Err(ProviderError::Disconnected(_))
+                | Err(ProviderError::Io(_))
+                | Err(ProviderError::Timeout { .. }) => {
+                    return false;
+                }
+                Err(_) => {
+                    // Rejecting one invalid slot must not break sibling slots or reconnect.
+                }
+            }
+        }
+
+        if let Some(status) = cached_status {
+            if matches!(
+                session.update_plugin_status(&status).await,
+                Err(ProviderError::Disconnected(_))
+                    | Err(ProviderError::Io(_))
+                    | Err(ProviderError::Timeout { .. })
+            ) {
+                return false;
+            }
+        }
+        for tab in cached_tabs {
+            if matches!(
+                session.update_plugin_tab(&tab).await,
+                Err(ProviderError::Disconnected(_))
+                    | Err(ProviderError::Io(_))
+                    | Err(ProviderError::Timeout { .. })
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn mark_disconnected(&self, session_id: u64) {
+        let was_active = {
+            let mut guard = self.shared.inner.lock().unwrap();
+            if guard
+                .active_session
+                .as_ref()
+                .is_some_and(|(id, _)| *id == session_id)
+            {
+                guard.active_session = None;
+                true
+            } else {
+                false
+            }
+        };
+        if was_active {
+            let _ = self.shared.connected_tx.send(false);
+            let mut tasks = JoinSet::new();
+            for backend in self.all_backends() {
+                tasks.spawn(async move {
+                    backend.on_connection_state(false).await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+}

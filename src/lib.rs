@@ -26,6 +26,7 @@ pub mod posix_clock;
 pub mod process_identity;
 pub mod procs;
 pub mod protocol;
+pub use gpu_switch_provider as provider;
 pub mod proxy;
 #[cfg(feature = "python")]
 mod python;

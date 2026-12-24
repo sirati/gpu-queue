@@ -1,0 +1,581 @@
+//! Single unified async `external_provider` Unix-socket client for `gpu-switch`
+//! (`external_gpu_protocol: 2`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, watch, Mutex};
+
+use crate::backend::{JobAssignedEvent, JobReleasedEvent, JobSignalEvent};
+use crate::error::ProviderError;
+use crate::protocol::{
+    normalize_gpu_class, ExecutionTarget, ExternalGpuRegistration, ExternalGpuTelemetryUpdate,
+    ExternalJobEvent, ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ProviderCmd,
+    ProviderEvent, QueueDemand, EXTERNAL_GPU_PROTOCOL, OPSEC_RUNNER,
+};
+
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Configuration for connecting one `external_provider` session to `gpu-switch`.
+#[derive(Debug, Clone)]
+pub struct ProviderSessionConfig {
+    pub socket_path: PathBuf,
+    pub provider: String,
+    pub watch_runners: Vec<String>,
+    pub watch_ui: bool,
+    pub command_timeout: Duration,
+    /// When true, client-side fail-closed validation rejects any `register_gpu` call with
+    /// `trusted == true` or wildcard `allowed_runners: ["*"]` before touching the socket.
+    pub enforce_untrusted_registrations: bool,
+}
+
+impl ProviderSessionConfig {
+    pub fn new(socket_path: impl Into<PathBuf>, provider: impl Into<String>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            provider: provider.into(),
+            watch_runners: Vec::new(),
+            watch_ui: false,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            enforce_untrusted_registrations: false,
+        }
+    }
+
+    pub fn watch_runners(mut self, runners: Vec<String>) -> Self {
+        self.watch_runners = runners;
+        self
+    }
+
+    pub fn watch_opsec(mut self) -> Self {
+        self.watch_runners = vec![OPSEC_RUNNER.into()];
+        self
+    }
+
+    pub fn watch_ui(mut self, enabled: bool) -> Self {
+        self.watch_ui = enabled;
+        self
+    }
+
+    pub fn command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
+
+    pub fn enforce_untrusted_registrations(mut self, enforce: bool) -> Self {
+        self.enforce_untrusted_registrations = enforce;
+        self
+    }
+}
+
+/// Push events emitted by [`ProviderSession`] on its background reader task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderPushEvent {
+    JobAssigned(JobAssignedEvent),
+    JobReleased(JobReleasedEvent),
+    JobSignal(JobSignalEvent),
+    Demand(QueueDemand),
+    UiWatchers { active: bool },
+    Disconnected(String),
+}
+
+/// Receiving half for [`ProviderPushEvent`] items pushed by `gpu-switch`.
+pub struct ProviderEventStream {
+    rx: mpsc::UnboundedReceiver<ProviderPushEvent>,
+}
+
+impl ProviderEventStream {
+    pub async fn recv(&mut self) -> Option<ProviderPushEvent> {
+        self.rx.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<ProviderPushEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AckMsg {
+    op: String,
+    gpu_id: Option<String>,
+    ok: bool,
+    error: Option<String>,
+}
+
+/// Live Unix-socket `external_provider` session speaking `external_gpu_protocol: 2`.
+pub struct ProviderSession {
+    socket_path: PathBuf,
+    provider: String,
+    command_timeout: Duration,
+    enforce_untrusted_registrations: bool,
+    writer: Mutex<OwnedWriteHalf>,
+    ack_rx: Mutex<mpsc::UnboundedReceiver<AckMsg>>,
+    cmd_lock: Mutex<()>,
+    alive: Arc<AtomicBool>,
+    demand_watch: watch::Receiver<Option<QueueDemand>>,
+    ui_watchers: watch::Receiver<bool>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl ProviderSession {
+    /// Connects to `gpu-switch`, completes the strict `external_gpu_protocol: 2` handshake, and
+    /// spawns the background reader task demultiplexing acks and push events.
+    pub async fn connect(
+        config: ProviderSessionConfig,
+    ) -> Result<(Self, ProviderEventStream), ProviderError> {
+        let stream = UnixStream::connect(&config.socket_path).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let handshake = json!({
+            "op": "external_provider",
+            "provider": config.provider,
+            "watch_runners": config.watch_runners,
+            "watch_ui": config.watch_ui,
+        });
+        let mut line = serde_json::to_string(&handshake)?;
+        line.push('\n');
+        write_half.write_all(line.as_bytes()).await?;
+        write_half.flush().await?;
+
+        let mut reply_line = String::new();
+        let n = reader.read_line(&mut reply_line).await?;
+        if n == 0 {
+            return Err(ProviderError::Disconnected(
+                "gpu-switch closed connection during external_provider handshake".into(),
+            ));
+        }
+        let reply: Value = serde_json::from_str(reply_line.trim())?;
+        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let err = reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(ProviderError::HandshakeRejected(err.into()));
+        }
+        let proto = reply
+            .get("external_gpu_protocol")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if proto != EXTERNAL_GPU_PROTOCOL {
+            return Err(ProviderError::UnsupportedProtocol {
+                got: proto,
+                expected: EXTERNAL_GPU_PROTOCOL,
+            });
+        }
+
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (demand_tx, demand_watch) = watch::channel(None);
+        let (ui_tx, ui_watchers) = watch::channel(false);
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let alive_bg = Arc::clone(&alive);
+        let reader_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf).await {
+                    Ok(0) => {
+                        alive_bg.store(false, Ordering::SeqCst);
+                        let _ = event_tx.send(ProviderPushEvent::Disconnected(
+                            "gpu-switch closed provider stream".into(),
+                        ));
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = buf.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(ev) = serde_json::from_str::<ProviderEvent>(trimmed) else {
+                            continue;
+                        };
+                        match ev {
+                            ProviderEvent::Ack {
+                                op,
+                                gpu_id,
+                                ok,
+                                error,
+                            } => {
+                                let _ = ack_tx.send(AckMsg {
+                                    op,
+                                    gpu_id,
+                                    ok,
+                                    error,
+                                });
+                            }
+                            ProviderEvent::JobAssigned {
+                                gpu_id,
+                                handle,
+                                mode,
+                                vram,
+                            } => {
+                                let _ = event_tx.send(ProviderPushEvent::JobAssigned(
+                                    JobAssignedEvent {
+                                        gpu_id,
+                                        handle,
+                                        mode,
+                                        vram,
+                                    },
+                                ));
+                            }
+                            ProviderEvent::JobReleased {
+                                gpu_id,
+                                handle,
+                                state,
+                                gpu_state,
+                            } => {
+                                let _ = event_tx.send(ProviderPushEvent::JobReleased(
+                                    JobReleasedEvent {
+                                        gpu_id,
+                                        handle,
+                                        state,
+                                        gpu_state,
+                                    },
+                                ));
+                            }
+                            ProviderEvent::JobSignal {
+                                gpu_id,
+                                handle,
+                                signal,
+                                reason,
+                            } => {
+                                let _ = event_tx.send(ProviderPushEvent::JobSignal(
+                                    JobSignalEvent {
+                                        gpu_id,
+                                        handle,
+                                        signal,
+                                        reason,
+                                    },
+                                ));
+                            }
+                            ProviderEvent::Demand {
+                                eligible_queued,
+                                eligible_running_external,
+                                max_vram_bytes,
+                                requested_compute_caps,
+                                requested_gpu_classes,
+                                min_pcie_bw_gbps,
+                                max_expected_runtime_secs,
+                            } => {
+                                let demand = QueueDemand {
+                                    eligible_queued,
+                                    eligible_running_external,
+                                    max_vram_bytes,
+                                    requested_compute_caps,
+                                    requested_gpu_classes,
+                                    min_pcie_bw_gbps,
+                                    max_expected_runtime_secs,
+                                };
+                                let _ = demand_tx.send(Some(demand.clone()));
+                                let _ = event_tx.send(ProviderPushEvent::Demand(demand));
+                            }
+                            ProviderEvent::UiWatchers { active } => {
+                                let _ = ui_tx.send(active);
+                                let _ = event_tx.send(ProviderPushEvent::UiWatchers { active });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        alive_bg.store(false, Ordering::SeqCst);
+                        let _ = event_tx.send(ProviderPushEvent::Disconnected(format!(
+                            "provider stream read error: {err}"
+                        )));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                socket_path: config.socket_path,
+                provider: config.provider,
+                command_timeout: config.command_timeout,
+                enforce_untrusted_registrations: config.enforce_untrusted_registrations,
+                writer: Mutex::new(write_half),
+                ack_rx: Mutex::new(ack_rx),
+                cmd_lock: Mutex::new(()),
+                alive,
+                demand_watch,
+                ui_watchers,
+                reader_task,
+            },
+            ProviderEventStream { rx: event_rx },
+        ))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn demand_watch(&self) -> watch::Receiver<Option<QueueDemand>> {
+        self.demand_watch.clone()
+    }
+
+    pub fn latest_demand(&self) -> Option<QueueDemand> {
+        self.demand_watch.borrow().clone()
+    }
+
+    pub fn ui_watchers(&self) -> watch::Receiver<bool> {
+        self.ui_watchers.clone()
+    }
+
+    pub fn has_ui_watchers(&self) -> bool {
+        *self.ui_watchers.borrow()
+    }
+
+    /// Sends one typed [`ProviderCmd`] and waits for its correlated [`ProviderEvent::Ack`].
+    pub async fn send_cmd(&self, cmd: &ProviderCmd) -> Result<(), ProviderError> {
+        if let ProviderCmd::RegisterGpu(reg) = cmd {
+            if self.enforce_untrusted_registrations {
+                reg.validate_untrusted_opsec()
+                    .map_err(ProviderError::InvalidRegistration)?;
+            }
+        }
+        let _guard = self.cmd_lock.lock().await;
+        if !self.is_alive() {
+            return Err(ProviderError::Disconnected(
+                "session already disconnected".into(),
+            ));
+        }
+        let op_name = cmd.op_name().to_string();
+        let mut line = serde_json::to_string(cmd)?;
+        line.push('\n');
+        {
+            let mut w = self.writer.lock().await;
+            if let Err(err) = w.write_all(line.as_bytes()).await {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(ProviderError::Io(err));
+            }
+            if let Err(err) = w.flush().await {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(ProviderError::Io(err));
+            }
+        }
+        let mut rx = self.ack_rx.lock().await;
+        let ack = tokio::time::timeout(self.command_timeout, rx.recv())
+            .await
+            .map_err(|_| ProviderError::Timeout {
+                op: op_name.clone(),
+                timeout: self.command_timeout,
+            })?
+            .ok_or_else(|| {
+                self.alive.store(false, Ordering::SeqCst);
+                ProviderError::Disconnected(format!(
+                    "gpu-switch closed connection before ack for {op_name}"
+                ))
+            })?;
+        if !ack.ok {
+            return Err(ProviderError::CommandRejected {
+                op: ack.op,
+                gpu_id: ack.gpu_id,
+                error: ack.error.unwrap_or_else(|| "unknown error".into()),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn register_gpu(&self, reg: &ExternalGpuRegistration) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::RegisterGpu(reg.clone())).await
+    }
+
+    pub async fn update_gpu_telemetry(
+        &self,
+        update: &ExternalGpuTelemetryUpdate,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::UpdateGpuTelemetry(update.clone()))
+            .await
+    }
+
+    pub async fn drain_gpu(
+        &self,
+        gpu_id: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::DrainGpu {
+            gpu_id: gpu_id.into(),
+            reason,
+        })
+        .await
+    }
+
+    pub async fn unregister_gpu(
+        &self,
+        gpu_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::UnregisterGpu {
+            gpu_id: gpu_id.into(),
+            reason: reason.into(),
+        })
+        .await
+    }
+
+    pub async fn report_job_event(&self, event: &ExternalJobEvent) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::ReportJobEvent(event.clone()))
+            .await
+    }
+
+    pub async fn update_plugin_status(
+        &self,
+        update: &ExternalPluginStatusUpdate,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::UpdatePluginStatus(update.clone()))
+            .await
+    }
+
+    pub async fn update_plugin_tab(
+        &self,
+        update: &ExternalPluginTabUpdate,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::UpdatePluginTab(update.clone()))
+            .await
+    }
+}
+
+impl Drop for ProviderSession {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+/// One-shot `{"op":"status"}` query computing the exact same [`QueueDemand`] snapshot as
+/// `gpu-switch`'s push demand stream (using [`ExecutionTarget::effective_opsec`]).
+///
+/// Prefer [`ProviderSession::demand_watch`] for long-lived daemons (zero polling and zero NVML
+/// wakeups); use `query_demand` only for one-shot CLI tools or tests.
+pub async fn query_demand(
+    socket_path: &Path,
+    watch_runners: &[String],
+) -> Result<QueueDemand, ProviderError> {
+    let mut stream = UnixStream::connect(socket_path).await?;
+    stream.write_all(b"{\"op\":\"status\"}\n").await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Err(ProviderError::Disconnected(
+            "gpu-switch closed connection before status reply".into(),
+        ));
+    }
+    let reply: Value = serde_json::from_str(line.trim())?;
+    if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let err = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(ProviderError::CommandRejected {
+            op: "status".into(),
+            gpu_id: None,
+            error: err.into(),
+        });
+    }
+
+    let mut demand = QueueDemand::default();
+    let mut caps = BTreeSet::<[u32; 2]>::new();
+    let mut classes = BTreeSet::<String>::new();
+    let watches_any = watch_runners.is_empty() || watch_runners.iter().any(|w| w == "*");
+
+    let Some(jobs) = reply
+        .get("status")
+        .and_then(|s| s.get("jobs").or_else(|| s.get("own_jobs")))
+        .and_then(Value::as_array)
+    else {
+        return Ok(demand);
+    };
+
+    for job in jobs {
+        let Some(target_val) = job.get("execution_target") else {
+            continue;
+        };
+        let Ok(target) = serde_json::from_value::<ExecutionTarget>(target_val.clone()) else {
+            continue;
+        };
+        if !target.allow_external {
+            continue;
+        }
+        let runner = target.runner.as_deref();
+        if !watches_any {
+            let Some(r) = runner else {
+                continue;
+            };
+            if !watch_runners.iter().any(|w| w == r) {
+                continue;
+            }
+        }
+        if runner == Some(OPSEC_RUNNER) && !target.effective_opsec() {
+            continue;
+        }
+        let state = job.get("state").and_then(Value::as_str).unwrap_or("");
+        let idle_only = job
+            .get("idle_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if state == "queued" && !idle_only {
+            demand.eligible_queued += 1;
+            let vram = job.get("vram").and_then(Value::as_u64).unwrap_or(0);
+            let min_vram = target.min_vram_bytes.unwrap_or(0);
+            demand.max_vram_bytes = demand.max_vram_bytes.max(vram).max(min_vram);
+            if !target.allowed_compute_caps.is_empty() {
+                for cc in &target.allowed_compute_caps {
+                    caps.insert(*cc);
+                }
+            } else if let Some(cc) = target.exact_compute_cap.or(target.min_compute_cap) {
+                caps.insert(cc);
+            }
+            for cls in &target.allowed_gpu_classes {
+                let norm = normalize_gpu_class(cls);
+                if !norm.is_empty() {
+                    classes.insert(norm);
+                }
+            }
+            if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
+                demand.min_pcie_bw_gbps =
+                    Some(demand.min_pcie_bw_gbps.map_or(bw, |cur| cur.max(bw)));
+            }
+            let rt = job
+                .get("expected_runtime_secs")
+                .and_then(Value::as_i64)
+                .filter(|v| *v > 0)
+                .map(|v| v as u64)
+                .or_else(|| job.get("max_runtime_secs").and_then(Value::as_u64));
+            if let Some(secs) = rt {
+                demand.max_expected_runtime_secs = Some(
+                    demand
+                        .max_expected_runtime_secs
+                        .map_or(secs, |cur| cur.max(secs)),
+                );
+            }
+        } else if matches!(state, "running" | "stopping") {
+            let is_external = job
+                .get("assignment")
+                .and_then(|a| a.get("location"))
+                .and_then(Value::as_str)
+                == Some("external");
+            if is_external {
+                demand.eligible_running_external += 1;
+            }
+        }
+    }
+
+    demand.requested_compute_caps = caps.into_iter().collect();
+    demand.requested_gpu_classes = classes.into_iter().collect();
+    Ok(demand)
+}

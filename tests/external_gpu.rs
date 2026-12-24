@@ -1845,3 +1845,508 @@ fn secondary_queue_bidirectional_relay_report_job_event_and_job_signal() {
     h.run_ok(Who::Host, &["cancel", &job2.to_string()]);
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }
+
+#[test]
+fn provider_sdk_session_and_query_demand_cover_v2_lifecycle() {
+    use gpu_arbiter::protocol::Status;
+    use gpu_switch_provider::{
+        format_gpu_id, query_demand, ExternalGpuProcess, ExternalGpuRegistration, ExternalGpuState,
+        ExternalGpuTelemetryUpdate, MachineBilling, ProviderError, ProviderSession as SdkSession,
+        ProviderSessionConfig,
+    };
+
+    let h = Harness::start("ext-sdk-session", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let cfg = ProviderSessionConfig::new(h.sock(Who::Host), "opsec")
+            .watch_opsec()
+            .enforce_untrusted_registrations(true);
+        let (session, mut _events) = SdkSession::connect(cfg).await.expect("connect v2 sdk");
+        assert!(session.is_alive());
+
+        // Fail-closed client-side guard rejects trusted=true and wildcard runner on untrusted daemon.
+        let bad_trusted = ExternalGpuRegistration::trusted_host(
+            format_gpu_id("gcp", "bad-trusted", 0),
+            "gcp",
+            "bad-trusted",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            json!({"transport": "outbound_phone_home"}),
+        );
+        assert!(matches!(
+            session.register_gpu(&bad_trusted).await,
+            Err(ProviderError::InvalidRegistration(_))
+        ));
+
+        let mut bad_wildcard = ExternalGpuRegistration::untrusted_opsec(
+            format_gpu_id("gcp", "bad-wild", 0),
+            "gcp",
+            "bad-wild",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            json!({"transport": "outbound_phone_home"}),
+        );
+        bad_wildcard.allowed_runners = vec!["*".into()];
+        assert!(matches!(
+            session.register_gpu(&bad_wildcard).await,
+            Err(ProviderError::InvalidRegistration(_))
+        ));
+
+        // Submit an external-only B200 job before any B200 exists -> demand carries requested_gpu_classes=["b200"].
+        let job_b200 = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--vram",
+                "120G",
+                "--gpu-class",
+                "b200",
+                "--expected-secs",
+                "900",
+                "--opsec",
+                "--external-only",
+            ],
+            &["sleep", "30"],
+        );
+        h.wait_job_state(Who::Host, job_b200, "queued");
+
+        let mut demand_rx = session.demand_watch();
+        tokio::time::timeout(T, async {
+            loop {
+                if let Some(d) = demand_rx.borrow().clone() {
+                    if d.eligible_queued == 1
+                        && d.requested_gpu_classes == vec!["b200".to_string()]
+                        && d.max_vram_bytes >= (120u64 << 30)
+                        && d.max_expected_runtime_secs == Some(900)
+                    {
+                        break;
+                    }
+                }
+                demand_rx.changed().await.expect("demand watch open");
+            }
+        })
+        .await
+        .expect("push demand with requested_gpu_classes");
+
+        let one_shot = query_demand(h.sock(Who::Host), &["opsec".into()])
+            .await
+            .expect("query_demand");
+        assert_eq!(one_shot.eligible_queued, 1);
+        assert_eq!(one_shot.requested_gpu_classes, vec!["b200".to_string()]);
+        assert_eq!(one_shot.max_expected_runtime_secs, Some(900));
+
+        // Register a matching B200 via the SDK and push full v2 telemetry + safely truncated UTF-8 note.
+        let gpu_id = format_gpu_id("gcp", "a4-vm-1", 0);
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id.clone(),
+            "gcp",
+            "a4-vm-1",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            json!({"transport": "outbound_phone_home", "zone": "us-central1-a"}),
+        )
+        .with_billing(Some(MachineBilling {
+            account: "gcp:us-central1-a".into(),
+            unit: "USD".into(),
+            cost_per_hour: 4.50,
+            remaining_budget: Some(50.0),
+            spent: Some(1.25),
+        }))
+        .with_host_ram(Some(256u64 << 30), Some(32u64 << 30));
+        session.register_gpu(&reg).await.expect("register b200");
+
+        h.wait_job_state(Who::Host, job_b200, "running");
+        let handle = h.job(Who::Host, job_b200)["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let telem = ExternalGpuTelemetryUpdate::for_gpu(&gpu_id)
+            .with_state(ExternalGpuState::Ready)
+            .with_utilization(Some(97), Some(71))
+            .with_vram_used(110u64 << 30)
+            .with_power(Some(680.0), Some(700.0))
+            .with_temp_c(64)
+            .with_sm_clock_mhz(1965)
+            .with_energy_mj(512_000)
+            .with_processes(vec![ExternalGpuProcess {
+                pid: 4242,
+                vram_bytes: Some(108u64 << 30),
+                ram_bytes: Some(24u64 << 30),
+                cpu_cores: Some(8.0),
+                sm_util_pct: Some(97),
+                mem_util_pct: Some(71),
+                job_handle: Some(handle),
+                name: Some("train".into()),
+            }])
+            .with_note("ü".repeat(200));
+        session
+            .update_gpu_telemetry(&telem)
+            .await
+            .expect("telemetry update");
+
+        let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let view = st
+            .external_gpus
+            .iter()
+            .find(|g| g.gpu_id == gpu_id)
+            .expect("b200 in status");
+        assert_eq!(view.gpu_class, "b200");
+        assert_eq!(view.sm_clock_mhz, Some(1965));
+        assert_eq!(view.processes.len(), 1);
+        assert!(view.note.as_deref().unwrap().len() <= 256);
+
+        h.run_ok(Who::Host, &["cancel", &job_b200.to_string()]);
+        h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+    });
+}
+
+#[test]
+fn provider_hub_routes_multiple_backends_verifies_cleaning_and_resyncs_across_switch_restart() {
+    use gpu_arbiter::protocol::Status;
+    use gpu_switch_provider::{
+        format_gpu_id, BoxFuture, ExternalGpuBackend, ExternalGpuRegistration, ExternalGpuState,
+        ExternalJobSignal, JobAssignedEvent, JobReleasedEvent, JobSignalEvent, ProviderError,
+        ProviderHub, ProviderHubConfig, ProviderSessionConfig, QueueDemand,
+    };
+
+    struct MockBackend {
+        name: String,
+        authoritative_slots: Option<Mutex<Vec<ExternalGpuRegistration>>>,
+        summary: String,
+        assigned: Mutex<Vec<JobAssignedEvent>>,
+        released: Mutex<Vec<JobReleasedEvent>>,
+        signals: Mutex<Vec<JobSignalEvent>>,
+        demands: Mutex<Vec<QueueDemand>>,
+        conn_transitions: Mutex<Vec<bool>>,
+    }
+
+    impl MockBackend {
+        fn new(name: &str, authoritative: Option<Vec<ExternalGpuRegistration>>, summary: &str) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.into(),
+                authoritative_slots: authoritative.map(Mutex::new),
+                summary: summary.into(),
+                assigned: Mutex::new(Vec::new()),
+                released: Mutex::new(Vec::new()),
+                signals: Mutex::new(Vec::new()),
+                demands: Mutex::new(Vec::new()),
+                conn_transitions: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl ExternalGpuBackend for MockBackend {
+        fn provider_name(&self) -> &str {
+            &self.name
+        }
+
+        fn snapshot_registrations(&self) -> BoxFuture<'_, Option<Vec<ExternalGpuRegistration>>> {
+            let snap = self
+                .authoritative_slots
+                .as_ref()
+                .map(|m| m.lock().unwrap().clone());
+            Box::pin(async move { snap })
+        }
+
+        fn status_summary(&self) -> BoxFuture<'_, Option<String>> {
+            let s = self.summary.clone();
+            Box::pin(async move { Some(s) })
+        }
+
+        fn on_job_assigned(&self, event: JobAssignedEvent) -> BoxFuture<'_, ()> {
+            self.assigned.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+
+        fn on_job_released(&self, event: JobReleasedEvent) -> BoxFuture<'_, Option<ExternalGpuState>> {
+            let next = (event.gpu_state == ExternalGpuState::Cleaning)
+                .then_some(ExternalGpuState::Ready);
+            self.released.lock().unwrap().push(event);
+            Box::pin(async move { next })
+        }
+
+        fn on_job_signal(&self, event: JobSignalEvent) -> BoxFuture<'_, ()> {
+            self.signals.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+
+        fn on_demand(&self, demand: QueueDemand) -> BoxFuture<'_, ()> {
+            self.demands.lock().unwrap().push(demand);
+            Box::pin(async {})
+        }
+
+        fn on_connection_state(&self, connected: bool) -> BoxFuture<'_, ()> {
+            self.conn_transitions.lock().unwrap().push(connected);
+            Box::pin(async {})
+        }
+    }
+
+    let mut h = Harness::start("ext-sdk-hub", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let colab_gpu_1 = format_gpu_id("colab", "g4-old", 0);
+    let colab_reg_1 = ExternalGpuRegistration::untrusted_opsec(
+        colab_gpu_1.clone(),
+        "colab",
+        "g4-old",
+        0,
+        "NVIDIA RTX PRO 6000 Blackwell",
+        [12, 0],
+        96u64 << 30,
+        json!({"transport": "single_ssh"}),
+    )
+    .with_verify_on_release(true);
+
+    let gcp_gpu_1 = format_gpu_id("gcp", "a4-dyn", 0);
+    let gcp_reg_1 = ExternalGpuRegistration::untrusted_opsec(
+        gcp_gpu_1.clone(),
+        "gcp",
+        "a4-dyn",
+        0,
+        "NVIDIA B200",
+        [10, 0],
+        180u64 << 30,
+        json!({"transport": "outbound_phone_home"}),
+    )
+    .with_verify_on_release(false);
+
+    let colab_backend = MockBackend::new("colab", Some(vec![colab_reg_1]), "1 G4 warm");
+    let gcp_backend = MockBackend::new("gcp", None, "1 A4 ready");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let hub_cfg = ProviderHubConfig::new(
+            ProviderSessionConfig::new(h.sock(Who::Host), "opsec")
+                .watch_opsec()
+                .enforce_untrusted_registrations(true),
+        )
+        .reconnect_backoff(Duration::from_millis(50), Duration::from_millis(200));
+
+        let mut hub = ProviderHub::new(hub_cfg);
+        hub.add_backend(Arc::clone(&colab_backend) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        // Duplicate backend provider_name is rejected cleanly.
+        assert!(matches!(
+            hub.add_backend(Arc::clone(&colab_backend) as Arc<dyn ExternalGpuBackend>),
+            Err(ProviderError::BackendConflict(_))
+        ));
+        hub.add_backend(Arc::clone(&gcp_backend) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+
+        let handle = hub.handle();
+        let shutdown = hub.shutdown_handle();
+        let mut connected_rx = handle.connected_watch();
+        let hub_task = tokio::spawn(hub.run());
+
+        // Wait for initial connection + authoritative Colab snapshot registration.
+        tokio::time::timeout(T, async {
+            while !*connected_rx.borrow() {
+                connected_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub connected");
+
+        // Dynamically register the GCP B200 slot through the shared ProviderHubHandle.
+        handle
+            .register_gpu(gcp_reg_1.clone())
+            .await
+            .expect("dynamic gcp register");
+        handle
+            .refresh_plugin_status(Some("ready".into()))
+            .await
+            .expect("refresh plugin status");
+
+        let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        assert!(st.external_gpus.iter().any(|g| g.gpu_id == colab_gpu_1));
+        assert!(st.external_gpus.iter().any(|g| g.gpu_id == gcp_gpu_1));
+        let plug = st
+            .external_plugins
+            .iter()
+            .find(|p| p.plugin == "opsec")
+            .expect("unified opsec plugin status");
+        assert!(
+            plug.summary.contains("colab: 1 G4 warm") && plug.summary.contains("gcp: 1 A4 ready"),
+            "unexpected summary: {:?}",
+            plug.summary
+        );
+
+        // 1. Run a job on Colab RTX PRO 6000, cancel it, verify JobAssigned + JobSignal::Cancel +
+        //    JobReleased(Cleaning) routed ONLY to colab_backend, and hub auto-restores Ready!
+        let job_colab = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--gpu-class",
+                "rtx_pro_6000",
+                "--opsec",
+                "--external-only",
+            ],
+            &["sleep", "30"],
+        );
+        h.wait_job_state(Who::Host, job_colab, "running");
+        assert_eq!(h.job(Who::Host, job_colab)["assigned_gpu"], colab_gpu_1);
+
+        h.run_ok(Who::Host, &["cancel", &job_colab.to_string()]);
+        h.wait_job_state(Who::Host, job_colab, "cancelled");
+
+        // Wait until colab_backend observed Cleaning -> returned Ready -> gpu-switch reflects Ready.
+        let deadline = Instant::now() + T;
+        loop {
+            let st_now: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+            let g = st_now
+                .external_gpus
+                .iter()
+                .find(|g| g.gpu_id == colab_gpu_1)
+                .unwrap();
+            let released_cleaning = colab_backend
+                .released
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.gpu_id == colab_gpu_1 && e.gpu_state == ExternalGpuState::Cleaning);
+            if released_cleaning && g.state == ExternalGpuState::Ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hub did not complete Cleaning->Ready transition: state={:?}",
+                g.state
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(colab_backend
+            .assigned
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.gpu_id == colab_gpu_1));
+        assert!(colab_backend
+            .signals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.gpu_id == colab_gpu_1 && e.signal == ExternalJobSignal::Cancel));
+        assert!(
+            gcp_backend.assigned.lock().unwrap().is_empty(),
+            "gcp backend must not receive colab events"
+        );
+
+        // 2. Run a B200 job -> routes ONLY to gcp_backend!
+        let job_gcp = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--gpu-class",
+                "b200",
+                "--opsec",
+                "--external-only",
+            ],
+            &["sleep", "30"],
+        );
+        h.wait_job_state(Who::Host, job_gcp, "running");
+        assert_eq!(h.job(Who::Host, job_gcp)["assigned_gpu"], gcp_gpu_1);
+        let deadline = Instant::now() + T;
+        while gcp_backend.assigned.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "gcp backend missed JobAssigned");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        h.run_ok(Who::Host, &["cancel", &job_gcp.to_string()]);
+        h.wait_job_state(Who::Host, job_gcp, "cancelled");
+
+        // 3. Restart gpu-switch smoothly while swapping Colab's authoritative snapshot to a new GPU:
+        //    hub must reconnect, prune stale colab-g4-old:0, register colab-g4-new:0, preserve
+        //    dynamic gcp-a4-dyn:0, and re-publish the cached plugin status!
+        let colab_gpu_2 = format_gpu_id("colab", "g4-new", 0);
+        let colab_reg_2 = ExternalGpuRegistration::untrusted_opsec(
+            colab_gpu_2.clone(),
+            "colab",
+            "g4-new",
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell",
+            [12, 0],
+            96u64 << 30,
+            json!({"transport": "single_ssh"}),
+        );
+        *colab_backend
+            .authoritative_slots
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap() = vec![colab_reg_2];
+
+        h.stop_switch();
+        tokio::time::timeout(T, async {
+            while *connected_rx.borrow() {
+                connected_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub noticed disconnect");
+
+        h.start_switch();
+        tokio::time::timeout(T, async {
+            while !*connected_rx.borrow() {
+                connected_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub reconnected after gpu-switch restart");
+
+        let st_after: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        assert!(
+            !st_after.external_gpus.iter().any(|g| g.gpu_id == colab_gpu_1),
+            "stale authoritative colab slot must be pruned on reconnect"
+        );
+        assert!(
+            st_after.external_gpus.iter().any(|g| g.gpu_id == colab_gpu_2),
+            "new authoritative colab slot must be registered on reconnect"
+        );
+        assert!(
+            st_after.external_gpus.iter().any(|g| g.gpu_id == gcp_gpu_1),
+            "dynamic gcp slot must be preserved across reconnect"
+        );
+        assert!(
+            st_after
+                .external_plugins
+                .iter()
+                .any(|p| p.plugin == "opsec" && p.summary.contains("gcp: 1 A4 ready")),
+            "cached plugin status must be re-published after reconnect"
+        );
+        assert_eq!(
+            *colab_backend.conn_transitions.lock().unwrap(),
+            vec![true, false, true]
+        );
+        assert!(!colab_backend.demands.lock().unwrap().is_empty());
+
+        shutdown.shutdown();
+        hub_task.await.unwrap().expect("clean hub shutdown");
+        h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+    });
+}

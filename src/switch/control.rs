@@ -2620,7 +2620,9 @@ async fn external_provider_session(
                         }
                         ProviderCmd::UnregisterGpu { gpu_id, reason } => {
                             let res = d.update(|s| {
-                                super::external::unregister_gpu(&d, s, conn_id, &gpu_id, &reason)
+                                super::external::unregister_gpu(
+                                    &d, s, conn_id, peer_uid, &gpu_id, &reason,
+                                )
                             });
                             match res {
                                 Ok(()) => ProviderEvent::Ack {
