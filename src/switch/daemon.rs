@@ -360,6 +360,14 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     let shared_vram_waiting = s.shared_vram_waiting();
     let any_waiting = s.any_waiting();
     let all_cooperative = s.running().all(|j| j.spec.cooperative);
+    let mut ext_signals: Vec<(String, String, crate::protocol::ExternalJobSignal, String)> =
+        Vec::new();
+    let ext_waiters: HashSet<String> = s
+        .external_gpus
+        .keys()
+        .filter(|gpu_id| super::external::has_waiter_for_gpu(s, gpu_id))
+        .cloned()
+        .collect();
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
             let mut due = Vec::new();
@@ -370,29 +378,56 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             }
             for sig in due {
                 super::enforcement::signal(d, job, sig);
+                if sig == Sig::Kill {
+                    if let Some(gpu_id) = job.assigned_gpu.clone() {
+                        let why = job
+                            .end_reason
+                            .as_ref()
+                            .map(|(_, r)| r.clone())
+                            .unwrap_or_else(|| "killed".into());
+                        ext_signals.push((
+                            gpu_id,
+                            job.handle.clone(),
+                            crate::protocol::ExternalJobSignal::Kill,
+                            why,
+                        ));
+                    }
+                }
             }
             // tools/gpu_cooperative.py: yield only if that frees the card for a waiting entry.
             let grace = job.shutdown_grace_secs.unwrap_or(cfg.job_kill_grace_secs);
             let min_hold = secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold);
-            let waiter = match job.mode() {
-                Mode::Exclusive => any_waiting,
-                Mode::Shared => exclusive_waiting || shared_vram_waiting,
+            let waiter = if let Some(gpu_id) = job.assigned_gpu.as_deref() {
+                ext_waiters.contains(gpu_id)
+            } else {
+                match job.mode() {
+                    Mode::Exclusive => any_waiting,
+                    Mode::Shared => exclusive_waiting || shared_vram_waiting,
+                }
             };
+            let cooperative_ok = job.is_external() || all_cooperative;
             if job.state == JobState::Running
-                && !job.is_external()
                 && job.spec.cooperative
                 && job.retention.is_none()
                 && !job.yield_sent
                 && waiter
-                && all_cooperative
+                && cooperative_ok
                 && job.admitted_at.is_some_and(|t| now - t >= min_hold)
             {
                 job.yield_sent = true;
+                let why = match job.mode() {
+                    Mode::Exclusive => "cooperative yield to a waiting job",
+                    Mode::Shared => "cooperative yield to a waiting blocked job",
+                };
+                if let Some(gpu_id) = job.assigned_gpu.clone() {
+                    ext_signals.push((
+                        gpu_id,
+                        job.handle.clone(),
+                        crate::protocol::ExternalJobSignal::Yield,
+                        why.into(),
+                    ));
+                }
                 if job.shutdown_grace_secs.is_some() {
-                    let why = match job.mode() {
-                        Mode::Exclusive => "cooperative yield to a waiting job",
-                        Mode::Shared => "cooperative yield to a waiting blocked job",
-                    };
                     job.end_reason = Some((JobState::Yielded, why.into()));
                     super::enforcement::signal(d, job, Sig::Int);
                 } else {
@@ -401,6 +436,9 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 d.keep();
             }
         }
+    }
+    for (gpu_id, handle, sig, why) in ext_signals {
+        super::external::notify_job_signal(s, &gpu_id, &handle, sig, &why);
     }
 
     abandon_detached(d, s, now);
@@ -1435,7 +1473,14 @@ fn admit_pass(
     for (pos, (_, entry)) in line.iter().enumerate() {
         if let Entry::Job(side, id) = *entry {
             if let Some(job) = s.job(side, id) {
-                if !job.allows_local() {
+                let local_incompatible = if !job.allows_local() {
+                    Some(None)
+                } else if let Err(why) = super::external::local_hardware_match(s, job) {
+                    Some(Some(why))
+                } else {
+                    None
+                };
+                if let Some(hw_err) = local_incompatible {
                     if let Some(place) = job.place.as_ref().filter(|_| !job.admissible()) {
                         let reason = Wait::Event(place.reason(pos + 1));
                         reasons.push((*entry, reason, untold.get(&(side, id)).cloned()));
@@ -1448,10 +1493,19 @@ fn admit_pass(
                             ),
                             None,
                         ));
-                    } else {
+                    } else if job.allows_external() {
                         reasons.push((
                             *entry,
                             Wait::Event(super::external::external_wait_reason(s, job)),
+                            None,
+                        ));
+                    } else {
+                        reasons.push((
+                            *entry,
+                            Wait::Event(format!(
+                                "local GPU incompatible: {}",
+                                hw_err.unwrap_or_else(|| "local execution disallowed".into())
+                            )),
                             None,
                         ));
                     }

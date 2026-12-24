@@ -89,7 +89,11 @@ fn reg_msg(gpu_id: &str, ordinal: u32, prefer_busy: bool) -> Value {
         "sm_count": 132,
         "vram_total_bytes": 80u64 << 30,
         "pcie_bw_gbps": 64.0,
-        "price_per_hour_usd": 1.25,
+        "billing": {
+            "account": "vast-default",
+            "unit": "USD",
+            "cost_per_hour": 1.25
+        },
         "interruptible": true,
         "prefer_busy": prefer_busy,
         "authorized_sides": ["self"],
@@ -142,7 +146,7 @@ fn container_socket_refuses_provider_and_sees_no_external_gpus_or_endpoints() {
 
     let (mut p, hreply) = ProviderSession::open(&h, Who::Host);
     assert_eq!(hreply["ok"], true, "{hreply}");
-    assert_eq!(hreply["external_gpu_protocol"], 1);
+    assert_eq!(hreply["external_gpu_protocol"], 2);
 
     // Non-root peer cannot authorize container side.
     if unsafe { libc::geteuid() } != 0 {
@@ -205,7 +209,7 @@ fn multi_gpu_dynamic_assignment_prefer_busy_and_env_vars() {
         allow_external: true,
         prefer_external: Some(true),
         min_compute_cap: Some([9, 0]),
-        min_vram_bytes: Some(40 << 30),
+        min_vram_bytes: Some(24 << 30),
         min_pcie_bw_gbps: Some(32.0),
         ..Default::default()
     };
@@ -480,7 +484,7 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let h = Harness::start("ext-demand", Opts::default());
     let (mut p, reply) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["external_gpu_protocol"], 1);
+    assert_eq!(reply["external_gpu_protocol"], 2);
 
     // 1) Initial demand snapshot pushed immediately after handshake.
     let d0 = p.until("initial demand", |v| v["event"] == "demand");
@@ -575,10 +579,11 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     });
     assert_eq!(d2["eligible_queued"], 0);
 
-    // 4) Send two telemetry samples (including SM clock + NVML throttle reasons bitmask) ->
+    // 4) Send two telemetry samples (including SM clock + NVML throttle reasons bitmask + energy_mj) ->
     // running job's JobTelemetry populates and live_frame shows MEM, CLOCK, THROTTLE, and throttle columns!
     // Bitmask: SW_POWER_CAP (0x04) | HW_SLOWDOWN (0x08) | SW_THERMAL_SLOWDOWN (0x20) = 0x2c.
-    for _ in 0..2 {
+    for (step, energy_mj) in [(0, 100_000u64), (1, 130_000u64)] {
+        let _ = step;
         let ack = p.cmd(&json!({
             "op": "update_gpu_telemetry",
             "gpu_id": "vast-40:0",
@@ -590,6 +595,7 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
             "temp_c": 64,
             "sm_clock_mhz": 2640,
             "throttle_reasons": 0x2cu64,
+            "energy_mj": energy_mj,
             "process_count": 1,
             "note": "running opsec"
         }));
@@ -606,6 +612,7 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
         .expect("external gpu in host status");
     assert_eq!(ext_gpu.sm_clock_mhz, Some(2640));
     assert_eq!(ext_gpu.throttle_reasons, Some(0x2c));
+    assert_eq!(ext_gpu.energy_mj, Some(130_000));
 
     let remote_job = host_status
         .jobs
@@ -623,6 +630,8 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     assert_eq!(telem.process_memory_utilization.unwrap().mean.unwrap().round(), 52.0);
     assert_eq!(telem.power_watts.unwrap().mean.unwrap().round(), 480.0);
     assert_eq!(telem.sm_clock_mhz.unwrap().mean.unwrap().round(), 2640.0);
+    let energy = telem.energy.expect("remote energy_mj must feed job energy");
+    assert!((energy.joules - 30.0).abs() < 1e-6, "{energy:?}");
     assert!(telem.throttle_seconds.get("sw_power_cap").copied().unwrap_or(0.0) > 0.0);
     assert!(telem.throttle_seconds.get("sw_thermal_slowdown").copied().unwrap_or(0.0) > 0.0);
     assert!(telem.throttle_seconds.get("hw_slowdown").copied().unwrap_or(0.0) > 0.0);
@@ -645,7 +654,8 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let frame = live_frame(&host_status, false, &prefs);
     let panel_text = frame.panel.join("\n");
     assert!(
-        panel_text.contains("REMOTE GPU")
+        panel_text.contains("MACHINE")
+            && panel_text.contains("RTX PRO 6000 [vast-40:0]")
             && panel_text.contains("MEM")
             && panel_text.contains("CLOCK")
             && panel_text.contains("THROTTLE"),
@@ -953,14 +963,19 @@ fn opsec_gate_blocks_non_opsec_jobs_on_untrusted_gpu_and_plugin_tabs_are_acl_iso
     });
     assert_eq!(ui_on["active"], true);
 
-    // Register an UNTRUSTED external GPU allowing both `opsec` and `custom` runners, with machine RAM/cost.
+    // Register an UNTRUSTED external GPU allowing both `opsec` and `custom` runners, with machine RAM/billing.
     let mut reg_untrusted = reg_msg("vast-untrusted:0", 0, true);
     reg_untrusted["allowed_runners"] = json!(["opsec", "custom"]);
-    reg_untrusted["untrusted"] = json!(true);
-    reg_untrusted["machine_price_per_hour_usd"] = json!(2.40);
+    reg_untrusted["trusted"] = json!(false);
+    reg_untrusted["billing"] = json!({
+        "account": "vast-main",
+        "unit": "USD",
+        "cost_per_hour": 2.40,
+        "remaining_budget": 24.0,
+        "spent": 0.85,
+    });
     reg_untrusted["host_ram_total_bytes"] = json!(64u64 << 30);
     reg_untrusted["host_ram_used_bytes"] = json!(10u64 << 30);
-    reg_untrusted["spent_usd"] = json!(0.85);
     assert_eq!(p.cmd(&reg_untrusted)["ok"], true);
 
     // Non-OpSec custom-runner job MUST stay queued (blocked from untrusted GPU).
@@ -1019,9 +1034,12 @@ fn opsec_gate_blocks_non_opsec_jobs_on_untrusted_gpu_and_plugin_tabs_are_acl_iso
         .iter()
         .find(|g| g.gpu_id == "vast-untrusted:0")
         .expect("untrusted gpu in host status");
-    assert_eq!(gpu_v.machine_price_per_hour_usd, Some(2.40));
+    let billing = gpu_v.billing.as_ref().expect("billing present");
+    assert_eq!(billing.account, "vast-main");
+    assert_eq!(billing.unit, "USD");
+    assert_eq!(billing.cost_per_hour, 2.40);
+    assert_eq!(billing.spent, Some(0.85));
     assert_eq!(gpu_v.host_ram_total_bytes, Some(64u64 << 30));
-    assert_eq!(gpu_v.spent_usd, Some(0.85));
     assert_eq!(gpu_v.active_job_details.len(), 1);
     assert_eq!(gpu_v.active_job_details[0].name, "opsec-cleared-job");
     assert!(gpu_v.active_job_details[0].opsec);
@@ -1052,12 +1070,13 @@ fn opsec_gate_blocks_non_opsec_jobs_on_untrusted_gpu_and_plugin_tabs_are_acl_iso
         cont_st.plugin_tabs
     );
 
-    // Register a TRUSTED external GPU (`untrusted: false`) -> blocked_custom is admitted!
+    // Register a TRUSTED external GPU (`trusted: true`, unmetered `billing: null`) -> blocked_custom is admitted!
     let mut reg_trusted = reg_msg("hetzner-trusted:0", 0, true);
     reg_trusted["provider"] = json!("hetzner");
     reg_trusted["instance_id"] = json!("hz-1");
     reg_trusted["allowed_runners"] = json!(["custom"]);
-    reg_trusted["untrusted"] = json!(false);
+    reg_trusted["trusted"] = json!(true);
+    reg_trusted["billing"] = serde_json::Value::Null;
     assert_eq!(p.cmd(&reg_trusted)["ok"], true);
     h.wait_job_state(Who::Host, blocked_custom, "running");
     assert_eq!(
@@ -1225,4 +1244,604 @@ fn opsec_scheduled_jobs_populate_json_cli_table_and_live_tui_opsec_column() {
     for id in [opsec_auto_id, opsec_local_id, opsec_runner_id, no_opsec_id, plain_id] {
         h.run_ok(Who::Host, &["cancel", &id.to_string()]);
     }
+}
+
+#[test]
+fn verify_on_release_gates_warm_job_switch_through_cleaning_state_without_race() {
+    use gpu_arbiter::protocol::{ExternalGpuState, Status};
+
+    let h = Harness::start("ext-cleaning-gate", Opts::default());
+
+    // Keep the local GPU busy so external-only / opsec jobs target only the rented GPU.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    let mut reg = reg_msg("colab-clean:0", 0, true);
+    reg["provider"] = json!("colab");
+    reg["instance_id"] = json!("g4-clean");
+    reg["verify_on_release"] = json!(true);
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    // Submit Job 1 + Job 2 (external-only OpSec jobs). Job 1 runs on colab-clean:0; Job 2 waits.
+    let job1 = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--opsec", "--external-only"],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job1, "running");
+    let job2 = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--opsec", "--external-only"],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job2, "queued");
+    assert_eq!(h.job(Who::Host, job1)["assigned_gpu"], "colab-clean:0");
+
+    // Push live NVML metrics so we also verify state-only updates do not wipe them.
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "colab-clean:0",
+            "gpu_util_pct": 91,
+            "mem_util_pct": 44,
+            "sm_clock_mhz": 2550,
+            "throttle_reasons": 0x04u64,
+            "energy_mj": 50_000u64,
+        }))["ok"],
+        true
+    );
+
+    // Cancel Job 1 abruptly -> provider gets JobReleased AND GPU atomically enters `cleaning`,
+    // blocking Job 2 from racing NVML teardown verification!
+    h.run_ok(Who::Host, &["cancel", &job1.to_string()]);
+    let rel1 = p.until("job1 released", |v| v["event"] == "job_released");
+    assert_eq!(rel1["gpu_id"], "colab-clean:0");
+    assert_eq!(rel1["gpu_state"], "cleaning");
+
+    let st_cleaning: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let gpu = st_cleaning
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-clean:0")
+        .expect("colab-clean:0 present");
+    assert_eq!(gpu.state, ExternalGpuState::Cleaning);
+    assert_eq!(gpu.gpu_util_pct, Some(91));
+    assert_eq!(gpu.sm_clock_mhz, Some(2550));
+    let j2_waiting = st_cleaning
+        .jobs
+        .iter()
+        .find(|j| j.id == job2)
+        .expect("job2 present");
+    assert_eq!(j2_waiting.state, gpu_arbiter::protocol::JobState::Queued);
+    assert!(
+        j2_waiting
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cleaning")),
+        "expected cleaning wait reason, got {:?}",
+        j2_waiting.reason
+    );
+
+    // Provider finishes NVML teardown verification cleanly and sends a state-only Ready update:
+    // live NVML telemetry stays intact AND Job 2 immediately admits warm onto colab-clean:0!
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "colab-clean:0",
+            "state": "ready",
+        }))["ok"],
+        true
+    );
+    h.wait_job_state(Who::Host, job2, "running");
+    assert_eq!(h.job(Who::Host, job2)["assigned_gpu"], "colab-clean:0");
+    let st_ready: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let gpu_ready = st_ready
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-clean:0")
+        .unwrap();
+    assert_eq!(gpu_ready.state, ExternalGpuState::Ready);
+    assert_eq!(
+        gpu_ready.gpu_util_pct,
+        Some(91),
+        "state-only update must preserve previous live NVML telemetry"
+    );
+
+    // Dirty teardown path: submit Job 3, cancel Job 2 -> GPU enters `cleaning`, provider detects
+    // dirty VRAM and marks `unhealthy` + `unregister_gpu` -> Job 3 never falsely starts on it!
+    let job3 = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--opsec", "--external-only"],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job3, "queued");
+    h.run_ok(Who::Host, &["cancel", &job2.to_string()]);
+    let rel2 = p.until("job2 released", |v| v["event"] == "job_released");
+    assert_eq!(rel2["gpu_state"], "cleaning");
+    assert_eq!(h.job(Who::Host, job3)["state"], "queued");
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "colab-clean:0",
+            "state": "unhealthy",
+            "note": "dirty NVML teardown",
+        }))["ok"],
+        true
+    );
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "unregister_gpu",
+            "gpu_id": "colab-clean:0",
+            "reason": "dirty NVML teardown",
+        }))["ok"],
+        true
+    );
+    assert_eq!(h.job(Who::Host, job3)["state"], "queued");
+    assert_eq!(h.job(Who::Host, job3)["runs"], 0);
+
+    h.run_ok(Who::Host, &["cancel", &job3.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn gpu_class_arch_and_exclusive_vram_affinity_routes_across_local_and_external_without_stalling_local() {
+    use gpu_arbiter::protocol::{Status, Telemetry};
+
+    let h = Harness::start(
+        "ext-affinity",
+        Opts {
+            gpu_total_mib: Some(32 * 1024),
+            ..Default::default()
+        },
+    );
+    // Emulate papa's local 32 GiB RTX 5090 (sm_120, 170 SMs).
+    std::fs::write(h.gpu_dir.join("name"), "NVIDIA GeForce RTX 5090").unwrap();
+    std::fs::write(h.gpu_dir.join("compute_cap"), "12.0").unwrap();
+    std::fs::write(h.gpu_dir.join("sm_count"), "170").unwrap();
+
+    // Wait until gpu-switch reads the updated RTX 5090 hardware profile from NVML.
+    let deadline = Instant::now() + T;
+    loop {
+        let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        if matches!(&st.card, Telemetry::Read(c) if c.gpu_class.as_deref() == Some("rtx_5090")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mock NVML did not publish RTX 5090 profile");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+
+    // Register 3 diverse remote GPUs:
+    // 1. 16 GiB RTX 5080 (sm_120, 84 SMs) -> too little VRAM for 20G/48G jobs
+    let mut rtx5080 = reg_msg("vast-5080:0", 0, true);
+    rtx5080["instance_id"] = json!("5080-host");
+    rtx5080["name"] = json!("NVIDIA GeForce RTX 5080");
+    rtx5080["compute_cap"] = json!([12, 0]);
+    rtx5080["sm_count"] = json!(84);
+    rtx5080["vram_total_bytes"] = json!(16u64 << 30);
+    assert_eq!(p.cmd(&rtx5080)["ok"], true);
+
+    // 2. 180 GiB B200 (sm_100, 148 SMs) -> wrong ISA for sm_120 jobs
+    let mut b200 = reg_msg("nebius-b200:0", 0, true);
+    b200["provider"] = json!("nebius");
+    b200["instance_id"] = json!("b200-host");
+    b200["name"] = json!("NVIDIA B200");
+    b200["compute_cap"] = json!([10, 0]);
+    b200["sm_count"] = json!(148);
+    b200["vram_total_bytes"] = json!(180u64 << 30);
+    assert_eq!(p.cmd(&b200)["ok"], true);
+
+    // 3. 96 GiB RTX PRO 6000 (sm_120, 188 SMs) -> matches sm_120 + >= 48 GiB!
+    let mut pro6000 = reg_msg("colab-g4:0", 0, true);
+    pro6000["provider"] = json!("colab");
+    pro6000["instance_id"] = json!("g4");
+    pro6000["name"] = json!("NVIDIA RTX PRO 6000 Blackwell Server Edition");
+    pro6000["compute_cap"] = json!([12, 0]);
+    pro6000["sm_count"] = json!(188);
+    pro6000["vram_total_bytes"] = json!(96u64 << 30);
+    assert_eq!(p.cmd(&pro6000)["ok"], true);
+
+    // Job 1: Exclusive 48 GiB sm_120 OpSec job (allow_local=true, allow_external=true).
+    // Must skip 32 GiB local RTX 5090, 16 GiB RTX 5080, and sm_100 B200, and run on colab-g4:0!
+    let job_48g = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--vram",
+            "48G",
+            "--arch",
+            "sm_120a",
+            "--category",
+            "test",
+            "--opsec",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job_48g, "running");
+    assert_eq!(h.job(Who::Host, job_48g)["assigned_gpu"], "colab-g4:0");
+
+    // Job 2: Another 48 GiB rtx_pro_6000 job (allow_local=true, allow_external=true) queues because
+    // colab-g4:0 is busy AND local RTX 5090 is incompatible (both class and VRAM).
+    let job_pro_wait = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--vram",
+            "48G",
+            "--gpu-class",
+            "rtx_pro_6000",
+            "--category",
+            "test",
+            "--opsec",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job_pro_wait, "queued");
+
+    // Job 3: Exclusive 20 GiB job allowing rtx_5090 or rtx_pro_6000 submitted AFTER job_pro_wait.
+    // Must NOT be head-of-line stalled by job_pro_wait, must skip 16 GiB RTX 5080 and B200,
+    // and must immediately run on the free local 32 GiB RTX 5090!
+    let job_20g = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--vram",
+            "20G",
+            "--gpu-class",
+            "rtx_5090,rtx_pro_6000",
+            "--category",
+            "test",
+            "--opsec",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job_20g, "running");
+    assert_eq!(h.job(Who::Host, job_20g)["assigned_gpu"], "local");
+    assert_eq!(h.job(Who::Host, job_pro_wait)["state"], "queued");
+
+    // Local-only job requiring 48 GiB on 32 GiB RTX 5090 reports clear local incompatibility.
+    let job_local_too_big = h.submit(
+        Who::Host,
+        &["--exclusive", "--vram", "48G", "--gpu-id", "local"],
+        &["sleep", "5"],
+    );
+    h.wait_job_state(Who::Host, job_local_too_big, "queued");
+    let reason = h.job(Who::Host, job_local_too_big)["reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        reason.contains("local GPU incompatible") && reason.contains("VRAM"),
+        "expected local VRAM incompatibility reason, got {reason:?}"
+    );
+
+    for id in [job_48g, job_pro_wait, job_20g, job_local_too_big] {
+        h.run_ok(Who::Host, &["cancel", &id.to_string()]);
+    }
+}
+
+#[test]
+fn metered_billing_budget_gate_and_shared_account_runway_block_overbudget_jobs() {
+    use gpu_arbiter::protocol::Status;
+
+    let h = Harness::start("ext-budget-gate", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+
+    // Colab machine burning 12.0 CU/hr with 6.0 CU remaining => 1800 s (30m) max runway.
+    let mut g4_a = reg_msg("colab-g4a:0", 0, true);
+    g4_a["provider"] = json!("colab");
+    g4_a["instance_id"] = json!("g4a");
+    g4_a["name"] = json!("NVIDIA RTX PRO 6000 Blackwell");
+    g4_a["compute_cap"] = json!([12, 0]);
+    g4_a["vram_total_bytes"] = json!(96u64 << 30);
+    g4_a["billing"] = json!({
+        "account": "acc_sirati_taiwan",
+        "unit": "CU",
+        "cost_per_hour": 12.0,
+        "remaining_budget": 6.0,
+        "spent": 4.0,
+    });
+    assert_eq!(p.cmd(&g4_a)["ok"], true);
+
+    // 3600 s job exceeds 1800 s remaining runway -> MUST NOT run on colab-g4a:0!
+    let too_long = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--expected-secs",
+            "3600",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    let long_j = h.job(Who::Host, too_long);
+    assert_eq!(long_j["state"], "queued");
+    assert!(
+        long_j["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("remaining budget") && r.contains("acc_sirati_taiwan")),
+        "expected budget wait reason, got {:?}",
+        long_j["reason"]
+    );
+
+    // 900 s job fits inside 1800 s runway -> immediately admitted onto colab-g4a:0!
+    let fits = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--expected-secs",
+            "900",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, fits, "running");
+    assert_eq!(h.job(Who::Host, fits)["assigned_gpu"], "colab-g4a:0");
+
+    // Register a SECOND machine on the SAME (colab, acc_sirati_taiwan, CU) account at 12.0 CU/hr.
+    // Total burn rate doubles to 24.0 CU/hr => shared runway drops from 1800 s to 900 s!
+    let mut g4_b = g4_a.clone();
+    g4_b["gpu_id"] = json!("colab-g4b:0");
+    g4_b["instance_id"] = json!("g4b");
+    assert_eq!(p.cmd(&g4_b)["ok"], true);
+
+    let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let view_b = st
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-g4b:0")
+        .expect("colab-g4b:0 present");
+    let rem = view_b.max_runtime_remaining_secs.expect("runway computed");
+    assert!((rem - 900.0).abs() < 1.0, "expected ~900 s shared runway, got {rem}");
+
+    // Now a 1200 s job exceeds the 900 s shared runway -> stays queued even though colab-g4b:0 is idle!
+    let over_shared = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--expected-secs",
+            "1200",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(h.job(Who::Host, over_shared)["state"], "queued");
+
+    // Register an owned, trusted, unmetered remote machine (billing: null, allowed_runners: ["*"]):
+    // 1) Immediately unblocks the waiting 3600 s OpSec job (`too_long`) that Colab's budget couldn't fit!
+    let mut owned = reg_msg("lan-box2:0", 0, false);
+    owned["provider"] = json!("owned");
+    owned["instance_id"] = json!("lan-box2");
+    owned["trusted"] = json!(true);
+    owned["billing"] = serde_json::Value::Null;
+    owned["allowed_runners"] = json!(["*"]);
+    assert_eq!(p.cmd(&owned)["ok"], true);
+    h.wait_job_state(Who::Host, too_long, "running");
+    assert_eq!(h.job(Who::Host, too_long)["assigned_gpu"], "lan-box2:0");
+
+    // 2) Cancel the earlier OpSec waiters and confirm a non-OpSec 3600 s job ALSO runs immediately
+    //    on the trusted unmetered machine!
+    h.run_ok(Who::Host, &["cancel", &over_shared.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &too_long.to_string()]);
+    h.wait_job_state(Who::Host, too_long, "cancelled");
+
+    let non_opsec = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--expected-secs",
+            "3600",
+            "--no-opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, non_opsec, "running");
+    assert_eq!(h.job(Who::Host, non_opsec)["assigned_gpu"], "lan-box2:0");
+
+    for id in [fits, non_opsec, local_hold] {
+        h.run_ok(Who::Host, &["cancel", &id.to_string()]);
+    }
+}
+
+#[test]
+fn remote_gpu_processes_populate_own_job_and_native_status_panel() {
+    use gpu_arbiter::protocol::Status;
+    use gpu_arbiter::status_view::panel;
+
+    let h = Harness::start("ext-procs-panel", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    let mut reg = reg_msg("colab-proc:0", 0, true);
+    reg["provider"] = json!("colab");
+    reg["instance_id"] = json!("proc-host");
+    reg["name"] = json!("NVIDIA RTX PRO 6000 Blackwell");
+    reg["compute_cap"] = json!([12, 0]);
+    reg["vram_total_bytes"] = json!(96u64 << 30);
+    reg["host_ram_total_bytes"] = json!(167u64 << 30);
+    reg["billing"] = json!({
+        "account": "acc_sirati_taiwan",
+        "unit": "CU",
+        "cost_per_hour": 13.08,
+        "remaining_budget": 142.5,
+        "spent": 6.54,
+    });
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    let job_id = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--name",
+            "avikernel_g4",
+            "--expected-secs",
+            "600",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job_id, "running");
+    let handle = h.job(Who::Host, job_id)["handle"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "colab-proc:0",
+            "gpu_util_pct": 94,
+            "mem_util_pct": 62,
+            "vram_used_bytes": 24u64 << 30,
+            "power_watts": 285.0,
+            "power_limit_watts": 300.0,
+            "temp_c": 63,
+            "sm_clock_mhz": 2550,
+            "throttle_reasons": 0x04u64,
+            "energy_mj": 250_000u64,
+            "host_ram_used_bytes": 20u64 << 30,
+            "processes": [{
+                "pid": 88421,
+                "vram_bytes": 23u64 << 30,
+                "ram_bytes": 12u64 << 30,
+                "cpu_cores": 4.0,
+                "sm_util_pct": 94,
+                "mem_util_pct": 62,
+                "job_handle": handle,
+                "name": "ro-worker",
+            }],
+        }))["ok"],
+        true
+    );
+
+    let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let j = st.jobs.iter().find(|j| j.id == job_id).expect("remote job");
+    assert_eq!(j.gpu_processes.len(), 1);
+    assert_eq!(j.gpu_processes[0].pid, 88421);
+    assert_eq!(j.gpu_processes[0].memory_mib, Some(23 * 1024));
+    assert_eq!(j.host_memory_used_bytes, Some(12u64 << 30));
+    assert_eq!(j.cpu_cores, Some(4.0));
+
+    let rendered = panel(&st).join("\n");
+    assert!(rendered.contains("acc_sirati_taiwan") && rendered.contains("13.08 CU/hr") && rendered.contains("142.50 CU"), "{rendered}");
+    assert!(rendered.contains("NVIDIA RTX PRO 6000 Blackwell [colab-proc:0]"), "{rendered}");
+    assert!(rendered.contains("88421") && rendered.contains("23552 MiB") && rendered.contains("avikernel_g4"), "{rendered}");
+    assert!(rendered.contains("1024 MiB"), "expected 1024 MiB other remainder under remote GPU:\n{rendered}");
+
+    h.run_ok(Who::Host, &["cancel", &job_id.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn secondary_queue_bidirectional_relay_report_job_event_and_job_signal() {
+    use gpu_arbiter::protocol::{AlertKind, ExternalGpuState, JobState, Status};
+
+    let h = Harness::start("ext-relay", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    let mut reg = reg_msg("colab-relay:0", 0, true);
+    reg["provider"] = json!("colab");
+    reg["instance_id"] = json!("relay-host");
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    // 1. Primary cancel pushes ProviderEvent::JobSignal { signal: "cancel" } immediately to secondary queue!
+    let job1 = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--opsec", "--external-only"],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job1, "running");
+    let h1 = h.job(Who::Host, job1)["handle"].as_str().unwrap().to_string();
+    h.run_ok(Who::Host, &["cancel", &job1.to_string()]);
+    let sig_ev = p.until("job_signal cancel", |v| v["event"] == "job_signal");
+    assert_eq!(sig_ev["gpu_id"], "colab-relay:0");
+    assert_eq!(sig_ev["handle"], h1);
+    assert_eq!(sig_ev["signal"], "cancel");
+    let _ = p.until("job1 released", |v| v["event"] == "job_released");
+
+    // 2. Secondary queue relays `alert` + autonomous `preempted` with atomic `gpu_state: "cleaning"`.
+    let job2 = h.submit(
+        Who::Host,
+        &["--exclusive", "--category", "test", "--opsec", "--external-only"],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job2, "running");
+    let h2 = h.job(Who::Host, job2)["handle"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "report_job_event",
+            "gpu_id": "colab-relay:0",
+            "handle": h2,
+            "action": "alert",
+            "reason": "PCIe link downgraded to Gen3",
+        }))["ok"],
+        true
+    );
+    let st_alert: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let j2 = st_alert.jobs.iter().find(|j| j.id == job2).unwrap();
+    assert!(
+        j2.alerts
+            .iter()
+            .any(|a| a.kind == AlertKind::RemoteAlert && a.text.contains("PCIe link downgraded")),
+        "expected RemoteAlert, got {:?}",
+        j2.alerts
+    );
+
+    // Autonomous remote preemption: sets gpu_state -> cleaning atomically, yields local runner,
+    // records Preempted turn receipt, and re-queues job2 without losing its ID!
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "report_job_event",
+            "gpu_id": "colab-relay:0",
+            "handle": h2,
+            "action": "preempted",
+            "reason": "Colab spot eviction warning",
+            "gpu_state": "cleaning",
+        }))["ok"],
+        true
+    );
+    h.wait_job_state(Who::Host, job2, "queued");
+    let st_preempt: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let gpu = st_preempt
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-relay:0")
+        .unwrap();
+    assert_eq!(gpu.state, ExternalGpuState::Cleaning);
+    let j2_after = st_preempt.jobs.iter().find(|j| j.id == job2).unwrap();
+    assert_eq!(j2_after.state, JobState::Queued);
+    assert!(
+        j2_after
+            .turn_receipts
+            .iter()
+            .any(|r| r.state == JobState::Preempted),
+        "expected preempted receipt, got {:?}",
+        j2_after.turn_receipts
+    );
+
+    h.run_ok(Who::Host, &["cancel", &job2.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }

@@ -303,16 +303,18 @@ fn the_timeout_is_required_and_capped() {
             json!({"command": ["true"], "mode": "shared", "timeout_secs": 5}),
             "VRAM",
         ),
-        (
-            json!({"command": ["true"], "mode": "exclusive", "timeout_secs": 5, "vram": "1G"}),
-            "shared only",
-        ),
     ] {
         let e = m.err("gpu_submit", args.clone());
         assert!(e.contains(needle), "{args}: {e}");
     }
     // Nothing reached the line.
     assert!(h.status(Who::Cont)["jobs"].as_array().unwrap().is_empty());
+    // Exclusive jobs may optionally declare a minimum VRAM requirement.
+    let exc_text = m.ok(
+        "gpu_submit",
+        json!({"command": ["true"], "mode": "exclusive", "vram": "1G", "timeout_secs": 5}),
+    );
+    assert!(exc_text.contains("Queued job 1"), "{exc_text}");
     // A shared job that names its VRAM is fine.
     let text = m.ok(
         "gpu_submit",

@@ -1,7 +1,7 @@
 //! Lease runtime limits use the same grant clock and shutdown path as policing.
 use super::daemon::Daemon;
 use super::state::State;
-use crate::protocol::{JobState, Sig};
+use crate::protocol::{ExternalJobSignal, JobState, Sig};
 
 fn expired(limit: Option<u64>, held: f64) -> bool {
     limit.is_some_and(|seconds| held >= seconds as f64)
@@ -9,6 +9,7 @@ fn expired(limit: Option<u64>, held: f64) -> bool {
 
 pub fn reconcile(d: &Daemon, s: &mut State) {
     let at = super::state::monotonic_ns();
+    let mut external_signals: Vec<(String, String, String)> = Vec::new();
     for side in s.sides.values_mut() {
         for job in side.jobs.values_mut() {
             if job.lease
@@ -22,17 +23,21 @@ pub fn reconcile(d: &Daemon, s: &mut State) {
                         .unwrap_or(0.0),
                 )
             {
-                job.end_reason = Some((
-                    JobState::Failed,
-                    format!(
-                        "GPU runtime limit exceeded: {} seconds",
-                        job.spec.max_runtime_secs.unwrap_or(0)
-                    ),
-                ));
+                let reason = format!(
+                    "GPU runtime limit exceeded: {} seconds",
+                    job.spec.max_runtime_secs.unwrap_or(0)
+                );
+                job.end_reason = Some((JobState::Failed, reason.clone()));
+                if let Some(gpu_id) = job.assigned_gpu.clone() {
+                    external_signals.push((gpu_id, job.handle.clone(), reason));
+                }
                 super::enforcement::signal(d, job, Sig::Int);
                 d.keep();
             }
         }
+    }
+    for (gpu_id, handle, reason) in external_signals {
+        super::external::notify_job_signal(s, &gpu_id, &handle, ExternalJobSignal::Kill, &reason);
     }
 }
 

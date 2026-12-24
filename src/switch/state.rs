@@ -329,6 +329,46 @@ impl Job {
             .is_some_and(|t| t.effective_prefer_external())
     }
 
+    /// True when this job is OpSec-cleared (allowed to run on untrusted external GPUs as well as
+    /// trusted GPUs including the local GPU).
+    pub fn is_opsec(&self) -> bool {
+        self.spec
+            .execution_target
+            .as_ref()
+            .is_some_and(|t| t.effective_opsec())
+    }
+
+    /// Minimum total VRAM required on the GPU where this job runs (applies to both Shared and Exclusive).
+    pub fn required_vram_bytes(&self) -> u64 {
+        let min_target = self
+            .spec
+            .execution_target
+            .as_ref()
+            .and_then(|t| t.min_vram_bytes)
+            .unwrap_or(0);
+        self.spec.vram.max(min_target)
+    }
+
+    /// Runtime in seconds required for one turn / run when checking against a metered device's
+    /// remaining budget (`None` when the job did not declare a positive runtime estimate or limit).
+    pub fn budget_runtime_secs(&self) -> Option<u64> {
+        let expected = self
+            .spec
+            .expected_runtime_secs
+            .filter(|&s| s > 0)
+            .map(|s| s as u64);
+        if self.spec.cooperative {
+            self.spec
+                .turn_secs
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(|s| s.ceil() as u64)
+                .or(expected)
+                .or(self.spec.max_runtime_secs)
+        } else {
+            expected.or(self.spec.max_runtime_secs)
+        }
+    }
+
     /// Assigned GPU label for owner status views: None while queued/never run, `"local"` or external `gpu_id` while running or after finishing a run.
     pub fn assigned_gpu_label(&self) -> Option<String> {
         if let Some(id) = &self.assigned_gpu {
@@ -967,6 +1007,7 @@ impl State {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
                     && j.allows_local()
+                    && super::external::local_hardware_match(self, j).is_ok()
                     && j.admissible()
                     && (j.mode() == Mode::Shared
                         || super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0)

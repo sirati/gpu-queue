@@ -67,7 +67,7 @@ fn other_visible(s: &State, viewer: Side, j: &Job) -> bool {
         return s
             .external_gpus
             .values()
-            .any(|gpu| gpu.authorized_sides.contains(&viewer) && gpu.matches_job(j));
+            .any(|gpu| gpu.authorized_sides.contains(&viewer) && gpu.matches_job_constraints(j));
     }
     true
 }
@@ -140,6 +140,19 @@ fn count(s: &State, l: &Line, jobs: &[&Job]) -> Counts {
 /// requester's pid namespace; any other is left out, never shown by a pid of another namespace. The job is
 /// the requester's side's own; no requester namespace shows none.
 fn viewed_processes(j: &Job, requester: Option<&PidNamespace>) -> Vec<GpuProcess> {
+    if j.is_external() {
+        return j
+            .gpu_processes
+            .iter()
+            .filter(|_| matches!(j.state, JobState::Running | JobState::Stopping))
+            .map(|process| GpuProcess {
+                pid: process.pid,
+                memory_mib: process.bytes.map(|b| b >> 20),
+                ram_mib: process.ram_bytes.map(|b| b >> 20),
+                cpu_cores: process.cpu_cores,
+            })
+            .collect();
+    }
     j.gpu_processes
         .iter()
         .filter(|_| matches!(j.state, JobState::Running | JobState::Stopping))

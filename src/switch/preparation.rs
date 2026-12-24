@@ -1344,7 +1344,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             continue;
         };
         let Some(job) = s.job(side, id) else { continue };
-        if !job.allows_local() {
+        if !job.allows_local() || super::external::local_hardware_match(s, job).is_err() {
             continue;
         }
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
@@ -1795,7 +1795,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let mut ext_budget: HashMap<String, usize> = s
             .external_gpus
             .values()
-            .filter(|gpu| gpu.state.admits_new() && gpu.active_conn().is_some())
+            .filter(|gpu| gpu.state.accepts_lookahead() && gpu.active_conn().is_some())
             .map(|gpu| (gpu.gpu_id.clone(), per_gpu_lookahead))
             .collect();
         // Count already-told/ready queued places matching external GPUs against their lookahead budgets.
@@ -1815,7 +1815,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             if let Some(gpu_id) = s
                 .external_gpus
                 .values()
-                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_job(job))
+                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_lookahead(s, job))
                 .map(|g| g.gpu_id.clone())
                 .next()
             {
@@ -1842,13 +1842,19 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let matching_gpu = s
                 .external_gpus
                 .values()
-                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_job(job))
-                .min_by_key(|g| (!g.room_fits(s, job), !g.prefer_busy, g.gpu_id.clone()));
+                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_lookahead(s, job))
+                .min_by_key(|g| {
+                    (
+                        !(g.state.admits_new() && g.room_fits(s, job)),
+                        !g.prefer_busy,
+                        g.gpu_id.clone(),
+                    )
+                });
             let Some(gpu) = matching_gpu else {
                 continue;
             };
             let gpu_id = gpu.gpu_id.clone();
-            let is_free_now = gpu.room_fits(s, job);
+            let is_free_now = gpu.state.admits_new() && gpu.room_fits(s, job);
             let next_host_bytes = job_host_bytes(job);
             let eff = if is_free_now { 0 } else { 1 };
             if !host_budget.allows(eff, next_host_bytes, total_told_host_bytes, total_preparing_host_bytes) {

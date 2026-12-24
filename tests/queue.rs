@@ -72,10 +72,6 @@ fn submit_requires_a_mode() {
         (vec!["submit", "--", "true"], "names its mode"),
         (vec!["submit", "--shared", "--", "true"], "--vram SIZE"),
         (
-            vec!["submit", "--exclusive", "--vram", "1G", "--", "true"],
-            "--shared only",
-        ),
-        (
             vec!["submit", "--shared", "--vram", "12X", "--", "true"],
             "not a VRAM size",
         ),

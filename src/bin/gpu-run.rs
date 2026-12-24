@@ -12,9 +12,9 @@ use gpu_arbiter::live;
 use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
-    build_identity, format_priority, parse_compute_cap, parse_priority_arg, parse_vram, Category,
-    ExecutionTarget, JobSpec, JobState, LeaseRequest, Mode, OwnJob, Request, Status,
-    WatchdogPolicy,
+    build_identity, format_priority, normalize_gpu_class, parse_compute_cap, parse_priority_arg,
+    parse_vram, Category, ExecutionTarget, JobSpec, JobState, LeaseRequest, Mode, OwnJob, Request,
+    Status, WatchdogPolicy,
 };
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
@@ -30,7 +30,8 @@ usage: gpu-run [--socket PATH] COMMAND
           | --model-name M --purpose P] [--git-version SHA] [--git-branch BR] [--cluster ID]
          [--mean-power-alert W] [--mean-usage-alert PCT]
          [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
-         [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
+         [--gpu-class C[,C...]] [--arch sm_XYZ[,...]] [--compute-cap M.m[,...]]
+         [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N] [--max-sm-count N]
          [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
@@ -54,7 +55,8 @@ usage: gpu-run [--socket PATH] COMMAND
          | --model-name M --purpose P] [--git-version SHA] [--git-branch BR]
         [--mean-power-alert W] [--mean-usage-alert PCT]
         [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
-        [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N]
+        [--gpu-class C[,C...]] [--arch sm_XYZ[,...]] [--compute-cap M.m[,...]]
+        [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N] [--max-sm-count N]
         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
@@ -294,10 +296,13 @@ struct SpecFlags {
     allow_external: bool,
     no_local: bool,
     prefer_local: bool,
+    allowed_gpu_classes: Vec<String>,
+    allowed_compute_caps: Vec<[u32; 2]>,
     min_compute_cap: Option<[u32; 2]>,
     exact_compute_cap: Option<[u32; 2]>,
     min_vram_bytes: Option<u64>,
     min_sm_count: Option<u32>,
+    max_sm_count: Option<u32>,
     min_pcie_bw_gbps: Option<f64>,
     gpu_name_contains: Option<String>,
     gpu_id: Option<String>,
@@ -387,6 +392,35 @@ impl SpecFlags {
                 self.no_local = true;
             }
             cli::PREFER_LOCAL => self.prefer_local = true,
+            cli::GPU_CLASS => {
+                let raw = value()?;
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let norm = normalize_gpu_class(tok);
+                    if norm.is_empty() {
+                        return Err(format!("invalid --gpu-class entry {tok:?}"));
+                    }
+                    if !self.allowed_gpu_classes.contains(&norm) {
+                        self.allowed_gpu_classes.push(norm);
+                    }
+                }
+                if self.allowed_gpu_classes.is_empty() {
+                    return Err("--gpu-class needs at least one GPU class (e.g. rtx_5090,rtx_pro_6000)".into());
+                }
+            }
+            cli::ARCH | cli::COMPUTE_CAP => {
+                let raw = value()?;
+                let mut added = 0;
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let cc = parse_compute_cap(tok)?;
+                    if !self.allowed_compute_caps.contains(&cc) {
+                        self.allowed_compute_caps.push(cc);
+                    }
+                    added += 1;
+                }
+                if added == 0 {
+                    return Err(format!("{flag} needs at least one compute cap / arch (e.g. sm_120, 12.0)"));
+                }
+            }
             cli::MIN_COMPUTE_CAP => self.min_compute_cap = Some(parse_compute_cap(&value()?)?),
             cli::EXACT_COMPUTE_CAP => self.exact_compute_cap = Some(parse_compute_cap(&value()?)?),
             cli::MIN_VRAM => {
@@ -400,6 +434,13 @@ impl SpecFlags {
                 self.min_sm_count = Some(
                     v.parse::<u32>()
                         .map_err(|_| format!("--min-sm-count needs a non-negative integer, not {v:?}"))?,
+                );
+            }
+            cli::MAX_SM_COUNT => {
+                let v = value()?;
+                self.max_sm_count = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("--max-sm-count needs a non-negative integer, not {v:?}"))?,
                 );
             }
             cli::MIN_PCIE_BW => {
@@ -453,10 +494,13 @@ impl SpecFlags {
             || allow_external
             || self.no_local
             || self.prefer_local
+            || !self.allowed_gpu_classes.is_empty()
+            || !self.allowed_compute_caps.is_empty()
             || self.min_compute_cap.is_some()
             || self.exact_compute_cap.is_some()
             || self.min_vram_bytes.is_some()
             || self.min_sm_count.is_some()
+            || self.max_sm_count.is_some()
             || self.min_pcie_bw_gbps.is_some()
             || self.gpu_name_contains.is_some()
             || self.gpu_id.is_some();
@@ -474,10 +518,13 @@ impl SpecFlags {
             } else {
                 None
             },
+            allowed_gpu_classes: self.allowed_gpu_classes,
+            allowed_compute_caps: self.allowed_compute_caps,
             min_compute_cap: self.min_compute_cap,
             exact_compute_cap: self.exact_compute_cap,
             min_vram_bytes: self.min_vram_bytes,
             min_sm_count: self.min_sm_count,
+            max_sm_count: self.max_sm_count,
             min_pcie_bw_gbps: self.min_pcie_bw_gbps,
             gpu_name_contains: self.gpu_name_contains,
             gpu_id: self.gpu_id,
@@ -953,6 +1000,17 @@ fn print_job(j: &OwnJob, show_command: bool) {
         if t.allow_external {
             parts.push(format!("prefer_external={}", t.effective_prefer_external()));
         }
+        if !t.allowed_gpu_classes.is_empty() {
+            parts.push(format!("gpu_classes=[{}]", t.allowed_gpu_classes.join(",")));
+        }
+        if !t.allowed_compute_caps.is_empty() {
+            let caps: Vec<String> = t
+                .allowed_compute_caps
+                .iter()
+                .map(|cc| format!("{}.{}", cc[0], cc[1]))
+                .collect();
+            parts.push(format!("compute_caps=[{}]", caps.join(",")));
+        }
         if let Some(cc) = t.exact_compute_cap {
             parts.push(format!("exact_cc={}.{}", cc[0], cc[1]));
         } else if let Some(cc) = t.min_compute_cap {
@@ -963,6 +1021,9 @@ fn print_job(j: &OwnJob, show_command: bool) {
         }
         if let Some(sm) = t.min_sm_count {
             parts.push(format!("min_sm={sm}"));
+        }
+        if let Some(sm) = t.max_sm_count {
+            parts.push(format!("max_sm={sm}"));
         }
         if let Some(bw) = t.min_pcie_bw_gbps {
             parts.push(format!("min_pcie_bw={bw:.1}GB/s"));

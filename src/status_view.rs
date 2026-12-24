@@ -1102,33 +1102,6 @@ fn format_rented_duration(secs: f64) -> String {
     }
 }
 
-fn format_external_gpu_jobs(g: &ExternalGpuView) -> String {
-    if !g.active_job_details.is_empty() {
-        return g
-            .active_job_details
-            .iter()
-            .map(|j| {
-                let tag = match (j.runner.as_deref(), j.opsec) {
-                    (Some(r), true) => format!("{r}/{}", j.category.as_str()),
-                    (Some(r), false) => format!("{r}/{}", j.category.as_str()),
-                    (None, true) => format!("opsec/{}", j.category.as_str()),
-                    (None, false) => j.category.as_str().to_string(),
-                };
-                format!("{} [{tag}] {}", j.handle, trunc_16(&j.name))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-    }
-    if !g.active_handles.is_empty() {
-        return format!("{} ({})", g.active_jobs, g.active_handles.join(","));
-    }
-    if g.active_jobs == 0 {
-        "idle".into()
-    } else {
-        g.active_jobs.to_string()
-    }
-}
-
 fn format_throttle_bits(bits: u64) -> String {
     let reasons = crate::gpu::throttle_reasons_from_bits(bits);
     let (mut power, mut heat, mut hw, mut setting, mut idle) = (false, false, false, false, false);
@@ -1163,7 +1136,15 @@ fn format_throttle_bits(bits: u64) -> String {
     }
 }
 
-fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
+fn format_billing_amount(amount: f64, unit: &str) -> String {
+    match unit.trim().to_ascii_uppercase().as_str() {
+        "USD" | "$" => format!("${amount:.2}"),
+        "EUR" | "€" => format!("€{amount:.2}"),
+        _ => format!("{amount:.2} {}", unit.trim()),
+    }
+}
+
+fn external_machines_panel(gpus: &[ExternalGpuView], jobs: &[OwnJob]) -> Vec<String> {
     use Align::{Left, Right};
     let mut by_machine: BTreeMap<(String, String), Vec<&ExternalGpuView>> = BTreeMap::new();
     for g in gpus {
@@ -1172,6 +1153,8 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
             .or_default()
             .push(g);
     }
+    let jobs_by_handle: std::collections::HashMap<&str, &OwnJob> =
+        jobs.iter().map(|j| (j.handle.as_str(), j)).collect();
     let now = now_unix();
     let mut out = Vec::new();
     for ((provider, instance_id), mut slots) in by_machine {
@@ -1196,125 +1179,116 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
             .filter_map(|g| g.host_ram_total_bytes)
             .max();
         let host_ram = match (ram_used, ram_total) {
-            (Some(u), Some(t)) => format!("{}/{}", size_zero(u), size_zero(t)),
+            (Some(u), Some(t)) => host_ram_cell(&HostMemory {
+                used_mib: u >> 20,
+                total_mib: t >> 20,
+            }),
             (None, Some(t)) => size_zero(t),
             (Some(u), None) => format!("{} used", size_zero(u)),
             (None, None) => "-".into(),
         };
-        let explicit_machine_price = slots
-            .iter()
-            .filter_map(|g| g.machine_price_per_hour_usd)
-            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.max(v))));
-        let sum_gpu_price = {
-            let mut any = false;
-            let mut sum = 0.0;
-            for g in &slots {
-                if let Some(p) = g.price_per_hour_usd {
-                    any = true;
-                    sum += p;
-                }
-            }
-            any.then_some(sum)
-        };
-        let machine_price = explicit_machine_price.or(sum_gpu_price);
-        let price_str = machine_price
-            .map(|p| format!("${p:.2}"))
-            .unwrap_or_else(|| "-".into());
-
-        let earliest_rent = slots
-            .iter()
-            .filter_map(|g| {
-                g.rented_since
-                    .or((g.registered_at > 0.0).then_some(g.registered_at))
-            })
-            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
-        let rented_secs = earliest_rent.map(|since| (now - since).max(0.0));
-        let rented_str = rented_secs
-            .map(format_rented_duration)
-            .unwrap_or_else(|| "-".into());
-
-        let explicit_spent = slots
-            .iter()
-            .filter_map(|g| g.spent_usd)
-            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.max(v))));
-        let spent_str = match (explicit_spent, machine_price, rented_secs) {
-            (Some(s), _, _) => format!("${s:.2}"),
-            (None, Some(rate), Some(secs)) => format!("~${:.2}", rate * (secs / 3600.0)),
-            _ => "-".into(),
-        };
-
         let tier = if slots.iter().any(|g| g.interruptible) {
             "spot"
         } else {
             "fixed"
         };
-        let trust = if slots.iter().any(|g| g.untrusted) {
-            "untrusted"
-        } else {
+        let trust = if slots.iter().all(|g| g.trusted) {
             "trusted"
+        } else {
+            "untrusted"
         };
         let kind = format!("{tier} {trust}");
 
-        let mut states: Vec<&str> = Vec::new();
-        for g in &slots {
-            let st = g.state.as_str();
-            if !states.contains(&st) {
-                states.push(st);
-            }
+        let billing = slots.iter().find_map(|g| g.billing.as_ref());
+        if let Some(b) = billing {
+            let earliest_rent = slots
+                .iter()
+                .filter_map(|g| {
+                    g.rented_since
+                        .or((g.registered_at > 0.0).then_some(g.registered_at))
+                })
+                .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+            let rented_secs = earliest_rent.map(|since| (now - since).max(0.0));
+            let rented_str = rented_secs
+                .map(format_rented_duration)
+                .unwrap_or_else(|| "-".into());
+            let rate_str = format!("{}/hr", format_billing_amount(b.cost_per_hour, &b.unit));
+            let budget_str = b
+                .remaining_budget
+                .map(|r| format_billing_amount(r, &b.unit))
+                .unwrap_or_else(|| "-".into());
+            let max_left = slots
+                .iter()
+                .filter_map(|g| g.max_runtime_remaining_secs)
+                .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+            let max_left_str = max_left
+                .map(format_rented_duration)
+                .unwrap_or_else(|| "-".into());
+            let spent_str = match (b.spent, rented_secs) {
+                (Some(s), _) => format_billing_amount(s, &b.unit),
+                (None, Some(secs)) if b.cost_per_hour > 0.0 => {
+                    format!(
+                        "~{}",
+                        format_billing_amount(b.cost_per_hour * (secs / 3600.0), &b.unit)
+                    )
+                }
+                _ => "-".into(),
+            };
+            let mut machine_tbl = Table::new(&[
+                ("MACHINE", Left),
+                ("PROVIDER", Left),
+                ("ACCOUNT", Left),
+                ("RATE", Right),
+                ("BUDGET", Right),
+                ("MAX LEFT", Right),
+                ("SPENT", Right),
+                ("RENTED", Right),
+                ("HOST RAM", Left),
+                ("TYPE", Left),
+            ]);
+            machine_tbl.row(vec![
+                Some(machine_label),
+                Some(provider),
+                Some(printable(&b.account)),
+                Some(rate_str),
+                Some(budget_str),
+                Some(max_left_str),
+                Some(spent_str),
+                Some(rented_str),
+                Some(host_ram),
+                Some(kind),
+            ]);
+            out.extend(machine_tbl.lines());
+        } else {
+            let mut machine_tbl = Table::new(&[
+                ("MACHINE", Left),
+                ("PROVIDER", Left),
+                ("HOST RAM", Left),
+                ("TYPE", Left),
+            ]);
+            machine_tbl.row(vec![
+                Some(machine_label),
+                Some(provider),
+                Some(host_ram),
+                Some(kind),
+            ]);
+            out.extend(machine_tbl.lines());
         }
-        let state = states.join("/");
 
-        let mut machine_tbl = Table::new(&[
-            ("RENTED MACHINE", Left),
-            ("PROVIDER", Left),
-            ("GPUS", Right),
-            ("HOST RAM", Left),
-            ("$/HR", Right),
-            ("RENTED", Right),
-            ("SPENT", Right),
-            ("TYPE", Left),
-            ("STATE", Left),
-        ]);
-        machine_tbl.row(vec![
-            Some(machine_label),
-            Some(provider),
-            Some(slots.len().to_string()),
-            Some(host_ram),
-            Some(price_str),
-            Some(rented_str),
-            Some(spent_str),
-            Some(kind),
-            Some(state),
-        ]);
-        out.extend(machine_tbl.lines());
-
-        let has_clock = slots.iter().any(|g| g.sm_clock_mhz.is_some());
-        let has_throttle = slots.iter().any(|g| g.throttle_reasons.is_some());
-        let has_note = slots
-            .iter()
-            .any(|g| g.note.as_deref().is_some_and(|n| !n.is_empty()));
-        let mut gpu_cols = vec![
-            ("REMOTE GPU", Left),
-            ("NAME", Left),
-            ("STATE", Left),
-            ("UTIL", Right),
-            ("MEM", Right),
-            ("VRAM", Left),
-            ("POWER/TEMP", Right),
-        ];
-        if has_clock {
-            gpu_cols.push(("CLOCK", Right));
-        }
-        if has_throttle {
-            gpu_cols.push(("THROTTLE", Left));
-        }
-        gpu_cols.push(("RUNNER", Left));
-        gpu_cols.push(("JOBS", Left));
-        if has_note {
-            gpu_cols.push(("NOTE", Left));
-        }
-        let mut gpu_tbl = Table::new(&gpu_cols);
+        // Render each remote GPU using the same card + indented active-process layout as the local GPU.
         for g in &slots {
+            let total_mib = g.vram_total_bytes >> 20;
+            let used_mib = g.vram_used_bytes.unwrap_or(g.vram_reserved_bytes) >> 20;
+            let power = match (g.power_watts, g.power_limit_watts) {
+                (Some(w), Some(lim)) => format!("{w:.0} / {lim:.0} W"),
+                (Some(w), None) => format!("{w:.0} W"),
+                (None, Some(lim)) => format!("- / {lim:.0} W"),
+                (None, None) => "-".into(),
+            };
+            let temp = g
+                .temp_c
+                .map(|t| format!("{t:>3} C"))
+                .unwrap_or_else(|| "-".into());
             let util = g
                 .gpu_util_pct
                 .map(|u| format!("{u:>3} %"))
@@ -1323,52 +1297,140 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
                 .mem_util_pct
                 .map(|u| format!("{u:>3} %"))
                 .unwrap_or_else(|| "-".into());
-            let used = g.vram_used_bytes.unwrap_or(g.vram_reserved_bytes);
-            let vram = format!("{}/{}", size_zero(used), size_zero(g.vram_total_bytes));
-            let power_temp = match (g.power_watts, g.power_limit_watts, g.temp_c) {
-                (Some(w), Some(lim), Some(t)) => format!("{w:.0}/{lim:.0}W {t}C"),
-                (Some(w), None, Some(t)) => format!("{w:.0}W {t}C"),
-                (Some(w), Some(lim), None) => format!("{w:.0}/{lim:.0}W"),
-                (Some(w), None, None) => format!("{w:.0}W"),
-                (None, _, Some(t)) => format!("{t}C"),
-                (None, _, None) => "-".into(),
-            };
-            let runner = if g.allowed_runners.is_empty() {
-                "-".into()
-            } else {
-                g.allowed_runners.join(",")
-            };
-            let mut row = vec![
-                Some(g.gpu_id.clone()),
-                Some(g.name.clone()),
+            let vram = format!("{used_mib} / {total_mib} MiB");
+            let mut card_cols = vec![
+                ("GPU", Left),
+                ("STATE", Left),
+                ("POWER", Right),
+                ("TEMP", Right),
+                ("UTIL", Right),
+                ("MEM", Right),
+                ("VRAM", Left),
+            ];
+            let mut card_row = vec![
+                Some(format!("{} [{}]", printable(&g.name), g.gpu_id)),
                 Some(g.state.as_str().to_string()),
+                Some(power),
+                Some(temp),
                 Some(util),
                 Some(mem),
                 Some(vram),
-                Some(power_temp),
             ];
-            if has_clock {
-                row.push(Some(
-                    g.sm_clock_mhz
-                        .map(|mhz| format!("{mhz} MHz"))
-                        .unwrap_or_else(|| "-".into()),
-                ));
+            if let Some(mhz) = g.sm_clock_mhz {
+                card_cols.push(("CLOCK", Right));
+                card_row.push(Some(format!("{mhz} MHz")));
             }
-            if has_throttle {
-                row.push(Some(
-                    g.throttle_reasons
-                        .map(format_throttle_bits)
-                        .unwrap_or_else(|| "-".into()),
-                ));
+            if let Some(bits) = g.throttle_reasons {
+                card_cols.push(("THROTTLE", Left));
+                card_row.push(Some(format_throttle_bits(bits)));
             }
-            row.push(Some(runner));
-            row.push(Some(format_external_gpu_jobs(g)));
-            if has_note {
-                row.push(g.note.clone());
+            if let Some(note) = g.note.as_deref().filter(|n| !n.is_empty()) {
+                card_cols.push(("NOTE", Left));
+                card_row.push(Some(printable(note)));
             }
-            gpu_tbl.row(row);
+            let mut card_tbl = Table::new(&card_cols);
+            card_tbl.row(card_row);
+            out.extend(card_tbl.lines().into_iter().map(|line| format!("  {line}")));
+
+            let gpu_jobs: Vec<&OwnJob> = jobs
+                .iter()
+                .filter(|j| {
+                    matches!(j.state, JobState::Running | JobState::Stopping)
+                        && j.assigned_gpu.as_deref() == Some(g.gpu_id.as_str())
+                })
+                .collect();
+            let sole_job = (gpu_jobs.len() == 1).then(|| gpu_jobs[0]);
+
+            let mut proc_tbl = Table::new(&[
+                ("PID", Right),
+                ("VRAM", Right),
+                ("RAM", Right),
+                ("CORES", Right),
+                ("GPU / REQUESTED", Right),
+                ("NAME", Left),
+            ]);
+            let mut known_mib = 0u64;
+            if !g.processes.is_empty() {
+                for proc in &g.processes {
+                    let vram_mib = proc.vram_bytes.map(|b| b >> 20);
+                    known_mib = known_mib.saturating_add(vram_mib.unwrap_or(0));
+                    let matched_job = proc
+                        .job_handle
+                        .as_deref()
+                        .and_then(|h| jobs_by_handle.get(h).copied())
+                        .or(sole_job);
+                    let ram = proc
+                        .ram_bytes
+                        .or_else(|| matched_job.and_then(|j| j.host_memory_used_bytes))
+                        .map(ram_panel_cell);
+                    let cores = proc
+                        .cpu_cores
+                        .or_else(|| matched_job.and_then(|j| j.cpu_cores))
+                        .map(|c| format!("{c:.1}"));
+                    let gpu_req = matched_job.map(|j| {
+                        let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
+                        let req = j.expected_runtime_secs.map(|n| n.to_string());
+                        format!("{}/{} s", used.unwrap_or_default(), req.unwrap_or_default())
+                    });
+                    let name = if let Some(j) = matched_job {
+                        format!("{} ({})", what(j), j.id)
+                    } else if let Some(n) = proc.name.as_deref().filter(|s| !s.is_empty()) {
+                        printable(n)
+                    } else if let Some(h) = proc.job_handle.as_deref() {
+                        printable(h)
+                    } else {
+                        "external".into()
+                    };
+                    proc_tbl.row(vec![
+                        Some(proc.pid.to_string()),
+                        vram_mib.map(|m| format!("{m} MiB")),
+                        ram,
+                        cores,
+                        gpu_req,
+                        Some(name),
+                    ]);
+                }
+            } else if !gpu_jobs.is_empty() {
+                for j in &gpu_jobs {
+                    let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
+                    let req = j.expected_runtime_secs.map(|n| n.to_string());
+                    let vram_mib = (j.vram > 0).then_some(j.vram >> 20);
+                    known_mib = known_mib.saturating_add(vram_mib.unwrap_or(0));
+                    proc_tbl.row(vec![
+                        Some("-".into()),
+                        vram_mib.map(|m| format!("{m} MiB")),
+                        j.host_memory_used_bytes.map(ram_panel_cell),
+                        j.cpu_cores.map(|c| format!("{c:.1}")),
+                        Some(format!(
+                            "{}/{} s",
+                            used.unwrap_or_default(),
+                            req.unwrap_or_default()
+                        )),
+                        Some(format!("{} ({})", what(j), j.id)),
+                    ]);
+                }
+            } else if !g.active_job_details.is_empty() {
+                for d in &g.active_job_details {
+                    proc_tbl.row(vec![
+                        Some("-".into()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(format!("{} ({})", printable(&d.name), d.id)),
+                    ]);
+                }
+            }
+            proc_tbl.row(vec![
+                Some("other".into()),
+                Some(format!("{} MiB", used_mib.saturating_sub(known_mib))),
+                None,
+                None,
+                None,
+                None,
+            ]);
+            out.extend(proc_tbl.lines().into_iter().map(|line| format!("    {line}")));
         }
-        out.extend(gpu_tbl.lines().into_iter().map(|line| format!("  {line}")));
     }
     out
 }
@@ -1460,8 +1522,8 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     }
 }
 
-fn external_gpus_table(gpus: &[ExternalGpuView]) -> Vec<String> {
-    external_machines_panel(gpus)
+fn external_gpus_table(gpus: &[ExternalGpuView], jobs: &[OwnJob]) -> Vec<String> {
+    external_machines_panel(gpus, jobs)
 }
 
 pub fn panel(s: &Status) -> Vec<String> {
@@ -1478,7 +1540,11 @@ pub fn panel(s: &Status) -> Vec<String> {
                 ("NAME", Left),
             ]);
             let mut known = 0;
-            for j in &s.jobs {
+            for j in s
+                .jobs
+                .iter()
+                .filter(|j| j.assigned_gpu.as_deref().is_none_or(|g| g == "local"))
+            {
                 for process in &j.gpu_processes {
                     known += process.memory_mib.unwrap_or(0);
                     let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
@@ -1524,7 +1590,7 @@ pub fn panel(s: &Status) -> Vec<String> {
         lines.extend(external_plugins_table(&s.external_plugins));
     }
     if !s.external_gpus.is_empty() {
-        lines.extend(external_gpus_table(&s.external_gpus));
+        lines.extend(external_gpus_table(&s.external_gpus, &s.jobs));
     }
     lines
 }
@@ -2037,6 +2103,17 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
                     t.allow_external,
                     t.effective_prefer_external()
                 ));
+                if !t.allowed_gpu_classes.is_empty() {
+                    lines.push(format!("classes:  {}", t.allowed_gpu_classes.join(", ")));
+                }
+                if !t.allowed_compute_caps.is_empty() {
+                    let caps: Vec<String> = t
+                        .allowed_compute_caps
+                        .iter()
+                        .map(|cc| format!("{}.{}", cc[0], cc[1]))
+                        .collect();
+                    lines.push(format!("archs:    {}", caps.join(", ")));
+                }
                 if let Some(cc) = t.exact_compute_cap {
                     lines.push(format!("cc exact: {}.{}", cc[0], cc[1]));
                 } else if let Some(cc) = t.min_compute_cap {
@@ -2044,6 +2121,12 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
                 }
                 if let Some(v) = t.min_vram_bytes {
                     lines.push(format!("min vram: {}", size_zero(v)));
+                }
+                match (t.min_sm_count, t.max_sm_count) {
+                    (Some(lo), Some(hi)) => lines.push(format!("sm count: {lo}..={hi}")),
+                    (Some(lo), None) => lines.push(format!("min sm:   {lo}")),
+                    (None, Some(hi)) => lines.push(format!("max sm:   {hi}")),
+                    (None, None) => {}
                 }
                 if let Some(id) = &t.gpu_id {
                     lines.push(format!("pinned:   {id}"));
@@ -2302,7 +2385,7 @@ mod tests {
             utilization: 100,
             memory_used_mib: 18289,
             memory_total_mib: 32607,
-            unsupported: Vec::new(),
+            ..Card::default()
         })
     }
 
@@ -3003,18 +3086,25 @@ mod tests {
     #[test]
     fn panel_and_device_column_render_external_gpus() {
         use crate::protocol::{
-            ExecutionTarget, ExternalGpuJobSummary, ExternalGpuState, ExternalGpuView,
-            ExternalPluginView,
+            ExecutionTarget, ExternalGpuJobSummary, ExternalGpuProcess, ExternalGpuState,
+            ExternalGpuView, ExternalPluginView, MachineBilling,
         };
 
         let mut running = own(1, JobState::Running);
-        running.assigned_gpu = Some("vast-42:0".into());
+        running.label = Some("gemm_fp4".into());
+        running.expected_runtime_secs = Some(600);
+        running.timing = Some(JobTiming {
+            gpu_seconds: 120.0,
+            ..Default::default()
+        });
+        running.assigned_gpu = Some("colab-g4:0".into());
         running.execution_target = Some(ExecutionTarget {
             runner: Some("opsec".into()),
             allow_local: true,
             allow_external: true,
             prefer_external: Some(true),
-            min_compute_cap: Some([9, 0]),
+            allowed_gpu_classes: vec!["rtx_5090".into(), "rtx_pro_6000".into()],
+            allowed_compute_caps: vec![[12, 0]],
             opsec: Some(true),
             ..Default::default()
         });
@@ -3044,25 +3134,33 @@ mod tests {
         ));
         let rented_at = now_unix() - 4500.0; // 1h15m ago
         s.external_gpus.push(ExternalGpuView {
-            gpu_id: "vast-42:0".into(),
-            provider: "vast".into(),
-            instance_id: "42".into(),
+            gpu_id: "colab-g4:0".into(),
+            provider: "colab".into(),
+            instance_id: "g4".into(),
             device_ordinal: 0,
-            name: "H100 SXM".into(),
-            compute_cap: [9, 0],
-            sm_count: Some(132),
-            vram_total_bytes: 80 << 30,
-            vram_reserved_bytes: 80 << 30,
+            name: "NVIDIA RTX PRO 6000 Blackwell".into(),
+            gpu_class: "rtx_pro_6000".into(),
+            compute_cap: [12, 0],
+            sm_count: Some(188),
+            vram_total_bytes: 96 << 30,
+            vram_reserved_bytes: 96 << 30,
             pcie_bw_gbps: Some(64.0),
-            price_per_hour_usd: Some(1.45),
-            machine_price_per_hour_usd: Some(2.90),
-            host_ram_total_bytes: Some(128 << 30),
+            billing: Some(MachineBilling {
+                account: "acc_sirati_taiwan".into(),
+                unit: "CU".into(),
+                cost_per_hour: 13.08,
+                remaining_budget: Some(142.5),
+                spent: Some(16.35),
+            }),
+            max_runtime_remaining_secs: Some(39220.0), // 10h53m
+            host_ram_total_bytes: Some(167 << 30),
             host_ram_used_bytes: Some(24 << 30),
+            host_cpu_cores: Some(4.2),
             rented_since: Some(rented_at),
-            spent_usd: Some(3.62),
-            untrusted: true,
+            trusted: false,
             interruptible: true,
             prefer_busy: true,
+            verify_on_release: true,
             allowed_runners: vec!["opsec".into()],
             allowed_categories: None,
             state: ExternalGpuState::Ready,
@@ -3080,36 +3178,50 @@ mod tests {
             mem_util_pct: Some(50),
             vram_used_bytes: Some(24 << 30),
             power_watts: Some(410.0),
-            power_limit_watts: Some(700.0),
+            power_limit_watts: Some(600.0),
             temp_c: Some(61),
-            sm_clock_mhz: Some(1980),
+            sm_clock_mhz: Some(2550),
             throttle_reasons: Some(0x04), // SW_POWER_CAP
+            energy_mj: Some(500_000),
             process_count: Some(1),
+            processes: vec![ExternalGpuProcess {
+                pid: 88421,
+                vram_bytes: Some(23 << 30),
+                ram_bytes: Some(12 << 30),
+                cpu_cores: Some(4.0),
+                sm_util_pct: Some(88),
+                mem_util_pct: Some(50),
+                job_handle: Some("s1".into()),
+                name: Some("ro-worker".into()),
+            }],
             note: Some("spot".into()),
             registered_at: rented_at,
             last_telemetry_at: Some(rented_at + 5.0),
         });
+        // Owned unmetered trusted remote host (billing: None).
         s.external_gpus.push(ExternalGpuView {
-            gpu_id: "vast-42:1".into(),
-            provider: "vast".into(),
-            instance_id: "42".into(),
-            device_ordinal: 1,
-            name: "H100 SXM".into(),
-            compute_cap: [9, 0],
-            sm_count: Some(132),
-            vram_total_bytes: 80 << 30,
+            gpu_id: "lan-box2:0".into(),
+            provider: "owned".into(),
+            instance_id: "lan-box2".into(),
+            device_ordinal: 0,
+            name: "NVIDIA GeForce RTX 5090".into(),
+            gpu_class: "rtx_5090".into(),
+            compute_cap: [12, 0],
+            sm_count: Some(170),
+            vram_total_bytes: 32 << 30,
             vram_reserved_bytes: 0,
             pcie_bw_gbps: Some(64.0),
-            price_per_hour_usd: Some(1.45),
-            machine_price_per_hour_usd: Some(2.90),
+            billing: None,
+            max_runtime_remaining_secs: None,
             host_ram_total_bytes: Some(128 << 30),
-            host_ram_used_bytes: Some(24 << 30),
-            rented_since: Some(rented_at),
-            spent_usd: Some(3.62),
-            untrusted: true,
-            interruptible: true,
-            prefer_busy: true,
-            allowed_runners: vec!["opsec".into()],
+            host_ram_used_bytes: Some(16 << 30),
+            host_cpu_cores: None,
+            rented_since: None,
+            trusted: true,
+            interruptible: false,
+            prefer_busy: false,
+            verify_on_release: false,
+            allowed_runners: vec!["*".into()],
             allowed_categories: None,
             state: ExternalGpuState::Ready,
             active_jobs: 0,
@@ -3118,40 +3230,42 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             vram_used_bytes: Some(0),
-            power_watts: Some(55.0),
-            power_limit_watts: Some(700.0),
+            power_watts: Some(35.0),
+            power_limit_watts: Some(600.0),
             temp_c: Some(34),
             sm_clock_mhz: Some(345),
             throttle_reasons: Some(0x01), // GPU_IDLE
+            energy_mj: Some(100_000),
             process_count: Some(0),
+            processes: Vec::new(),
             note: None,
             registered_at: rented_at,
             last_telemetry_at: Some(rented_at + 5.0),
         });
         s.external_plugins.push(ExternalPluginView {
-            plugin: "vast".into(),
+            plugin: "opsec".into(),
             state: Some("active".into()),
-            summary: "budget $1.20/$10.00 cap $0.45/hr mode cheapest".into(),
+            summary: "1 colab runtime active".into(),
             watch_runners: vec!["opsec".into()],
-            gpus: 2,
+            gpus: 1,
             updated_at: rented_at + 5.0,
         });
         let p = panel(&s).join("\n");
         assert!(p.contains("PLUGIN"), "{p}");
-        assert!(p.contains("budget $1.20/$10.00"), "{p}");
-        assert!(p.contains("RENTED MACHINE") && p.contains("HOST RAM") && p.contains("RENTED") && p.contains("SPENT"), "{p}");
-        assert!(p.contains("vast-42") && p.contains("24.0G/128.0G") && p.contains("$2.90") && p.contains("$3.62") && p.contains("1h15m"), "{p}");
+        assert!(p.contains("MACHINE") && p.contains("ACCOUNT") && p.contains("BUDGET") && p.contains("MAX LEFT"), "{p}");
+        assert!(p.contains("colab-g4") && p.contains("acc_sirati_taiwan") && p.contains("13.08 CU/hr") && p.contains("142.50 CU") && p.contains("10h53m") && p.contains("16.35 CU") && p.contains("1h15m"), "{p}");
         assert!(p.contains("spot untrusted"), "{p}");
-        assert!(p.contains("REMOTE GPU") && p.contains("MEM") && p.contains("CLOCK") && p.contains("THROTTLE"), "{p}");
-        assert!(p.contains("50 %") && p.contains("1980 MHz") && p.contains("power"), "{p}");
-        assert!(p.contains("vast-42:0") && p.contains("vast-42:1"), "{p}");
-        assert!(p.contains("H100 SXM"), "{p}");
-        assert!(p.contains("s1 [opsec/test] gemm_fp4"), "{p}");
-        assert!(p.contains("idle"), "{p}");
+        assert!(p.contains("fixed trusted"), "{p}");
+        assert!(p.contains("NVIDIA RTX PRO 6000 Blackwell [colab-g4:0]"), "{p}");
+        assert!(p.contains("50 %") && p.contains("2550 MHz") && p.contains("power"), "{p}");
+        // Native process table under remote GPU (PID, VRAM, RAM, CORES, GPU/REQ, NAME + other remainder).
+        assert!(p.contains("88421") && p.contains("23552 MiB") && p.contains("120/600 s") && p.contains("gemm_fp4 (1)"), "{p}");
+        assert!(p.contains("1024 MiB"), "expected 1024 MiB other remainder on colab-g4:0:\n{p}");
+        assert!(p.contains("lan-box2:0"), "{p}");
 
         let jlines = jobs(&s, false, Listing::Recent).join("\n");
         assert!(jlines.contains("DEVICE") && jlines.contains("OPSEC"), "{jlines}");
-        assert!(jlines.contains("vast-42:0"), "{jlines}");
+        assert!(jlines.contains("colab-g4:0"), "{jlines}");
         assert!(jlines.contains("auto"), "{jlines}");
         assert!(jlines.contains("ext"), "{jlines}");
         assert!(jlines.contains("opsec") && jlines.contains("no"), "{jlines}");
@@ -3159,7 +3273,8 @@ mod tests {
         let prefs = LivePrefs::default();
         let tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(1), ColId::Device).unwrap();
         let body = tip.lines.join("\n");
-        assert!(body.contains("assigned: vast-42:0") && body.contains("runner:   opsec"), "{body}");
+        assert!(body.contains("assigned: colab-g4:0") && body.contains("runner:   opsec"), "{body}");
+        assert!(body.contains("classes:  rtx_5090, rtx_pro_6000") && body.contains("archs:    12.0"), "{body}");
 
         let sec_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(1), ColId::Opsec).unwrap();
         assert!(sec_tip.lines.join("\n").contains("OpSec cleared"), "{:?}", sec_tip.lines);

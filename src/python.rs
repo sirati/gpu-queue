@@ -359,9 +359,9 @@ impl PythonLease {
         crate::estimate::validate(expected_runtime_secs).map_err(PyValueError::new_err)?;
         crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
         crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
-        if (mode == Mode::Shared) != (vram > 0) {
+        if mode == Mode::Shared && vram == 0 {
             return Err(PyValueError::new_err(
-                "shared leases require vram > 0; exclusive leases require vram = 0",
+                "shared leases require vram > 0",
             ));
         }
         if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
@@ -1021,9 +1021,9 @@ fn acquire_place(
     crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
     crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
     crate::protocol::validate_prepare_lead(prepare_lead_secs).map_err(PyValueError::new_err)?;
-    if (mode == Mode::Shared) != (vram > 0) {
+    if mode == Mode::Shared && vram == 0 {
         return Err(PyValueError::new_err(
-            "shared leases require vram > 0; exclusive leases require vram = 0",
+            "shared leases require vram > 0",
         ));
     }
     if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
@@ -1350,9 +1350,9 @@ impl PythonPlaceWaiter {
         crate::protocol::validate_turn(turn_secs, cooperative).map_err(PyValueError::new_err)?;
         crate::protocol::validate_idle(idle_only, idle_dwell_secs).map_err(PyValueError::new_err)?;
         crate::protocol::validate_prepare_lead(prepare_lead_secs).map_err(PyValueError::new_err)?;
-        if (mode == Mode::Shared) != (vram > 0) {
+        if mode == Mode::Shared && vram == 0 {
             return Err(PyValueError::new_err(
-                "shared leases require vram > 0; exclusive leases require vram = 0",
+                "shared leases require vram > 0",
             ));
         }
         if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {

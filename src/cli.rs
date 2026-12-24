@@ -83,10 +83,14 @@ pub const ALLOW_EXTERNAL: &str = "--allow-external";
 pub const NO_LOCAL: &str = "--no-local";
 pub const EXTERNAL_ONLY: &str = "--external-only";
 pub const PREFER_LOCAL: &str = "--prefer-local";
+pub const GPU_CLASS: &str = "--gpu-class";
+pub const ARCH: &str = "--arch";
+pub const COMPUTE_CAP: &str = "--compute-cap";
 pub const MIN_COMPUTE_CAP: &str = "--min-compute-cap";
 pub const EXACT_COMPUTE_CAP: &str = "--exact-compute-cap";
 pub const MIN_VRAM: &str = "--min-vram";
 pub const MIN_SM_COUNT: &str = "--min-sm-count";
+pub const MAX_SM_COUNT: &str = "--max-sm-count";
 pub const MIN_PCIE_BW: &str = "--min-pcie-bw";
 pub const GPU_NAME_CONTAINS: &str = "--gpu-name-contains";
 pub const GPU_ID: &str = "--gpu-id";
@@ -126,10 +130,14 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     NO_LOCAL,
     EXTERNAL_ONLY,
     PREFER_LOCAL,
+    GPU_CLASS,
+    ARCH,
+    COMPUTE_CAP,
     MIN_COMPUTE_CAP,
     EXACT_COMPUTE_CAP,
     MIN_VRAM,
     MIN_SM_COUNT,
+    MAX_SM_COUNT,
     MIN_PCIE_BW,
     GPU_NAME_CONTAINS,
     GPU_ID,
@@ -161,10 +169,14 @@ pub const VALUED: &[&str] = &[
     MEAN_USAGE_ALERT,
     CONTINUE_JOB,
     RUNNER,
+    GPU_CLASS,
+    ARCH,
+    COMPUTE_CAP,
     MIN_COMPUTE_CAP,
     EXACT_COMPUTE_CAP,
     MIN_VRAM,
     MIN_SM_COUNT,
+    MAX_SM_COUNT,
     MIN_PCIE_BW,
     GPU_NAME_CONTAINS,
     GPU_ID,

@@ -1571,7 +1571,7 @@ print(json.dumps(claim.release()), flush=True)
             prov_r = prov.makefile('r', encoding='utf-8')
             prov.sendall((json.dumps({'op': 'external_provider', 'provider': 'vast'}) + '\n').encode())
             hs = json.loads(prov_r.readline())
-            assert hs['ok'] is True and hs['external_gpu_protocol'] == 1, hs
+            assert hs['ok'] is True and hs['external_gpu_protocol'] == 2, hs
 
             reg = {
                 'op': 'register_gpu',

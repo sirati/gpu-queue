@@ -8,7 +8,7 @@
 //! GPU_IS_LOST; and `unsupported`, naming one that answers NOT_SUPPORTED (3).
 #![allow(non_snake_case)]
 
-use std::ffi::{c_char, c_uint, c_ulonglong};
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nvml_wrapper_sys::bindings::{
@@ -282,13 +282,86 @@ pub unsafe extern "C" fn nvmlDeviceGetName(
     length: c_uint,
 ) -> nvmlReturn_t {
     forced!("nvmlDeviceGetName");
-    match (length as usize) < NAME.len() {
+    let custom = gpu_claims::gpu_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("name")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let bytes_owned;
+    let bytes: &[u8] = if let Some(mut s) = custom {
+        s.push('\0');
+        bytes_owned = s.into_bytes();
+        &bytes_owned
+    } else {
+        NAME
+    };
+    match (length as usize) < bytes.len() {
         true => INSUFFICIENT_SIZE,
         false => {
-            std::ptr::copy_nonoverlapping(NAME.as_ptr().cast(), name, NAME.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), name, bytes.len());
             SUCCESS
         }
     }
+}
+
+/// # Safety
+/// `major` and `minor` point to output integers.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetCudaComputeCapability(
+    _: nvmlDevice_t,
+    major: *mut c_int,
+    minor: *mut c_int,
+) -> nvmlReturn_t {
+    forced!("nvmlDeviceGetCudaComputeCapability");
+    let parsed = gpu_claims::gpu_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("compute_cap")).ok())
+        .and_then(|s| {
+            let (maj, min) = s.trim().split_once('.')?;
+            Some((maj.parse::<c_int>().ok()?, min.parse::<c_int>().ok()?))
+        });
+    let (maj, min) = parsed.unwrap_or((12, 0));
+    *major = maj;
+    *minor = min;
+    SUCCESS
+}
+
+/// # Safety
+/// `cores` points to a core count.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetNumGpuCores(
+    _: nvmlDevice_t,
+    cores: *mut c_uint,
+) -> nvmlReturn_t {
+    forced!("nvmlDeviceGetNumGpuCores");
+    let sm = gpu_claims::gpu_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("sm_count")).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(170);
+    *cores = sm.saturating_mul(128);
+    SUCCESS
+}
+
+/// # Safety
+/// `gen` points to a link generation.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetMaxPcieLinkGeneration(
+    _: nvmlDevice_t,
+    gen: *mut c_uint,
+) -> nvmlReturn_t {
+    forced!("nvmlDeviceGetMaxPcieLinkGeneration");
+    *gen = 5;
+    SUCCESS
+}
+
+/// # Safety
+/// `width` points to a link width.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetMaxPcieLinkWidth(
+    _: nvmlDevice_t,
+    width: *mut c_uint,
+) -> nvmlReturn_t {
+    forced!("nvmlDeviceGetMaxPcieLinkWidth");
+    *width = 16;
+    SUCCESS
 }
 
 /// # Safety

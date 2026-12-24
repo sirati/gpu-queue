@@ -15,7 +15,7 @@ use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::struct_wrappers::device::{ProcessInfo, ProcessUtilizationSample};
 use nvml_wrapper::Device;
 
-use crate::protocol::{Card, ThrottleCause};
+use crate::protocol::{infer_gpu_class, Card, ThrottleCause};
 
 /// How recent a process's utilisation sample must be for the process to compute now: a second spans several of
 /// the driver's renewals of a computing process's sample.
@@ -307,7 +307,7 @@ impl Reader for Handle {
                 .map(|device| device.uuid().map_err(failed("nvmlDeviceGetUUID")))
                 .collect::<Result<_, _>>()?,
         );
-        let figures = figures(devices.first())?;
+        let (figures, throttle_bits) = figures(devices.first())?;
         let mut device_of = HashMap::new();
         let compute = processes_indexed(
             &devices,
@@ -321,7 +321,7 @@ impl Reader for Handle {
             Device::running_graphics_processes,
             &mut device_of,
         )?;
-        let card = card(devices.first(), &figures, &memories[0])?;
+        let card = card(devices.first(), &figures, throttle_bits, &memories[0])?;
         Ok(Sample {
             compute,
             graphics,
@@ -470,19 +470,63 @@ pub fn throttle_reasons_from_bits(bits: u64) -> Vec<ThrottleReason> {
     throttle_reasons(ThrottleReasons::from_bits_truncate(bits))
 }
 
-fn figures(device: &Device<'_>) -> Result<Figures, Failure> {
+/// Optional hardware metadata query: returns `None` when unsupported or symbol absent in older/mock NVML.
+fn optional_metadata<T>(call: &str, answer: Result<T, NvmlError>) -> Result<Option<T>, Failure> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            NvmlError::NotSupported
+            | NvmlError::FunctionNotFound
+            | NvmlError::FailedToLoadSymbol(_),
+        ) => Ok(None),
+        Err(error) => Err(classify(call, &error)),
+    }
+}
+
+fn cores_per_sm(compute_cap: [u32; 2]) -> Option<u32> {
+    match compute_cap {
+        [7, 0] | [7, 5] | [8, 0] => Some(64),
+        [8, 6..=9] | [9, _] | [10, _] | [12, _] => Some(128),
+        _ => None,
+    }
+}
+
+fn pcie_bandwidth_gbps(gen: u32, width: u32) -> Option<f64> {
+    if width == 0 {
+        return None;
+    }
+    let per_lane = match gen {
+        1 => 0.25,
+        2 => 0.5,
+        3 => 0.985,
+        4 => 1.969,
+        5 => 3.938,
+        6 => 7.563,
+        _ => return None,
+    };
+    Some(per_lane * f64::from(width))
+}
+
+fn figures(device: &Device<'_>) -> Result<(Figures, Option<u64>), Failure> {
     let rates = supported("nvmlDeviceGetUtilizationRates", device.utilization_rates())?;
-    Ok(Figures {
-        power_draw: supported("nvmlDeviceGetPowerUsage", device.power_usage())?.map(watts),
-        power_limit: supported("nvmlDeviceGetEnforcedPowerLimit", device.enforced_power_limit())?.map(watts),
-        temperature: supported("nvmlDeviceGetTemperature", device.temperature(TemperatureSensor::Gpu))?,
-        utilization: rates.as_ref().map(|rates| rates.gpu),
-        memory_utilization: rates.as_ref().map(|rates| rates.memory),
-        sm_clock: supported("nvmlDeviceGetClockInfo", device.clock_info(Clock::SM))?,
-        throttle: supported("nvmlDeviceGetCurrentClocksThrottleReasons", device.current_throttle_reasons())?
-            .map(throttle_reasons),
-        energy: supported("nvmlDeviceGetTotalEnergyConsumption", device.total_energy_consumption())?,
-    })
+    let throttle_bits = supported(
+        "nvmlDeviceGetCurrentClocksThrottleReasons",
+        device.current_throttle_reasons(),
+    )?
+    .map(|r| r.bits());
+    Ok((
+        Figures {
+            power_draw: supported("nvmlDeviceGetPowerUsage", device.power_usage())?.map(watts),
+            power_limit: supported("nvmlDeviceGetEnforcedPowerLimit", device.enforced_power_limit())?.map(watts),
+            temperature: supported("nvmlDeviceGetTemperature", device.temperature(TemperatureSensor::Gpu))?,
+            utilization: rates.as_ref().map(|rates| rates.gpu),
+            memory_utilization: rates.as_ref().map(|rates| rates.memory),
+            sm_clock: supported("nvmlDeviceGetClockInfo", device.clock_info(Clock::SM))?,
+            throttle: throttle_bits.map(throttle_reasons_from_bits),
+            energy: supported("nvmlDeviceGetTotalEnergyConsumption", device.total_energy_consumption())?,
+        },
+        throttle_bits,
+    ))
 }
 
 /// The panel's view of the first device: a figure the card does not support holds its type's default and is
@@ -490,9 +534,28 @@ fn figures(device: &Device<'_>) -> Result<Figures, Failure> {
 fn card(
     device: &Device<'_>,
     figures: &Figures,
+    throttle_bits: Option<u64>,
     memory: &nvml_wrapper::struct_wrappers::device::MemoryInfo,
 ) -> Result<Card, Failure> {
     let name = supported("nvmlDeviceGetName", device.name())?;
+    let compute_cap = optional_metadata(
+        "nvmlDeviceGetCudaComputeCapability",
+        device.cuda_compute_capability(),
+    )?
+    .and_then(|cc| Some([u32::try_from(cc.major).ok()?, u32::try_from(cc.minor).ok()?]));
+    let sm_count = match compute_cap.and_then(cores_per_sm) {
+        Some(cps) => optional_metadata("nvmlDeviceGetNumGpuCores", device.num_cores())?
+            .filter(|&cores| cores >= cps)
+            .map(|cores| cores / cps),
+        None => None,
+    };
+    let pcie_bw_gbps = match (
+        optional_metadata("nvmlDeviceGetMaxPcieLinkGeneration", device.max_pcie_link_gen())?,
+        optional_metadata("nvmlDeviceGetMaxPcieLinkWidth", device.max_pcie_link_width())?,
+    ) {
+        (Some(gen), Some(width)) => pcie_bandwidth_gbps(gen, width),
+        _ => None,
+    };
     let unsupported = [
         ("name", name.is_none()),
         ("power_draw", figures.power_draw.is_none()),
@@ -504,14 +567,24 @@ fn card(
     .filter(|(_, absent)| *absent)
     .map(|(field, _)| field.to_string())
     .collect();
+    let name_str = name.unwrap_or_default();
+    let gpu_class = infer_gpu_class(&name_str);
     Ok(Card {
-        name: name.unwrap_or_default(),
+        name: name_str,
         power_draw: figures.power_draw.unwrap_or_default(),
         power_limit: figures.power_limit.unwrap_or_default(),
         temperature: figures.temperature.unwrap_or_default(),
         utilization: figures.utilization.unwrap_or_default(),
         memory_used_mib: memory.used / MIB,
         memory_total_mib: memory.total / MIB,
+        gpu_class,
+        compute_cap,
+        sm_count,
+        pcie_bw_gbps,
+        memory_utilization: figures.memory_utilization,
+        sm_clock_mhz: figures.sm_clock,
+        throttle_reasons: throttle_bits,
+        energy_mj: figures.energy,
         unsupported,
     })
 }

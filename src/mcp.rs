@@ -212,7 +212,7 @@ impl Server {
                         },
                         "vram": {
                             "type": "string",
-                            "description": "peak VRAM of a shared job, e.g. \"12G\", \"1536M\""
+                            "description": "required VRAM (mandatory for shared, optional minimum GPU VRAM for exclusive), e.g. \"12G\", \"48G\""
                         },
                         "timeout_secs": {
                             "type": "integer", "minimum": 1, "maximum": max,
@@ -241,7 +241,7 @@ impl Server {
                         },
                         "execution_target": {
                             "type": "object",
-                            "description": "optional external/local GPU routing target (runner, allow_local, allow_external, opsec, ...)"
+                            "description": "optional GPU routing & hardware affinity target (runner, allow_local, allow_external, allowed_gpu_classes, allowed_compute_caps, min_vram_bytes, min_sm_count, max_sm_count, opsec, ...)"
                         }
                     },
                     "required": ["command", "mode", "timeout_secs"]

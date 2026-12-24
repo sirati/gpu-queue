@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::procs;
 use crate::protocol::{
-    now_unix, ArbiterEvent, ClientMsg, GpuAssignment, JobSpec, JobState, LeaseJob, LeaseRequest,
-    PlaceMuxCmd, PlaceMuxEvent, Placement, ProviderCmd, ProviderEvent, Reply, Request, Resume,
-    RunnerEvent, RunnerReport, Sig, SubmitRequest, EXTERNAL_GPU_PROTOCOL,
+    now_unix, ArbiterEvent, ClientMsg, ExternalJobSignal, GpuAssignment, JobSpec, JobState,
+    LeaseJob, LeaseRequest, PlaceMuxCmd, PlaceMuxEvent, Placement, ProviderCmd, ProviderEvent,
+    Reply, Request, Resume, RunnerEvent, RunnerReport, Sig, SubmitRequest, EXTERNAL_GPU_PROTOCOL,
 };
 use crate::switch::config::secs;
 use crate::switch::daemon::{
@@ -578,8 +578,21 @@ fn cancel(d: &Daemon, s: &mut State, side: Side, id: u64) -> Reply {
             Reply::message(format!("job {id} removed from the line"))
         }
         JobState::Running => {
+            let ext_signal = job
+                .assigned_gpu
+                .clone()
+                .map(|gpu_id| (gpu_id, job.handle.clone()));
             job.end_reason = Some((JobState::Cancelled, "cancelled while running".into()));
             schedule_kill(job, &[(Duration::ZERO, Sig::Term), (grace, Sig::Kill)]);
+            if let Some((gpu_id, handle)) = ext_signal {
+                super::external::notify_job_signal(
+                    s,
+                    &gpu_id,
+                    &handle,
+                    ExternalJobSignal::Cancel,
+                    "cancelled while running",
+                );
+            }
             Reply::message(format!(
                 "job {id}: SIGTERM, SIGKILL after {}s",
                 grace.as_secs_f64()
@@ -615,6 +628,10 @@ fn kill(d: &Daemon, s: &mut State, viewer: Side, handle: &str) -> Reply {
             Reply::message(format!("{handle} removed from the line"))
         }
         _ => {
+            let ext_signal = job
+                .assigned_gpu
+                .clone()
+                .map(|gpu_id| (gpu_id, job.handle.clone(), reason.clone()));
             job.end_reason = Some((JobState::Killed, reason));
             schedule_kill(
                 job,
@@ -624,6 +641,15 @@ fn kill(d: &Daemon, s: &mut State, viewer: Side, handle: &str) -> Reply {
                     (term_kill, Sig::Kill),
                 ],
             );
+            if let Some((gpu_id, handle, why)) = ext_signal {
+                super::external::notify_job_signal(
+                    s,
+                    &gpu_id,
+                    &handle,
+                    ExternalJobSignal::Kill,
+                    &why,
+                );
+            }
             Reply::message(format!(
                 "{handle}: SIGINT, SIGTERM after {}s, SIGKILL {}s later",
                 int_term.as_secs_f64(),
@@ -2550,73 +2576,13 @@ async fn external_provider_session(
                                 },
                             }
                         }
-                        ProviderCmd::UpdateGpuTelemetry {
-                            gpu_id,
-                            state,
-                            gpu_util_pct,
-                            mem_util_pct,
-                            vram_used_bytes,
-                            power_watts,
-                            power_limit_watts,
-                            temp_c,
-                            process_count,
-                            note,
-                            host_ram_used_bytes,
-                            host_ram_total_bytes,
-                            spent_usd,
-                            machine_price_per_hour_usd,
-                            sm_clock_mhz,
-                            throttle_reasons,
-                        } => {
-                            let state_changed = state.is_some();
-                            let res = if state_changed {
-                                d.update(|s| {
-                                    super::external::update_telemetry(
-                                        &d,
-                                        s,
-                                        conn_id,
-                                        &gpu_id,
-                                        state,
-                                        gpu_util_pct,
-                                        mem_util_pct,
-                                        vram_used_bytes,
-                                        power_watts,
-                                        power_limit_watts,
-                                        temp_c,
-                                        process_count,
-                                        note,
-                                        host_ram_used_bytes,
-                                        host_ram_total_bytes,
-                                        spent_usd,
-                                        machine_price_per_hour_usd,
-                                        sm_clock_mhz,
-                                        throttle_reasons,
-                                    )
-                                })
+                        ProviderCmd::UpdateGpuTelemetry(upd) => {
+                            let gpu_id = upd.gpu_id.clone();
+                            let needs_schedule = upd.state.is_some() || upd.billing.is_some();
+                            let res = if needs_schedule {
+                                d.update(|s| super::external::update_telemetry(&d, s, conn_id, upd))
                             } else {
-                                d.observe(|s| {
-                                    super::external::update_telemetry(
-                                        &d,
-                                        s,
-                                        conn_id,
-                                        &gpu_id,
-                                        None,
-                                        gpu_util_pct,
-                                        mem_util_pct,
-                                        vram_used_bytes,
-                                        power_watts,
-                                        power_limit_watts,
-                                        temp_c,
-                                        process_count,
-                                        note,
-                                        host_ram_used_bytes,
-                                        host_ram_total_bytes,
-                                        spent_usd,
-                                        machine_price_per_hour_usd,
-                                        sm_clock_mhz,
-                                        throttle_reasons,
-                                    )
-                                })
+                                d.observe(|s| super::external::update_telemetry(&d, s, conn_id, upd))
                             };
                             match res {
                                 Ok(()) => ProviderEvent::Ack {
@@ -2671,11 +2637,27 @@ async fn external_provider_session(
                                 },
                             }
                         }
-                        ProviderCmd::UpdatePluginStatus {
-                            state,
-                            summary,
-                            authorized_sides,
-                        } => {
+                        ProviderCmd::ReportJobEvent(ev) => {
+                            let gpu_id = ev.gpu_id.clone();
+                            let res = d.update(|s| {
+                                super::external::report_job_event(&d, s, conn_id, ev)
+                            });
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "report_job_event".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "report_job_event".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UpdatePluginStatus(upd) => {
                             let plugin_name = provider_label
                                 .as_deref()
                                 .unwrap_or("plugin");
@@ -2686,9 +2668,7 @@ async fn external_provider_session(
                                     peer_uid,
                                     plugin_name,
                                     &watch_runners,
-                                    state,
-                                    summary,
-                                    &authorized_sides,
+                                    upd,
                                 )
                             });
                             match res {
@@ -2706,16 +2686,7 @@ async fn external_provider_session(
                                 },
                             }
                         }
-                        ProviderCmd::UpdatePluginTab {
-                            tab_id,
-                            title,
-                            authorized_sides,
-                            panel,
-                            columns,
-                            running_rows,
-                            body_rows,
-                            warnings,
-                        } => {
+                        ProviderCmd::UpdatePluginTab(upd) => {
                             let plugin_name = provider_label
                                 .as_deref()
                                 .unwrap_or("plugin");
@@ -2725,14 +2696,7 @@ async fn external_provider_session(
                                     conn_id,
                                     peer_uid,
                                     plugin_name,
-                                    tab_id,
-                                    title,
-                                    &authorized_sides,
-                                    panel,
-                                    columns,
-                                    running_rows,
-                                    body_rows,
-                                    warnings,
+                                    upd,
                                 )
                             });
                             match res {
