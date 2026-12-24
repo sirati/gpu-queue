@@ -2350,3 +2350,172 @@ fn provider_hub_routes_multiple_backends_verifies_cleaning_and_resyncs_across_sw
         h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
     });
 }
+
+#[test]
+fn provider_hub_serializes_per_gpu_callbacks_fifo_and_supports_instance_drain_unregister() {
+    use gpu_arbiter::protocol::Status;
+    use gpu_switch_provider::{
+        format_gpu_id, BoxFuture, ExternalGpuBackend, ExternalGpuRegistration, ExternalGpuState,
+        JobAssignedEvent, JobReleasedEvent, JobSignalEvent, ProviderHub, ProviderHubConfig,
+        ProviderSessionConfig,
+    };
+
+    struct OrderingBackend {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl ExternalGpuBackend for OrderingBackend {
+        fn provider_name(&self) -> &str {
+            "gcp"
+        }
+
+        fn on_job_assigned(&self, event: JobAssignedEvent) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                // Intentionally sleep so an unserialized JobSignal/JobReleased would race ahead.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("assigned:{}", event.gpu_id));
+            })
+        }
+
+        fn on_job_signal(&self, event: JobSignalEvent) -> BoxFuture<'_, ()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("signal:{}", event.gpu_id));
+            Box::pin(async {})
+        }
+
+        fn on_job_released(&self, event: JobReleasedEvent) -> BoxFuture<'_, Option<ExternalGpuState>> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("released:{}", event.gpu_id));
+            Box::pin(async { Some(ExternalGpuState::Ready) })
+        }
+    }
+
+    let h = Harness::start("ext-sdk-fifo-inst", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let backend = Arc::new(OrderingBackend {
+        events: Mutex::new(Vec::new()),
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mut hub = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(h.sock(Who::Host), "opsec")
+                .watch_opsec()
+                .enforce_untrusted_registrations(true),
+        ));
+        hub.add_backend(Arc::clone(&backend) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle = hub.handle();
+        let shutdown = hub.shutdown_handle();
+        let mut connected_rx = handle.connected_watch();
+        let hub_task = tokio::spawn(hub.run());
+
+        tokio::time::timeout(T, async {
+            while !*connected_rx.borrow() {
+                connected_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub connected");
+
+        // Register a 2-GPU GCP VM instance (`a4-node-7`, ordinals 0 and 1).
+        let g0 = format_gpu_id("gcp", "a4-node-7", 0);
+        let g1 = format_gpu_id("gcp", "a4-node-7", 1);
+        for (ord, gpu_id) in [(0u32, &g0), (1u32, &g1)] {
+            let reg = ExternalGpuRegistration::untrusted_opsec(
+                gpu_id.clone(),
+                "gcp",
+                "a4-node-7",
+                ord,
+                "NVIDIA B200",
+                [10, 0],
+                180u64 << 30,
+                json!({"transport": "outbound_phone_home", "ordinal": ord}),
+            )
+            .with_verify_on_release(true);
+            handle.register_gpu(reg).await.unwrap();
+        }
+        assert_eq!(handle.instance_gpu_ids("gcp", "a4-node-7"), vec![g0.clone(), g1.clone()]);
+
+        // Rapid assign -> immediate cancel must still invoke assigned -> signal -> released strictly in FIFO order!
+        let job = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--gpu-id",
+                &g0,
+                "--opsec",
+                "--external-only",
+            ],
+            &["sleep", "30"],
+        );
+        h.wait_job_state(Who::Host, job, "running");
+        h.run_ok(Who::Host, &["cancel", &job.to_string()]);
+        h.wait_job_state(Who::Host, job, "cancelled");
+
+        let deadline = Instant::now() + T;
+        loop {
+            let evs = backend.events.lock().unwrap().clone();
+            if evs.len() >= 3 {
+                assert_eq!(
+                    evs,
+                    vec![
+                        format!("assigned:{g0}"),
+                        format!("signal:{g0}"),
+                        format!("released:{g0}"),
+                    ],
+                    "per-gpu callbacks must stay strictly FIFO"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for callbacks: {evs:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Drain both GPUs on `a4-node-7` in one call.
+        let drained = handle
+            .drain_instance("gcp", "a4-node-7", Some("GCP 120s spot preemption".into()))
+            .await
+            .unwrap();
+        assert_eq!(drained, vec![g0.clone(), g1.clone()]);
+        let st_drain: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        for gpu_id in [&g0, &g1] {
+            let g = st_drain
+                .external_gpus
+                .iter()
+                .find(|g| g.gpu_id == *gpu_id)
+                .expect("gpu still present while draining");
+            assert_eq!(g.state, ExternalGpuState::Draining);
+        }
+
+        // Unregister both GPUs on `a4-node-7` in one call.
+        let removed = handle
+            .unregister_instance("gcp", "a4-node-7", "VM terminated")
+            .await
+            .unwrap();
+        assert_eq!(removed, vec![g0.clone(), g1.clone()]);
+        assert!(handle.instance_gpu_ids("gcp", "a4-node-7").is_empty());
+        let st_gone: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        assert!(!st_gone.external_gpus.iter().any(|g| g.gpu_id == g0 || g.gpu_id == g1));
+
+        shutdown.shutdown();
+        hub_task.await.unwrap().expect("clean shutdown");
+        h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+    });
+}
