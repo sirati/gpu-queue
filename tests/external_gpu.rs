@@ -2522,3 +2522,539 @@ fn provider_hub_serializes_per_gpu_callbacks_fifo_and_supports_instance_drain_un
         h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
     });
 }
+
+#[test]
+fn external_lookahead_depth_scaling_and_prepare_target_hint_with_restart_replay() {
+    use gpu_arbiter::lease::{PlaceMux, Told};
+    use gpu_arbiter::protocol::PlaceMuxEvent;
+
+    let mut h = Harness::start("ext-lookahead-target", Opts::default());
+    let (mut p, reply) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply["ok"], true);
+
+    // Occupy the local GPU so local lookahead cannot wake jobs.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // Register a high-RAM external GPU (168 GiB host RAM -> lookahead scales past default 8 to 32)
+    // and occupy it so queued places stay in preparation lookahead instead of immediately admitting.
+    let mut big = reg_msg("vast-big:0", 0, true);
+    big["host_ram_total_bytes"] = json!(168u64 << 30);
+    assert_eq!(p.cmd(&big)["ok"], true);
+    let ext_hold = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--gpu-id",
+            "vast-big:0",
+            "--runner",
+            "opsec",
+            "--external-only",
+        ],
+        &["sleep", "60"],
+    );
+    h.wait_job_state(Who::Host, ext_hold, "running");
+
+    // Queue 12 external-only places via PlaceMux: all 12 must wake (exceeding local max_host_bytes
+    // and local preparation_places=4) and carry `target` pointing to `vast-big:0` with its endpoint.
+    let mut mux = PlaceMux::connect(h.sock(Who::Host)).expect("connect mux");
+    let target_spec = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        gpu_id: Some("vast-big:0".into()),
+        ..Default::default()
+    };
+    for i in 0..12 {
+        let added = mux
+            .add(format!("ext-{i}"), lease_req(Some(target_spec.clone()), true))
+            .expect("add place");
+        assert!(added.job.id > 0);
+    }
+
+    let mut prepared: std::collections::BTreeMap<String, Option<gpu_arbiter::protocol::GpuAssignment>> =
+        std::collections::BTreeMap::new();
+    let deadline = Instant::now() + T;
+    while prepared.len() < 12 && Instant::now() < deadline {
+        if let Some(ev) = mux
+            .next_event(Some(Duration::from_millis(200)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } = ev
+            {
+                prepared.insert(client_id, target);
+            }
+        }
+    }
+    assert_eq!(prepared.len(), 12, "all 12 external places must wake on 168 GiB remote host: {prepared:?}");
+    for i in 0..12 {
+        let tgt = prepared
+            .get(&format!("ext-{i}"))
+            .and_then(|t| t.as_ref())
+            .expect("external Prepare must include target");
+        assert_eq!(tgt.gpu_id, "vast-big:0");
+        assert_eq!(tgt.location, GpuLocation::External);
+        assert_eq!(tgt.provider.as_deref(), Some("vast"));
+        assert_eq!(tgt.instance_id.as_deref(), Some("inst-42"));
+        assert_eq!(tgt.device_ordinal, Some(0));
+        assert_eq!(
+            tgt.endpoint.as_ref().and_then(|e| e.get("port")).and_then(|v| v.as_u64()),
+            Some(22000)
+        );
+    }
+
+    // Transfer one told place across a handover and verify `PlaceHandover.target` preserves it.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn child");
+    let handover = mux.transfer("ext-0", child.id()).expect("transfer ext-0");
+    assert_eq!(
+        handover.target.as_ref().map(|t| t.gpu_id.as_str()),
+        Some("vast-big:0")
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Direct place: verify persisted `Place.target` survives a `gpu-switch` restart and replays
+    // onto a reattaching client even when its local handover cleared `target`.
+    let direct_told = Lease::place(
+        h.sock(Who::Host),
+        lease_req(Some(target_spec.clone()), true),
+        &|| Ok(()),
+    )
+    .expect("enter direct place")
+    .told(&|| Ok(()), &mut |_| {})
+    .expect("direct place told");
+    assert_eq!(
+        direct_told.target().map(|t| t.gpu_id.as_str()),
+        Some("vast-big:0")
+    );
+    let mut direct_ho = direct_told.handover();
+    // Stop gpu-switch FIRST (while the client socket is still open, like a real daemon restart),
+    // then close the dead fd and clear local `target` to verify persisted replay on reattach.
+    h.stop_switch();
+    unsafe {
+        libc::close(direct_ho.fd);
+    }
+    direct_ho.fd = -1;
+    direct_ho.target = None;
+    h.start_switch();
+    let adopted = Told::inherited_place(direct_ho).expect("reattach told place after restart");
+    assert_eq!(
+        adopted.target().map(|t| t.gpu_id.as_str()),
+        Some("vast-big:0"),
+        "daemon restart must persist and replay Place.target in preparation summary"
+    );
+    let _ = adopted.leave("done");
+
+    // Now test tight remote RAM clamping + dynamic scale-up on telemetry update!
+    let (mut p2, reply2) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply2["ok"], true);
+    let mut tight = reg_msg("vast-tight:0", 1, true);
+    tight["instance_id"] = json!("inst-tight");
+    tight["host_ram_total_bytes"] = json!(32u64 << 30);
+    tight["endpoint"] = json!({"host": "10.0.0.99", "port": 22099});
+    assert_eq!(p2.cmd(&tight)["ok"], true);
+    // 32 GiB total, 20 GiB used -> 12 GiB free - 8 GiB reserve = 4 GiB usable -> depth = 1.
+    assert_eq!(
+        p2.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "vast-tight:0",
+            "host_ram_total_bytes": 32u64 << 30,
+            "host_ram_used_bytes": 20u64 << 30,
+        }))["ok"],
+        true
+    );
+    let tight_hold = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--gpu-id",
+            "vast-tight:0",
+            "--runner",
+            "opsec",
+            "--external-only",
+        ],
+        &["sleep", "60"],
+    );
+    h.wait_job_state(Who::Host, tight_hold, "running");
+
+    let tight_target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        gpu_id: Some("vast-tight:0".into()),
+        ..Default::default()
+    };
+    let mut mux2 = PlaceMux::connect(h.sock(Who::Host)).expect("connect mux2");
+    for i in 0..4 {
+        mux2.add(format!("tight-{i}"), lease_req(Some(tight_target.clone()), true))
+            .expect("add tight place");
+    }
+    let mut tight_woken = Vec::new();
+    let tight_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < tight_deadline {
+        if let Some(ev) = mux2
+            .next_event(Some(Duration::from_millis(100)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } = ev
+            {
+                assert_eq!(target.as_ref().map(|t| t.gpu_id.as_str()), Some("vast-tight:0"));
+                tight_woken.push(client_id);
+            }
+        }
+    }
+    assert_eq!(
+        tight_woken.len(),
+        1,
+        "tight remote host RAM (4 GiB usable / 4 GiB per job) must clamp lookahead to 1: {tight_woken:?}"
+    );
+
+    // Free remote host RAM via telemetry (used drops to 4 GiB -> 20 GiB usable -> depth = 5):
+    // remaining 3 places must wake immediately without any state change!
+    assert_eq!(
+        p2.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "vast-tight:0",
+            "host_ram_total_bytes": 32u64 << 30,
+            "host_ram_used_bytes": 4u64 << 30,
+        }))["ok"],
+        true
+    );
+    let expand_deadline = Instant::now() + T;
+    while tight_woken.len() < 4 && Instant::now() < expand_deadline {
+        if let Some(ev) = mux2
+            .next_event(Some(Duration::from_millis(150)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } = ev
+            {
+                assert_eq!(target.as_ref().map(|t| t.gpu_id.as_str()), Some("vast-tight:0"));
+                tight_woken.push(client_id);
+            }
+        }
+    }
+    assert_eq!(
+        tight_woken.len(),
+        4,
+        "freeing remote host RAM must immediately scale lookahead back up: {tight_woken:?}"
+    );
+
+    // Verify local wakeup delivers `target: None`.
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+    h.wait_job_state(Who::Host, local_hold, "cancelled");
+    mux2.add("local-1".into(), lease_req(None, true)).expect("add local place");
+    let local_deadline = Instant::now() + T;
+    let mut saw_local = false;
+    while Instant::now() < local_deadline {
+        if let Some(ev) = mux2
+            .next_event(Some(Duration::from_millis(150)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } = ev
+            {
+                if client_id == "local-1" {
+                    assert!(target.is_none(), "local wakeup must carry target=None, got {target:?}");
+                    saw_local = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_local, "local place must wake with target=None");
+
+    mux2.close();
+    mux.close();
+    h.run_ok(Who::Host, &["cancel", &tight_hold.to_string()]);
+    let _ = h.run(Who::Host, &["cancel", &ext_hold.to_string()]);
+}
+
+#[test]
+fn provisioning_external_gpu_lookahead_and_observe_only_exclusion() {
+    use gpu_arbiter::lease::PlaceMux;
+    use gpu_arbiter::protocol::{PlaceMuxEvent, ReadyFigures};
+
+    let h = Harness::start("ext-prov-lookahead", Opts::default());
+    let (mut p, reply) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply["ok"], true);
+
+    // Occupy local GPU.
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // 1) Observe-only Provisioning GPU must NOT wake lookahead.
+    let mut obs = reg_msg("vast-obs:0", 0, true);
+    obs["state"] = json!("provisioning");
+    obs["endpoint"] = json!({"host": "10.0.0.50", "observe_only": true});
+    assert_eq!(p.cmd(&obs)["ok"], true);
+
+    let mut mux = PlaceMux::connect(h.sock(Who::Host)).expect("connect mux");
+    let obs_target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        gpu_id: Some("vast-obs:0".into()),
+        ..Default::default()
+    };
+    mux.add("obs-1".into(), lease_req(Some(obs_target), true))
+        .expect("add obs place");
+    let obs_wait = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < obs_wait {
+        if let Some(ev) = mux
+            .next_event(Some(Duration::from_millis(100)), &|| Ok(()))
+            .expect("next_event")
+        {
+            assert!(
+                !matches!(ev, PlaceMuxEvent::Prepare { ref client_id, .. } if client_id == "obs-1"),
+                "observe_only Provisioning GPU must not wake lookahead: {ev:?}"
+            );
+        }
+    }
+
+    // 2) Actively booting (non-observe-only) Provisioning GPU DOES wake lookahead with target hint,
+    //    keeps places queued (never admits while Provisioning), then admits at t=0 upon Ready.
+    let mut boot = reg_msg("vast-boot:0", 1, true);
+    boot["state"] = json!("provisioning");
+    boot["endpoint"] = json!({"host": "10.0.0.51", "port": 22051});
+    assert_eq!(p.cmd(&boot)["ok"], true);
+
+    let boot_target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        gpu_id: Some("vast-boot:0".into()),
+        ..Default::default()
+    };
+    let placed = Lease::place(
+        h.sock(Who::Host),
+        lease_req(Some(boot_target.clone()), true),
+        &|| Ok(()),
+    )
+    .expect("enter booting place");
+    let told = placed
+        .told(&|| Ok(()), &mut |_| {})
+        .expect("booting Provisioning GPU must tell place immediately");
+    assert_eq!(
+        told.target().map(|t| t.gpu_id.as_str()),
+        Some("vast-boot:0")
+    );
+    assert_eq!(
+        told.target()
+            .and_then(|t| t.endpoint.as_ref())
+            .and_then(|e| e.get("port"))
+            .and_then(|v| v.as_u64()),
+        Some(22051)
+    );
+
+    // Add 2 more places on mux: both must also wake during Provisioning!
+    for i in 0..2 {
+        mux.add(format!("boot-{i}"), lease_req(Some(boot_target.clone()), true))
+            .expect("add boot mux place");
+    }
+    let mut boot_woken = 0usize;
+    let boot_deadline = Instant::now() + T;
+    while boot_woken < 2 && Instant::now() < boot_deadline {
+        if let Some(ev) = mux
+            .next_event(Some(Duration::from_millis(150)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } = ev
+            {
+                if client_id.starts_with("boot-") {
+                    assert_eq!(target.as_ref().map(|t| t.gpu_id.as_str()), Some("vast-boot:0"));
+                    boot_woken += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(boot_woken, 2, "additional places must prepare during Provisioning");
+
+    // Mark the first told place Ready in a background thread: it must remain queued until Ready state.
+    let sock_path = h.sock(Who::Host).to_path_buf();
+    let (tx_granted, rx_granted) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut lease = told
+            .granted(
+                ReadyFigures {
+                    vram: 0,
+                    expected_runtime_secs: Some(30),
+                    max_runtime_secs: None,
+                    shutdown_grace_secs: Some(5.0),
+                },
+                |_| {},
+                &|| Ok(()),
+            )
+            .expect("granted upon Ready");
+        let gpu_id = lease.assignment.as_ref().unwrap().gpu_id.clone();
+        tx_granted.send(gpu_id).unwrap();
+        lease.release();
+    });
+    let _ = sock_path;
+    assert!(
+        rx_granted.recv_timeout(Duration::from_millis(300)).is_err(),
+        "Provisioning GPU must NOT admit Ready job before transitioning to Ready"
+    );
+
+    // Flip vast-boot:0 -> Ready: pre-readied job must land on vast-boot:0 immediately!
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": "vast-boot:0",
+            "state": "ready",
+        }))["ok"],
+        true
+    );
+    let assigned_gpu = rx_granted
+        .recv_timeout(T)
+        .expect("pre-readied job must be admitted immediately when GPU becomes Ready");
+    assert_eq!(assigned_gpu, "vast-boot:0");
+    handle.join().unwrap();
+
+    mux.close();
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn multi_gpu_external_lookahead_spreads_targets_and_admission_prefers_prestaged_gpu() {
+    use gpu_arbiter::lease::PlaceMux;
+    use gpu_arbiter::protocol::{PlaceMuxEvent, ReadyFigures};
+
+    let h = Harness::start("ext-pair-spread", Opts::default());
+    let (mut p, reply) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply["ok"], true);
+
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // Register a 2-GPU rented machine (`vast-pair:0` and `vast-pair:1`), both initially occupied.
+    for ord in [0u32, 1u32] {
+        let mut g = reg_msg(&format!("vast-pair:{ord}"), ord, true);
+        g["instance_id"] = json!("inst-pair");
+        g["host_ram_total_bytes"] = json!(128u64 << 30);
+        assert_eq!(p.cmd(&g)["ok"], true);
+    }
+    let hold0 = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--gpu-id",
+            "vast-pair:0",
+            "--runner",
+            "opsec",
+            "--external-only",
+        ],
+        &["sleep", "60"],
+    );
+    let hold1 = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--gpu-id",
+            "vast-pair:1",
+            "--runner",
+            "opsec",
+            "--external-only",
+        ],
+        &["sleep", "60"],
+    );
+    h.wait_job_state(Who::Host, hold0, "running");
+    h.wait_job_state(Who::Host, hold1, "running");
+
+    // Add 4 unpinned external places: lookahead must spread targets evenly (2 on :0, 2 on :1).
+    let target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        ..Default::default()
+    };
+    let mut mux = PlaceMux::connect(h.sock(Who::Host)).expect("connect mux");
+    for i in 0..4 {
+        mux.add(format!("pair-{i}"), lease_req(Some(target.clone()), true))
+            .expect("add pair place");
+    }
+    let mut targets: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let deadline = Instant::now() + T;
+    while targets.len() < 4 && Instant::now() < deadline {
+        if let Some(ev) = mux
+            .next_event(Some(Duration::from_millis(150)), &|| Ok(()))
+            .expect("next_event")
+        {
+            if let PlaceMuxEvent::Prepare {
+                client_id,
+                target: Some(t),
+                ..
+            } = ev
+            {
+                targets.insert(client_id, t.gpu_id);
+            }
+        }
+    }
+    assert_eq!(targets.len(), 4, "all 4 places must wake with targets: {targets:?}");
+    let count0 = targets.values().filter(|g| g.as_str() == "vast-pair:0").count();
+    let count1 = targets.values().filter(|g| g.as_str() == "vast-pair:1").count();
+    assert_eq!((count0, count1), (2, 2), "targets must spread evenly across both GPUs: {targets:?}");
+
+    // Cancel all 4 mux places cleanly so no detached places remain in the queue before testing
+    // admission tie-breaking on a clean 2-GPU pair.
+    for cid in targets.keys() {
+        mux.cancel(cid, "clean up mux places").expect("cancel mux place");
+    }
+    mux.close();
+
+    // Direct places on the same busy pair: p0 wakes for :0, p1 wakes for :1.
+    let p0 = Lease::place(h.sock(Who::Host), lease_req(Some(target.clone()), true), &|| Ok(()))
+        .unwrap()
+        .told(&|| Ok(()), &mut |_| {})
+        .unwrap();
+    let p1 = Lease::place(h.sock(Who::Host), lease_req(Some(target.clone()), true), &|| Ok(()))
+        .unwrap()
+        .told(&|| Ok(()), &mut |_| {})
+        .unwrap();
+    assert_eq!(p0.target().map(|t| t.gpu_id.as_str()), Some("vast-pair:0"));
+    assert_eq!(p1.target().map(|t| t.gpu_id.as_str()), Some("vast-pair:1"));
+    p0.leave("drop p0").unwrap();
+    // Free BOTH GPUs while p1 is still Preparing; then p1 sends Ready -> must pick vast-pair:1!
+    h.run_ok(Who::Host, &["cancel", &hold0.to_string()]);
+    h.run_ok(Who::Host, &["cancel", &hold1.to_string()]);
+    h.wait_job_state(Who::Host, hold0, "cancelled");
+    h.wait_job_state(Who::Host, hold1, "cancelled");
+    let mut lease1 = p1
+        .granted(
+            ReadyFigures {
+                vram: 0,
+                expected_runtime_secs: Some(30),
+                max_runtime_secs: None,
+                shutdown_grace_secs: Some(5.0),
+            },
+            |_| {},
+            &|| Ok(()),
+        )
+        .expect("p1 granted");
+    assert_eq!(
+        lease1.assignment.as_ref().map(|a| a.gpu_id.as_str()),
+        Some("vast-pair:1"),
+        "admission must prefer the job's pre-staged Prepare target GPU"
+    );
+    lease1.release();
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}

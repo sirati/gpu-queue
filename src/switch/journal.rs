@@ -57,6 +57,9 @@ impl Journal {
         if let Some(wait) = telling.shadow_wait_secs {
             value["shadow_wait_secs"] = json!(wait);
         }
+        if let Some(target) = &telling.target {
+            value["target_gpu_id"] = json!(target.gpu_id);
+        }
         value["prepare_lead_secs"] = json!(telling.prepare_lead_secs);
         value
     }

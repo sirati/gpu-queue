@@ -901,6 +901,8 @@ pub enum PlaceMuxEvent {
         client_id: String,
         job_id: u64,
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<GpuAssignment>,
     },
     Revoked {
         client_id: String,
@@ -1833,8 +1835,12 @@ pub enum ClientMsg {
         violation: Violation,
     },
     /// A place is told to prepare: it is among the first places of the line, or of its share.
+    /// When external lookahead wakes the place, `target` carries the matching external GPU's
+    /// `GpuAssignment` (including `endpoint`) so the client can pre-stage into remote host RAM.
     Prepare {
         prepare: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<GpuAssignment>,
     },
     /// A told place was revoked before its grant (for example, normal work or NInfer serving arrived while an
     /// `--idle-only` place was preparing).
@@ -2338,9 +2344,71 @@ mod place_protocol_tests {
         assert!(encoded.get("prepares").is_none() && encoded.get("share").is_none(), "{encoded}");
         let ready: Request = serde_json::from_value(serde_json::json!({"op": "ready", "vram": 0})).unwrap();
         assert!(matches!(ready, Request::Ready(ReadyFigures { vram: 0, expected_runtime_secs: None, .. })));
-        let prepare = serde_json::to_value(ClientMsg::Prepare { prepare: true }).unwrap();
+        let prepare = serde_json::to_value(ClientMsg::Prepare {
+            prepare: true,
+            target: None,
+        })
+        .unwrap();
         assert_eq!(prepare, serde_json::json!({"prepare": true}));
-        assert!(matches!(serde_json::from_value(prepare).unwrap(), ClientMsg::Prepare { prepare: true }));
+        assert!(matches!(
+            serde_json::from_value(prepare).unwrap(),
+            ClientMsg::Prepare {
+                prepare: true,
+                target: None
+            }
+        ));
+        let ext_target = GpuAssignment {
+            gpu_id: "vast-42:0".into(),
+            location: GpuLocation::External,
+            provider: Some("vast".into()),
+            instance_id: Some("inst-42".into()),
+            device_ordinal: Some(0),
+            endpoint: Some(serde_json::json!({"host": "10.0.0.42", "port": 22000})),
+        };
+        let prepare_ext = serde_json::to_value(ClientMsg::Prepare {
+            prepare: true,
+            target: Some(ext_target.clone()),
+        })
+        .unwrap();
+        assert_eq!(prepare_ext["prepare"], true);
+        assert_eq!(prepare_ext["target"]["gpu_id"], "vast-42:0");
+        assert_eq!(prepare_ext["target"]["location"], "external");
+        assert_eq!(prepare_ext["target"]["endpoint"]["port"], 22000);
+        match serde_json::from_value::<ClientMsg>(prepare_ext).unwrap() {
+            ClientMsg::Prepare {
+                prepare: true,
+                target: Some(t),
+            } => assert_eq!(t, ext_target),
+            other => panic!("unexpected prepare decode: {other:?}"),
+        }
+        let mux_local = serde_json::to_value(PlaceMuxEvent::Prepare {
+            client_id: "c1".into(),
+            job_id: 7,
+            handle: "s7".into(),
+            target: None,
+        })
+        .unwrap();
+        assert!(mux_local.get("target").is_none());
+        let mux_ext = serde_json::to_value(PlaceMuxEvent::Prepare {
+            client_id: "c2".into(),
+            job_id: 8,
+            handle: "s8".into(),
+            target: Some(ext_target.clone()),
+        })
+        .unwrap();
+        assert_eq!(mux_ext["target"]["gpu_id"], "vast-42:0");
+        match serde_json::from_value::<PlaceMuxEvent>(mux_ext).unwrap() {
+            PlaceMuxEvent::Prepare {
+                client_id,
+                job_id,
+                handle,
+                target,
+            } => {
+                assert_eq!((client_id.as_str(), job_id, handle.as_str()), ("c2", 8, "s8"));
+                assert_eq!(target, Some(ext_target));
+            }
+            other => panic!("unexpected mux prepare decode: {other:?}"),
+        }
     }
 }
 

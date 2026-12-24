@@ -2291,10 +2291,14 @@ async fn place_mux_session(
                         continue;
                     }
                     let event = match msg {
-                        ClientMsg::Prepare { prepare: true } => Some(PlaceMuxEvent::Prepare {
+                        ClientMsg::Prepare {
+                            prepare: true,
+                            target,
+                        } => Some(PlaceMuxEvent::Prepare {
                             client_id,
                             job_id,
                             handle,
+                            target,
                         }),
                         ClientMsg::Revoked { revoked } => {
                             active.remove(&client_id);
@@ -2858,10 +2862,16 @@ async fn external_provider_session(
                             let res = if needs_schedule {
                                 d.update(|s| super::external::update_telemetry(&d, s, conn_id, upd))
                             } else {
-                                d.observe(|s| super::external::update_telemetry(&d, s, conn_id, upd))
+                                let observed = d.observe(|s| {
+                                    super::external::update_telemetry(&d, s, conn_id, upd)
+                                });
+                                if matches!(observed, Ok(true)) {
+                                    d.update(|_| {});
+                                }
+                                observed
                             };
                             match res {
-                                Ok(()) => ProviderEvent::Ack {
+                                Ok(_) => ProviderEvent::Ack {
                                     op: "update_gpu_telemetry".into(),
                                     gpu_id: Some(gpu_id),
                                     ok: true,

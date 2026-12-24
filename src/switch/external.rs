@@ -631,11 +631,42 @@ impl ExternalGpu {
             && self.fits_budget(s, job).is_ok()
     }
 
-    /// True if this GPU slot is warm (`Ready` or `Cleaning` with active connection), satisfies
-    /// constraints, and has sufficient remaining budget for `job`.
+    /// True if this slot's endpoint marks it as observe-only (monitoring an externally managed
+    /// machine that will not accept queued work directly).
+    pub fn is_observe_only(&self) -> bool {
+        self.endpoint
+            .get("observe_only")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    }
+
+    /// True when a `Provisioning` external GPU should accept lookahead preparation while booting.
+    /// Defaults to true unless `endpoint.observe_only == true` or
+    /// `endpoint.allow_provisioning_lookahead == false`.
+    pub fn allows_provisioning_lookahead(&self) -> bool {
+        !self.is_observe_only()
+            && self
+                .endpoint
+                .get("allow_provisioning_lookahead")
+                .and_then(|v| v.as_bool())
+                != Some(false)
+    }
+
+    /// True when this GPU slot is connected and eligible to wake queued places ahead of admission:
+    /// `Ready`, `Cleaning`, or an actively booting non-observe-only `Provisioning` slot.
+    pub fn accepts_lookahead_now(&self) -> bool {
+        self.active_conn().is_some()
+            && !self.is_observe_only()
+            && (self.state.accepts_lookahead()
+                || (self.state == ExternalGpuState::Provisioning
+                    && self.allows_provisioning_lookahead()))
+    }
+
+    /// True if this GPU slot is warm or booting (`Ready`, `Cleaning`, or non-observe-only
+    /// `Provisioning` with an active connection), satisfies constraints, and has sufficient
+    /// remaining budget for `job`.
     pub fn matches_lookahead(&self, s: &State, job: &Job) -> bool {
-        self.state.accepts_lookahead()
-            && self.active_conn().is_some()
+        self.accepts_lookahead_now()
             && self.matches_job_constraints(job)
             && self.fits_budget(s, job).is_ok()
     }
@@ -1068,7 +1099,7 @@ pub fn update_telemetry(
     s: &mut State,
     conn_id: u64,
     upd: ExternalGpuTelemetryUpdate,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if let Some(p) = upd.power_watts {
         if !p.is_finite() || p < 0.0 {
             return Err("power_watts must be a non-negative finite number".into());
@@ -1110,6 +1141,23 @@ pub fn update_telemetry(
         }
     }
     let gpu_id = upd.gpu_id;
+    let sibling_count = {
+        let Some(existing) = s.external_gpus.get(&gpu_id) else {
+            return Err(format!("unknown external gpu_id {gpu_id:?}"));
+        };
+        let prov = existing.provider.clone();
+        let inst = existing.instance_id.clone();
+        s.external_gpus
+            .values()
+            .filter(|g| g.accepts_lookahead_now() && g.provider == prov && g.instance_id == inst)
+            .count()
+            .max(1)
+    };
+    let prev_lookahead = s
+        .external_gpus
+        .get(&gpu_id)
+        .map(|g| super::preparation::external_lookahead_depth(&d.config, g, sibling_count))
+        .unwrap_or(0);
     let gpu = s
         .external_gpus
         .get_mut(&gpu_id)
@@ -1192,6 +1240,9 @@ pub fn update_telemetry(
         }
     }
     let current_procs = gpu.telemetry.processes.clone();
+    let new_lookahead =
+        super::preparation::external_lookahead_depth(&d.config, gpu, sibling_count);
+    let lookahead_grew = new_lookahead > prev_lookahead;
     if persist {
         d.keep();
     }
@@ -1206,7 +1257,7 @@ pub fn update_telemetry(
         .map(|j| (j.side, j.id, j.handle.clone(), j.mode()))
         .collect();
     if active_jobs.is_empty() {
-        return Ok(());
+        return Ok(lookahead_grew);
     }
     let shared = active_jobs.len() > 1;
     let sole_exclusive = active_jobs.len() == 1 && active_jobs[0].3 == Mode::Exclusive;
@@ -1297,7 +1348,7 @@ pub fn update_telemetry(
             }
         }
     }
-    Ok(())
+    Ok(lookahead_grew)
 }
 
 /// Applies an autonomous secondary-queue event (`preempted`, `killed`, `failed`, `alert`)
@@ -1578,6 +1629,13 @@ fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
     };
     let mut affected = Vec::new();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
+        if job.state == JobState::Queued {
+            if let Some(place) = job.place.as_mut() {
+                if place.target.as_ref().is_some_and(|t| t.gpu_id == gpu_id) {
+                    place.target = None;
+                }
+            }
+        }
         if job.assigned_gpu.as_deref() != Some(gpu_id) {
             continue;
         }
@@ -1675,13 +1733,29 @@ pub fn has_waiter_for_gpu(s: &State, gpu_id: &str) -> bool {
 /// When `prefer_busy_only` is true, considers only `prefer_busy` external GPUs.
 /// Deterministic tie-break: `prefer_busy` first, then lower `cost_per_hour` (owned/unmetered = 0.0), then `gpu_id`.
 pub fn pick_external_gpu(s: &State, job: &Job, prefer_busy_only: bool) -> Option<String> {
+    let hinted_gpu = job
+        .place
+        .as_ref()
+        .and_then(|p| p.target.as_ref())
+        .map(|t| t.gpu_id.as_str());
+    let hinted_instance = job
+        .place
+        .as_ref()
+        .and_then(|p| p.target.as_ref())
+        .and_then(|t| Some((t.provider.as_deref()?, t.instance_id.as_deref()?)));
     s.external_gpus
         .values()
         .filter(|gpu| !prefer_busy_only || gpu.prefer_busy)
         .filter(|gpu| gpu.matches_job(s, job) && gpu.room_fits(s, job))
         .min_by(|a, b| {
+            let a_exact = hinted_gpu == Some(a.gpu_id.as_str());
+            let b_exact = hinted_gpu == Some(b.gpu_id.as_str());
+            let a_same_host = hinted_instance == Some((a.provider.as_str(), a.instance_id.as_str()));
+            let b_same_host = hinted_instance == Some((b.provider.as_str(), b.instance_id.as_str()));
             b.prefer_busy
                 .cmp(&a.prefer_busy)
+                .then_with(|| b_exact.cmp(&a_exact))
+                .then_with(|| b_same_host.cmp(&a_same_host))
                 .then_with(|| {
                     let pa = a.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);
                     let pb = b.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);

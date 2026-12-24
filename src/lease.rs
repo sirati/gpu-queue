@@ -337,6 +337,8 @@ struct Session {
     kept: VecDeque<String>,
     /// gpu-switch told this place to prepare.
     told: bool,
+    /// Optional external GPU target hint received on `ClientMsg::Prepare` (or preparation summary).
+    prepare_target: Option<crate::protocol::GpuAssignment>,
     /// Why the last preparation report failed.
     failure: Option<PlaceError>,
     /// What a told place last declared, declared again to a gpu-switch that comes back without it.
@@ -486,6 +488,11 @@ impl Session {
         self.job = job;
         if self.told && reply["reregistered"] == true {
             return Err(PlaceError::Lost);
+        }
+        if self.prepare_target.is_none() {
+            self.prepare_target = reply["preparation"]
+                .get("target")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
         }
         let waiting = self.waiting.clone().map(|(reason, parked)| Request::PreparationWait { reason, parked });
         let ready = self
@@ -703,6 +710,9 @@ pub struct PlaceHandover {
     /// none, written by a `gpu-run` that kept none, is unreported.
     #[serde(default)]
     pub capability: Capability,
+    /// Optional external GPU target hint assigned when external lookahead woke this place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::protocol::GpuAssignment>,
 }
 
 /// The environment variable through which `gpu-run place` hands its told place to the program it executes.
@@ -723,8 +733,12 @@ impl Placed {
         loop {
             let line = session.line(check)?;
             match serde_json::from_str::<ClientMsg>(&line) {
-                Ok(ClientMsg::Prepare { prepare: true }) => {
+                Ok(ClientMsg::Prepare {
+                    prepare: true,
+                    target,
+                }) => {
                     session.told = true;
+                    session.prepare_target = target;
                     return Ok(Told(session));
                 }
                 Ok(ClientMsg::Revoked { revoked }) => return Err(PlaceError::Revoked(revoked)),
@@ -756,6 +770,11 @@ impl Told {
             }
             handover.request.resume = Some(job.resume.clone());
             let notices = Notices::of(job.device_loss_protocol);
+            let prepare_target = handover.target.or_else(|| {
+                reply["preparation"]
+                    .get("target")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            });
             return Ok(Told(Session {
                 socket: handover.socket,
                 request: handover.request,
@@ -765,6 +784,7 @@ impl Told {
                 job,
                 kept: VecDeque::new(),
                 told: true,
+                prepare_target,
                 failure: None,
                 waiting: None,
                 ready: None,
@@ -807,6 +827,7 @@ impl Told {
             job: handover.job,
             kept: VecDeque::new(),
             told: true,
+            prepare_target: handover.target,
             failure: None,
             waiting: None,
             ready: None,
@@ -837,6 +858,7 @@ impl Told {
             kept,
             notices,
             revoked,
+            prepare_target,
             ..
         } = self.0;
         let mut unread: Vec<u8> = kept.into_iter().flat_map(String::into_bytes).collect();
@@ -861,7 +883,13 @@ impl Told {
             request,
             unread,
             capability: notices.capability(),
+            target: prepare_target,
         }
+    }
+
+    /// Optional external GPU target hint assigned when external lookahead woke this place.
+    pub fn target(&self) -> Option<&crate::protocol::GpuAssignment> {
+        self.0.prepare_target.as_ref()
     }
 
     /// The live session descriptor for `select`/`poll` wakeups while preparing (pair with [`Told::revoked`]).
@@ -1123,6 +1151,7 @@ impl Lease {
             job,
             kept: VecDeque::new(),
             told: false,
+            prepare_target: None,
             failure: None,
             waiting: None,
             ready: None,
@@ -1408,12 +1437,14 @@ pub struct PlaceMuxAdded {
     pub client_id: String,
     pub job: LeaseJob,
     pub told: bool,
+    pub target: Option<crate::protocol::GpuAssignment>,
 }
 
 #[derive(Clone)]
 struct TrackedPlace {
     request: LeaseRequest,
     told: bool,
+    target: Option<crate::protocol::GpuAssignment>,
 }
 
 enum MuxOpenError {
@@ -1639,9 +1670,14 @@ impl PlaceMux {
 
     fn note_event(&mut self, event: &PlaceMuxEvent) {
         match event {
-            PlaceMuxEvent::Prepare { client_id, .. } => {
+            PlaceMuxEvent::Prepare {
+                client_id, target, ..
+            } => {
                 if let Some(entry) = self.tracked.get_mut(client_id) {
                     entry.told = true;
+                    if target.is_some() {
+                        entry.target = target.clone();
+                    }
                 }
             }
             PlaceMuxEvent::Revoked { client_id, .. } | PlaceMuxEvent::Closed { client_id, .. } => {
@@ -1787,7 +1823,7 @@ impl PlaceMux {
                         Ok(other) => {
                             let other_cid = mux_event_client_id(&other);
                             match &other {
-                                PlaceMuxEvent::Prepare { .. } => {
+                                PlaceMuxEvent::Prepare { target, .. } => {
                                     if restored.get(other_cid).is_some_and(|e| e.told)
                                         || (other_cid == client_id && entry.told)
                                     {
@@ -1795,6 +1831,9 @@ impl PlaceMux {
                                     }
                                     if let Some(e) = restored.get_mut(other_cid) {
                                         e.told = true;
+                                        if target.is_some() {
+                                            e.target = target.clone();
+                                        }
                                     }
                                 }
                                 PlaceMuxEvent::Revoked { .. } | PlaceMuxEvent::Closed { .. } => {
@@ -1894,18 +1933,24 @@ impl PlaceMux {
                         .as_ref()
                         .and_then(|p| p["told"].as_bool())
                         .unwrap_or(false);
+                    let target: Option<crate::protocol::GpuAssignment> = preparation
+                        .as_ref()
+                        .and_then(|p| p.get("target"))
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
                     request.resume = Some(job.resume.clone());
                     self.tracked.insert(
                         client_id.clone(),
                         TrackedPlace {
                             request,
                             told,
+                            target: target.clone(),
                         },
                     );
                     return Ok(PlaceMuxAdded {
                         client_id,
                         job,
                         told,
+                        target,
                     });
                 }
                 Ok(PlaceMuxEvent::Error {
@@ -2033,6 +2078,7 @@ impl PlaceMux {
                         request: entry.request,
                         unread: Vec::new(),
                         capability,
+                        target: entry.target,
                     });
                 }
                 Ok(PlaceMuxEvent::Error {
@@ -2573,6 +2619,7 @@ mod place_tests {
             request: request(true),
             unread: Vec::new(),
             capability: Capability::Reportable,
+            target: None,
         })
         .unwrap();
         text.as_object_mut().unwrap().remove("capability");

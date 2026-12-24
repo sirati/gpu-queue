@@ -2887,7 +2887,13 @@ mod tests {
             let places: Vec<u64> = (0..6).map(|_| line.place("a")).collect();
             line.schedule();
             assert_eq!(line.told_ids(&places), places[..4]);
-            assert!(matches!(line.clients[0].try_recv(), Ok(ClientMsg::Prepare { prepare: true })));
+            assert!(matches!(
+                line.clients[0].try_recv(),
+                Ok(ClientMsg::Prepare {
+                    prepare: true,
+                    target: None
+                })
+            ));
             assert!(line.clients[4].try_recv().is_err() || line.job(places[4], |j| j.reason.clone()).unwrap().starts_with("placed: position"));
             line.ready(places[0]).unwrap();
             line.schedule();
@@ -6971,7 +6977,13 @@ mod tests {
                 });
                 let mut saw_prepare = false;
                 while let Ok(msg) = rx1.try_recv() {
-                    if matches!(msg, ClientMsg::Prepare { prepare: true }) {
+                    if matches!(
+                        msg,
+                        ClientMsg::Prepare {
+                            prepare: true,
+                            target: None
+                        }
+                    ) {
                         saw_prepare = true;
                     }
                 }
@@ -8124,6 +8136,243 @@ mod tests {
                 );
                 d.with(|s| schedule_at(&d, s, t1));
                 assert_eq!(d.with(|s| s.job(SIDE, b).unwrap().state), JobState::Queued);
+            }
+
+            #[test]
+            fn external_lookahead_decoupled_from_local_max_host_and_ready_brakes_but_honors_local_reserve() {
+                use crate::protocol::{
+                    ExecutionTarget, ExternalGpuRegistration, ExternalGpuState, ReadyFigures,
+                };
+                use tokio::sync::mpsc;
+
+                const GIB_KIB: u64 = 1024 * 1024;
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "preparation_places": 4,
+                    "preparation_max_jobs": 8,
+                    "preparation_memory_throttle": true,
+                }));
+                let t0 = Instant::now();
+                // 91 GiB host with 40 GiB available -> local max_host_bytes=24 GiB, reserve=16 GiB.
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 40 * GIB_KIB));
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        memory: Some((32 * GIB, 32 * GIB)),
+                        ..Default::default()
+                    },
+                    t0,
+                );
+
+                // Occupy the local GPU with a 600s exclusive job.
+                let (local_hold, _rl) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(600),
+                        ..spec(Some("local_hold"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.job(SIDE, local_hold).unwrap().state), JobState::Running);
+
+                // Register a 168 GiB remote-RAM external GPU (lookahead depth = 32) and occupy it.
+                let (prov_tx, _prov_rx) = mpsc::unbounded_channel();
+                let uid = match SIDE {
+                    Side::Host(u) => u,
+                    Side::Container => 1000,
+                };
+                d.with(|s| {
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        1,
+                        uid,
+                        prov_tx,
+                        ExternalGpuRegistration {
+                            gpu_id: "vast-ram:0".into(),
+                            provider: "vast".into(),
+                            instance_id: "inst-ram".into(),
+                            device_ordinal: 0,
+                            name: "NVIDIA RTX PRO 6000".into(),
+                            gpu_class: Some("rtx_pro_6000".into()),
+                            compute_cap: [12, 0],
+                            sm_count: Some(188),
+                            vram_total_bytes: 96 * GIB,
+                            pcie_bw_gbps: Some(64.0),
+                            billing: None,
+                            host_ram_total_bytes: Some(168 * GIB),
+                            host_ram_used_bytes: Some(10 * GIB),
+                            rented_since: None,
+                            trusted: false,
+                            interruptible: false,
+                            prefer_busy: true,
+                            verify_on_release: true,
+                            authorized_sides: vec!["self".into()],
+                            allowed_runners: vec!["opsec".into()],
+                            allowed_categories: None,
+                            state: ExternalGpuState::Ready,
+                            note: None,
+                            endpoint: serde_json::json!({"host": "10.0.0.88", "port": 22088}),
+                        },
+                    )
+                    .unwrap();
+                });
+                let ext_target = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    ..Default::default()
+                };
+                let (ext_hold, _re) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(600),
+                        execution_target: Some(ext_target.clone()),
+                        ..spec(Some("ext_hold"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.job(SIDE, ext_hold).unwrap().state), JobState::Running);
+
+                // Enqueue 20 external places (exceeding local max_host_bytes=24 GiB if charged 2 GiB
+                // and exceeding local preparation_max_jobs=8 / max_ready_jobs=4): all 20 must wake
+                // with target=vast-ram:0.
+                let mut ext_ids = Vec::new();
+                let mut ext_rxs = Vec::new();
+                for i in 0..20 {
+                    let (id, rx) = enter(
+                        &d,
+                        SIDE,
+                        JobSpec {
+                            mode: Mode::Exclusive,
+                            vram: 0,
+                            expected_runtime_secs: Some(30),
+                            execution_target: Some(ext_target.clone()),
+                            ..spec(Some(&format!("ext_{i}")))
+                        },
+                        true,
+                        None,
+                    );
+                    ext_ids.push(id);
+                    ext_rxs.push(rx);
+                }
+                d.with(|s| schedule_at(&d, s, t0));
+                for (i, (&id, rx)) in ext_ids.iter().zip(ext_rxs.iter_mut()).enumerate() {
+                    let tgt = d.with(|s| {
+                        s.job(SIDE, id)
+                            .unwrap()
+                            .place
+                            .as_ref()
+                            .unwrap()
+                            .target
+                            .as_ref()
+                            .map(|t| t.gpu_id.clone())
+                    });
+                    assert_eq!(tgt.as_deref(), Some("vast-ram:0"), "place {i} must wake with target");
+                    let mut saw_prepare = false;
+                    while let Ok(msg) = rx.try_recv() {
+                        if let ClientMsg::Prepare {
+                            prepare: true,
+                            target: Some(t),
+                        } = msg
+                        {
+                            assert_eq!(t.gpu_id, "vast-ram:0");
+                            saw_prepare = true;
+                        }
+                    }
+                    assert!(saw_prepare, "place {i} must receive Prepare with target");
+                }
+
+                // Mark 18 external places Ready (simulating remote pre-staging) and enqueue 4 more:
+                // local max_ready_jobs brake (4) must NOT block them.
+                d.with(|s| {
+                    for &id in &ext_ids[..18] {
+                        let job = s.job_mut(SIDE, id).unwrap();
+                        crate::switch::preparation::ready(
+                            job,
+                            ReadyFigures {
+                                vram: 0,
+                                expected_runtime_secs: Some(30),
+                                max_runtime_secs: None,
+                                shutdown_grace_secs: Some(5.0),
+                            },
+                        )
+                        .unwrap();
+                    }
+                });
+                let mut more_ids = Vec::new();
+                for i in 20..24 {
+                    let (id, _rx) = enter(
+                        &d,
+                        SIDE,
+                        JobSpec {
+                            mode: Mode::Exclusive,
+                            vram: 0,
+                            expected_runtime_secs: Some(30),
+                            execution_target: Some(ext_target.clone()),
+                            ..spec(Some(&format!("ext_{i}")))
+                        },
+                        true,
+                        None,
+                    );
+                    more_ids.push(id);
+                }
+                d.with(|s| schedule_at(&d, s, t0));
+                for &id in &more_ids {
+                    assert!(
+                        d.with(|s| s.job(SIDE, id).unwrap().place.as_ref().unwrap().told()),
+                        "local max_ready_jobs must not throttle external lookahead"
+                    );
+                }
+
+                // Tighten local host MemAvailable below reserve (15 GiB < 16 GiB reserve):
+                // new external places MUST pause so papa never OOMs!
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 15 * GIB_KIB));
+                let (oom_guard_id, _rx_oom) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(30),
+                        execution_target: Some(ext_target.clone()),
+                        ..spec(Some("ext_oom_guard"))
+                    },
+                    true,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert!(
+                    !d.with(|s| s.job(SIDE, oom_guard_id).unwrap().place.as_ref().unwrap().told()),
+                    "local MemAvailable below reserve_bytes must halt external lookahead to protect papa"
+                );
+
+                // Restore local MemAvailable above reserve: guarded place wakes immediately!
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 40 * GIB_KIB));
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(
+                    d.with(|s| s
+                        .job(SIDE, oom_guard_id)
+                        .unwrap()
+                        .place
+                        .as_ref()
+                        .unwrap()
+                        .target
+                        .as_ref()
+                        .map(|t| t.gpu_id.clone())),
+                    Some("vast-ram:0".into())
+                );
             }
         }
     }

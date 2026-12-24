@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    now_unix, Blocker, BlockerKind, Category, ClientMsg, JobSpec, JobState, Mode, PreparationView,
-    ProcessIdentity, ReadyFigures,
+    now_unix, Blocker, BlockerKind, Category, ClientMsg, ExternalGpuState, GpuAssignment,
+    GpuLocation, JobSpec, JobState, Mode, PreparationView, ProcessIdentity, ReadyFigures,
 };
 use crate::switch::config::{secs, SwitchConfig};
 use crate::switch::daemon::Daemon;
+use crate::switch::external::ExternalGpu;
 use crate::switch::room::{self, Holder};
 use crate::switch::state::{Entry, Job, NPhase, Party, Side, State};
 
@@ -43,6 +44,10 @@ pub struct Place {
     /// Why its preparation waits, while it does.
     pub waiting: Option<String>,
     pub parked: bool,
+    /// Optional external GPU target hint assigned when external lookahead told this place.
+    /// Persisted in `state.json` so reattaching clients receive the same target on replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<GpuAssignment>,
     /// Auto-parked after blocking runnable ready jobs for `preparation_stall_secs`; never persisted across
     /// restarts so a reattached place gets a fresh grace window.
     #[serde(skip)]
@@ -148,6 +153,7 @@ pub struct Telling {
     pub wave: usize,
     pub shadow_wait_secs: Option<f64>,
     pub prepare_lead_secs: f64,
+    pub target: Option<GpuAssignment>,
 }
 
 impl Telling {
@@ -500,12 +506,15 @@ pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
 }
 
 /// Host-RAM telling guard: enforces a ceiling on total declared host RAM held across all counted
-/// queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
+/// local queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
 /// only `Preparing` (not yet `Ready`) jobs so already-allocated `Ready` RSS is never double-counted.
+/// External lookahead is decoupled from `max_host_bytes` and checks only `external_reserve_bytes`
+/// against `MemAvailable` to protect the local host against OOM.
 #[derive(Debug, Clone, Copy)]
 struct HostRamBudget {
     max_host_bytes: Option<u64>,
     reserve_bytes: Option<u64>,
+    external_reserve_bytes: Option<u64>,
     avail_bytes: Option<u64>,
 }
 
@@ -524,9 +533,15 @@ impl HostRamBudget {
                 .then(|| meminfo_bytes.map(|(tot, _)| (16 * GIB).min(tot / 4)))
                 .flatten()
         });
+        let external_reserve_bytes = cfg.preparation_host_reserve_bytes.or_else(|| {
+            cfg.preparation_memory_throttle
+                .then(|| meminfo_bytes.map(|(tot, _)| (16 * GIB).min(tot / 4)))
+                .flatten()
+        });
         Self {
             max_host_bytes,
             reserve_bytes,
+            external_reserve_bytes,
             avail_bytes: meminfo_bytes.map(|(_, avail)| avail),
         }
     }
@@ -566,6 +581,61 @@ impl HostRamBudget {
         }
         true
     }
+
+    /// External lookahead bypasses the local `max_host_bytes` ceiling (payloads pre-stage into
+    /// abundant remote host RAM) while still enforcing `reserve_bytes` against local `MemAvailable`
+    /// so the local host never OOMs, even if local NVML wave mode is inactive.
+    fn allows_external_reserve_only(&self, next_bytes: u64, total_preparing_bytes: u64) -> bool {
+        if let (Some(reserve), Some(avail)) = (self.external_reserve_bytes, self.avail_bytes) {
+            if avail.saturating_sub(total_preparing_bytes) < reserve.saturating_add(next_bytes) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Computes how many queued places may be prepared ahead for one active external GPU slot.
+/// Uses `external_preparation_places_per_gpu` (default 8) as the baseline, scales up with
+/// reported remote free host RAM (`host_ram_total_bytes - host_ram_used_bytes`) up to
+/// `effective_external_preparation_max_places_per_gpu()` (default 32), clamps down when remote
+/// host RAM is tight (keeping at least 1 slot when enabled so an idle paid GPU is not starved),
+/// and caps `Provisioning` slots at the base depth while booting.
+pub(crate) fn external_lookahead_depth(
+    cfg: &SwitchConfig,
+    gpu: &ExternalGpu,
+    sibling_gpus_on_machine: usize,
+) -> usize {
+    let base = cfg.external_preparation_places_per_gpu;
+    if base == 0 || !gpu.accepts_lookahead_now() {
+        return 0;
+    }
+    let max_places = cfg
+        .effective_external_preparation_max_places_per_gpu()
+        .max(base);
+    let ceiling = if gpu.state == ExternalGpuState::Provisioning {
+        base
+    } else {
+        max_places
+    };
+    let remote_total = gpu
+        .telemetry
+        .host_ram_total_bytes
+        .or(gpu.host_ram_total_bytes)
+        .filter(|&t| t > 0);
+    let Some(total) = remote_total else {
+        return base.min(ceiling);
+    };
+    let used = gpu.telemetry.host_ram_used_bytes.unwrap_or(0);
+    let free = total.saturating_sub(used);
+    let reserve = cfg
+        .external_preparation_remote_ram_reserve_bytes
+        .min(total / 4);
+    let usable = free.saturating_sub(reserve);
+    let usable_per_gpu = usable / (sibling_gpus_on_machine.max(1) as u64);
+    let per_job = cfg.external_preparation_remote_bytes_per_job.max(1);
+    let ram_slots = (usable_per_gpu / per_job) as usize;
+    ram_slots.clamp(1, ceiling)
 }
 
 /// Elapsed preparation time after which an empty GPU (`running == 0`, zero ready jobs) wakes one
@@ -1243,6 +1313,19 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             .host_memory_bytes
             .unwrap_or(d.config.preparation_default_host_bytes)
     };
+    let external_job_local_bytes = |j: &Job| {
+        j.spec
+            .host_memory_bytes
+            .or_else(|| j.ready_charge(now).filter(|&b| b > 0))
+            .unwrap_or(d.config.external_preparation_local_bytes_per_job)
+    };
+    let is_external_targeted = |j: &Job| {
+        !j.allows_local()
+            || j.place
+                .as_ref()
+                .and_then(|p| p.target.as_ref())
+                .is_some_and(|t| t.location == GpuLocation::External)
+    };
     let now_ts = now_unix();
     let mut total_told_host_bytes = 0u64;
     let mut total_preparing_host_bytes = 0u64;
@@ -1259,24 +1342,32 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         if j.spec.idle_only {
             continue;
         }
-        if j.admissible() {
+        let ext_targeted = is_external_targeted(j);
+        if j.admissible() && !ext_targeted && j.allows_local() {
             any_ready_normal_queued = true;
         }
         if j.counted() {
-            let hb = if j.admissible() {
-                j.ready_charge(now)
-                    .filter(|&b| b > 0)
-                    .unwrap_or_else(|| job_host_bytes(j))
+            if ext_targeted {
+                if !j.admissible() {
+                    total_preparing_host_bytes =
+                        total_preparing_host_bytes.saturating_add(external_job_local_bytes(j));
+                }
             } else {
-                job_host_bytes(j)
-            };
-            total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
-            if !j.admissible() {
-                total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
-                if j.allows_local() {
-                    if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
-                        preparing_local_count += 1;
-                        min_preparing_age_secs = min_preparing_age_secs.min(age);
+                let hb = if j.admissible() {
+                    j.ready_charge(now)
+                        .filter(|&b| b > 0)
+                        .unwrap_or_else(|| job_host_bytes(j))
+                } else {
+                    job_host_bytes(j)
+                };
+                total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
+                if !j.admissible() {
+                    total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
+                    if j.allows_local() {
+                        if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
+                            preparing_local_count += 1;
+                            min_preparing_age_secs = min_preparing_age_secs.min(age);
+                        }
                     }
                 }
             }
@@ -1297,6 +1388,96 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let mut host_ram_blocked_ahead = false;
     let mut untold_wave_ahead = false;
 
+    // External GPU lookahead state: scales per GPU from reported remote host RAM, decoupled from
+    // local `max_host_bytes` and `max_ready_jobs`, while still protecting local RAM via `reserve_bytes`.
+    let external_lookahead_enabled = !s.external_gpus.is_empty()
+        && d.config.external_preparation_places_per_gpu > 0
+        && (places > 0 || per_share > 0);
+    let mut ext_capacity: HashMap<String, usize> = HashMap::new();
+    let mut ext_used: HashMap<String, usize> = HashMap::new();
+    if external_lookahead_enabled {
+        let mut sibling_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        for gpu in s.external_gpus.values().filter(|g| g.accepts_lookahead_now()) {
+            *sibling_counts
+                .entry((gpu.provider.as_str(), gpu.instance_id.as_str()))
+                .or_default() += 1;
+        }
+        for gpu in s.external_gpus.values().filter(|g| g.accepts_lookahead_now()) {
+            let siblings = sibling_counts
+                .get(&(gpu.provider.as_str(), gpu.instance_id.as_str()))
+                .copied()
+                .unwrap_or(1);
+            let cap = external_lookahead_depth(&d.config, gpu, siblings);
+            if cap > 0 {
+                ext_capacity.insert(gpu.gpu_id.clone(), cap);
+                ext_used.insert(gpu.gpu_id.clone(), 0);
+            }
+        }
+        // Credit already-told/ready queued places with an explicit external target first.
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            let Some(job) = s.job(side, id) else { continue };
+            if !job.allows_external() || job.spec.idle_only {
+                continue;
+            }
+            let Some(place) = job
+                .place
+                .as_ref()
+                .filter(|p| p.told() && !p.parked && !p.stalled)
+            else {
+                continue;
+            };
+            if let Some(target) = &place.target {
+                if let Some(used) = ext_used.get_mut(&target.gpu_id) {
+                    *used = used.saturating_add(1);
+                }
+            }
+        }
+        // Credit already-told allow_external places without an explicit target (e.g. legacy or
+        // locally-woken hybrid places) against the least-filled matching external GPU.
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            let Some(job) = s.job(side, id) else { continue };
+            if !job.allows_external() || job.spec.idle_only {
+                continue;
+            }
+            let Some(place) = job
+                .place
+                .as_ref()
+                .filter(|p| p.told() && !p.parked && !p.stalled)
+            else {
+                continue;
+            };
+            if place.target.is_some() {
+                continue;
+            }
+            if let Some(gpu_id) = s
+                .external_gpus
+                .values()
+                .filter(|g| {
+                    let used = ext_used.get(&g.gpu_id).copied().unwrap_or(0);
+                    let cap = ext_capacity.get(&g.gpu_id).copied().unwrap_or(0);
+                    used < cap && g.matches_lookahead(s, job)
+                })
+                .min_by_key(|g| {
+                    (
+                        ext_used.get(&g.gpu_id).copied().unwrap_or(0),
+                        g.gpu_id.clone(),
+                    )
+                })
+                .map(|g| g.gpu_id.clone())
+            {
+                if let Some(used) = ext_used.get_mut(&gpu_id) {
+                    *used = used.saturating_add(1);
+                }
+            }
+        }
+    }
+
     let mut counted = 0usize;
     let mut by_share: HashMap<String, usize> = HashMap::new();
     let mut ahead: BTreeSet<String> = BTreeSet::new();
@@ -1314,8 +1495,115 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let mut wave0_fifo_floor = 0.0_f64;
     let mut shared_fifo_floor = Horizon::Secs(0.0);
     let mut open_wave: Option<OpenWave> = None;
-    let mut told = Vec::new();
-    let mut untold = HashMap::new();
+    let mut told: Vec<(Side, u64, Telling)> = Vec::new();
+    let mut untold: HashMap<(Side, u64), Blocker> = HashMap::new();
+    let mut already_told: HashSet<(Side, u64)> = HashSet::new();
+
+    let run_external_pass = |prefer_external_only: bool,
+                             told: &mut Vec<(Side, u64, Telling)>,
+                             untold: &mut HashMap<(Side, u64), Blocker>,
+                             already_told: &mut HashSet<(Side, u64)>,
+                             ext_used: &mut HashMap<String, usize>,
+                             total_preparing_host_bytes: &mut u64| {
+        if ext_capacity.is_empty() {
+            return;
+        }
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            if already_told.contains(&(side, id)) {
+                continue;
+            }
+            let Some(job) = s.job(side, id) else { continue };
+            if job.spec.idle_only || !job.allows_external() {
+                continue;
+            }
+            let waiting_untold = job.place.as_ref().is_some_and(|p| !p.told());
+            if !waiting_untold {
+                continue;
+            }
+            if prefer_external_only && job.allows_local() && !job.prefers_external() {
+                continue;
+            }
+            let require_prefer_busy = prefer_external_only && job.allows_local();
+            let matching_gpu = s
+                .external_gpus
+                .values()
+                .filter(|g| {
+                    let used = ext_used.get(&g.gpu_id).copied().unwrap_or(0);
+                    let cap = ext_capacity.get(&g.gpu_id).copied().unwrap_or(0);
+                    used < cap
+                        && (!require_prefer_busy || g.prefer_busy)
+                        && g.matches_lookahead(s, job)
+                })
+                .min_by_key(|g| {
+                    let state_rank: u8 = if g.state.admits_new() && g.room_fits(s, job) {
+                        0
+                    } else if g.state.admits_new() {
+                        1
+                    } else if g.state == ExternalGpuState::Cleaning {
+                        2
+                    } else {
+                        3
+                    };
+                    let used = ext_used.get(&g.gpu_id).copied().unwrap_or(0);
+                    (state_rank, !g.prefer_busy, used, g.gpu_id.clone())
+                });
+            let Some(gpu) = matching_gpu else {
+                continue;
+            };
+            let gpu_id = gpu.gpu_id.clone();
+            let cap = ext_capacity.get(&gpu_id).copied().unwrap_or(0);
+            let is_free_now = gpu.state.admits_new() && gpu.room_fits(s, job);
+            let next_local_bytes = external_job_local_bytes(job);
+            if !host_budget
+                .allows_external_reserve_only(next_local_bytes, *total_preparing_host_bytes)
+            {
+                continue;
+            }
+            let target = gpu.assignment();
+            *total_preparing_host_bytes =
+                total_preparing_host_bytes.saturating_add(next_local_bytes);
+            if let Some(used) = ext_used.get_mut(&gpu_id) {
+                *used = used.saturating_add(1);
+            }
+            already_told.insert((side, id));
+            untold.remove(&(side, id));
+            told.push((
+                side,
+                id,
+                Telling {
+                    counted_ahead: 0,
+                    counted_share_ahead: 0,
+                    places: cap,
+                    per_share,
+                    wave: 0,
+                    shadow_wait_secs: is_free_now.then_some(0.0),
+                    prepare_lead_secs: job
+                        .spec
+                        .prepare_lead_secs
+                        .unwrap_or(d.config.preparation_lead_secs),
+                    target: Some(target),
+                },
+            ));
+        }
+    };
+
+    // Pass 1 (external-priority lookahead): mirror `schedule_at`'s Pass 1 by waking external-only
+    // places and `prefer_external` places matching `prefer_busy` external GPUs with `target` hints
+    // before local lookahead runs, keeping paid external capacity fed with 0 ms pre-staging.
+    run_external_pass(
+        true,
+        &mut told,
+        &mut untold,
+        &mut already_told,
+        &mut ext_used,
+        &mut total_preparing_host_bytes,
+    );
+
+    // Pass 2 (local GPU wave lookahead): skips external-only and already external-targeted places
+    // so external pre-staging never trips local `max_host_bytes` or `max_ready_jobs`.
     for (_, entry) in s.line() {
         let Entry::Job(side, id) = entry else {
             counted += 1;
@@ -1344,7 +1632,11 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             continue;
         };
         let Some(job) = s.job(side, id) else { continue };
-        if !job.allows_local() || super::external::local_hardware_match(s, job).is_err() {
+        if !job.allows_local()
+            || is_external_targeted(job)
+            || already_told.contains(&(side, id))
+            || super::external::local_hardware_match(s, job).is_err()
+        {
             continue;
         }
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
@@ -1667,6 +1959,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     Horizon::Unknown => None,
                 }
             };
+            already_told.insert((side, id));
             told.push((
                 side,
                 id,
@@ -1678,6 +1971,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     wave: wave_index,
                     shadow_wait_secs,
                     prepare_lead_secs: lead,
+                    target: None,
                 },
             ));
         } else if waiting_untold {
@@ -1786,111 +2080,24 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             }
         }
     }
-    // External GPU lookahead: wake untold allow_external places for ready external GPUs even while the local
-    // GPU is occupied, keeping paid external capacity fed without blocking local waves.
-    if !s.external_gpus.is_empty() && (places > 0 || per_share > 0) {
-        let mut already_told: HashSet<(Side, u64)> =
-            told.iter().map(|(side, id, _)| (*side, *id)).collect();
-        let per_gpu_lookahead = places.max(2);
-        let mut ext_budget: HashMap<String, usize> = s
-            .external_gpus
-            .values()
-            .filter(|gpu| gpu.state.accepts_lookahead() && gpu.active_conn().is_some())
-            .map(|gpu| (gpu.gpu_id.clone(), per_gpu_lookahead))
-            .collect();
-        // Count already-told/ready queued places matching external GPUs against their lookahead budgets.
-        for (_, entry) in s.line() {
-            let Entry::Job(side, id) = entry else {
-                continue;
-            };
-            let Some(job) = s.job(side, id) else { continue };
-            if !job.allows_external() || job.spec.idle_only {
-                continue;
-            }
-            let counted_place = job.place.as_ref().is_some_and(|p| p.told() && !p.parked && !p.stalled)
-                || already_told.contains(&(side, id));
-            if !counted_place {
-                continue;
-            }
-            if let Some(gpu_id) = s
-                .external_gpus
-                .values()
-                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_lookahead(s, job))
-                .map(|g| g.gpu_id.clone())
-                .next()
-            {
-                if let Some(rem) = ext_budget.get_mut(&gpu_id) {
-                    *rem = rem.saturating_sub(1);
-                }
-            }
-        }
-        for (_, entry) in s.line() {
-            let Entry::Job(side, id) = entry else {
-                continue;
-            };
-            if already_told.contains(&(side, id)) {
-                continue;
-            }
-            let Some(job) = s.job(side, id) else { continue };
-            if job.spec.idle_only || !job.allows_external() {
-                continue;
-            }
-            let waiting_untold = job.place.as_ref().is_some_and(|p| !p.told());
-            if !waiting_untold {
-                continue;
-            }
-            let matching_gpu = s
-                .external_gpus
-                .values()
-                .filter(|g| ext_budget.get(&g.gpu_id).copied().unwrap_or(0) > 0 && g.matches_lookahead(s, job))
-                .min_by_key(|g| {
-                    (
-                        !(g.state.admits_new() && g.room_fits(s, job)),
-                        !g.prefer_busy,
-                        g.gpu_id.clone(),
-                    )
-                });
-            let Some(gpu) = matching_gpu else {
-                continue;
-            };
-            let gpu_id = gpu.gpu_id.clone();
-            let is_free_now = gpu.state.admits_new() && gpu.room_fits(s, job);
-            let next_host_bytes = job_host_bytes(job);
-            let eff = if is_free_now { 0 } else { 1 };
-            if !host_budget.allows(eff, next_host_bytes, total_told_host_bytes, total_preparing_host_bytes) {
-                continue;
-            }
-            total_told_host_bytes = total_told_host_bytes.saturating_add(next_host_bytes);
-            total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(next_host_bytes);
-            if let Some(rem) = ext_budget.get_mut(&gpu_id) {
-                *rem = rem.saturating_sub(1);
-            }
-            already_told.insert((side, id));
-            untold.remove(&(side, id));
-            told.push((
-                side,
-                id,
-                Telling {
-                    counted_ahead: 0,
-                    counted_share_ahead: 0,
-                    places: per_gpu_lookahead,
-                    per_share,
-                    wave: 0,
-                    shadow_wait_secs: is_free_now.then_some(0.0),
-                    prepare_lead_secs: job
-                        .spec
-                        .prepare_lead_secs
-                        .unwrap_or(d.config.preparation_lead_secs),
-                },
-            ));
-        }
-    }
+    // Pass 3 (external spillover lookahead): wake any remaining untold `allow_external` places
+    // (such as `prefer_external = false` jobs when local waves are full/busy) onto matching
+    // external GPUs with remaining lookahead budget.
+    run_external_pass(
+        false,
+        &mut told,
+        &mut untold,
+        &mut already_told,
+        &mut ext_used,
+        &mut total_preparing_host_bytes,
+    );
     let mut records = Vec::new();
     for (side, id, telling) in &told {
         let job = s.job_mut(*side, *id).expect("waiting job");
         let place = job.place.as_mut().expect("a place");
         place.told_at = Some(now_unix());
         place.told_instant = Some(now);
+        place.target = telling.target.clone();
         d.keep();
         records.push(super::journal::Journal::told_entry(job, telling));
     }
@@ -1913,7 +2120,11 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
 
 /// Tells the place's client to prepare: at telling, and again to a client that reattached.
 pub fn prepare(job: &Job) {
-    job.send_client(ClientMsg::Prepare { prepare: true });
+    let target = job.place.as_ref().and_then(|place| place.target.clone());
+    job.send_client(ClientMsg::Prepare {
+        prepare: true,
+        target,
+    });
 }
 
 /// The told place of `job`, or why there is none.
@@ -2045,7 +2256,15 @@ pub fn wait(job: &mut Job, reason: String, parked: bool) -> Result<(), String> {
 /// What a lease reply says of a place, after a resume or reconnect too.
 pub fn summary(job: &Job) -> Option<serde_json::Value> {
     job.place.as_ref().map(|place| {
-        serde_json::json!({"told": place.told(), "ready": place.ready.is_some(), "parked": place.parked})
+        let mut summary = serde_json::json!({
+            "told": place.told(),
+            "ready": place.ready.is_some(),
+            "parked": place.parked,
+        });
+        if let Some(target) = &place.target {
+            summary["target"] = serde_json::json!(target);
+        }
+        summary
     })
 }
 
@@ -2117,6 +2336,155 @@ mod tests {
         let off = HostRamBudget::new(&cfg_off, true, Some((91 * GIB_KIB, 10 * GIB_KIB)));
         assert_eq!(off.max_host_bytes, None);
         assert_eq!(off.reserve_bytes, None);
+        assert_eq!(off.external_reserve_bytes, None);
         assert!(off.allows(5, 8 * GIB, 40 * GIB, 40 * GIB));
+        assert!(off.allows_external_reserve_only(8 * GIB, 40 * GIB));
+
+        // External reserve guard is decoupled from local max_host_bytes AND stays active even when
+        // wave_mode is false (no local NVML), halting only when local MemAvailable drops below reserve.
+        let ext_no_wave = HostRamBudget::new(&cfg, false, Some((91 * GIB_KIB, 20 * GIB_KIB)));
+        assert_eq!(ext_no_wave.max_host_bytes, None);
+        assert_eq!(ext_no_wave.external_reserve_bytes, Some(16 * GIB));
+        assert!(ext_no_wave.allows_external_reserve_only(256 << 20, 3 * GIB));
+        assert!(!ext_no_wave.allows_external_reserve_only(2 * GIB, 3 * GIB));
+    }
+
+    #[test]
+    fn external_lookahead_depth_scales_with_remote_host_ram_and_caps_provisioning() {
+        use crate::switch::external::{ExternalGpu, ExternalTelemetry, ProviderOwner};
+        use std::collections::BTreeSet;
+        use tokio::sync::mpsc;
+
+        let cfg: SwitchConfig = serde_json::from_value(serde_json::json!({"listen": []})).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let make_gpu = |state: ExternalGpuState,
+                        host_ram_total_bytes: Option<u64>,
+                        host_ram_used_bytes: Option<u64>,
+                        endpoint: serde_json::Value| ExternalGpu {
+            gpu_id: "vast-1:0".into(),
+            provider: "vast".into(),
+            instance_id: "inst-1".into(),
+            device_ordinal: 0,
+            name: "NVIDIA RTX PRO 6000".into(),
+            gpu_class: "rtx_pro_6000".into(),
+            compute_cap: [12, 0],
+            sm_count: Some(188),
+            vram_total_bytes: 96 * GIB,
+            pcie_bw_gbps: Some(64.0),
+            billing: None,
+            host_ram_total_bytes,
+            rented_since: None,
+            trusted: false,
+            interruptible: false,
+            prefer_busy: true,
+            verify_on_release: true,
+            authorized_sides: BTreeSet::from([Side::Host(1000)]),
+            allowed_runners: vec!["opsec".into()],
+            allowed_categories: None,
+            state,
+            note: None,
+            endpoint,
+            registered_at: 0.0,
+            telemetry: ExternalTelemetry {
+                host_ram_total_bytes,
+                host_ram_used_bytes,
+                ..Default::default()
+            },
+            owner: ProviderOwner::Active {
+                conn_id: 1,
+                peer_uid: 1000,
+                tx: tx.clone(),
+            },
+        };
+
+        // Unknown remote host RAM: defaults to external_preparation_places_per_gpu (8).
+        let ready_unknown = make_gpu(ExternalGpuState::Ready, None, None, serde_json::json!({}));
+        assert_eq!(external_lookahead_depth(&cfg, &ready_unknown, 1), 8);
+        let cleaning_unknown =
+            make_gpu(ExternalGpuState::Cleaning, None, None, serde_json::json!({}));
+        assert_eq!(external_lookahead_depth(&cfg, &cleaning_unknown, 1), 8);
+        let prov_unknown =
+            make_gpu(ExternalGpuState::Provisioning, None, None, serde_json::json!({}));
+        assert_eq!(external_lookahead_depth(&cfg, &prov_unknown, 1), 8);
+
+        // Abundant remote RAM (Colab G4 168 GiB, 18 GiB used): Ready scales to 32, Provisioning caps at 8.
+        let g4_ready = make_gpu(
+            ExternalGpuState::Ready,
+            Some(168 * GIB),
+            Some(18 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &g4_ready, 1), 32);
+        let g4_prov = make_gpu(
+            ExternalGpuState::Provisioning,
+            Some(168 * GIB),
+            Some(18 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &g4_prov, 1), 8);
+
+        // Multi-GPU host shares machine-level remote RAM across sibling GPUs:
+        // 128 GiB total - 20 GiB used - 16 GiB reserve = 92 GiB usable -> 46 GiB/GPU -> 11 slots/GPU.
+        let pair_gpu = make_gpu(
+            ExternalGpuState::Ready,
+            Some(128 * GIB),
+            Some(20 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &pair_gpu, 2), 11);
+
+        // Tight remote RAM clamps down below baseline 8, keeping at least 1 slot when ready.
+        let tight = make_gpu(
+            ExternalGpuState::Ready,
+            Some(32 * GIB),
+            Some(16 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &tight, 1), 2);
+        let very_tight = make_gpu(
+            ExternalGpuState::Ready,
+            Some(32 * GIB),
+            Some(28 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &very_tight, 1), 1);
+
+        // Observe-only, disabled provisioning lookahead, Draining, and Unhealthy accept 0 lookahead.
+        let obs_prov = make_gpu(
+            ExternalGpuState::Provisioning,
+            Some(168 * GIB),
+            Some(10 * GIB),
+            serde_json::json!({"observe_only": true}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &obs_prov, 1), 0);
+        let no_prov = make_gpu(
+            ExternalGpuState::Provisioning,
+            Some(168 * GIB),
+            Some(10 * GIB),
+            serde_json::json!({"allow_provisioning_lookahead": false}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &no_prov, 1), 0);
+        let draining = make_gpu(
+            ExternalGpuState::Draining,
+            Some(168 * GIB),
+            Some(10 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &draining, 1), 0);
+        let unhealthy = make_gpu(
+            ExternalGpuState::Unhealthy,
+            Some(168 * GIB),
+            Some(10 * GIB),
+            serde_json::json!({}),
+        );
+        assert_eq!(external_lookahead_depth(&cfg, &unhealthy, 1), 0);
+
+        // Config disable (`external_preparation_places_per_gpu = 0`) returns 0.
+        let cfg_zero: SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "external_preparation_places_per_gpu": 0
+        }))
+        .unwrap();
+        assert_eq!(external_lookahead_depth(&cfg_zero, &g4_ready, 1), 0);
     }
 }

@@ -1622,6 +1622,135 @@ print(json.dumps(claim.release()), flush=True)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_external_gpu_place_and_waiter_target_hint(self):
+        driver_script = textwrap.dedent(r'''
+            import json
+            import os
+            import socket
+            import subprocess
+            import sys
+            import textwrap
+            import time
+            import gpu_queue
+
+            sock_path = sys.argv[1]
+            prov = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            prov.connect(sock_path)
+            prov_r = prov.makefile('r', encoding='utf-8')
+            prov.sendall((json.dumps({'op': 'external_provider', 'provider': 'vast'}) + '\n').encode())
+            hs = json.loads(prov_r.readline())
+            assert hs['ok'] is True, hs
+
+            reg = {
+                'op': 'register_gpu',
+                'gpu_id': 'vast-py-prep:0',
+                'provider': 'vast',
+                'instance_id': 'py-prep-1',
+                'device_ordinal': 0,
+                'name': 'RTX PRO 6000',
+                'compute_cap': [12, 0],
+                'vram_total_bytes': 96 << 30,
+                'host_ram_total_bytes': 168 << 30,
+                'prefer_busy': True,
+                'authorized_sides': ['self'],
+                'allowed_runners': ['opsec'],
+                'endpoint': {'host': '10.0.0.77', 'port': 22777},
+            }
+            prov.sendall((json.dumps(reg) + '\n').encode())
+            ack = json.loads(prov_r.readline())
+            assert ack['event'] == 'ack' and ack['ok'] is True, ack
+
+            # 1) Direct acquire_place receives external GPU target hint.
+            ext_target = {
+                'runner': 'opsec',
+                'allow_local': False,
+                'allow_external': True,
+            }
+            place = gpu_queue.acquire_place(
+                mode='exclusive',
+                category='test',
+                expected_runtime_secs=30,
+                socket=sock_path,
+                label='py-ext-place',
+                execution_target=ext_target,
+            )
+            assert place.target is not None, place.target
+            assert place.target['gpu_id'] == 'vast-py-prep:0', place.target
+            assert place.target['location'] == 'external', place.target
+            assert place.target['endpoint'] == {'host': '10.0.0.77', 'port': 22777}, place.target
+            place.leave('done')
+
+            # 2) PlaceWaiter receives Prepare event with target, and transfer preserves PlaceHandover.target.
+            child_script = textwrap.dedent("""
+                import sys, gpu_queue
+                ho = gpu_queue.PlaceHandover.from_json(sys.stdin.readline())
+                assert ho.target is not None and ho.target['gpu_id'] == 'vast-py-prep:0', ho.target
+                p = gpu_queue.inherited_place(ho)
+                assert p.target is not None and p.target['gpu_id'] == 'vast-py-prep:0', p.target
+                assert p.target['endpoint']['port'] == 22777, p.target
+                p.leave('child done')
+                print('child-ok', flush=True)
+            """)
+            with gpu_queue.PlaceWaiter(socket=sock_path) as waiter:
+                waiter.add(
+                    'ext-mux-1',
+                    mode='exclusive',
+                    category='test',
+                    expected_runtime_secs=30,
+                    label='py-ext-mux',
+                    execution_target=ext_target,
+                )
+                prep = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ev = waiter.next_event(timeout=0.5)
+                    if ev and ev['event'] == 'prepare' and ev['client_id'] == 'ext-mux-1':
+                        prep = ev
+                        break
+                assert prep is not None, 'did not receive external prepare event'
+                assert prep['target'] is not None and prep['target']['gpu_id'] == 'vast-py-prep:0', prep
+
+                child = subprocess.Popen(
+                    [sys.executable, '-c', child_script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                handover_json = waiter.transfer('ext-mux-1', child.pid)
+                ho = gpu_queue.PlaceHandover.from_json(handover_json)
+                assert ho.target is not None and ho.target['gpu_id'] == 'vast-py-prep:0', ho.target
+                out, err = child.communicate(handover_json + '\n', timeout=10)
+                assert child.returncode == 0 and 'child-ok' in out, (child.returncode, out, err)
+
+                # 3) Local place wakeup carries target=None.
+                waiter.add(
+                    'local-mux-1',
+                    mode='exclusive',
+                    category='test',
+                    expected_runtime_secs=30,
+                    label='py-local-mux',
+                )
+                local_prep = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ev = waiter.next_event(timeout=0.5)
+                    if ev and ev['event'] == 'prepare' and ev['client_id'] == 'local-mux-1':
+                        local_prep = ev
+                        break
+                assert local_prep is not None, 'did not receive local prepare event'
+                assert local_prep['target'] is None, local_prep
+                waiter.cancel('local-mux-1', reason='done')
+
+            prov_r.close()
+            prov.close()
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket)],
+            env=self.environment, capture_output=True, text=True, timeout=25,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'worker':

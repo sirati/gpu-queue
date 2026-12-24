@@ -128,6 +128,27 @@ pub struct SwitchConfig {
     /// auto-parked (`stalled = true`) without cancellation; 0.0 disables auto-parking.
     #[serde(default = "d_stall_secs")]
     pub preparation_stall_secs: f64,
+    /// Base number of queued places prepared ahead per active external GPU slot (default 8).
+    /// Scales up with reported remote free host RAM up to `external_preparation_max_places_per_gpu`,
+    /// and clamps down if remote host RAM is tight. Set to 0 to disable external lookahead.
+    #[serde(default = "d_external_places_per_gpu")]
+    pub external_preparation_places_per_gpu: usize,
+    /// Hard upper bound on simultaneously prepared/ready queued places per external GPU slot when
+    /// scaling up from abundant remote host RAM. None resolves to `32.max(external_preparation_places_per_gpu)`.
+    #[serde(default)]
+    pub external_preparation_max_places_per_gpu: Option<usize>,
+    /// Estimated remote host RAM (bytes) per pre-staged external job used to scale external lookahead
+    /// depth from reported remote free host RAM (default 4 GiB).
+    #[serde(default = "d_external_remote_bytes_per_job")]
+    pub external_preparation_remote_bytes_per_job: u64,
+    /// Minimum remote free host RAM (bytes) preserved before clamping external lookahead down,
+    /// capped at 25% of reported remote host RAM (default 16 GiB).
+    #[serde(default = "d_external_remote_ram_reserve_bytes")]
+    pub external_preparation_remote_ram_reserve_bytes: u64,
+    /// Assumed local host RAM (bytes) while preparing an external-targeted place whose
+    /// `host_memory_bytes` is omitted (default 256 MiB, since payloads pre-stage onto remote host RAM).
+    #[serde(default = "d_external_local_bytes_per_job")]
+    pub external_preparation_local_bytes_per_job: u64,
     /// Default continuous GPU emptiness required before an `--idle-only` job is told to prepare or admitted.
     #[serde(default = "d_idle_only_dwell")]
     pub idle_only_dwell_secs: f64,
@@ -265,6 +286,18 @@ fn d_default_host_bytes() -> u64 {
 fn d_stall_secs() -> f64 {
     60.0
 }
+fn d_external_places_per_gpu() -> usize {
+    8
+}
+fn d_external_remote_bytes_per_job() -> u64 {
+    4 * (1 << 30)
+}
+fn d_external_remote_ram_reserve_bytes() -> u64 {
+    16 * (1 << 30)
+}
+fn d_external_local_bytes_per_job() -> u64 {
+    256 * (1 << 20)
+}
 fn d_idle_only_dwell() -> f64 {
     10.0
 }
@@ -319,6 +352,14 @@ impl SwitchConfig {
             return self.preparation_places;
         }
         self.preparation_places.max(32)
+    }
+
+    pub fn effective_external_preparation_max_places_per_gpu(&self) -> usize {
+        if self.external_preparation_places_per_gpu == 0 {
+            return 0;
+        }
+        self.external_preparation_max_places_per_gpu
+            .unwrap_or_else(|| self.external_preparation_places_per_gpu.max(32))
     }
 
     pub fn load(path: &Path) -> Result<SwitchConfig, String> {
@@ -413,6 +454,17 @@ impl SwitchConfig {
             if max_jobs < self.preparation_places {
                 return Err("preparation_max_jobs must not be less than preparation_places".into());
             }
+        }
+        if let Some(max_ext) = self.external_preparation_max_places_per_gpu {
+            if max_ext < self.external_preparation_places_per_gpu {
+                return Err(
+                    "external_preparation_max_places_per_gpu must not be less than external_preparation_places_per_gpu"
+                        .into(),
+                );
+            }
+        }
+        if self.external_preparation_remote_bytes_per_job == 0 {
+            return Err("external_preparation_remote_bytes_per_job must be > 0".into());
         }
         Ok(())
     }

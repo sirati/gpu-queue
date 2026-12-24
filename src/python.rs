@@ -964,6 +964,16 @@ impl PythonHandover {
     fn fd(&self) -> i32 {
         self.inner.fd
     }
+    /// Optional external GPU target hint (`dict`) assigned when external lookahead told this place,
+    /// or `None` for local wakeups.
+    #[getter]
+    fn target<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner
+            .target
+            .as_ref()
+            .map(|t| py_json(py, t))
+            .transpose()
+    }
     fn to_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner).map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -1229,6 +1239,18 @@ impl PythonPlace {
             .as_ref()
             .map(|t| t.job().id)
             .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))
+    }
+
+    /// Optional external GPU target hint (`dict` with `gpu_id`, `location`, `provider`,
+    /// `instance_id`, `device_ordinal`, `endpoint`) assigned when external lookahead woke this
+    /// place, or `None` for local wakeups.
+    #[getter]
+    fn target<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let told = self
+            .told
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("this place was already used"))?;
+        told.target().map(|t| py_json(py, t)).transpose()
     }
 
     /// Report why this told place's preparation waits; an empty reason clears the wait (and any stall flag).
@@ -1511,6 +1533,11 @@ impl PythonPlaceWaiter {
         dict.set_item("job_id", added.job.id)?;
         dict.set_item("handle", added.job.handle)?;
         dict.set_item("told", added.told)?;
+        if let Some(target) = added.target {
+            dict.set_item("target", py_json(py, &target)?)?;
+        } else {
+            dict.set_item("target", py.None())?;
+        }
         Ok(dict.into_any().unbind())
     }
 
@@ -1561,11 +1588,17 @@ impl PythonPlaceWaiter {
                 client_id,
                 job_id,
                 handle,
+                target,
             } => {
                 dict.set_item("event", "prepare")?;
                 dict.set_item("client_id", client_id)?;
                 dict.set_item("job_id", job_id)?;
                 dict.set_item("handle", handle)?;
+                if let Some(target) = target {
+                    dict.set_item("target", py_json(py, &target)?)?;
+                } else {
+                    dict.set_item("target", py.None())?;
+                }
             }
             PlaceMuxEvent::Revoked { client_id, reason } => {
                 dict.set_item("event", "revoked")?;
