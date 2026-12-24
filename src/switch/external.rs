@@ -38,6 +38,10 @@ pub struct ExternalTelemetry {
     pub power_watts: Option<f64>,
     pub power_limit_watts: Option<f64>,
     pub temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle_reasons: Option<u64>,
     pub process_count: Option<usize>,
     pub last_telemetry_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,6 +476,8 @@ impl ExternalGpu {
             power_watts: self.telemetry.power_watts,
             power_limit_watts: self.telemetry.power_limit_watts,
             temp_c: self.telemetry.temp_c,
+            sm_clock_mhz: self.telemetry.sm_clock_mhz,
+            throttle_reasons: self.telemetry.throttle_reasons,
             process_count: self.telemetry.process_count,
             note: self.note.clone(),
             registered_at: self.registered_at,
@@ -767,6 +773,8 @@ pub fn update_telemetry(
     host_ram_total_bytes: Option<u64>,
     spent_usd: Option<f64>,
     machine_price_per_hour_usd: Option<f64>,
+    sm_clock_mhz: Option<u32>,
+    throttle_reasons: Option<u64>,
 ) -> Result<(), String> {
     if let Some(p) = power_watts {
         if !p.is_finite() || p < 0.0 {
@@ -826,6 +834,8 @@ pub fn update_telemetry(
         power_watts,
         power_limit_watts,
         temp_c,
+        sm_clock_mhz,
+        throttle_reasons,
         process_count,
         last_telemetry_at: Some(now_unix()),
         host_ram_used_bytes: host_ram_used_bytes.or(prev_ram_used),
@@ -836,12 +846,14 @@ pub fn update_telemetry(
         d.keep();
     }
     // Feed remote GPU telemetry into active job(s) running on this external GPU so `status --live`
-    // renders live UTIL / POWER / VRAM stats and tooltips for remote runs too.
+    // renders live UTIL / MEM / POWER / SM CLOCK / throttle stats and tooltips for remote runs too.
     let has_metrics = gpu_util_pct.is_some()
         || mem_util_pct.is_some()
         || vram_used_bytes.is_some()
         || power_watts.is_some()
-        || temp_c.is_some();
+        || temp_c.is_some()
+        || sm_clock_mhz.is_some()
+        || throttle_reasons.is_some();
     if has_metrics {
         let active_keys: Vec<(Side, u64)> = s
             .jobs()
@@ -856,8 +868,8 @@ pub fn update_telemetry(
                 temperature: temp_c,
                 utilization: gpu_util_pct,
                 memory_utilization: mem_util_pct,
-                sm_clock: None,
-                throttle: None,
+                sm_clock: sm_clock_mhz,
+                throttle: throttle_reasons.map(crate::gpu::throttle_reasons_from_bits),
                 energy: None,
             };
             let reading = super::telemetry::Reading {

@@ -2565,6 +2565,8 @@ async fn external_provider_session(
                             host_ram_total_bytes,
                             spent_usd,
                             machine_price_per_hour_usd,
+                            sm_clock_mhz,
+                            throttle_reasons,
                         } => {
                             let state_changed = state.is_some();
                             let res = if state_changed {
@@ -2587,6 +2589,8 @@ async fn external_provider_session(
                                         host_ram_total_bytes,
                                         spent_usd,
                                         machine_price_per_hour_usd,
+                                        sm_clock_mhz,
+                                        throttle_reasons,
                                     )
                                 })
                             } else {
@@ -2609,6 +2613,8 @@ async fn external_provider_session(
                                         host_ram_total_bytes,
                                         spent_usd,
                                         machine_price_per_hour_usd,
+                                        sm_clock_mhz,
+                                        throttle_reasons,
                                     )
                                 })
                             };

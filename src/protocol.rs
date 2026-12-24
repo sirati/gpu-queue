@@ -700,6 +700,12 @@ pub enum ProviderCmd {
         spent_usd: Option<f64>,
         #[serde(default)]
         machine_price_per_hour_usd: Option<f64>,
+        /// Current SM clock in MHz (`nvmlDeviceGetClockInfo(NVML_CLOCK_SM)`).
+        #[serde(default)]
+        sm_clock_mhz: Option<u32>,
+        /// Raw NVML clocks event / throttle reasons bitmask (`nvmlDeviceGetCurrentClocksEventReasons`).
+        #[serde(default)]
+        throttle_reasons: Option<u64>,
     },
     DrainGpu {
         gpu_id: String,
@@ -884,6 +890,10 @@ pub struct ExternalGpuView {
     pub power_limit_watts: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle_reasons: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

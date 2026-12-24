@@ -1129,6 +1129,40 @@ fn format_external_gpu_jobs(g: &ExternalGpuView) -> String {
     }
 }
 
+fn format_throttle_bits(bits: u64) -> String {
+    let reasons = crate::gpu::throttle_reasons_from_bits(bits);
+    let (mut power, mut heat, mut hw, mut setting, mut idle) = (false, false, false, false, false);
+    for r in reasons {
+        match r.cause {
+            ThrottleCause::Power => power = true,
+            ThrottleCause::Heat => heat = true,
+            ThrottleCause::Hardware => hw = true,
+            ThrottleCause::Setting => setting = true,
+            ThrottleCause::Idle => idle = true,
+        }
+    }
+    let mut limiting: Vec<&'static str> = Vec::new();
+    if power {
+        limiting.push("power");
+    }
+    if heat {
+        limiting.push("heat");
+    }
+    if hw {
+        limiting.push("hw");
+    }
+    if setting {
+        limiting.push("setting");
+    }
+    if !limiting.is_empty() {
+        limiting.join(",")
+    } else if idle {
+        "idle".into()
+    } else {
+        "none".into()
+    }
+}
+
 fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
     use Align::{Left, Right};
     let mut by_machine: BTreeMap<(String, String), Vec<&ExternalGpuView>> = BTreeMap::new();
@@ -1254,6 +1288,8 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
         ]);
         out.extend(machine_tbl.lines());
 
+        let has_clock = slots.iter().any(|g| g.sm_clock_mhz.is_some());
+        let has_throttle = slots.iter().any(|g| g.throttle_reasons.is_some());
         let has_note = slots
             .iter()
             .any(|g| g.note.as_deref().is_some_and(|n| !n.is_empty()));
@@ -1262,11 +1298,18 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
             ("NAME", Left),
             ("STATE", Left),
             ("UTIL", Right),
+            ("MEM", Right),
             ("VRAM", Left),
             ("POWER/TEMP", Right),
-            ("RUNNER", Left),
-            ("JOBS", Left),
         ];
+        if has_clock {
+            gpu_cols.push(("CLOCK", Right));
+        }
+        if has_throttle {
+            gpu_cols.push(("THROTTLE", Left));
+        }
+        gpu_cols.push(("RUNNER", Left));
+        gpu_cols.push(("JOBS", Left));
         if has_note {
             gpu_cols.push(("NOTE", Left));
         }
@@ -1274,6 +1317,10 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
         for g in &slots {
             let util = g
                 .gpu_util_pct
+                .map(|u| format!("{u:>3} %"))
+                .unwrap_or_else(|| "-".into());
+            let mem = g
+                .mem_util_pct
                 .map(|u| format!("{u:>3} %"))
                 .unwrap_or_else(|| "-".into());
             let used = g.vram_used_bytes.unwrap_or(g.vram_reserved_bytes);
@@ -1296,11 +1343,26 @@ fn external_machines_panel(gpus: &[ExternalGpuView]) -> Vec<String> {
                 Some(g.name.clone()),
                 Some(g.state.as_str().to_string()),
                 Some(util),
+                Some(mem),
                 Some(vram),
                 Some(power_temp),
-                Some(runner),
-                Some(format_external_gpu_jobs(g)),
             ];
+            if has_clock {
+                row.push(Some(
+                    g.sm_clock_mhz
+                        .map(|mhz| format!("{mhz} MHz"))
+                        .unwrap_or_else(|| "-".into()),
+                ));
+            }
+            if has_throttle {
+                row.push(Some(
+                    g.throttle_reasons
+                        .map(format_throttle_bits)
+                        .unwrap_or_else(|| "-".into()),
+                ));
+            }
+            row.push(Some(runner));
+            row.push(Some(format_external_gpu_jobs(g)));
             if has_note {
                 row.push(g.note.clone());
             }
@@ -3020,6 +3082,8 @@ mod tests {
             power_watts: Some(410.0),
             power_limit_watts: Some(700.0),
             temp_c: Some(61),
+            sm_clock_mhz: Some(1980),
+            throttle_reasons: Some(0x04), // SW_POWER_CAP
             process_count: Some(1),
             note: Some("spot".into()),
             registered_at: rented_at,
@@ -3057,6 +3121,8 @@ mod tests {
             power_watts: Some(55.0),
             power_limit_watts: Some(700.0),
             temp_c: Some(34),
+            sm_clock_mhz: Some(345),
+            throttle_reasons: Some(0x01), // GPU_IDLE
             process_count: Some(0),
             note: None,
             registered_at: rented_at,
@@ -3076,7 +3142,8 @@ mod tests {
         assert!(p.contains("RENTED MACHINE") && p.contains("HOST RAM") && p.contains("RENTED") && p.contains("SPENT"), "{p}");
         assert!(p.contains("vast-42") && p.contains("24.0G/128.0G") && p.contains("$2.90") && p.contains("$3.62") && p.contains("1h15m"), "{p}");
         assert!(p.contains("spot untrusted"), "{p}");
-        assert!(p.contains("REMOTE GPU"), "{p}");
+        assert!(p.contains("REMOTE GPU") && p.contains("MEM") && p.contains("CLOCK") && p.contains("THROTTLE"), "{p}");
+        assert!(p.contains("50 %") && p.contains("1980 MHz") && p.contains("power"), "{p}");
         assert!(p.contains("vast-42:0") && p.contains("vast-42:1"), "{p}");
         assert!(p.contains("H100 SXM"), "{p}");
         assert!(p.contains("s1 [opsec/test] gemm_fp4"), "{p}");

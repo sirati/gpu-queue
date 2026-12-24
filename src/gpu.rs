@@ -464,6 +464,12 @@ fn throttle_reasons(reasons: ThrottleReasons) -> Vec<ThrottleReason> {
         .collect()
 }
 
+/// Decodes a raw NVML clocks throttle / event reasons bitmask (`nvmlClocksEventReason*` /
+/// `nvmlClocksThrottleReason*`) into the same `ThrottleReason` list used by local NVML sampling.
+pub fn throttle_reasons_from_bits(bits: u64) -> Vec<ThrottleReason> {
+    throttle_reasons(ThrottleReasons::from_bits_truncate(bits))
+}
+
 fn figures(device: &Device<'_>) -> Result<Figures, Failure> {
     let rates = supported("nvmlDeviceGetUtilizationRates", device.utilization_rates())?;
     Ok(Figures {

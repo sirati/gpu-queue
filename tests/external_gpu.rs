@@ -575,7 +575,9 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     });
     assert_eq!(d2["eligible_queued"], 0);
 
-    // 4) Send two telemetry samples -> running job's JobTelemetry populates and live_frame shows it!
+    // 4) Send two telemetry samples (including SM clock + NVML throttle reasons bitmask) ->
+    // running job's JobTelemetry populates and live_frame shows MEM, CLOCK, THROTTLE, and throttle columns!
+    // Bitmask: SW_POWER_CAP (0x04) | HW_SLOWDOWN (0x08) | SW_THERMAL_SLOWDOWN (0x20) = 0x2c.
     for _ in 0..2 {
         let ack = p.cmd(&json!({
             "op": "update_gpu_telemetry",
@@ -586,6 +588,8 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
             "power_watts": 480.0,
             "power_limit_watts": 700.0,
             "temp_c": 64,
+            "sm_clock_mhz": 2640,
+            "throttle_reasons": 0x2cu64,
             "process_count": 1,
             "note": "running opsec"
         }));
@@ -595,6 +599,14 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
 
     let host_status_val = h.status(Who::Host);
     let host_status: Status = serde_json::from_value(host_status_val.clone()).unwrap();
+    let ext_gpu = host_status
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "vast-40:0")
+        .expect("external gpu in host status");
+    assert_eq!(ext_gpu.sm_clock_mhz, Some(2640));
+    assert_eq!(ext_gpu.throttle_reasons, Some(0x2c));
+
     let remote_job = host_status
         .jobs
         .iter()
@@ -608,12 +620,44 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     assert_eq!(telem.samples, 2);
     assert!(telem.seconds > 0.0);
     assert_eq!(telem.process_sm_utilization.unwrap().mean.unwrap().round(), 96.0);
+    assert_eq!(telem.process_memory_utilization.unwrap().mean.unwrap().round(), 52.0);
     assert_eq!(telem.power_watts.unwrap().mean.unwrap().round(), 480.0);
+    assert_eq!(telem.sm_clock_mhz.unwrap().mean.unwrap().round(), 2640.0);
+    assert!(telem.throttle_seconds.get("sw_power_cap").copied().unwrap_or(0.0) > 0.0);
+    assert!(telem.throttle_seconds.get("sw_thermal_slowdown").copied().unwrap_or(0.0) > 0.0);
+    assert!(telem.throttle_seconds.get("hw_slowdown").copied().unwrap_or(0.0) > 0.0);
+    assert!(telem.throttle_cause_seconds.get("power").copied().unwrap_or(0.0) > 0.0);
+    assert!(telem.throttle_cause_seconds.get("heat").copied().unwrap_or(0.0) > 0.0);
+    assert!(telem.throttle_cause_seconds.get("hardware").copied().unwrap_or(0.0) > 0.0);
 
-    let frame = live_frame(&host_status, false, &LivePrefs::default());
+    let mut prefs = LivePrefs::default();
+    for col in &mut prefs.columns {
+        if matches!(
+            col.id,
+            gpu_arbiter::live_config::ColId::MemCtrl
+                | gpu_arbiter::live_config::ColId::PowerLimited
+                | gpu_arbiter::live_config::ColId::HeatLimited
+                | gpu_arbiter::live_config::ColId::HwSlowdown
+        ) {
+            col.enabled = true;
+        }
+    }
+    let frame = live_frame(&host_status, false, &prefs);
     let panel_text = frame.panel.join("\n");
-    assert!(panel_text.contains("REMOTE GPU"), "{panel_text}");
+    assert!(
+        panel_text.contains("REMOTE GPU")
+            && panel_text.contains("MEM")
+            && panel_text.contains("CLOCK")
+            && panel_text.contains("THROTTLE"),
+        "{panel_text}"
+    );
     assert!(panel_text.contains("vast-40:0"), "{panel_text}");
+    assert!(
+        panel_text.contains("52 %")
+            && panel_text.contains("2640 MHz")
+            && panel_text.contains("power,heat,hw"),
+        "{panel_text}"
+    );
     assert!(panel_text.contains("running opsec"), "{panel_text}");
     let running_text = frame.running_rows.join("\n");
     assert!(
@@ -621,8 +665,29 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
         "running remote job must be pinned in running_rows with DEVICE=vast-40:0: {running_text}"
     );
     assert!(
-        running_text.contains("96 %") && running_text.contains("480 W"),
-        "running remote job must display live UTIL and POWER in status --live: {running_text}"
+        running_text.contains("96 %")
+            && running_text.contains("52 %")
+            && running_text.contains("480 W")
+            && running_text.contains("100 %"),
+        "running remote job must display live UTIL, MEM CTRL, POWER, and throttle columns in status --live: {running_text}"
+    );
+
+    // Also verify a single `opsec` provider session can register GPUs under distinct cloud providers
+    // (`colab` + `vast`) so rented-machine panels group cleanly by actual cloud while keeping one plugin.
+    let mut colab_reg = reg_msg("colab-taiwan-g4:0", 0, true);
+    colab_reg["provider"] = json!("colab");
+    colab_reg["instance_id"] = json!("g4-pro6000-shared");
+    colab_reg["name"] = json!("RTX PRO 6000");
+    assert_eq!(p.cmd(&colab_reg)["ok"], true);
+    let multi_status: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let multi_panel = live_frame(&multi_status, false, &LivePrefs::default()).panel.join("\n");
+    assert!(
+        multi_panel.contains("colab-g4-pro6000-shared") && multi_panel.contains("vast-40"),
+        "single provider session must group multi-cloud GPUs cleanly: {multi_panel}"
+    );
+    assert_eq!(
+        p.cmd(&json!({"op": "unregister_gpu", "gpu_id": "colab-taiwan-g4:0", "reason": "done"}))["ok"],
+        true
     );
 
     // Container side sees zero external GPUs and zero host remote jobs.
