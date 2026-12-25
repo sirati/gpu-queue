@@ -62,6 +62,10 @@ pub struct Place {
     /// Monotonic instant when this told unready place began continuously blocking a runnable ready job.
     #[serde(skip)]
     pub blocking_since: Option<Instant>,
+    /// True if this place was told for Wave 0 immediate/EASY-backfill behind an exclusive barrier,
+    /// so it does not trigger `last_told_local_pos` proximity bypass for earlier exclusive waiters.
+    #[serde(skip)]
+    pub told_in_wave0: bool,
 }
 
 impl Place {
@@ -470,9 +474,105 @@ impl RuntimeProfile {
         None
     }
 
-    fn est_gpu_secs(&self, j: &Job) -> Option<f64> {
-        self.observed_gpu_secs(j)
-            .or_else(|| crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64))
+    fn train_gpu_secs(&self, j: &Job) -> Option<f64> {
+        let expected = crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64);
+        let is_continued = if matches!(j.state, JobState::Running | JobState::Stopping) {
+            j.runs > 1
+        } else {
+            j.runs > 0
+        };
+        let observed = if is_continued {
+            let own_last_run = j
+                .timing
+                .as_ref()
+                .and_then(|t| t.last_run_gpu_seconds(j.runs))
+                .filter(|&g| g.is_finite() && g > 0.0)
+                .or_else(|| {
+                    j.turn_receipts
+                        .last()
+                        .map(|r| r.gpu_seconds)
+                        .filter(|&g| g.is_finite() && g > 0.0)
+                })
+                .or_else(|| match (j.started_at, j.finished_at) {
+                    (Some(st), Some(fin)) if fin > st && (fin - st).is_finite() => Some(fin - st),
+                    _ => None,
+                });
+            let bucket_obs = self.observed_gpu_secs(j);
+            match (own_last_run, bucket_obs) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            None
+        };
+        match (expected, is_continued) {
+            (Some(exp), true) => Some(observed.map_or(exp, |obs| exp.max(obs))),
+            (Some(exp), false) => Some(exp),
+            (None, true) => observed,
+            (None, false) => self.observed_gpu_secs(j),
+        }
+    }
+
+    /// Calibrated shadow-timeline GPU runtime estimate (seconds) for both queued and running jobs:
+    /// 1. `Category::Train`: face value `expected` (or `max(expected, observed)` on continued runs).
+    /// 2. Exact bucket `(share, category, mode, label_family, expected)` (`>= 1` sample): recent mean.
+    /// 3. Category+expected bucket `(share, category, mode, expected)` (`>= 2` samples): recent mean.
+    /// 4. Share+category ratio `(share, category, mode)` (`>= 4` samples):
+    ///    `expected * median(actual / expected)` over recent samples.
+    /// 5. Cold-start fallback (`< 4` ratio samples): `observed_gpu_secs` or declared `expected_runtime_secs`.
+    pub(crate) fn shadow_est_gpu_secs(&self, j: &Job) -> Option<f64> {
+        if j.spec.category == Category::Train {
+            return self.train_gpu_secs(j);
+        }
+        let expected = crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64);
+
+        // Tier 2: Exact bucket `(share, category, mode, label_family, expected)` with >= 1 sample.
+        let fam = label_family(j.label.as_deref());
+        let exact = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            fam,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(mean) = self
+            .gpu_exact
+            .get(&exact)
+            .and_then(|s| recent_mean(s, 1, SAMPLE_WINDOW))
+        {
+            return Some(mean);
+        }
+
+        // Tier 3: Category+expected bucket `(share, category, mode, expected)` with >= 2 samples.
+        let cat_exp = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(mean) = self
+            .gpu_cat_exp
+            .get(&cat_exp)
+            .and_then(|s| recent_mean(s, 2, SAMPLE_WINDOW))
+        {
+            return Some(mean);
+        }
+
+        // Tier 4: Share+category ratio `(share, category, mode)` with >= 4 samples:
+        // `expected * median(actual / expected)` over last 32 samples (when expected > 0).
+        if let Some(exp) = expected {
+            let cat = (j.share.clone(), j.spec.category, j.spec.mode);
+            if let Some(med_ratio) = self
+                .gpu_cat_ratios
+                .get(&cat)
+                .and_then(|s| recent_median(s, 4, RATIO_SAMPLE_WINDOW))
+            {
+                return Some((exp * med_ratio).max(MIN_OBSERVED_GPU_SECS));
+            }
+        }
+
+        // Tier 5: Cold-start fallback preserving existing observed/declared behavior when < 4 ratio samples exist.
+        self.observed_gpu_secs(j).or(expected)
     }
 
     /// 5-tier calibrated per-job GPU runtime estimate (seconds, before handover floor):
@@ -491,43 +591,7 @@ impl RuntimeProfile {
         // Tier 1: Category::Train — face value (1.0x) on fresh runs, or max(expected, observed)
         // on continued runs so short yields never shrink multi-hour training demand.
         if j.spec.category == Category::Train {
-            let is_continued = if matches!(j.state, JobState::Running | JobState::Stopping) {
-                j.runs > 1
-            } else {
-                j.runs > 0
-            };
-            let observed = if is_continued {
-                let own_last_run = j
-                    .timing
-                    .as_ref()
-                    .and_then(|t| t.last_run_gpu_seconds(j.runs))
-                    .filter(|&g| g.is_finite() && g > 0.0)
-                    .or_else(|| {
-                        j.turn_receipts
-                            .last()
-                            .map(|r| r.gpu_seconds)
-                            .filter(|&g| g.is_finite() && g > 0.0)
-                    })
-                    .or_else(|| match (j.started_at, j.finished_at) {
-                        (Some(st), Some(fin)) if fin > st && (fin - st).is_finite() => {
-                            Some(fin - st)
-                        }
-                        _ => None,
-                    });
-                let bucket_obs = self.observed_gpu_secs(j);
-                match (own_last_run, bucket_obs) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                }
-            } else {
-                None
-            };
-            return match (expected, is_continued) {
-                (Some(exp), true) => observed.map_or(exp, |obs| exp.max(obs)),
-                (Some(exp), false) => exp,
-                (None, true) => observed.unwrap_or(COLD_START_DEFAULT_SECS),
-                (None, false) => self.observed_gpu_secs(j).unwrap_or(COLD_START_DEFAULT_SECS),
-            };
+            return self.train_gpu_secs(j).unwrap_or(COLD_START_DEFAULT_SECS);
         }
 
         // Tier 2: Exact bucket `(share, category, mode, label_family, expected)` with >= 2 samples.
@@ -613,6 +677,18 @@ impl RuntimeProfile {
         None
     }
 
+    fn observed_prep_exact_p80(&self, j: &Job) -> Option<f64> {
+        let fam = label_family(j.label.as_deref());
+        let exact = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            fam,
+            j.spec.expected_runtime_secs,
+        );
+        self.prep_exact.get(&exact).and_then(|s| percentile(s, 0.8))
+    }
+
     fn effective_lead(&self, cfg: &SwitchConfig, j: &Job) -> f64 {
         if let Some(explicit) = j.spec.prepare_lead_secs {
             return explicit;
@@ -625,7 +701,7 @@ impl RuntimeProfile {
         };
         let margin = 3.0_f64.min(cfg.preparation_lead_secs * 0.5);
         let adaptive = p80 * 1.35 + margin;
-        let max_lead = (cfg.preparation_lead_secs * 2.0).max(90.0);
+        let max_lead = (cfg.preparation_lead_secs * 6.0).max(300.0);
         // Never shrink below the configured lead window, and expand automatically if observed
         // pre-GPU preparation takes longer than `preparation_lead_secs`.
         cfg.preparation_lead_secs.max(adaptive).min(max_lead)
@@ -679,11 +755,12 @@ pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
     read_meminfo_kib()
 }
 
-/// Host-RAM telling guard: enforces a ceiling on total declared host RAM held across all counted
-/// local queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
-/// only `Preparing` (not yet `Ready`) jobs so already-allocated `Ready` RSS is never double-counted.
-/// External lookahead is decoupled from `max_host_bytes` and checks only `external_reserve_bytes`
-/// against `MemAvailable` to protect the local host against OOM.
+/// Host-RAM telling guard: enforces a ceiling on total host RAM held across all counted local
+/// queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
+/// only the remaining *unallocated* headroom (`declared.saturating_sub(rss)`) of `Preparing`
+/// (not yet `Ready`) jobs so RSS already reflected in `/proc/meminfo` `MemAvailable` is never
+/// double-counted. External lookahead is decoupled from `max_host_bytes` and checks only
+/// `external_reserve_bytes` against `MemAvailable` to protect the local host against OOM.
 #[derive(Debug, Clone, Copy)]
 struct HostRamBudget {
     max_host_bytes: Option<u64>,
@@ -812,13 +889,13 @@ pub(crate) fn external_lookahead_depth(
     ram_slots.clamp(1, ceiling)
 }
 
-/// Elapsed preparation time after which an empty GPU (`running == 0`, zero ready jobs) wakes one
-/// additional backup job/wave in line order so a slow or hung head cannot starve an idle card.
+/// Elapsed preparation time after which an empty GPU (`running == 0`, zero ready jobs) wakes
+/// additional backup jobs/waves in line order so a slow or hung head cannot starve an idle card.
 fn empty_gpu_backup_secs(cfg: &SwitchConfig) -> Option<f64> {
     if cfg.preparation_stall_secs <= 0.0 || cfg.preparation_lead_secs <= 0.0 {
         return None;
     }
-    Some((cfg.preparation_stall_secs / 4.0).clamp(1.0, 15.0))
+    Some((cfg.preparation_stall_secs / 10.0).min(5.0).clamp(1.0, 5.0))
 }
 
 fn host_memory_cap_from(
@@ -1219,7 +1296,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             backfill_window = backfill_window.max(r);
         }
         let hist_gpu = if has_untold_normal {
-            profile.observed_gpu_secs(j)
+            profile.shadow_est_gpu_secs(j)
         } else {
             None
         };
@@ -1485,7 +1562,6 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let external_job_local_bytes = |j: &Job| {
         j.spec
             .host_memory_bytes
-            .or_else(|| j.ready_charge(now).filter(|&b| b > 0))
             .unwrap_or(d.config.external_preparation_local_bytes_per_job)
     };
     let is_external_targeted = |j: &Job| {
@@ -1496,13 +1572,15 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .is_some_and(|t| t.location == GpuLocation::External)
     };
     let now_ts = now_unix();
+    let line = s.line();
     let mut total_told_host_bytes = 0u64;
     let mut total_preparing_host_bytes = 0u64;
-    let mut any_ready_normal_queued = false;
+    let mut total_ready_local = 0usize;
     let mut preparing_local_count = 0usize;
     let mut min_preparing_age_secs = f64::INFINITY;
-    for (_, entry) in s.line() {
-        let Entry::Job(side, id) = entry else {
+    let mut last_told_local_pos: Option<usize> = None;
+    for (line_pos, (_, entry)) in line.iter().enumerate() {
+        let Entry::Job(side, id) = *entry else {
             continue;
         };
         let Some(j) = s.job(side, id) else {
@@ -1513,25 +1591,43 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         }
         let ext_targeted = is_external_targeted(j);
         if j.admissible() && !ext_targeted {
-            any_ready_normal_queued = true;
+            total_ready_local += 1;
+        }
+        if !ext_targeted
+            && j.place.as_ref().is_some_and(|p| {
+                p.told()
+                    && !p.parked
+                    && !p.stalled
+                    && !(p.told_in_wave0 && running_count > 0 && !running_exclusive)
+                    && (p.ready.is_some() || j.spec.prepare_lead_secs.is_none())
+            })
+        {
+            last_told_local_pos = Some(line_pos);
         }
         if j.counted() {
             if ext_targeted {
                 if !j.admissible() {
+                    let hb = external_job_local_bytes(j);
+                    let remaining_prep = hb.saturating_sub(j.host_memory_used_bytes.unwrap_or(0));
                     total_preparing_host_bytes =
-                        total_preparing_host_bytes.saturating_add(external_job_local_bytes(j));
+                        total_preparing_host_bytes.saturating_add(remaining_prep);
                 }
             } else {
-                let hb = if j.admissible() {
-                    j.ready_charge(now)
+                let used = j.host_memory_used_bytes.unwrap_or(0);
+                let (told_hb, remaining_prep) = if j.admissible() {
+                    let hb = j
+                        .ready_charge(now)
                         .filter(|&b| b > 0)
-                        .unwrap_or_else(|| job_host_bytes(j))
+                        .unwrap_or_else(|| job_host_bytes(j));
+                    (hb, 0)
                 } else {
-                    job_host_bytes(j)
+                    let hb = job_host_bytes(j);
+                    (hb.max(used), hb.saturating_sub(used))
                 };
-                total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
+                total_told_host_bytes = total_told_host_bytes.saturating_add(told_hb);
                 if !j.admissible() {
-                    total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
+                    total_preparing_host_bytes =
+                        total_preparing_host_bytes.saturating_add(remaining_prep);
                     if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
                         preparing_local_count += 1;
                         min_preparing_age_secs = min_preparing_age_secs.min(age);
@@ -1540,16 +1636,22 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             }
         }
     }
-    let mut empty_gpu_backup_remaining = usize::from(
-        running_count == 0
-            && !any_ready_normal_queued
-            && !ninfer_holds_indefinitely
-            && !s.switch_to_ninfer
-            && !foreign_active
-            && preparing_local_count > 0
-            && empty_gpu_backup_secs(&d.config)
-                .is_some_and(|threshold| min_preparing_age_secs >= threshold),
-    );
+    let any_ready_normal_queued = total_ready_local > 0;
+    let empty_gpu_backup_threshold = empty_gpu_backup_secs(&d.config);
+    let backup_burst = places.min(4).max(2);
+    let mut empty_gpu_backup_remaining = if running_count == 0
+        && !any_ready_normal_queued
+        && !ninfer_holds_indefinitely
+        && !s.switch_to_ninfer
+        && !foreign_active
+        && preparing_local_count > 0
+        && empty_gpu_backup_threshold
+            .is_some_and(|threshold| min_preparing_age_secs >= threshold)
+    {
+        backup_burst
+    } else {
+        0
+    };
     let mut backup_wave: Option<usize> = None;
     let mut has_stalled_ahead = false;
     let mut host_ram_blocked_ahead = false;
@@ -1772,8 +1874,10 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
 
     // Pass 2 (local GPU wave lookahead): skips external-only and already external-targeted places
     // so external pre-staging never trips local `max_host_bytes` or `max_ready_jobs`.
-    for (_, entry) in s.line() {
-        let Entry::Job(side, id) = entry else {
+    let mut bypassed_excl_gpu = Horizon::Secs(0.0);
+    let mut earliest_bypassed_prep_rem: Option<f64> = None;
+    for (line_pos, (_, entry)) in line.iter().enumerate() {
+        let Entry::Job(side, id) = *entry else {
             counted += 1;
             if !foreign_active || s.switch_to_ninfer {
                 shared_counted += 1;
@@ -1827,7 +1931,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let declared_expected =
             crate::estimate::seconds(job.spec.expected_runtime_secs).map(|s| s as f64);
         let est_gpu = if has_untold_normal {
-            profile.est_gpu_secs(job)
+            profile.shadow_est_gpu_secs(job)
         } else {
             declared_expected
         };
@@ -1847,6 +1951,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let mut opens_new_wave: Option<(bool, Horizon)> = None;
         let mut joins_open_wave = false;
         let mut scheduled_grant: Option<ShadowGrant> = None;
+        let mut slow_prep_bypass: Option<(Horizon, f64)> = None;
 
         if job.spec.idle_only {
             // Idle-only jobs never participate in normal wave packing.
@@ -1892,15 +1997,51 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             shadow_wait = start;
             wave_index = next_wave_index;
             opens_new_wave = Some((false, start));
-            scheduled_grant = Some(ShadowGrant {
-                party: party.clone(),
-                start,
-                entry_vram: wave_capacity.unwrap_or(0),
-                settle: None,
-                finish: start.add(est_gpu),
-                is_exclusive: true,
-                is_wave0_or_running: false,
-            });
+            let is_preparing = job
+                .place
+                .as_ref()
+                .is_some_and(|p| p.told() && p.ready.is_none() && !p.parked && !p.stalled);
+            if is_preparing {
+                let told_age = job
+                    .place
+                    .as_ref()
+                    .and_then(|p| p.told_age_secs(now, now_ts))
+                    .unwrap_or(0.0);
+                let prep_rem = if has_untold_normal {
+                    profile
+                        .observed_prep_p80(job)
+                        .map(|p80| (p80 - told_age).max(0.0))
+                } else {
+                    None
+                };
+                let late_for_slot = match (prep_rem, start) {
+                    (Some(rem), Horizon::Secs(sw)) => rem > sw + 5.0,
+                    _ => false,
+                };
+                let late_on_empty_gpu = running_count == 0
+                    && !any_ready_normal_queued
+                    && empty_gpu_backup_threshold
+                        .is_some_and(|threshold| told_age >= threshold);
+                if late_for_slot || late_on_empty_gpu {
+                    let rem_for_race = if late_on_empty_gpu && !late_for_slot {
+                        f64::INFINITY
+                    } else {
+                        prep_rem.unwrap_or(f64::INFINITY)
+                    };
+                    slow_prep_bypass = Some((start, rem_for_race));
+                }
+            }
+            if slow_prep_bypass.is_none() {
+                scheduled_grant = Some(ShadowGrant {
+                    party: party.clone(),
+                    start,
+                    entry_vram: wave_capacity.unwrap_or(0),
+                    settle: None,
+                    finish: start.add(est_gpu),
+                    is_exclusive: true,
+                    is_wave0_or_running: false,
+                });
+            }
         } else {
             // Shared job: first check Wave 0 (immediate join or EASY backfill beside running shared jobs,
             // including shortly after currently running jobs settle VRAM while still within `backfill_window`).
@@ -2020,6 +2161,28 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .prepare_lead_secs
                 .unwrap_or(d.config.preparation_lead_secs)
         };
+        let effective_shadow_wait = match (earliest_bypassed_prep_rem, shadow_wait) {
+            (Some(head_rem), Horizon::Secs(sw)) if waiting_untold && !job.spec.idle_only => {
+                let my_prep = if has_untold_normal {
+                    profile.observed_prep_exact_p80(job)
+                } else {
+                    None
+                };
+                let can_beat_head = match my_prep {
+                    Some(p80) => p80 + TIME_EPS < head_rem,
+                    None => true,
+                };
+                if can_beat_head {
+                    Horizon::Secs(sw)
+                } else {
+                    match bypassed_excl_gpu {
+                        Horizon::Secs(b) => Horizon::Secs(sw + b),
+                        Horizon::Unknown => Horizon::Unknown,
+                    }
+                }
+            }
+            _ => shadow_wait,
+        };
         let tells = if job.spec.idle_only {
             let dwell = secs(
                 job.spec
@@ -2031,19 +2194,24 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .is_some_and(|since| now.saturating_duration_since(since) >= dwell);
             waiting_untold && counted == 0 && dwelled && (places > 0 || per_share > 0)
         } else {
-            let proximity_ok = match shadow_wait {
-                Horizon::Secs(w) => w <= lead,
-                Horizon::Unknown => {
-                    !ninfer_holds_indefinitely
-                        && !s.switch_to_ninfer
-                        && lead > 0.0
-                        && if wave_mode {
-                            waves_ahead_for_job == 0
-                        } else {
-                            eff_counted == 0
-                        }
-                }
-            };
+            let ahead_of_told_local = !ninfer_holds_indefinitely
+                && !s.switch_to_ninfer
+                && lead > 0.0
+                && last_told_local_pos.is_some_and(|last| line_pos < last);
+            let proximity_ok = ahead_of_told_local
+                || match effective_shadow_wait {
+                    Horizon::Secs(w) => w <= lead,
+                    Horizon::Unknown => {
+                        !ninfer_holds_indefinitely
+                            && !s.switch_to_ninfer
+                            && lead > 0.0
+                            && if wave_mode {
+                                waves_ahead_for_job == 0
+                            } else {
+                                eff_counted == 0
+                            }
+                    }
+                };
             let share_floor = eff_share_ahead < per_share;
             let cap_ok = eff_counted < effective_max_jobs || share_floor;
             let host_ram_ok = host_budget.allows(
@@ -2068,7 +2236,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let fifo_order_ok = in_wave0
                 || (!host_ram_blocked_ahead
                     && (!has_untold_wave_before_job || share_floor || explicit_lead_override));
-            let stalled_drain_hold = has_stalled_ahead && any_ready_normal_queued;
+            let stalled_drain_hold = has_stalled_ahead && total_ready_local >= 2;
             // Never let the ready-buffer brake split a shared wave that already started preparing.
             let ready_brake = wave_mode
                 && !in_wave0
@@ -2118,7 +2286,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let shadow_wait_secs = if job.spec.idle_only {
                 None
             } else {
-                match shadow_wait {
+                match effective_shadow_wait {
                     Horizon::Secs(w) => Some(w),
                     Horizon::Unknown => None,
                 }
@@ -2175,7 +2343,14 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             && !ninfer_holds_indefinitely
             && !s.switch_to_ninfer
         {
-            if let Some(grant) = scheduled_grant {
+            if let Some((bypass_start, rem_for_race)) = slow_prep_bypass {
+                shared_fifo_floor = shared_fifo_floor.max_with(bypass_start);
+                shadow.prune_frontier(shared_fifo_floor);
+                bypassed_excl_gpu = bypassed_excl_gpu.add(est_gpu);
+                earliest_bypassed_prep_rem = Some(
+                    earliest_bypassed_prep_rem.map_or(rem_for_race, |cur| cur.min(rem_for_race)),
+                );
+            } else if let Some(grant) = scheduled_grant {
                 let grant_finish = grant.finish;
                 let grant_start = grant.start;
                 let grant_exclusive = grant.is_exclusive;
@@ -2262,6 +2437,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         place.told_at = Some(now_unix());
         place.told_instant = Some(now);
         place.target = telling.target.clone();
+        place.told_in_wave0 = telling.target.is_none() && !job.spec.idle_only && telling.wave == 0;
         d.keep();
         records.push(super::journal::Journal::told_entry(job, telling));
     }
@@ -3046,5 +3222,557 @@ mod tests {
             None,
         );
         assert!((profile.calibrated_gpu_secs(&opt_out) - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preparing_host_ram_deducts_live_rss_without_double_counting() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        const MIB: u64 = 1 << 20;
+        let mock = crate::roles::nvml_mock();
+        let (d, _dir) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": true
+        }));
+        let obs = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d.observe(|s| crate::switch::card::observe(&d, s, obs));
+
+        // Match live papa: 91 GiB host, 24.8 GiB MemAvailable -> max_host = 24 GiB, reserve = 16 GiB.
+        let avail_24_8_kib = 24 * GIB_KIB + (819 * 1024);
+        *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, avail_24_8_kib));
+
+        let side = Side::Host(1000);
+        let excl = |expected: i64, host_bytes: u64| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(expected),
+            host_memory_bytes: Some(host_bytes),
+            ..spec(Some("uid-1000"))
+        };
+
+        // Two preparing geistattn jobs declaring 7.9 GiB + 7.1 GiB = 15.0 GiB, having already
+        // allocated 7.0 GiB + 6.0 GiB = 13.0 GiB RSS (leaving only 2.0 GiB unallocated headroom).
+        let g1 = enter(&d, side, excl(10, 7900 * MIB), true, None).0;
+        let g2 = enter(&d, side, excl(10, 7100 * MIB), true, None).0;
+        let mut follow = Vec::new();
+        for _ in 0..5 {
+            follow.push(enter(&d, side, excl(1, 2 * GIB), true, None).0);
+        }
+
+        let now = Instant::now();
+        d.with(|s| {
+            for (id, rss) in [(g1, 7000 * MIB), (g2, 6000 * MIB)] {
+                let j = s.job_mut(side, id).unwrap();
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(now_unix());
+                p.told_instant = Some(now);
+                j.host_memory_used_bytes = Some(rss);
+            }
+            tell(&d, s, now);
+            let told_follow: Vec<u64> = follow
+                .iter()
+                .copied()
+                .filter(|&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                .collect();
+            // Remaining prep is ~2.0 GiB -> 24.8 - 2.0 = 22.8 GiB headroom above 0 (6.8 GiB above 16 GiB reserve).
+            // Three 2 GiB jobs fit (6.0 <= 6.8 GiB, total_told = ~21 GiB <= 24 GiB), while the 4th stops
+            // cleanly before breaching the 16 GiB reserve!
+            assert_eq!(
+                told_follow,
+                follow[..3],
+                "live RSS of preparing jobs must not be double-counted against MemAvailable"
+            );
+        });
+
+        // Contrast: when host_memory_used_bytes is None (0 RSS allocated yet), full 15.0 GiB is still
+        // pending so 24.8 - 15.0 = 9.8 < 16 + 2 -> subsequent jobs stay safely asleep.
+        let (d_none, _dir2) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": true
+        }));
+        let obs2 = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d_none.observe(|s| crate::switch::card::observe(&d_none, s, obs2));
+        *d_none.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, avail_24_8_kib));
+        let n1 = enter(&d_none, side, excl(10, 7900 * MIB), true, None).0;
+        let n2 = enter(&d_none, side, excl(10, 7100 * MIB), true, None).0;
+        let n3 = enter(&d_none, side, excl(1, 2 * GIB), true, None).0;
+        d_none.with(|s| {
+            for id in [n1, n2] {
+                let p = s.job_mut(side, id).unwrap().place.as_mut().unwrap();
+                p.told_at = Some(now_unix());
+                p.told_instant = Some(now);
+            }
+            tell(&d_none, s, now);
+            assert!(
+                !s.job(side, n3).unwrap().place.as_ref().unwrap().told(),
+                "unallocated preparing jobs with None RSS must still reserve full declared host RAM"
+            );
+        });
+    }
+
+    #[test]
+    fn adaptive_effective_lead_expands_past_90s_up_to_300s_while_keeping_floor() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let side = Side::Host(1000);
+        let mk = |cat: Category, exp: i64| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: cat,
+            expected_runtime_secs: Some(exp),
+            ..spec(Some("uid-1000"))
+        };
+
+        // Seed live geistattn-mxfp8 prep times: 77.2s, 99.6s, 120.7s -> p80 = 120.7s.
+        for (i, prep_s) in [77.2_f64, 99.6, 120.7].into_iter().enumerate() {
+            let id = enter(&d, side, mk(Category::Benchmark, 200), true, None).0;
+            d.with(|s| {
+                let j = s.job_mut(side, id).unwrap();
+                j.label = Some(format!("geistattn-mxfp8 run{i}"));
+                j.state = JobState::Done;
+                j.runs = 1;
+                j.started_at = Some(1000.0 + i as f64 * 300.0);
+                j.finished_at = Some(1050.0 + i as f64 * 300.0);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(1000.0 + i as f64 * 300.0 - prep_s);
+                p.ready_at = Some(1000.0 + i as f64 * 300.0);
+            });
+        }
+        // Seed extreme 260s prep bucket -> hits 300s cap under default 45s lead, 354s under 60s lead.
+        let extreme_seed = enter(&d, side, mk(Category::Eval, 200), true, None).0;
+        d.with(|s| {
+            let j = s.job_mut(side, extreme_seed).unwrap();
+            j.label = Some("huge-compile seed".into());
+            j.state = JobState::Done;
+            j.runs = 1;
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(2000.0);
+            p.ready_at = Some(2260.0);
+        });
+        // Seed short 10s prep bucket -> must remain at configured preparation_lead_secs floor (45s).
+        let short_seed = enter(&d, side, mk(Category::Test, 60), true, None).0;
+        d.with(|s| {
+            let j = s.job_mut(side, short_seed).unwrap();
+            j.label = Some("rmsnorm seed".into());
+            j.state = JobState::Done;
+            j.runs = 1;
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(3000.0);
+            p.ready_at = Some(3010.0);
+        });
+
+        let q_geist = enter(&d, side, mk(Category::Benchmark, 200), true, None).0;
+        let q_extreme = enter(&d, side, mk(Category::Eval, 200), true, None).0;
+        let q_short = enter(&d, side, mk(Category::Test, 60), true, None).0;
+        d.with(|s| {
+            s.job_mut(side, q_geist).unwrap().label = Some("geistattn-mxfp8 next".into());
+            s.job_mut(side, q_extreme).unwrap().label = Some("huge-compile next".into());
+            s.job_mut(side, q_short).unwrap().label = Some("rmsnorm next".into());
+            let profile = RuntimeProfile::from_state(s);
+
+            let cfg45: SwitchConfig =
+                serde_json::from_value(serde_json::json!({"listen": []})).unwrap();
+            let lead_geist = profile.effective_lead(&cfg45, s.job(side, q_geist).unwrap());
+            let want_geist = 120.7 * 1.35 + 3.0;
+            assert!(
+                (lead_geist - want_geist).abs() < 1e-6 && lead_geist > 90.0,
+                "geistattn lead must expand past 90s cap to ~{want_geist}, got {lead_geist}"
+            );
+            let lead_extreme = profile.effective_lead(&cfg45, s.job(side, q_extreme).unwrap());
+            assert!(
+                (lead_extreme - 300.0).abs() < 1e-6,
+                "default 45s lead ceiling must be max(45*6, 300) = 300s, got {lead_extreme}"
+            );
+            let lead_short = profile.effective_lead(&cfg45, s.job(side, q_short).unwrap());
+            assert!(
+                (lead_short - 45.0).abs() < 1e-6,
+                "short-prep workload must keep 45s floor, got {lead_short}"
+            );
+
+            let cfg60: SwitchConfig = serde_json::from_value(serde_json::json!({
+                "listen": [],
+                "preparation_lead_secs": 60.0
+            }))
+            .unwrap();
+            let lead_extreme60 = profile.effective_lead(&cfg60, s.job(side, q_extreme).unwrap());
+            assert!(
+                (lead_extreme60 - (260.0 * 1.35 + 3.0)).abs() < 1e-6,
+                "60s lead ceiling is 360s so 354s must not clamp at 300s, got {lead_extreme60}"
+            );
+        });
+    }
+
+    #[test]
+    fn shadow_est_gpu_secs_ratio_calibration_wakes_overestimated_queue_in_time() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        let mock = crate::roles::nvml_mock();
+        let (d, _dir) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_memory_throttle": false
+        }));
+        let obs = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d.observe(|s| crate::switch::card::observe(&d, s, obs));
+
+        let side = Side::Host(1000);
+        let bench = |exp: i64| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(exp),
+            ..spec(Some("uid-1000"))
+        };
+
+        // Seed 4 completed Benchmark Exclusive jobs with distinct labels/expectations, all at 0.15x actual/expected.
+        for (i, exp) in [100_i64, 150, 200, 250].into_iter().enumerate() {
+            let id = enter(&d, side, bench(exp), false, None).0;
+            d.with(|s| {
+                let j = s.job_mut(side, id).unwrap();
+                j.label = Some(format!("hist_kernel_{i} run"));
+                j.state = JobState::Done;
+                j.runs = 1;
+                let st = 1000.0 + i as f64 * 500.0;
+                j.started_at = Some(st);
+                j.finished_at = Some(st + (exp as f64) * 0.15);
+            });
+        }
+
+        // Running job declares 120s (new label) admitted 3s ago -> calibrated total = 18s -> 15s remaining!
+        let t0 = Instant::now();
+        let running = enter(&d, side, bench(120), false, None).0;
+        d.with(|s| {
+            let j = s.job_mut(side, running).unwrap();
+            j.label = Some("bench_p1_runway run".into());
+            j.state = JobState::Running;
+            j.runs = 1;
+            j.admitted_at = Some(t0);
+        });
+
+        // Queue 5 new Benchmark jobs declaring 60s each -> calibrated 9s each:
+        // pos 1: 15s, pos 2: 24s, pos 3: 33s, pos 4: 42s (all <= 45s lead!), pos 5: 51s (> 45s).
+        let mut queued = Vec::new();
+        for i in 0..5 {
+            let id = enter(&d, side, bench(60), true, None).0;
+            d.with(|s| {
+                s.job_mut(side, id).unwrap().label = Some(format!("new_bench_{i} case"));
+            });
+            queued.push(id);
+        }
+
+        d.with(|s| {
+            tell(&d, s, t0 + Duration::from_secs(3));
+            let told: Vec<u64> = queued
+                .iter()
+                .copied()
+                .filter(|&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                .collect();
+            assert_eq!(
+                told,
+                queued[..4],
+                "calibrated ratio (0.15x) must wake pos=1..4 (shadow_wait=15..42s <= 45s) and hold pos=5 (51s)"
+            );
+        });
+
+        // Category::Train remains at face value expected; cold-start (<4 ratio samples) preserves declared expected.
+        let train_id = enter(
+            &d,
+            side,
+            JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category: Category::Train,
+                expected_runtime_secs: Some(300),
+                ..spec(Some("uid-1000"))
+            },
+            true,
+            None,
+        )
+        .0;
+        let cold_id = enter(
+            &d,
+            side,
+            JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                category: Category::Eval,
+                expected_runtime_secs: Some(180),
+                ..spec(Some("uid-1000"))
+            },
+            true,
+            None,
+        )
+        .0;
+        d.with(|s| {
+            let profile = RuntimeProfile::from_state(s);
+            assert_eq!(profile.shadow_est_gpu_secs(s.job(side, train_id).unwrap()), Some(300.0));
+            assert_eq!(profile.shadow_est_gpu_secs(s.job(side, cold_id).unwrap()), Some(180.0));
+        });
+    }
+
+    #[test]
+    fn slow_preparing_head_interleaved_untold_and_empty_gpu_pipeline_avoid_idle_gaps() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let excl = |share: &str, cat: Category, exp: i64, host_bytes: Option<u64>| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: cat,
+            expected_runtime_secs: Some(exp),
+            host_memory_bytes: host_bytes,
+            ..spec(Some(share))
+        };
+
+        // 4a) Fair-share interleaving inserts an untold place strictly ahead of already-told/ready places:
+        //     must pass proximity_ok immediately while places behind last_told_local_pos still wait on shadow_wait.
+        let (d_a, _dir_a) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_memory_throttle": false
+        }));
+        let obs_a = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d_a.observe(|s| crate::switch::card::observe(&d_a, s, obs_a));
+        let t0 = Instant::now();
+        let holder = enter(&d_a, side, excl("h", Category::Train, 300, None), false, None).0;
+        d_a.with(|s| {
+            let j = s.job_mut(side, holder).unwrap();
+            j.state = JobState::Running;
+            j.runs = 1;
+            j.admitted_at = Some(t0);
+        });
+        let p_head = enter(&d_a, side, excl("a", Category::Benchmark, 60, None), true, None).0;
+        let p_ready_behind = enter(&d_a, side, excl("a", Category::Benchmark, 60, None), true, None).0;
+        let p_tail = enter(&d_a, side, excl("a", Category::Benchmark, 60, None), true, None).0;
+        d_a.with(|s| {
+            for id in [p_head, p_ready_behind] {
+                let p = s.job_mut(side, id).unwrap().place.as_mut().unwrap();
+                p.told_at = Some(now_unix());
+                p.told_instant = Some(t0);
+                p.ready = Some(ReadyFigures {
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    max_runtime_secs: None,
+                    shutdown_grace_secs: None,
+                });
+                p.ready_at = Some(now_unix());
+            }
+        });
+        // Share "b" interleaves strictly ahead of p_ready_behind (line order: p_head, p_interleaved, p_ready_behind, p_tail).
+        let p_interleaved = enter(&d_a, side, excl("b", Category::Benchmark, 60, None), true, None).0;
+        d_a.with(|s| {
+            let order: Vec<u64> = s
+                .line()
+                .into_iter()
+                .filter_map(|(_, e)| match e {
+                    Entry::Job(_, id) => Some(id),
+                    Entry::Ninfer => None,
+                })
+                .collect();
+            assert_eq!(order, vec![p_head, p_interleaved, p_ready_behind, p_tail]);
+            tell(&d_a, s, t0 + Duration::from_secs(10));
+            assert!(
+                s.job(side, p_interleaved).unwrap().place.as_ref().unwrap().told(),
+                "untold place interleaved ahead of already-told/ready places must wake immediately"
+            );
+            assert!(
+                !s.job(side, p_tail).unwrap().place.as_ref().unwrap().told(),
+                "untold place behind last_told_local_pos must still obey shadow_wait > lead"
+            );
+        });
+
+        // 4b) Slow-preparing exclusive head (p80=120s, est_gpu=55s) must NOT push fast jobs (0.8s GPU, 6s prep)
+        //     behind it out past lead on shadow, while identical slow-prep jobs still respect sequential shadow_wait.
+        let (d_b, _dir_b) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_memory_throttle": false
+        }));
+        let obs_b = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d_b.observe(|s| crate::switch::card::observe(&d_b, s, obs_b));
+        for i in 0..2 {
+            let g_seed = enter(&d_b, side, excl("uid-1000", Category::Benchmark, 200, None), true, None).0;
+            let r_seed = enter(&d_b, side, excl("uid-1000", Category::Test, 60, None), true, None).0;
+            d_b.with(|s| {
+                let g = s.job_mut(side, g_seed).unwrap();
+                g.label = Some(format!("geistattn seed{i}"));
+                g.state = JobState::Done;
+                g.runs = 1;
+                g.started_at = Some(1000.0 + i as f64 * 300.0);
+                g.finished_at = Some(1055.0 + i as f64 * 300.0);
+                let gp = g.place.as_mut().unwrap();
+                gp.told_at = Some(880.0 + i as f64 * 300.0);
+                gp.ready_at = Some(1000.0 + i as f64 * 300.0);
+
+                let r = s.job_mut(side, r_seed).unwrap();
+                r.label = Some(format!("rmsnorm seed{i}"));
+                r.state = JobState::Done;
+                r.runs = 1;
+                r.started_at = Some(2000.0 + i as f64 * 50.0);
+                r.finished_at = Some(2000.8 + i as f64 * 50.0);
+                let rp = r.place.as_mut().unwrap();
+                rp.told_at = Some(1994.0 + i as f64 * 50.0);
+                rp.ready_at = Some(2000.0 + i as f64 * 50.0);
+            });
+        }
+        let slow_head = enter(&d_b, side, excl("uid-1000", Category::Benchmark, 200, None), true, None).0;
+        let mut fast_behind = Vec::new();
+        for i in 0..4 {
+            let id = enter(&d_b, side, excl("uid-1000", Category::Test, 60, None), true, None).0;
+            d_b.with(|s| s.job_mut(side, id).unwrap().label = Some(format!("rmsnorm q{i}")));
+            fast_behind.push(id);
+        }
+        d_b.with(|s| {
+            let j = s.job_mut(side, slow_head).unwrap();
+            j.label = Some("geistattn head".into());
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(now_unix() - 10.0);
+            p.told_instant = Some(t0);
+            tell(&d_b, s, t0 + Duration::from_secs(10));
+            let told_fast: Vec<u64> = fast_behind
+                .iter()
+                .copied()
+                .filter(|&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                .collect();
+            assert_eq!(
+                told_fast, fast_behind,
+                "slow-preparing exclusive head (prep_rem=110s) must not block fast jobs behind it on shadow"
+            );
+        });
+
+        // 4c) Empty-GPU backup threshold + multi-job pipeline burst + relaxed stalled_drain_hold.
+        let cfg60: SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "preparation_stall_secs": 60.0
+        }))
+        .unwrap();
+        assert_eq!(empty_gpu_backup_secs(&cfg60), Some(5.0));
+        let cfg30: SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "preparation_stall_secs": 30.0
+        }))
+        .unwrap();
+        assert_eq!(empty_gpu_backup_secs(&cfg30), Some(3.0));
+
+        // Empty-GPU zero-ready burst: slow head with 13 GiB (exceeding 24 GiB ceiling with 2nd big job)
+        // wakes up to 4 backups together at 5s instead of 1-by-1 every 15s.
+        const GIB_KIB: u64 = 1024 * 1024;
+        let (d_burst, _dir_burst) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": true
+        }));
+        *d_burst.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 72 * GIB_KIB));
+        let obs_burst = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d_burst.observe(|s| crate::switch::card::observe(&d_burst, s, obs_burst));
+        let b_head = enter(&d_burst, side, excl("uid-1000", Category::Benchmark, 600, Some(13 * GIB)), true, None).0;
+        let b_big = enter(&d_burst, side, excl("uid-1000", Category::Benchmark, 600, Some(13 * GIB)), true, None).0;
+        let b_fast: Vec<u64> = (0..4)
+            .map(|_| enter(&d_burst, side, excl("uid-1000", Category::Test, 60, Some(1 * GIB)), true, None).0)
+            .collect();
+        d_burst.with(|s| {
+            let p = s.job_mut(side, b_head).unwrap().place.as_mut().unwrap();
+            p.told_at = Some(now_unix() - 5.0);
+            p.told_instant = Some(t0);
+            tell(&d_burst, s, t0 + Duration::from_secs(5));
+            let woke: Vec<u64> = std::iter::once(b_big)
+                .chain(b_fast.iter().copied())
+                .filter(|&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                .collect();
+            assert_eq!(
+                woke,
+                vec![b_big, b_fast[0], b_fast[1], b_fast[2]],
+                "empty-GPU zero-ready backup must wake a multi-job burst (4) at 5s instead of 1-at-a-time"
+            );
+            assert!(
+                !s.job(side, b_fast[3]).unwrap().place.as_ref().unwrap().told(),
+                "5th backup stays asleep until next interval"
+            );
+        });
+
+        // Stalled head holds untold job while >=2 ready jobs exist, but releases once only 1 ready job remains
+        // so the ready buffer never drains to 0!
+        let (d_c, _dir_c) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": false
+        }));
+        let obs_c = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        d_c.observe(|s| crate::switch::card::observe(&d_c, s, obs_c));
+        let stalled_head = enter(&d_c, side, excl("uid-1000", Category::Benchmark, 10, None), true, None).0;
+        let untold_next = enter(&d_c, side, excl("uid-1000", Category::Benchmark, 10, None), true, None).0;
+        let ready_1 = enter(&d_c, side, excl("uid-1000", Category::Benchmark, 10, None), false, None).0;
+        let ready_2 = enter(&d_c, side, excl("uid-1000", Category::Benchmark, 10, None), false, None).0;
+        d_c.with(|s| {
+            let p = s.job_mut(side, stalled_head).unwrap().place.as_mut().unwrap();
+            p.told_at = Some(now_unix() - 65.0);
+            p.told_instant = Some(t0);
+            p.stalled = true;
+            tell(&d_c, s, t0 + Duration::from_secs(65));
+            assert!(
+                !s.job(side, untold_next).unwrap().place.as_ref().unwrap().told(),
+                "stalled_drain_hold keeps untold job asleep while >=2 ready local jobs remain"
+            );
+            // Drain ready_1 so only 1 ready job (ready_2) remains -> untold_next wakes before hitting 0 ready!
+            s.job_mut(side, ready_1).unwrap().state = JobState::Done;
+            let _ = ready_2;
+            tell(&d_c, s, t0 + Duration::from_secs(66));
+            assert!(
+                s.job(side, untold_next).unwrap().place.as_ref().unwrap().told(),
+                "stalled_drain_hold must release once total_ready_local < 2 so the ready buffer never drains to 0"
+            );
+        });
     }
 }

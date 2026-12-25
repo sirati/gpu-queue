@@ -4332,6 +4332,30 @@ mod tests {
                 },
                 true,
             );
+            let p4 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(600),
+                    host_memory_bytes: Some(1 * GIB),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            let p5 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(600),
+                    host_memory_bytes: Some(1 * GIB),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
+            let p6 = line.enter(
+                JobSpec {
+                    expected_runtime_secs: Some(600),
+                    host_memory_bytes: Some(1 * GIB),
+                    ..exclusive("uid-1000")
+                },
+                true,
+            );
 
             // At t=0: GPU is empty; p1 wakes, p2 stays untold (600s > 45s lead and 13+13 > 24G ceiling).
             line.d.with(|s| schedule_at(&line.d, s, t0));
@@ -4339,24 +4363,28 @@ mod tests {
             assert!(!line.told(p2));
             assert!(!line.told(p3));
 
-            // At t=14s (< 15s backup threshold): still only p1 preparing.
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(14)));
+            // At t=4s (< 5s backup threshold): still only p1 preparing.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(4)));
             assert!(!line.told(p2));
             assert!(!line.told(p3));
 
-            // At t=15s: GPU still empty with zero ready jobs -> p2 wakes as backup despite 24G ceiling
-            // and 600s shadow_wait because 72 GiB available easily clears the 16 GiB reserve; p3 stays untold.
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(15)));
-            assert!(line.told(p2), "slow head on empty GPU must wake p2 backup after 15s");
-            assert!(!line.told(p3), "only one backup wakes per 15s interval");
+            // At t=5s: GPU still empty with zero ready jobs -> backup burst (places.min(4).max(2) = 4)
+            // wakes p2..p5 despite 24G ceiling and 600s shadow_wait because 72 GiB available clears the
+            // 16 GiB reserve; p6 stays untold beyond the burst cap.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(5)));
+            assert!(line.told(p2), "slow head on empty GPU must wake p2 backup after 5s");
+            assert!(line.told(p3), "backup burst wakes multiple jobs so fast jobs pipeline");
+            assert!(line.told(p4));
+            assert!(line.told(p5));
+            assert!(!line.told(p6), "backup burst caps at 4 per 5s interval");
 
-            // At t=29s (p2 age=14s < 15s): p3 still untold.
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(29)));
-            assert!(!line.told(p3));
+            // At t=9s (p2..p5 age=4s < 5s): p6 still untold.
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(9)));
+            assert!(!line.told(p6));
 
             // When p2 finishes preparing, it immediately takes the empty GPU ahead of slow p1.
             line.ready(p2).unwrap();
-            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(29)));
+            line.d.with(|s| schedule_at(&line.d, s, t0 + Duration::from_secs(9)));
             assert_eq!(line.state(p2), JobState::Running);
             assert_eq!(line.state(p1), JobState::Queued);
 
@@ -4391,7 +4419,10 @@ mod tests {
             assert!(tight.told(q1));
             assert!(!tight.told(q2));
             assert!(!tight.told(q3));
-            tight.d.with(|s| schedule_at(&tight.d, s, t0 + Duration::from_secs(15)));
+            tight.d.with(|s| schedule_at(&tight.d, s, t0 + Duration::from_secs(4)));
+            assert!(!tight.told(q2));
+            assert!(!tight.told(q3));
+            tight.d.with(|s| schedule_at(&tight.d, s, t0 + Duration::from_secs(5)));
             assert!(!tight.told(q2), "p2 would breach 16 GiB host-RAM reserve");
             assert!(tight.told(q3), "small job fitting reserve rescues the empty GPU");
         }
