@@ -590,6 +590,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// Directly installs a readable card sample onto `s` for unit tests without a live daemon.
+    pub(crate) fn set_sample(s: &mut State, sample: Sample, began: Instant) {
+        s.view.card.known = Known::Readable { sample, began };
+        s.view.card.last_good = Some((began, now_unix()));
+    }
+
     /// The start of the usable sample's read.
     pub(crate) fn readable_began(s: &State) -> Option<Instant> {
         match &s.view.card.known {

@@ -26,12 +26,13 @@ pub use hub::{ProviderHub, ProviderHubConfig, ProviderHubHandle, ProviderHubShut
 pub use protocol::{
     default_host_socket_path, format_gpu_id, infer_gpu_class, normalize_gpu_class,
     parse_compute_cap, sanitize_gpu_id_segment, truncate_note, validate_gpu_id_token, Category,
-    ExecutionTarget, ExternalGpuJobSummary, ExternalGpuProcess, ExternalGpuRegistration,
-    ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView, ExternalJobAction,
-    ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate, ExternalPluginTabUpdate,
-    ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation, JobState, MachineBilling,
-    Mode, PluginAlign, PluginTabView, PluginTableColumn, ProviderCmd, ProviderEvent, QueueDemand,
-    DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER,
+    ClassDemand, ExecutionTarget, ExternalGpuJobSummary, ExternalGpuProcess,
+    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
+    ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
+    ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
+    JobState, MachineBilling, Mode, PluginAlign, PluginTabView, PluginTableColumn, ProviderCmd,
+    ProviderEvent, QueueDemand, COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH,
+    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 pub use session::{
     query_demand, ProviderEventStream, ProviderPushEvent, ProviderSession, ProviderSessionConfig,

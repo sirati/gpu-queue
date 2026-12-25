@@ -1706,5 +1706,60 @@ mod tests {
         assert_eq!(pt.runner.as_deref(), Some("opsec"));
         assert_eq!(pt.opsec, Some(true));
         assert!(!pt.allow_external);
+
+        // `--opsec --gpu-class rtx_pro_6000` works cleanly with allow_local=true, allow_external=true
+        // without requiring `--external-only`.
+        let (cls_spec, _, _) = parse_spec(&os(&[
+            "--exclusive",
+            "--opsec",
+            "--gpu-class",
+            "rtx_pro_6000",
+            "--",
+            "true",
+        ]))
+        .unwrap();
+        let ct = cls_spec.execution_target.expect("gpu-class execution_target");
+        assert_eq!(ct.runner.as_deref(), Some("opsec"));
+        assert_eq!(ct.opsec, Some(true));
+        assert!(ct.allow_local);
+        assert!(ct.allow_external);
+        assert!(ct.effective_prefer_external());
+        assert_eq!(ct.allowed_gpu_classes, vec!["rtx_pro_6000".to_string()]);
+
+        // Same with `--prefer-local` and `place`.
+        let (pref_local_spec, _, _) = parse_spec(&os(&[
+            "--exclusive",
+            "--opsec",
+            "--gpu-class",
+            "rtx_pro_6000",
+            "--prefer-local",
+            "--",
+            "true",
+        ]))
+        .unwrap();
+        let plt = pref_local_spec
+            .execution_target
+            .expect("prefer-local execution_target");
+        assert!(plt.allow_local);
+        assert!(plt.allow_external);
+        assert!(!plt.effective_prefer_external());
+        assert_eq!(plt.allowed_gpu_classes, vec!["rtx_pro_6000".to_string()]);
+
+        let placed_cls = parse_place(&os(&[
+            "--exclusive",
+            "--opsec",
+            "--gpu-class",
+            "rtx_pro_6000",
+            "--",
+            "true",
+        ]))
+        .unwrap();
+        let pct = placed_cls
+            .request
+            .execution_target
+            .expect("place gpu-class execution_target");
+        assert!(pct.allow_local);
+        assert!(pct.allow_external);
+        assert_eq!(pct.allowed_gpu_classes, vec!["rtx_pro_6000".to_string()]);
     }
 }

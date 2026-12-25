@@ -523,7 +523,9 @@ pub fn promote_ready_deferred(d: &Daemon, s: &mut State) {
     let local_free = s.running().next().is_none()
         && !s.ninfer_owns()
         && s.ninfer.phase == NPhase::Idle
-        && !s.jobs().any(|j| j.state == JobState::Queued && j.allows_local());
+        && !s
+            .jobs()
+            .any(|j| j.state == JobState::Queued && super::external::local_eligible(s, j));
 
     let mut local_slot_taken = s.durable.items.iter().any(|i| {
         i.status == PendingWorkStatus::ReadyToLaunch && i.ready_gpu.as_deref() == Some("local")

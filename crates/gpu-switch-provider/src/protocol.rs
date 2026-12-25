@@ -20,6 +20,12 @@ pub const DEFAULT_HOST_SOCKET_PATH: &str = "/run/gpu-switch/host.sock";
 /// Environment variable overriding the default `gpu-switch` socket path.
 pub const HOST_SOCKET_ENV: &str = "GPU_SWITCH_SOCKET";
 
+/// Per-job handover overhead (seconds) added to each queued job's calibrated GPU estimate.
+pub const QUEUED_JOB_HANDOVER_FLOOR_SECS: f64 = 1.5;
+
+/// Default cold-start GPU duration estimate (seconds) when a job omits `expected_runtime_secs`.
+pub const COLD_START_DEFAULT_SECS: f64 = 10.0;
+
 /// Maximum accepted length in bytes for `ExternalGpuRegistration.note` and
 /// `ExternalGpuTelemetryUpdate.note`.
 pub const MAX_NOTE_BYTES: usize = 256;
@@ -85,6 +91,19 @@ impl Category {
     }
     pub fn parse(s: &str) -> Option<Category> {
         Category::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    /// Cold-start calibration prior (`actual / expected`) when insufficient historical samples exist.
+    pub fn cold_start_prior(self) -> f64 {
+        match self {
+            Category::Train => 1.0,
+            Category::Inference => 0.62,
+            Category::Other => 0.25,
+            Category::Benchmark => 0.13,
+            Category::Eval => 0.12,
+            Category::Accuracy => 0.04,
+            Category::Test => 0.03,
+        }
     }
 }
 
@@ -1135,6 +1154,21 @@ pub struct PluginTabView {
     pub updated_at: f64,
 }
 
+/// Per-GPU-class calibrated backlog summary pushed inside [`ProviderEvent::Demand`] / [`QueueDemand`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClassDemand {
+    /// Normalized GPU class (e.g. `"rtx_pro_6000"`, `"b200"`, or `"any"` when unspecified).
+    pub gpu_class: String,
+    #[serde(default)]
+    pub queued: usize,
+    #[serde(default)]
+    pub estimated_queued_gpu_secs: f64,
+    #[serde(default)]
+    pub estimated_local_ineligible_gpu_secs: f64,
+    #[serde(default)]
+    pub oldest_wait_secs: f64,
+}
+
 /// Aggregated external-GPU demand pushed by `gpu-switch` for the provider's side and `watch_runners`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueueDemand {
@@ -1149,6 +1183,16 @@ pub struct QueueDemand {
     pub min_pcie_bw_gbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_expected_runtime_secs: Option<u64>,
+    #[serde(default)]
+    pub estimated_queued_gpu_secs: f64,
+    #[serde(default)]
+    pub estimated_local_ineligible_gpu_secs: f64,
+    #[serde(default)]
+    pub estimated_local_backlog_secs: f64,
+    #[serde(default)]
+    pub raw_expected_queued_secs: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub demand_by_class: Vec<ClassDemand>,
 }
 
 impl QueueDemand {
@@ -1208,6 +1252,16 @@ pub enum ProviderEvent {
         min_pcie_bw_gbps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_expected_runtime_secs: Option<u64>,
+        #[serde(default)]
+        estimated_queued_gpu_secs: f64,
+        #[serde(default)]
+        estimated_local_ineligible_gpu_secs: f64,
+        #[serde(default)]
+        estimated_local_backlog_secs: f64,
+        #[serde(default)]
+        raw_expected_queued_secs: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        demand_by_class: Vec<ClassDemand>,
     },
     /// Notifies `watch_ui: true` plugins whether any live viewer (`status --live`) is connected
     /// so plugins only refresh UI tabs while a human is watching (0% idle CPU otherwise).
@@ -1382,9 +1436,50 @@ mod tests {
             requested_gpu_classes: vec!["b200".into(), "rtx_pro_6000".into()],
             min_pcie_bw_gbps: Some(16.0),
             max_expected_runtime_secs: Some(1800),
+            estimated_queued_gpu_secs: 185.0,
+            estimated_local_ineligible_gpu_secs: 120.5,
+            estimated_local_backlog_secs: 45.0,
+            raw_expected_queued_secs: 2400.0,
+            demand_by_class: vec![
+                ClassDemand {
+                    gpu_class: "b200".into(),
+                    queued: 1,
+                    estimated_queued_gpu_secs: 120.5,
+                    estimated_local_ineligible_gpu_secs: 120.5,
+                    oldest_wait_secs: 15.0,
+                },
+                ClassDemand {
+                    gpu_class: "rtx_pro_6000".into(),
+                    queued: 1,
+                    estimated_queued_gpu_secs: 64.5,
+                    estimated_local_ineligible_gpu_secs: 0.0,
+                    oldest_wait_secs: 5.0,
+                },
+            ],
         };
         let encoded = serde_json::to_string(&demand_ev).unwrap();
         let decoded: ProviderEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, demand_ev);
+
+        // Legacy ProviderEvent::Demand wire JSON without calibrated backlog fields decodes cleanly.
+        let legacy_json = r#"{"event":"demand","eligible_queued":1,"eligible_running_external":0,"max_vram_bytes":0}"#;
+        let legacy: ProviderEvent = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy,
+            ProviderEvent::Demand {
+                eligible_queued: 1,
+                eligible_running_external: 0,
+                max_vram_bytes: 0,
+                requested_compute_caps: Vec::new(),
+                requested_gpu_classes: Vec::new(),
+                min_pcie_bw_gbps: None,
+                max_expected_runtime_secs: None,
+                estimated_queued_gpu_secs: 0.0,
+                estimated_local_ineligible_gpu_secs: 0.0,
+                estimated_local_backlog_secs: 0.0,
+                raw_expected_queued_secs: 0.0,
+                demand_by_class: Vec::new(),
+            }
+        );
     }
 }

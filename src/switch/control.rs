@@ -2767,7 +2767,10 @@ async fn external_provider_session(
     let mut kept_changes = d.subscribe_kept();
     kept_changes.borrow_and_update();
     let mut last_demand = if !watch_runners.is_empty() {
-        let initial = d.with(|s| super::external::compute_demand(s, side, &watch_runners));
+        let initial = d.with(|s| {
+            super::preparation::refresh_profile(s);
+            super::external::compute_demand(s, side, &watch_runners)
+        });
         if write_line(&mut w, &initial.to_event()).await.is_err() {
             return;
         }
@@ -2797,7 +2800,10 @@ async fn external_provider_session(
                 if changed.is_err() {
                     break;
                 }
-                let next = d.with(|s| super::external::compute_demand(s, side, &watch_runners));
+                let next = d.with(|s| {
+                    super::preparation::refresh_profile(s);
+                    super::external::compute_demand(s, side, &watch_runners)
+                });
                 if last_demand.as_ref() != Some(&next) {
                     if write_line(&mut w, &next.to_event()).await.is_err() {
                         break;

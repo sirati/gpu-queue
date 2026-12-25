@@ -940,7 +940,7 @@ impl State {
                 && match e {
                     Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                         !j.spec.idle_only
-                            && j.allows_local()
+                            && super::external::local_eligible(self, j)
                             && j.admissible()
                             && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
                     }),
@@ -964,7 +964,7 @@ impl State {
                 && match e {
                     Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                         !j.spec.idle_only
-                            && j.allows_local()
+                            && super::external::local_eligible(self, j)
                             && !j.place.as_ref().is_some_and(|p| p.parked)
                             && super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0
                     }),
@@ -980,7 +980,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
-                    && j.allows_local()
+                    && super::external::local_eligible(self, j)
                     && j.mode() == Mode::Shared
                     && j.admissible()
                     && j.blocker
@@ -1021,7 +1021,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
-                    && j.allows_local()
+                    && super::external::local_eligible(self, j)
                     && j.mode() == Mode::Shared
                     && !j.place.as_ref().is_some_and(|p| p.parked)
                     && !running_by_party.contains_key(&j.party())
@@ -1044,8 +1044,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
-                    && j.allows_local()
-                    && super::external::local_hardware_match(self, j).is_ok()
+                    && super::external::local_eligible(self, j)
                     && j.admissible()
                     && (j.mode() == Mode::Shared
                         || super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0)
@@ -1067,7 +1066,7 @@ impl State {
         self.line().iter().any(|(_, e)| match e {
             Entry::Job(side, id) => self.job(*side, *id).is_some_and(|j| {
                 !j.spec.idle_only
-                    && j.allows_local()
+                    && super::external::local_eligible(self, j)
                     && !j.place.as_ref().is_some_and(|p| p.parked)
                     && (j.mode() == Mode::Shared
                         || super::daemon::foreign_busy(self, card, &self.tree(j.pid_host)) == 0)
@@ -1084,11 +1083,14 @@ impl State {
     }
 
     /// No local-GPU running job and no non-idle local-eligible queued job; queued `--idle-only` jobs
-    /// and external-only jobs never block NInfer linger or keep the local card poller in its active 10 Hz cadence.
+    /// and external-only / local-hardware-incompatible jobs never block NInfer linger or keep the
+    /// local card poller in its active 10 Hz cadence.
     pub fn queue_empty(&self) -> bool {
         !self.jobs().any(|j| {
             (j.state == JobState::Running && !j.is_external())
-                || (j.state == JobState::Queued && !j.spec.idle_only && j.allows_local())
+                || (j.state == JobState::Queued
+                    && !j.spec.idle_only
+                    && super::external::local_eligible(self, j))
         })
     }
 

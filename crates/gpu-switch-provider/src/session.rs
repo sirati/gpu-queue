@@ -1,11 +1,11 @@
 //! Single unified async `external_provider` Unix-socket client for `gpu-switch`
 //! (`external_gpu_protocol: 2`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,9 +16,10 @@ use tokio::sync::{mpsc, watch, Mutex};
 use crate::backend::{JobAssignedEvent, JobReleasedEvent, JobSignalEvent};
 use crate::error::ProviderError;
 use crate::protocol::{
-    normalize_gpu_class, ExecutionTarget, ExternalGpuRegistration, ExternalGpuTelemetryUpdate,
-    ExternalJobEvent, ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ProviderCmd,
-    ProviderEvent, QueueDemand, EXTERNAL_GPU_PROTOCOL, OPSEC_RUNNER,
+    infer_gpu_class, normalize_gpu_class, Category, ClassDemand, ExecutionTarget,
+    ExternalGpuRegistration, ExternalGpuTelemetryUpdate, ExternalJobEvent,
+    ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ProviderCmd, ProviderEvent, QueueDemand,
+    COLD_START_DEFAULT_SECS, EXTERNAL_GPU_PROTOCOL, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -264,6 +265,11 @@ impl ProviderSession {
                                 requested_gpu_classes,
                                 min_pcie_bw_gbps,
                                 max_expected_runtime_secs,
+                                estimated_queued_gpu_secs,
+                                estimated_local_ineligible_gpu_secs,
+                                estimated_local_backlog_secs,
+                                raw_expected_queued_secs,
+                                demand_by_class,
                             } => {
                                 let demand = QueueDemand {
                                     eligible_queued,
@@ -273,6 +279,11 @@ impl ProviderSession {
                                     requested_gpu_classes,
                                     min_pcie_bw_gbps,
                                     max_expected_runtime_secs,
+                                    estimated_queued_gpu_secs,
+                                    estimated_local_ineligible_gpu_secs,
+                                    estimated_local_backlog_secs,
+                                    raw_expected_queued_secs,
+                                    demand_by_class,
                                 };
                                 let _ = demand_tx.send(Some(demand.clone()));
                                 let _ = event_tx.send(ProviderPushEvent::Demand(demand));
@@ -491,7 +502,24 @@ pub async fn query_demand(
     let mut demand = QueueDemand::default();
     let mut caps = BTreeSet::<[u32; 2]>::new();
     let mut classes = BTreeSet::<String>::new();
+    let mut by_class = BTreeMap::<String, ClassDemand>::new();
     let watches_any = watch_runners.is_empty() || watch_runners.iter().any(|w| w == "*");
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    let local_gpu_class = reply
+        .get("status")
+        .and_then(|s| s.get("card"))
+        .and_then(|c| c.get("Read").or(Some(c)))
+        .and_then(|c| {
+            c.get("gpu_class")
+                .and_then(Value::as_str)
+                .map(normalize_gpu_class)
+                .filter(|s| !s.is_empty())
+                .or_else(|| c.get("name").and_then(Value::as_str).and_then(infer_gpu_class))
+        });
 
     let Some(jobs) = reply
         .get("status")
@@ -501,11 +529,93 @@ pub async fn query_demand(
         return Ok(demand);
     };
 
-    for job in jobs {
-        let Some(target_val) = job.get("execution_target") else {
-            continue;
+    let cold_est = |job: &Value| -> (Option<f64>, f64) {
+        let cat = job
+            .get("category")
+            .and_then(Value::as_str)
+            .and_then(Category::parse)
+            .unwrap_or_default();
+        let exp = job
+            .get("expected_runtime_secs")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+            .map(|v| v as f64);
+        let est = match exp {
+            Some(e) => e * cat.cold_start_prior(),
+            None => COLD_START_DEFAULT_SECS,
         };
-        let Ok(target) = serde_json::from_value::<ExecutionTarget>(target_val.clone()) else {
+        (exp, est)
+    };
+    let local_hw_ok = |target: Option<&ExecutionTarget>| -> bool {
+        let Some(t) = target else {
+            return true;
+        };
+        if !t.allow_local {
+            return false;
+        }
+        if t.gpu_id.as_deref().is_some_and(|id| id != "local") {
+            return false;
+        }
+        if !t.allowed_gpu_classes.is_empty() {
+            if let Some(ref local_cls) = local_gpu_class {
+                if !t
+                    .allowed_gpu_classes
+                    .iter()
+                    .any(|c| normalize_gpu_class(c) == *local_cls)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut active_local_rem = 0.0_f64;
+    let mut queued_local_secs = 0.0_f64;
+    let mut raw_expected = 0.0_f64;
+    let mut est_queued = 0.0_f64;
+    let mut est_local_ineligible = 0.0_f64;
+
+    for job in jobs {
+        let state = job.get("state").and_then(Value::as_str).unwrap_or("");
+        let idle_only = job
+            .get("idle_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target_opt = job
+            .get("execution_target")
+            .and_then(|v| serde_json::from_value::<ExecutionTarget>(v.clone()).ok());
+        let is_external = job
+            .get("assignment")
+            .and_then(|a| a.get("location"))
+            .and_then(Value::as_str)
+            == Some("external")
+            || job
+                .get("assigned_gpu")
+                .and_then(Value::as_str)
+                .is_some_and(|g| g != "local");
+        let (exp_opt, calibrated) = cold_est(job);
+
+        if state == "running" && !is_external {
+            let elapsed = job
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .filter(|&st| st > 0.0 && now_ts > st)
+                .map(|st| ((now_ts - st) / 5.0).floor() * 5.0)
+                .unwrap_or(0.0);
+            let rem = if elapsed <= calibrated {
+                (calibrated - elapsed).max(0.0)
+            } else if let Some(exp) = exp_opt.filter(|&e| e > elapsed) {
+                elapsed.min(exp - elapsed)
+            } else {
+                0.0
+            };
+            active_local_rem = active_local_rem.max(rem);
+        } else if state == "queued" && !idle_only && local_hw_ok(target_opt.as_ref()) {
+            queued_local_secs += calibrated + QUEUED_JOB_HANDOVER_FLOOR_SECS;
+        }
+
+        let Some(target) = target_opt else {
             continue;
         };
         if !target.allow_external {
@@ -523,11 +633,6 @@ pub async fn query_demand(
         if runner == Some(OPSEC_RUNNER) && !target.effective_opsec() {
             continue;
         }
-        let state = job.get("state").and_then(Value::as_str).unwrap_or("");
-        let idle_only = job
-            .get("idle_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         if state == "queued" && !idle_only {
             demand.eligible_queued += 1;
             let vram = job.get("vram").and_then(Value::as_u64).unwrap_or(0);
@@ -540,11 +645,16 @@ pub async fn query_demand(
             } else if let Some(cc) = target.exact_compute_cap.or(target.min_compute_cap) {
                 caps.insert(cc);
             }
+            let mut job_classes = BTreeSet::<String>::new();
             for cls in &target.allowed_gpu_classes {
                 let norm = normalize_gpu_class(cls);
                 if !norm.is_empty() {
-                    classes.insert(norm);
+                    classes.insert(norm.clone());
+                    job_classes.insert(norm);
                 }
+            }
+            if job_classes.is_empty() {
+                job_classes.insert("any".into());
             }
             if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
                 demand.min_pcie_bw_gbps =
@@ -563,19 +673,59 @@ pub async fn query_demand(
                         .map_or(secs, |cur| cur.max(secs)),
                 );
             }
-        } else if matches!(state, "running" | "stopping") {
-            let is_external = job
-                .get("assignment")
-                .and_then(|a| a.get("location"))
-                .and_then(Value::as_str)
-                == Some("external");
-            if is_external {
-                demand.eligible_running_external += 1;
+            if let Some(exp) = exp_opt {
+                raw_expected += exp;
             }
+            let job_est = calibrated + QUEUED_JOB_HANDOVER_FLOOR_SECS;
+            est_queued += job_est;
+            let ineligible = !local_hw_ok(Some(&target));
+            if ineligible {
+                est_local_ineligible += job_est;
+            }
+            let wait_secs = job
+                .get("submitted_at")
+                .and_then(Value::as_f64)
+                .filter(|&sub| sub > 0.0 && now_ts > sub)
+                .map(|sub| ((now_ts - sub) / 5.0).floor() * 5.0)
+                .unwrap_or(0.0);
+            for cls in job_classes {
+                let entry = by_class.entry(cls.clone()).or_insert_with(|| ClassDemand {
+                    gpu_class: cls,
+                    ..Default::default()
+                });
+                entry.queued += 1;
+                entry.estimated_queued_gpu_secs += job_est;
+                if ineligible {
+                    entry.estimated_local_ineligible_gpu_secs += job_est;
+                }
+                entry.oldest_wait_secs = entry.oldest_wait_secs.max(wait_secs);
+            }
+        } else if matches!(state, "running" | "stopping") && is_external {
+            demand.eligible_running_external += 1;
         }
     }
 
+    let round_decisecs = |v: f64| -> f64 {
+        if !v.is_finite() || v <= 0.0 {
+            0.0
+        } else {
+            (v * 10.0).round() / 10.0
+        }
+    };
     demand.requested_compute_caps = caps.into_iter().collect();
     demand.requested_gpu_classes = classes.into_iter().collect();
+    demand.estimated_queued_gpu_secs = round_decisecs(est_queued);
+    demand.estimated_local_ineligible_gpu_secs = round_decisecs(est_local_ineligible);
+    demand.estimated_local_backlog_secs = round_decisecs(active_local_rem + queued_local_secs);
+    demand.raw_expected_queued_secs = round_decisecs(raw_expected);
+    demand.demand_by_class = by_class
+        .into_values()
+        .map(|mut c| {
+            c.estimated_queued_gpu_secs = round_decisecs(c.estimated_queued_gpu_secs);
+            c.estimated_local_ineligible_gpu_secs =
+                round_decisecs(c.estimated_local_ineligible_gpu_secs);
+            c
+        })
+        .collect();
     Ok(demand)
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{
     now_unix, Blocker, BlockerKind, Category, ClientMsg, ExternalGpuState, GpuAssignment,
     GpuLocation, JobSpec, JobState, Mode, PreparationView, ProcessIdentity, ReadyFigures,
+    COLD_START_DEFAULT_SECS,
 };
 use crate::switch::config::{secs, SwitchConfig};
 use crate::switch::daemon::Daemon;
@@ -22,6 +23,8 @@ use crate::switch::state::{Entry, Job, NPhase, Party, Side, State};
 
 /// Maximum recent samples kept per workload bucket when estimating observed GPU and prep durations.
 const SAMPLE_WINDOW: usize = 16;
+/// Maximum recent samples kept for Tier 4 share+category calibration ratios (`actual / expected`).
+const RATIO_SAMPLE_WINDOW: usize = 32;
 /// Floor on historical GPU duration estimates so instantaneous exits cannot cause runaway pipelining.
 const MIN_OBSERVED_GPU_SECS: f64 = 0.25;
 /// Expected delay from GPU admission until a historically-settling shared job shrinks VRAM via `settle_vram`.
@@ -200,6 +203,35 @@ fn percentile(samples: &[(f64, f64)], pct: f64) -> Option<f64> {
     vals.get(idx).copied()
 }
 
+fn recent_mean(samples: &[(f64, f64)], min_samples: usize, window: usize) -> Option<f64> {
+    if samples.len() < min_samples {
+        return None;
+    }
+    let mut recent: Vec<(f64, f64)> = samples.to_vec();
+    recent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let start = recent.len().saturating_sub(window);
+    let slice = &recent[start..];
+    let sum: f64 = slice.iter().map(|&(_, v)| v).sum();
+    Some(sum / slice.len() as f64)
+}
+
+fn recent_median(samples: &[(f64, f64)], min_samples: usize, window: usize) -> Option<f64> {
+    if samples.len() < min_samples {
+        return None;
+    }
+    let mut recent: Vec<(f64, f64)> = samples.to_vec();
+    recent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let start = recent.len().saturating_sub(window);
+    let mut vals: Vec<f64> = recent[start..].iter().map(|&(_, v)| v).collect();
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some((vals[mid - 1] + vals[mid]) * 0.5)
+    }
+}
+
 /// Zero-allocation fingerprint of the state fields `RuntimeProfile::from_state` depends on.
 /// Avoids rebuilding 7 HashMaps and cloning hundreds of strings on every steady reconcile tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +262,8 @@ impl ProfileFingerprint {
             if matches!(j.state, JobState::Done | JobState::Yielded) && j.runs > 0 {
                 finished += 1;
                 mix(j.finished_at.unwrap_or(0.0).to_bits());
+                mix(j.started_at.unwrap_or(0.0).to_bits());
+                mix(j.spec.expected_runtime_secs.unwrap_or(0) as u64);
                 mix(j.settled_vram.unwrap_or(0));
             } else if j.state == JobState::Running && j.spec.mode == Mode::Shared && j.spec.vram > 0 {
                 if let Some(sv) = j.settled_vram {
@@ -262,6 +296,7 @@ pub(crate) struct RuntimeProfile {
     gpu_exact: HashMap<ExactKey, Vec<(f64, f64)>>,
     gpu_cat_exp: HashMap<CatExpKey, Vec<(f64, f64)>>,
     gpu_cat: HashMap<CatKey, Vec<(f64, f64)>>,
+    gpu_cat_ratios: HashMap<CatKey, Vec<(f64, f64)>>,
     prep_exact: HashMap<ExactKey, Vec<(f64, f64)>>,
     prep_cat_exp: HashMap<CatExpKey, Vec<(f64, f64)>>,
     prep_cat: HashMap<CatKey, Vec<(f64, f64)>>,
@@ -269,8 +304,30 @@ pub(crate) struct RuntimeProfile {
     settled_vram: HashMap<VramKey, Vec<(f64, Option<u64>)>>,
 }
 
+/// Ensures `s.cached_profile` matches the current structural fingerprint of `s`.
+pub(crate) fn refresh_profile(s: &mut State) {
+    let fp = ProfileFingerprint::of(s);
+    if s.cached_profile.as_ref().is_none_or(|(prev, _)| *prev != fp) {
+        let built = RuntimeProfile::from_state(s);
+        s.cached_profile = Some((fp, built));
+    }
+}
+
+/// Runs `f` with an up-to-date `RuntimeProfile`, borrowing `s.cached_profile` with zero
+/// allocations when its fingerprint matches `s`.
+pub(crate) fn with_profile<R>(s: &State, f: impl FnOnce(&RuntimeProfile) -> R) -> R {
+    let fp = ProfileFingerprint::of(s);
+    if let Some((prev, prof)) = s.cached_profile.as_ref() {
+        if *prev == fp {
+            return f(prof);
+        }
+    }
+    let built = RuntimeProfile::from_state(s);
+    f(&built)
+}
+
 impl RuntimeProfile {
-    fn from_state(s: &State) -> Self {
+    pub(crate) fn from_state(s: &State) -> Self {
         let mut p = Self::default();
         let now_ts = now_unix();
         for j in s.jobs() {
@@ -299,10 +356,20 @@ impl RuntimeProfile {
                         .filter(|&g| g.is_finite() && g > 0.0);
                     let dur = timed.unwrap_or(wall);
                     if dur.is_finite() && dur > 0.0 {
-                        let sample = (fin, dur.max(MIN_OBSERVED_GPU_SECS));
+                        let clamped = dur.max(MIN_OBSERVED_GPU_SECS);
+                        let sample = (fin, clamped);
                         p.gpu_exact.entry(exact.clone()).or_default().push(sample);
                         p.gpu_cat_exp.entry(cat_exp.clone()).or_default().push(sample);
                         p.gpu_cat.entry(cat.clone()).or_default().push(sample);
+                        if let Some(exp) = crate::estimate::seconds(j.spec.expected_runtime_secs) {
+                            let ratio = clamped / (exp as f64);
+                            if ratio.is_finite() && ratio > 0.0 {
+                                p.gpu_cat_ratios
+                                    .entry(cat.clone())
+                                    .or_default()
+                                    .push((fin, ratio));
+                            }
+                        }
                     }
                 }
                 if j.spec.mode == Mode::Shared && j.spec.vram > 0 {
@@ -406,6 +473,113 @@ impl RuntimeProfile {
     fn est_gpu_secs(&self, j: &Job) -> Option<f64> {
         self.observed_gpu_secs(j)
             .or_else(|| crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64))
+    }
+
+    /// 5-tier calibrated per-job GPU runtime estimate (seconds, before handover floor):
+    /// 1. `Category::Train`: declared `expected_runtime_secs` at face value (`1.0x`), or
+    ///    `max(expected, observed)` on continued runs (`runs > 0` queued / `runs > 1` running).
+    /// 2. Exact bucket `(share, category, mode, label_family, expected)` with `>= 2` samples:
+    ///    mean of last 16 samples.
+    /// 3. Category+expected bucket `(share, category, mode, expected)` with `>= 2` samples:
+    ///    mean of last 16 samples.
+    /// 4. Share+category bucket `(share, category, mode)` with `>= 4` samples:
+    ///    `expected * median(actual / expected)` over last 32 samples (when `expected > 0`).
+    /// 5. Cold-start fallback: `expected * category_prior`, or `10.0s` when `expected` is omitted.
+    pub(crate) fn calibrated_gpu_secs(&self, j: &Job) -> f64 {
+        let expected = crate::estimate::seconds(j.spec.expected_runtime_secs).map(|s| s as f64);
+
+        // Tier 1: Category::Train — face value (1.0x) on fresh runs, or max(expected, observed)
+        // on continued runs so short yields never shrink multi-hour training demand.
+        if j.spec.category == Category::Train {
+            let is_continued = if matches!(j.state, JobState::Running | JobState::Stopping) {
+                j.runs > 1
+            } else {
+                j.runs > 0
+            };
+            let observed = if is_continued {
+                let own_last_run = j
+                    .timing
+                    .as_ref()
+                    .and_then(|t| t.last_run_gpu_seconds(j.runs))
+                    .filter(|&g| g.is_finite() && g > 0.0)
+                    .or_else(|| {
+                        j.turn_receipts
+                            .last()
+                            .map(|r| r.gpu_seconds)
+                            .filter(|&g| g.is_finite() && g > 0.0)
+                    })
+                    .or_else(|| match (j.started_at, j.finished_at) {
+                        (Some(st), Some(fin)) if fin > st && (fin - st).is_finite() => {
+                            Some(fin - st)
+                        }
+                        _ => None,
+                    });
+                let bucket_obs = self.observed_gpu_secs(j);
+                match (own_last_run, bucket_obs) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                None
+            };
+            return match (expected, is_continued) {
+                (Some(exp), true) => observed.map_or(exp, |obs| exp.max(obs)),
+                (Some(exp), false) => exp,
+                (None, true) => observed.unwrap_or(COLD_START_DEFAULT_SECS),
+                (None, false) => self.observed_gpu_secs(j).unwrap_or(COLD_START_DEFAULT_SECS),
+            };
+        }
+
+        // Tier 2: Exact bucket `(share, category, mode, label_family, expected)` with >= 2 samples.
+        let fam = label_family(j.label.as_deref());
+        let exact = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            fam,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(mean) = self
+            .gpu_exact
+            .get(&exact)
+            .and_then(|s| recent_mean(s, 2, SAMPLE_WINDOW))
+        {
+            return mean;
+        }
+
+        // Tier 3: Category+expected bucket `(share, category, mode, expected)` with >= 2 samples.
+        let cat_exp = (
+            j.share.clone(),
+            j.spec.category,
+            j.spec.mode,
+            j.spec.expected_runtime_secs,
+        );
+        if let Some(mean) = self
+            .gpu_cat_exp
+            .get(&cat_exp)
+            .and_then(|s| recent_mean(s, 2, SAMPLE_WINDOW))
+        {
+            return mean;
+        }
+
+        // Tier 4: Share+category bucket `(share, category, mode)` with >= 4 samples:
+        // `expected * median(actual / expected)` over last 32 samples (when expected > 0).
+        if let Some(exp) = expected {
+            let cat = (j.share.clone(), j.spec.category, j.spec.mode);
+            if let Some(med_ratio) = self
+                .gpu_cat_ratios
+                .get(&cat)
+                .and_then(|s| recent_median(s, 4, RATIO_SAMPLE_WINDOW))
+            {
+                return exp * med_ratio;
+            }
+        }
+
+        // Tier 5: Cold-start fallback.
+        match expected {
+            Some(exp) => exp * j.spec.category.cold_start_prior(),
+            None => COLD_START_DEFAULT_SECS,
+        }
     }
 
     fn observed_prep_p80(&self, j: &Job) -> Option<f64> {
@@ -985,12 +1159,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         Entry::Ninfer => false,
     });
     if has_untold_normal {
-        let fp = ProfileFingerprint::of(s);
-        let needs_rebuild = s.cached_profile.as_ref().is_none_or(|(prev, _)| *prev != fp);
-        if needs_rebuild {
-            let built = RuntimeProfile::from_state(s);
-            s.cached_profile = Some((fp, built));
-        }
+        refresh_profile(s);
     }
     let cached_profile = if has_untold_normal {
         s.cached_profile.take()
@@ -1320,7 +1489,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             .unwrap_or(d.config.external_preparation_local_bytes_per_job)
     };
     let is_external_targeted = |j: &Job| {
-        !j.allows_local()
+        !super::external::local_eligible(s, j)
             || j.place
                 .as_ref()
                 .and_then(|p| p.target.as_ref())
@@ -1343,7 +1512,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             continue;
         }
         let ext_targeted = is_external_targeted(j);
-        if j.admissible() && !ext_targeted && j.allows_local() {
+        if j.admissible() && !ext_targeted {
             any_ready_normal_queued = true;
         }
         if j.counted() {
@@ -1363,11 +1532,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 total_told_host_bytes = total_told_host_bytes.saturating_add(hb);
                 if !j.admissible() {
                     total_preparing_host_bytes = total_preparing_host_bytes.saturating_add(hb);
-                    if j.allows_local() {
-                        if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
-                            preparing_local_count += 1;
-                            min_preparing_age_secs = min_preparing_age_secs.min(age);
-                        }
+                    if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
+                        preparing_local_count += 1;
+                        min_preparing_age_secs = min_preparing_age_secs.min(age);
                     }
                 }
             }
@@ -1523,10 +1690,11 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             if !waiting_untold {
                 continue;
             }
-            if prefer_external_only && job.allows_local() && !job.prefers_external() {
+            let can_run_local = super::external::local_eligible(s, job);
+            if prefer_external_only && can_run_local && !job.prefers_external() {
                 continue;
             }
-            let require_prefer_busy = prefer_external_only && job.allows_local();
+            let require_prefer_busy = prefer_external_only && can_run_local;
             let matching_gpu = s
                 .external_gpus
                 .values()
@@ -1632,11 +1800,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             continue;
         };
         let Some(job) = s.job(side, id) else { continue };
-        if !job.allows_local()
-            || is_external_targeted(job)
-            || already_told.contains(&(side, id))
-            || super::external::local_hardware_match(s, job).is_err()
-        {
+        if is_external_targeted(job) || already_told.contains(&(side, id)) {
             continue;
         }
         let share_ahead = by_share.get(&job.share).copied().unwrap_or(0);
@@ -2486,5 +2650,401 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(external_lookahead_depth(&cfg_zero, &g4_ready, 1), 0);
+    }
+
+    #[test]
+    fn calibrated_gpu_secs_applies_five_tier_lookup() {
+        use std::collections::BTreeMap;
+        use crate::protocol::{Placement, TurnReceipt, WatchdogPolicy};
+        use crate::switch::state::{Conn, SideJobs};
+
+        let side = Side::Host(1000);
+        let make_job = |id: u64,
+                        state: JobState,
+                        category: Category,
+                        mode: Mode,
+                        label: Option<&str>,
+                        expected: Option<i64>,
+                        runs: u32,
+                        dur: Option<(f64, f64)>| Job {
+            gpu_start: None,
+            retention: None,
+            settled_vram: None,
+            terminal_status: None,
+            violations: Vec::new(),
+            alerts: Vec::new(),
+            alerts_fired: Default::default(),
+            pending_alerts: Vec::new(),
+            train_efficiency_checked: false,
+            alert_batch_flushed_run: 0,
+            main_phase_started_at: None,
+            run_telem_baseline_secs: 0.0,
+            lineage: Vec::new(),
+            boosted_nice: Default::default(),
+            device_lost: Vec::new(),
+            gpu_processes: Vec::new(),
+            host_memory_used_bytes: None,
+            ready_memory: None,
+            cpu_cores: None,
+            timing: None,
+            telemetry: Default::default(),
+            id,
+            handle: format!("s{id}"),
+            side,
+            spec: JobSpec {
+                mode,
+                vram: if mode == Mode::Shared { 8 * GIB } else { 0 },
+                category,
+                cooperative: false,
+                priority: 0,
+                max_priority: None,
+                max_runtime_secs: None,
+                expected_runtime_secs: expected,
+                watchdog: WatchdogPolicy::Standard,
+                share: None,
+                turn_secs: None,
+                idle_only: false,
+                idle_dwell_secs: None,
+                prepare_lead_secs: None,
+                startup: None,
+                host_memory_bytes: None,
+                agent_id: None,
+                identity: None,
+                cluster: None,
+                mean_power_alert_watts: None,
+                mean_usage_alert_percent: None,
+                execution_target: None,
+                notify_on_complete: false,
+                notify_message: None,
+                work_id: None,
+            },
+            share: "host-1000".into(),
+            cmd: Vec::new(),
+            label: label.map(str::to_string),
+            group: None,
+            lease: true,
+            token: String::new(),
+            cwd: String::new(),
+            log: String::new(),
+            state,
+            exit_code: None,
+            signal: None,
+            error: None,
+            runner_pid: 1,
+            pid_inner: None,
+            pid_host: Some(1),
+            submitted_at: 1000.0,
+            started_at: dur.map(|(st, _)| st),
+            finished_at: dur.map(|(_, fin)| fin),
+            archived: false,
+            entered_ns: id,
+            key: Placement { class: 1, ns: id },
+            requeued: false,
+            runs,
+            admitted_at: None,
+            yield_sent: false,
+            end_reason: None,
+            police: Default::default(),
+            shutdown_grace_secs: None,
+            shutdown: None,
+            process_started: None,
+            kill: None,
+            departing: false,
+            place: None,
+            reason: None,
+            blocker: None,
+            transferred_from: None,
+            assigned_gpu: None,
+            turn_receipts: Vec::new(),
+            archived_receipts: 0,
+            train_efficiency: Default::default(),
+            checkpoint_saved: false,
+            cached_terminal_json: None,
+            conn: Conn::Detached {
+                until: Instant::now() + Duration::from_secs(60),
+            },
+        };
+
+        let mut s = State::new(Duration::from_secs(1), false);
+        let mut jobs = BTreeMap::new();
+        let mut next_id = 1u64;
+
+        // Seed completed Train runs (300s) — fresh Train jobs must STILL use face-value expected (1.0x).
+        for i in 0..3 {
+            let t = 1000.0 + (i as f64) * 400.0;
+            jobs.insert(
+                next_id,
+                make_job(
+                    next_id,
+                    JobState::Done,
+                    Category::Train,
+                    Mode::Exclusive,
+                    Some("train_run"),
+                    Some(3600),
+                    1,
+                    Some((t, t + 300.0)),
+                ),
+            );
+            next_id += 1;
+        }
+
+        // Seed Tier 2 exact bucket: 20 completed Benchmark runs for "kernel_a", expected=600.
+        // Oldest 4 took 100s; newest 16 took 20s -> mean of last 16 must be 20.0s.
+        for i in 0..20 {
+            let t = 2000.0 + (i as f64) * 200.0;
+            let dur = if i < 4 { 100.0 } else { 20.0 };
+            jobs.insert(
+                next_id,
+                make_job(
+                    next_id,
+                    JobState::Done,
+                    Category::Benchmark,
+                    Mode::Exclusive,
+                    Some("kernel_a cell0"),
+                    Some(600),
+                    1,
+                    Some((t, t + dur)),
+                ),
+            );
+            next_id += 1;
+        }
+
+        // Seed Tier 3 cat_exp bucket: 1 run for "eval_single" (expected=500, dur=40) and
+        // 1 run for "eval_other" (expected=500, dur=60) -> neither hits Tier 2 (<2),
+        // but together Tier 3 has 2 samples -> mean = 50.0s.
+        jobs.insert(
+            next_id,
+            make_job(
+                next_id,
+                JobState::Done,
+                Category::Eval,
+                Mode::Exclusive,
+                Some("eval_single"),
+                Some(500),
+                1,
+                Some((6000.0, 6040.0)),
+            ),
+        );
+        next_id += 1;
+        jobs.insert(
+            next_id,
+            make_job(
+                next_id,
+                JobState::Done,
+                Category::Eval,
+                Mode::Exclusive,
+                Some("eval_other"),
+                Some(500),
+                1,
+                Some((6100.0, 6160.0)),
+            ),
+        );
+        next_id += 1;
+
+        // Seed Tier 4 share+category bucket: 36 completed Accuracy runs with distinct expectations.
+        // Oldest 4 have ratio 1.0; newest 32 have alternating ratios 0.2 and 0.3 -> median = 0.25.
+        for i in 0..36 {
+            let t = 7000.0 + (i as f64) * 200.0;
+            let exp = 100 + i as i64 * 10;
+            let ratio = if i < 4 {
+                1.0
+            } else if i % 2 == 0 {
+                0.2
+            } else {
+                0.3
+            };
+            let dur = (exp as f64) * ratio;
+            jobs.insert(
+                next_id,
+                make_job(
+                    next_id,
+                    JobState::Done,
+                    Category::Accuracy,
+                    Mode::Exclusive,
+                    Some(&format!("acc_{i}")),
+                    Some(exp),
+                    1,
+                    Some((t, t + dur)),
+                ),
+            );
+            next_id += 1;
+        }
+
+        // Only 3 samples in Inference -> below Tier 4 threshold (>=4), must hit Tier 5 cold-start!
+        for i in 0..3 {
+            let t = 15000.0 + (i as f64) * 200.0;
+            jobs.insert(
+                next_id,
+                make_job(
+                    next_id,
+                    JobState::Done,
+                    Category::Inference,
+                    Mode::Exclusive,
+                    Some(&format!("inf_{i}")),
+                    Some(100 + i as i64 * 50),
+                    1,
+                    Some((t, t + 10.0)),
+                ),
+            );
+            next_id += 1;
+        }
+
+        s.sides.insert(
+            side,
+            SideJobs {
+                prefix: "s".into(),
+                next_id,
+                jobs,
+            },
+        );
+        let profile = RuntimeProfile::from_state(&s);
+
+        // Tier 1: Train fresh queued (runs=0) -> 1.0x declared expected (ignores 300s history).
+        let train_fresh = make_job(
+            900,
+            JobState::Queued,
+            Category::Train,
+            Mode::Exclusive,
+            Some("train_run"),
+            Some(3600),
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&train_fresh) - 3600.0).abs() < 1e-6);
+
+        // Tier 1: Train continued (runs=1, prior turn observed 2400s > expected 1800s) -> 2400s.
+        let mut train_cont_long = make_job(
+            901,
+            JobState::Queued,
+            Category::Train,
+            Mode::Exclusive,
+            Some("train_cont"),
+            Some(1800),
+            1,
+            None,
+        );
+        train_cont_long.turn_receipts.push(TurnReceipt {
+            run: 1,
+            state: JobState::Yielded,
+            started_at: Some(100.0),
+            finished_at: 2500.0,
+            assigned_gpu: None,
+            gpu_seconds: 2400.0,
+            cumulative_gpu_seconds: Some(2400.0),
+            timing: None,
+            telemetry: None,
+            exit_code: None,
+            signal: None,
+            error: None,
+        });
+        assert!((profile.calibrated_gpu_secs(&train_cont_long) - 2400.0).abs() < 1e-6);
+
+        // Tier 1: Train continued with shorter prior turn (600s < expected 1800s) -> max = 1800s.
+        train_cont_long.turn_receipts[0].gpu_seconds = 600.0;
+        assert!((profile.calibrated_gpu_secs(&train_cont_long) - 1800.0).abs() < 1e-6);
+
+        // Tier 1: Running first-turn Train job (runs=1, state=Running) is NOT continued -> 1.0x.
+        let train_running_t1 = make_job(
+            902,
+            JobState::Running,
+            Category::Train,
+            Mode::Exclusive,
+            Some("train_run"),
+            Some(1200),
+            1,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&train_running_t1) - 1200.0).abs() < 1e-6);
+
+        // Tier 2: Exact bucket >=2 samples -> mean of last 16 (20.0s, ignoring oldest 4 at 100s).
+        let bench_exact = make_job(
+            903,
+            JobState::Queued,
+            Category::Benchmark,
+            Mode::Exclusive,
+            Some("kernel_a cell9"),
+            Some(600),
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&bench_exact) - 20.0).abs() < 1e-6);
+
+        // Tier 3: Category+expected bucket >=2 samples -> mean(40, 60) = 50.0s.
+        let eval_cat_exp = make_job(
+            904,
+            JobState::Queued,
+            Category::Eval,
+            Mode::Exclusive,
+            Some("eval_brand_new"),
+            Some(500),
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&eval_cat_exp) - 50.0).abs() < 1e-6);
+
+        // Tier 4: Share+category >=4 samples -> expected * median(last 32 ratios) = 200 * 0.25 = 50.0s.
+        let acc_ratio = make_job(
+            905,
+            JobState::Queued,
+            Category::Accuracy,
+            Mode::Exclusive,
+            Some("acc_new"),
+            Some(200),
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&acc_ratio) - 50.0).abs() < 1e-6);
+
+        // Tier 5: Cold-start priors for every category (Inference has only 3 samples < 4).
+        let cases = [
+            (Category::Inference, 100, 62.0),
+            (Category::Other, 100, 25.0),
+            (Category::Benchmark, 100, 13.0),
+            (Category::Eval, 100, 12.0),
+            (Category::Accuracy, 100, 4.0),
+            (Category::Test, 100, 3.0),
+        ];
+        for (cat, exp, want) in cases {
+            // Use Mode::Shared so Accuracy/Benchmark/Eval/Inference don't hit the Exclusive buckets above.
+            let j = make_job(
+                910,
+                JobState::Queued,
+                cat,
+                Mode::Shared,
+                Some("cold_start"),
+                Some(exp),
+                0,
+                None,
+            );
+            assert!(
+                (profile.calibrated_gpu_secs(&j) - want).abs() < 1e-6,
+                "category {cat:?}: got {}, want {want}",
+                profile.calibrated_gpu_secs(&j)
+            );
+        }
+
+        // Tier 5: Omitted (`None`) or opt-out (`Some(-1)`) expected falls back to 10.0s.
+        let omitted = make_job(
+            920,
+            JobState::Queued,
+            Category::Other,
+            Mode::Shared,
+            Some("no_exp"),
+            None,
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&omitted) - 10.0).abs() < 1e-6);
+        let opt_out = make_job(
+            921,
+            JobState::Queued,
+            Category::Test,
+            Mode::Shared,
+            Some("opt_out"),
+            Some(-1),
+            0,
+            None,
+        );
+        assert!((profile.calibrated_gpu_secs(&opt_out) - 10.0).abs() < 1e-6);
     }
 }

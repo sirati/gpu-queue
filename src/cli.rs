@@ -360,10 +360,10 @@ pub fn complete(
                 | LABEL | MAX_RUNTIME | SHUTDOWN_GRACE | PREPARE_LEAD | HOST_MEMORY | CANCEL_FILE
                 | CONTINUE_JOB | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME
                 | ITERATION_NAME | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER
-                | MEAN_POWER_ALERT | MEAN_USAGE_ALERT | RUNNER | MIN_COMPUTE_CAP
-                | EXACT_COMPUTE_CAP | MIN_VRAM | MIN_SM_COUNT | MIN_PCIE_BW
-                | GPU_NAME_CONTAINS | GPU_ID | NOTIFY_MESSAGE | NOTIFY_THREAD | CHECKPOINT
-                | WORK_ID => Vec::new(),
+                | MEAN_POWER_ALERT | MEAN_USAGE_ALERT | RUNNER | GPU_CLASS | ARCH | COMPUTE_CAP
+                | MIN_COMPUTE_CAP | EXACT_COMPUTE_CAP | MIN_VRAM | MIN_SM_COUNT | MAX_SM_COUNT
+                | MIN_PCIE_BW | GPU_NAME_CONTAINS | GPU_ID | NOTIFY_MESSAGE | NOTIFY_THREAD
+                | CHECKPOINT | WORK_ID => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));
                     let mut flags: Vec<String> = SUBMIT_FLAGS

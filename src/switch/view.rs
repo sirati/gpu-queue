@@ -64,7 +64,7 @@ fn other_visible(s: &State, viewer: Side, j: &Job) -> bool {
             .get(ext_id)
             .is_some_and(|gpu| gpu.authorized_sides.contains(&viewer));
     }
-    if !j.allows_local() {
+    if !super::external::local_eligible(s, j) {
         return s
             .external_gpus
             .values()

@@ -1141,7 +1141,11 @@ fn idle_hard_blocker(d: &Daemon, s: &State) -> Option<(Wait, Option<Blocker>)> {
     }
     let normal_queued: Vec<&Job> = s
         .jobs()
-        .filter(|j| j.state == JobState::Queued && !j.spec.idle_only && j.allows_local())
+        .filter(|j| {
+            j.state == JobState::Queued
+                && !j.spec.idle_only
+                && super::external::local_eligible(s, j)
+        })
         .collect();
     if !normal_queued.is_empty() {
         let shares: Vec<String> = normal_queued
@@ -1293,7 +1297,7 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
 /// Pass 3 from immediately spilling a `prefer_local` job onto a paid external GPU during the
 /// short NVML settle window after a local job exits.
 fn local_sample_pending_for(d: &Daemon, s: &State, job: &Job) -> bool {
-    if !job.allows_local() {
+    if !super::external::local_eligible(s, job) {
         return false;
     }
     if s.ninfer_owns() || (s.switch_to_ninfer && s.ninfer.phase == NPhase::Queued) {
@@ -1317,9 +1321,11 @@ fn local_sample_pending_for(d: &Daemon, s: &State, job: &Job) -> bool {
 }
 
 /// Scans waiting admissible jobs in line order and assigns eligible external-capable jobs to matching free
-/// external GPUs. When `prefer_external_only` is true (Pass 1, before local admission), only assigns
-/// `prefer_external` jobs onto `prefer_busy` external GPUs; when false (Pass 3, after local admission),
-/// spills any remaining `allow_external` job onto any matching free external GPU.
+/// external GPUs. When `prefer_external_only` is true (Pass 1, before local admission), assigns any
+/// local-ineligible job (`!allow_local` or `local_hardware_match.is_err()`) onto any matching external GPU
+/// without requiring `prefer_external` or `prefer_busy`, and assigns local-eligible `prefer_external` jobs
+/// onto `prefer_busy` external GPUs. When false (Pass 3, after local admission), spills any remaining
+/// `allow_external` job onto any matching free external GPU.
 fn admit_external_pass(d: &Daemon, s: &mut State, now: Instant, prefer_external_only: bool) {
     if s.external_gpus.is_empty() {
         return;
@@ -1341,16 +1347,19 @@ fn admit_external_pass(d: &Daemon, s: &mut State, now: Instant, prefer_external_
             {
                 continue;
             }
-            if prefer_external_only && !job.prefers_external() {
+            let can_run_local = super::external::local_eligible(s, job);
+            if prefer_external_only && can_run_local && !job.prefers_external() {
                 continue;
             }
             if !prefer_external_only
+                && can_run_local
                 && !job.prefers_external()
                 && local_sample_pending_for(d, s, job)
             {
                 continue;
             }
-            super::external::pick_external_gpu(s, job, prefer_external_only)
+            let prefer_busy_only = prefer_external_only && can_run_local;
+            super::external::pick_external_gpu(s, job, prefer_busy_only)
         };
         if let Some(gpu_id) = picked {
             admit_external(d, s, side, id, gpu_id, now);
@@ -1997,7 +2006,7 @@ fn admit_members(d: &Daemon, s: &mut State, now: Instant) {
         .filter(|j| {
             j.state == JobState::Queued
                 && j.mode() == Mode::Shared
-                && j.allows_local()
+                && super::external::local_eligible(s, j)
                 && j.admissible()
                 && j.detached().is_none()
                 && running.contains(&j.party())
@@ -8373,6 +8382,206 @@ mod tests {
                         .map(|t| t.gpu_id.clone())),
                     Some("vast-ram:0".into())
                 );
+            }
+
+            #[test]
+            fn local_hardware_incompatible_allow_local_jobs_behave_like_external_only() {
+                use crate::protocol::{
+                    Card, ExecutionTarget, ExternalGpuRegistration, ExternalGpuState, ReadyFigures,
+                };
+                use tokio::sync::mpsc;
+
+                const GIB_KIB: u64 = 1024 * 1024;
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "preparation_places": 2,
+                    "preparation_max_jobs": 4,
+                    "preparation_memory_throttle": true,
+                }));
+                let t0 = Instant::now();
+                // 91 GiB host with 70 GiB available -> local max_host_bytes=24 GiB, reserve=16 GiB
+                // (54 GiB preparing headroom, so 12 x 4 GiB = 48 GiB exceeds local max_host_bytes
+                // while staying within local reserve_bytes).
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 70 * GIB_KIB));
+                // Local card is an RTX 5090 (32 GiB).
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        memory: Some((32 * GIB, 32 * GIB)),
+                        card: Card {
+                            name: "NVIDIA GeForce RTX 5090".into(),
+                            gpu_class: Some("rtx_5090".into()),
+                            compute_cap: Some([12, 0]),
+                            sm_count: Some(170),
+                            memory_total_mib: 32 * 1024,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    t0,
+                );
+
+                // Register an RTX PRO 6000 external GPU with `prefer_busy: false` so Pass 1 would
+                // reject any job still treated as local-eligible.
+                let (prov_tx, _prov_rx) = mpsc::unbounded_channel();
+                let uid = match SIDE {
+                    Side::Host(u) => u,
+                    Side::Container => 1000,
+                };
+                d.with(|s| {
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        1,
+                        uid,
+                        prov_tx,
+                        ExternalGpuRegistration {
+                            gpu_id: "vast-6000:0".into(),
+                            provider: "vast".into(),
+                            instance_id: "inst-6000".into(),
+                            device_ordinal: 0,
+                            name: "NVIDIA RTX PRO 6000 Blackwell".into(),
+                            gpu_class: Some("rtx_pro_6000".into()),
+                            compute_cap: [12, 0],
+                            sm_count: Some(188),
+                            vram_total_bytes: 96 * GIB,
+                            pcie_bw_gbps: Some(64.0),
+                            billing: None,
+                            host_ram_total_bytes: Some(168 * GIB),
+                            host_ram_used_bytes: Some(10 * GIB),
+                            rented_since: None,
+                            trusted: false,
+                            interruptible: false,
+                            prefer_busy: false,
+                            verify_on_release: false,
+                            authorized_sides: vec!["self".into()],
+                            allowed_runners: vec!["opsec".into()],
+                            allowed_categories: None,
+                            state: ExternalGpuState::Ready,
+                            note: None,
+                            endpoint: serde_json::json!({"host": "10.0.0.60", "port": 22060}),
+                        },
+                    )
+                    .unwrap();
+                });
+
+                // Submit a place with `allow_local: true`, `prefer_external: Some(false)`,
+                // `allowed_gpu_classes: ["rtx_pro_6000"]` (no `--external-only`).
+                let pro6000_target = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: true,
+                    allow_external: true,
+                    prefer_external: Some(false),
+                    opsec: Some(true),
+                    allowed_gpu_classes: vec!["rtx_pro_6000".into()],
+                    ..Default::default()
+                };
+                let (place_id, _place_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        execution_target: Some(pro6000_target.clone()),
+                        ..spec(Some("pro6000_place"))
+                    },
+                    true,
+                    None,
+                );
+
+                // Even before admission, local queue queries must treat this job as external-only.
+                d.with(|s| {
+                    assert!(s.queue_empty());
+                    assert!(!s.exclusive_waiting());
+                    assert!(!s.exclusive_queued());
+                    assert!(!s.any_waiting());
+                    assert!(!s.any_queued());
+                    assert!(idle_hard_blocker(&d, s).is_none());
+                });
+
+                // Pass 1 external lookahead wakes it immediately with target="vast-6000:0" despite
+                // `allow_local: true`, `prefer_external: Some(false)`, and `prefer_busy: false`.
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(
+                    d.with(|s| s
+                        .job(SIDE, place_id)
+                        .unwrap()
+                        .place
+                        .as_ref()
+                        .unwrap()
+                        .target
+                        .as_ref()
+                        .map(|t| t.gpu_id.clone())),
+                    Some("vast-6000:0".into())
+                );
+
+                // Mark it Ready and simulate a stale local sample (`left_gpu_at > sample`) so
+                // `local_sample_pending_for` would hold back a truly local-eligible job.
+                // Pass 1 `admit_external_pass` must still admit it immediately onto vast-6000:0!
+                d.with(|s| {
+                    let job = s.job_mut(SIDE, place_id).unwrap();
+                    crate::switch::preparation::ready(
+                        job,
+                        ReadyFigures {
+                            vram: 0,
+                            expected_runtime_secs: Some(60),
+                            max_runtime_secs: None,
+                            shutdown_grace_secs: Some(5.0),
+                        },
+                    )
+                    .unwrap();
+                    s.left_gpu_at = Some(t0 + Duration::from_secs(1));
+                });
+                d.with(|s| admit_external_pass(&d, s, t0 + Duration::from_secs(2), true));
+                assert_eq!(d.with(|s| s.job(SIDE, place_id).unwrap().state), JobState::Running);
+                assert_eq!(
+                    d.with(|s| s.job(SIDE, place_id).unwrap().assigned_gpu.clone()),
+                    Some("vast-6000:0".into())
+                );
+
+                // While vast-6000:0 is occupied, enqueue 12 more `allow_local: true, gpu_class: rtx_pro_6000`
+                // places (exceeding local max_jobs=4 and local max_host_bytes=24G if charged 4G each):
+                // all 12 wake via external lookahead and never set local `any_ready_normal_queued` or
+                // consume local host budget.
+                let mut more_ids = Vec::new();
+                for i in 0..12 {
+                    let (id, _rx) = enter(
+                        &d,
+                        SIDE,
+                        JobSpec {
+                            mode: Mode::Exclusive,
+                            vram: 0,
+                            expected_runtime_secs: Some(30),
+                            host_memory_bytes: Some(4 * GIB),
+                            execution_target: Some(pro6000_target.clone()),
+                            ..spec(Some(&format!("pro6000_ext_{i}")))
+                        },
+                        true,
+                        None,
+                    );
+                    more_ids.push(id);
+                }
+                d.with(|s| {
+                    s.left_gpu_at = None;
+                    schedule_at(&d, s, t0 + Duration::from_secs(3));
+                });
+                for &id in &more_ids {
+                    assert_eq!(
+                        d.with(|s| s
+                            .job(SIDE, id)
+                            .unwrap()
+                            .place
+                            .as_ref()
+                            .unwrap()
+                            .target
+                            .as_ref()
+                            .map(|t| t.gpu_id.clone())),
+                        Some("vast-6000:0".into()),
+                        "local-hardware-incompatible allow_local=true place {id} must wake via external lookahead"
+                    );
+                }
             }
         }
     }
