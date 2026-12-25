@@ -230,6 +230,12 @@ fn basename_or(path: &str) -> String {
         .to_string()
 }
 
+fn claim_is_granted(c: &Value) -> bool {
+    c["granted"]
+        .as_bool()
+        .unwrap_or_else(|| c["state"].as_str() == Some("granted"))
+}
+
 /// Pure projection from `doggy-compile` + `cute-remote-broker` JSON into a `PluginTabView`.
 pub fn build_compile_tab(
     local: Option<&Value>,
@@ -269,10 +275,13 @@ pub fn build_compile_tab(
         let claims = hm["claims"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         let granted_claims = claims
             .iter()
-            .filter(|c| c["granted"].as_bool().unwrap_or(false))
+            .filter(|c| claim_is_granted(c))
             .count();
         let waiting_claims = claims.len().saturating_sub(granted_claims);
-        let hm_reserved = hm["reserved_bytes"].as_u64().unwrap_or(0);
+        let hm_reserved = hm["reserved_bytes"]
+            .as_u64()
+            .or_else(|| hm["claimed_bytes"].as_u64())
+            .unwrap_or(0);
 
         let drain_tag = if draining { " [DRAINING]" } else { "" };
         panel.push(format!(
@@ -507,10 +516,20 @@ pub fn build_compile_tab(
 
         if let Some(claims) = loc["host_memory"]["claims"].as_array() {
             for c in claims {
-                let id = short_id(c["id"].as_str().unwrap_or("-"));
-                let granted = c["granted"].as_bool().unwrap_or(false);
+                let id = short_id(
+                    c["id"]
+                        .as_str()
+                        .or_else(|| c["claim_id"].as_str())
+                        .unwrap_or("-"),
+                );
+                let granted = claim_is_granted(c);
                 let state = if granted { "granted" } else { "waiting" }.to_string();
-                let purpose = c["purpose"].as_str().unwrap_or("host_ram").to_string();
+                let purpose = match c["purpose"].as_str() {
+                    Some("host_only") | None => "host_ram",
+                    Some("gpu_place") => "gpu_ram",
+                    Some(other) => other,
+                }
+                .to_string();
                 let prio = c["priority"]
                     .as_i64()
                     .map(|p| p.to_string())
@@ -818,6 +837,69 @@ mod tests {
         assert!(frame.header.contains("COMPILE") || frame.header.contains("SOURCE"), "{}", frame.header);
         assert_eq!(frame.running_rows.len(), 3);
         assert_eq!(frame.body_rows.len(), 4); // 3 rows + 1 warning
+    }
+
+    #[test]
+    fn renders_health_schema_host_memory_claims_as_granted_ram_claims() {
+        let local = json!({
+            "running": 0,
+            "draining": false,
+            "resources": {
+                "cores": [0, 1, 2, 3],
+                "assigned_cores": [],
+                "idle_slots": 4,
+                "available_memory_bytes": 48u64 << 30,
+                "memory_capacity_bytes": 96u64 << 30,
+                "reserved_memory_bytes": 2u64 << 30
+            },
+            "host_memory": {
+                "claimed_bytes": 5u64 << 30,
+                "granted": 2,
+                "pending": 1,
+                "claims": [
+                    {
+                        "claim_id": "abc12345-6789-0000-0000-000000000001",
+                        "party": "moe-audit",
+                        "priority": -10,
+                        "purpose": "host_only",
+                        "memory_bytes": 1u64 << 30,
+                        "state": "granted",
+                        "label": "obj-p3-finalize"
+                    },
+                    {
+                        "claim_id": "def67890-1234-0000-0000-000000000002",
+                        "party": "geistattn",
+                        "priority": 0,
+                        "purpose": "gpu_place",
+                        "memory_bytes": 4u64 << 30,
+                        "state": "granted",
+                        "label": "geist-timing"
+                    },
+                    {
+                        "claim_id": "fed00000-1234-0000-0000-000000000003",
+                        "party": "moe-audit",
+                        "priority": -10,
+                        "purpose": "host_only",
+                        "memory_bytes": 2u64 << 30,
+                        "state": "pending",
+                        "pending_seconds": 3.5,
+                        "label": "obj-discover"
+                    }
+                ]
+            }
+        });
+        let tab = build_compile_tab(Some(&local), None, None, None, 100.0).expect("tab built");
+        let panel_text = tab.panel.join("\n");
+        assert!(panel_text.contains("claims 2g/1w 5.0G"), "{panel_text}");
+        assert_eq!(tab.running_rows.len(), 2, "{:?}", tab.running_rows);
+        assert_eq!(tab.body_rows.len(), 1, "{:?}", tab.body_rows);
+        assert_eq!(tab.running_rows[0][0], "abc12345-6789-");
+        assert_eq!(tab.running_rows[0][2], "granted");
+        assert_eq!(tab.running_rows[0][4], "host_ram");
+        assert_eq!(tab.running_rows[1][2], "granted");
+        assert_eq!(tab.running_rows[1][4], "gpu_ram");
+        assert_eq!(tab.body_rows[0][2], "waiting");
+        assert_eq!(tab.body_rows[0][4], "host_ram");
     }
 
     #[test]
