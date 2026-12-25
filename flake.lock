@@ -18,7 +18,52 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "unit2nix": "unit2nix"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "unit2nix",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1776568404,
+        "narHash": "sha256-Xng/brVgk+0+ggo/4xnaxb5v4lU82RxPpmFlMHXLGYg=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "e65c31bc66b9194a9fc5b5a9f97ac049523f9438",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "e65c31bc66b9194a9fc5b5a9f97ac049523f9438",
+        "type": "github"
+      }
+    },
+    "unit2nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1796601479,
+        "narHash": "sha256-AemkLai6pRFP/jpVCQGyjCGREuzwV3a5oWbVcY4V0S4=",
+        "owner": "brittonr",
+        "repo": "unit2nix",
+        "rev": "bf5ab90a9e596247e42c4ef32aefc94b80ff095e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "brittonr",
+        "repo": "unit2nix",
+        "rev": "bf5ab90a9e596247e42c4ef32aefc94b80ff095e",
+        "type": "github"
       }
     }
   },

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/gpu-switch-provider"]
+members = [".", "crates/gpu-switch-provider", "crates/nvml-mock"]
 
 [package]
 name = "gpu-arbiter"

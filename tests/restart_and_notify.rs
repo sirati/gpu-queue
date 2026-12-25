@@ -671,14 +671,14 @@ fn prepare_restart_checkpoints_active_lease_saves_queued_and_recovers_post_reboo
         "{}",
         String::from_utf8_lossy(&resume_all.stderr)
     );
+    let expected_active = format!("{}|{}", fake_ckpt_file.display(), ckpt_work_id);
     wait_until("both post-reboot jobs ran", T, || {
-        resumed_queued_marker.is_file() && active_resume_marker.is_file()
+        resumed_queued_marker.is_file()
+            && std::fs::read_to_string(&active_resume_marker)
+                .is_ok_and(|got| got == expected_active)
     });
     let got = std::fs::read_to_string(&active_resume_marker).unwrap();
-    assert_eq!(
-        got,
-        format!("{}|{}", fake_ckpt_file.display(), ckpt_work_id)
-    );
+    assert_eq!(got, expected_active);
     wait_until("pending_work empty after all resumed jobs finish", T, || {
         let out = gpu_run(&h, Who::Host, &["pending", "--json"]);
         let v: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();

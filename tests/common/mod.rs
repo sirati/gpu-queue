@@ -15,7 +15,7 @@ use hyper::{HeaderMap, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 
-#[path = "../../src/bin/mock/gpu_claims.rs"]
+#[path = "../../crates/nvml-mock/src/gpu_claims.rs"]
 pub mod gpu_claims;
 
 pub const SWITCH: &str = env!("CARGO_BIN_EXE_gpu-switch");
@@ -23,8 +23,12 @@ pub const ARBITER: &str = env!("CARGO_BIN_EXE_gpu-arbiter");
 pub const GPU_RUN: &str = env!("CARGO_BIN_EXE_gpu-run");
 pub const MOCK: &str = env!("CARGO_BIN_EXE_ninfer-mock");
 
-/// The mock NVML library (`examples/nvml_mock.rs`), which `cargo test` builds beside the binaries.
+/// The mock NVML library (`examples/nvml_mock.rs` / `crates/nvml-mock`), which `cargo test` builds
+/// beside the binaries and Nix `unit2nix` provides via `GPU_QUEUE_TEST_NVML`.
 pub fn nvml_mock() -> PathBuf {
+    if let Some(path) = std::env::var_os("GPU_QUEUE_TEST_NVML") {
+        return PathBuf::from(path);
+    }
     Path::new(MOCK)
         .with_file_name("examples")
         .join("libnvml_mock.so")

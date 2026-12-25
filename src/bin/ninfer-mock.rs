@@ -28,7 +28,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 
-#[path = "mock/gpu_claims.rs"]
+#[path = "../../crates/nvml-mock/src/gpu_claims.rs"]
 mod gpu_claims;
 use gpu_claims::{gpu_dir, registration, GpuProc};
 

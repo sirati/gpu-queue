@@ -81,8 +81,18 @@ impl Drop for Role {
     }
 }
 
-/// The mock NVML library that `cargo test` builds beside the test binaries.
+/// The mock NVML library that `cargo test` builds beside the test binaries (or `GPU_QUEUE_TEST_NVML`
+/// under Nix `unit2nix`).
 pub fn nvml_mock() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("GPU_QUEUE_TEST_NVML") {
+        let path = std::path::PathBuf::from(path);
+        assert!(
+            path.exists(),
+            "GPU_QUEUE_TEST_NVML does not exist: {}",
+            path.display()
+        );
+        return path;
+    }
     let mock = std::env::current_exe()
         .expect("the test binary")
         .parent()

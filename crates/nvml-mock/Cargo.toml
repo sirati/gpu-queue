@@ -1,0 +1,12 @@
+[package]
+name = "nvml-mock"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "nvml_mock"
+crate-type = ["cdylib"]
+
+[dependencies]
+nvml-wrapper-sys = "0.10"

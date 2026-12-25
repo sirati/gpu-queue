@@ -202,6 +202,7 @@ class ActorTests(unittest.TestCase):
     def successor_image(self, name):
         path=self.directory/name
         shutil.copy2(BINS/'compile-queue',path)
+        path.chmod(0o755)
         # An ELF permits trailing data. Distinct immutable image bytes exercise
         # the upgrade protocol while retaining this test daemon implementation.
         with path.open('ab') as output:output.write(name.encode())
