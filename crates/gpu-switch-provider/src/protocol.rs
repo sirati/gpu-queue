@@ -386,6 +386,12 @@ pub fn normalize_gpu_class(raw: &str) -> String {
     if compact.contains("rtx3090") {
         return "rtx_3090".into();
     }
+    if compact.contains("gb300") {
+        return "gb300".into();
+    }
+    if compact.contains("gb200") {
+        return "gb200".into();
+    }
     if compact.contains("b300") {
         return "b300".into();
     }
@@ -394,12 +400,6 @@ pub fn normalize_gpu_class(raw: &str) -> String {
     }
     if compact.contains("b100") {
         return "b100".into();
-    }
-    if compact.contains("gb300") {
-        return "gb300".into();
-    }
-    if compact.contains("gb200") {
-        return "gb200".into();
     }
     if compact.contains("h200") {
         return "h200".into();
@@ -1425,6 +1425,10 @@ mod tests {
     fn provider_wire_round_trip_and_hardware_parsers() {
         assert_eq!(normalize_gpu_class("NVIDIA RTX PRO 6000 Blackwell Server Edition"), "rtx_pro_6000");
         assert_eq!(normalize_gpu_class("NVIDIA GeForce RTX 5090"), "rtx_5090");
+        assert_eq!(normalize_gpu_class("NVIDIA GB200"), "gb200");
+        assert_eq!(normalize_gpu_class("NVIDIA GB300"), "gb300");
+        assert_eq!(normalize_gpu_class("NVIDIA B200"), "b200");
+        assert_eq!(normalize_gpu_class("NVIDIA B300"), "b300");
         assert_eq!(parse_compute_cap("sm_120a").unwrap(), [12, 0]);
         assert_eq!(parse_compute_cap("10.0").unwrap(), [10, 0]);
 

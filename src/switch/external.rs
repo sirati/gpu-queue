@@ -2057,7 +2057,10 @@ mod tests {
         );
         assert_eq!(normalize_gpu_class("NVIDIA GeForce RTX 5090"), "rtx_5090");
         assert_eq!(normalize_gpu_class("RTX-5080"), "rtx_5080");
+        assert_eq!(normalize_gpu_class("NVIDIA GB200"), "gb200");
+        assert_eq!(normalize_gpu_class("NVIDIA GB300"), "gb300");
         assert_eq!(normalize_gpu_class("NVIDIA B200"), "b200");
+        assert_eq!(normalize_gpu_class("NVIDIA B300"), "b300");
         assert_eq!(normalize_gpu_class("NVIDIA H100 80GB HBM3"), "h100");
         assert_eq!(parse_compute_cap("12.0").unwrap(), [12, 0]);
         assert_eq!(parse_compute_cap("sm_120").unwrap(), [12, 0]);
