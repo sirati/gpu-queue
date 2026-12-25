@@ -15,6 +15,14 @@
 //!    configured coordination thread when `gpu-switch` transitions into `GPU LOST`, with the NVML
 //!    error, active queue count, and the last running job's label + pre-drop telemetry (power, temp,
 //!    `hw_thermal_slowdown`).
+//! 5. **`NI <= 0` off-GPU CPU starvation watchman**: periodically scans `/proc/<pid>/stat` deltas
+//!    every `host_cpu_scan_interval_secs` (default 5s) to catch agent-attributed processes running
+//!    at `nice <= 0` (excluding `SCHED_IDLE`, active `Running`/`Stopping` local GPU job trees,
+//!    `ninfer`, and daemon/harness binaries) that sustain `>= host_cpu_gpu_busy_pct` (200%) for
+//!    `>= host_cpu_gpu_busy_secs` (25s) while a local GPU job is active, or
+//!    `>= host_cpu_anytime_pct` (400%) for `>= host_cpu_anytime_secs` (30s) anytime, steering the
+//!    owning T3 thread with PIDs, CPU%, thread count, `NI`, cmdline, and concrete `renice`/`nice`
+//!    + `OMP_NUM_THREADS` / `pytest` scoping guidance (rate-limited per thread).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -38,6 +46,46 @@ const SPIN_DRAM_THRESHOLD: u32 = 1;
 const SPIN_OVER_EXPECTED_MIN_SECS: f64 = 180.0;
 const SPIN_OVER_EXPECTED_MULTIPLIER: f64 = 4.0;
 const CMDLINE_MAX_CHARS: usize = 160;
+const HOST_CPU_CANDIDATE_MIN_PCT: f64 = 25.0;
+const HOST_CPU_MIN_DT_SECS: f64 = 0.5;
+const HOST_CPU_MAX_DT_SECS: f64 = 60.0;
+const HOST_CPU_MAX_PROCS_IN_MSG: usize = 5;
+const HOST_CPU_MAX_PIDS_IN_RENICE: usize = 16;
+
+/// Daemon and agent-harness process names excluded from Heuristic 5 (`comm` in Linux `/proc/<pid>/stat`
+/// is truncated to 15 bytes, so both truncated and full forms are listed).
+const EXCLUDED_DAEMON_COMMS: &[&str] = &[
+    "t3",
+    "t3code",
+    "t3-session-keep",
+    "t3-session-keeper",
+    "t3-resource-mon",
+    "t3-resource-monitor",
+    "t3-quic-bridge",
+    "agy",
+    "antigravity",
+    "language_server",
+    "claude",
+    "codex",
+    "gpu-switch",
+    "gpu-arbiter",
+    "gpu-run",
+    "gpu-queue-mux",
+    "compile-queue",
+    "cute-remote-bro",
+    "cute-remote-broker",
+    "cute-remote-tun",
+    "cute-remote-tunnel",
+    "cute-compile-wo",
+    "cute-compile-worker",
+    "sccache",
+    "sccache-dist",
+    "nix-daemon",
+    "systemd",
+    "sshd",
+    "oxssh",
+    "oxsshd",
+];
 
 /// Abstraction over `/proc` lookups so unit tests can drive all heuristics deterministically
 /// without touching live host processes.
@@ -46,6 +94,10 @@ pub trait ProcProbe {
     fn cmdline(&self, pid: u32) -> String;
     fn wchan(&self, pid: u32) -> Option<String>;
     fn is_init_or_systemd(&self, ppid: u32) -> bool;
+    fn task_cpu_breakdown(&self, pid: u32) -> Option<procs::TaskCpuBreakdown> {
+        let _ = pid;
+        None
+    }
 }
 
 /// Live Linux `/proc` probe used by `gpu-switch`.
@@ -67,6 +119,10 @@ impl ProcProbe for LinuxProcProbe {
     fn is_init_or_systemd(&self, ppid: u32) -> bool {
         is_init_or_user_systemd(ppid)
     }
+
+    fn task_cpu_breakdown(&self, pid: u32) -> Option<procs::TaskCpuBreakdown> {
+        procs::task_cpu_breakdown(pid)
+    }
 }
 
 #[derive(Default)]
@@ -87,12 +143,36 @@ struct JobWatch {
     spin_alert_count: u32,
 }
 
+struct HostCpuProcMeta {
+    agent_id: Option<String>,
+    excluded_by_cmdline: bool,
+}
+
+#[derive(Default)]
+struct ThreadCpuWatch {
+    gpu_busy_since: Option<Instant>,
+    anytime_since: Option<Instant>,
+    last_alerted: Option<Instant>,
+}
+
+struct HotCpuProc {
+    pid: u32,
+    cpu_pct: f64,
+    num_threads: u64,
+    nice: i32,
+}
+
 #[derive(Default)]
 pub struct WatchmanState {
     foreign_seen: HashMap<(u32, u64), Instant>,
     foreign_pid_last_alerted: HashMap<(u32, u64), Instant>,
     foreign_thread_last_alerted: HashMap<String, Instant>,
     jobs: HashMap<(Side, u64), JobWatch>,
+    host_cpu_prev_at: Option<Instant>,
+    host_cpu_prev_ticks: HashMap<(u32, u64), u64>,
+    host_cpu_prev_un_niced_ticks: HashMap<(u32, u64), u64>,
+    host_cpu_thread_cache: HashMap<(u32, u64), HostCpuProcMeta>,
+    host_cpu_threads: HashMap<String, ThreadCpuWatch>,
     pub gpu_lost_notified: bool,
     alert_seq: u64,
 }
@@ -113,6 +193,32 @@ pub fn observe_with<P: ProcProbe>(
     let mut watchman = std::mem::take(&mut s.view.watchman);
     check_running_jobs(d, s, &mut watchman, sample, now, probe);
     check_foreign_processes(d, s, &mut watchman, sample, now, probe);
+    s.view.watchman = watchman;
+}
+
+/// Runs heuristic 5 (`NI <= 0` off-GPU host CPU starvation watchman) on a periodic `/proc` snapshot.
+pub fn observe_host_cpu(
+    d: &Daemon,
+    s: &mut State,
+    snapshot: &procs::HostCpuSnapshot,
+    now: Instant,
+) {
+    observe_host_cpu_with(d, s, snapshot, now, &LinuxProcProbe);
+}
+
+/// Runs heuristic 5 with an explicit [`ProcProbe`] (used by unit tests).
+pub fn observe_host_cpu_with<P: ProcProbe>(
+    d: &Daemon,
+    s: &mut State,
+    snapshot: &procs::HostCpuSnapshot,
+    now: Instant,
+    probe: &P,
+) {
+    if d.config.host_cpu_scan_interval_secs <= 0.0 || snapshot.clk_tck <= 0.0 {
+        return;
+    }
+    let mut watchman = std::mem::take(&mut s.view.watchman);
+    check_host_cpu_starvation(d, s, &mut watchman, snapshot, now, probe);
     s.view.watchman = watchman;
 }
 
@@ -678,6 +784,289 @@ fn check_foreign_processes<P: ProcProbe>(
     }
 }
 
+fn is_excluded_daemon_comm(comm: &str) -> bool {
+    EXCLUDED_DAEMON_COMMS.contains(&comm) || comm.starts_with("language_server")
+}
+
+fn is_excluded_daemon_cmdline(cmdline: &str) -> bool {
+    let mut tokens = cmdline.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let basename = first.rsplit('/').next().unwrap_or(first);
+    if is_excluded_daemon_comm(basename) {
+        return true;
+    }
+    if matches!(basename, "node" | "node-MainThread" | "bun" | "deno") {
+        for arg in tokens.take(3) {
+            if arg.contains("/t3code/")
+                || arg.ends_with("/t3code")
+                || arg.contains("/claude-code/")
+                || arg.contains("@anthropic-ai/claude-code")
+                || arg.contains("/codex/")
+                || arg.ends_with("/codex")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Heuristic 5: detect sustained `NI <= 0` off-GPU host CPU starvation by T3 agent threads.
+fn check_host_cpu_starvation<P: ProcProbe>(
+    d: &Daemon,
+    s: &State,
+    watchman: &mut WatchmanState,
+    snapshot: &procs::HostCpuSnapshot,
+    now: Instant,
+    probe: &P,
+) {
+    let mut next_ticks: HashMap<(u32, u64), u64> = HashMap::with_capacity(snapshot.procs.len());
+    for p in &snapshot.procs {
+        next_ticks.insert((p.pid, p.birth), p.cpu_ticks);
+    }
+
+    let prev_at = match watchman.host_cpu_prev_at {
+        Some(prev) => prev,
+        None => {
+            watchman.host_cpu_prev_at = Some(now);
+            watchman.host_cpu_prev_ticks = next_ticks;
+            return;
+        }
+    };
+    let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+    if dt < HOST_CPU_MIN_DT_SECS {
+        return;
+    }
+    if dt > HOST_CPU_MAX_DT_SECS {
+        // Long gap (e.g. suspend/clock jump): reset baseline and sustained timers cleanly.
+        watchman.host_cpu_prev_at = Some(now);
+        watchman.host_cpu_prev_ticks = next_ticks;
+        watchman.host_cpu_prev_un_niced_ticks.clear();
+        for watch in watchman.host_cpu_threads.values_mut() {
+            watch.gpu_busy_since = None;
+            watch.anytime_since = None;
+        }
+        return;
+    }
+
+    let mut managed: HashSet<u32> = HashSet::new();
+    let mut local_gpu_active = false;
+    for job in s.sides.values().flat_map(|side| side.jobs.values()) {
+        if job.is_external() || !matches!(job.state, JobState::Running | JobState::Stopping) {
+            continue;
+        }
+        local_gpu_active = true;
+        managed.extend(job_owned_pids(job, &snapshot.parents, &snapshot.births));
+        for gp in &job.gpu_processes {
+            managed.insert(gp.pid);
+        }
+        if let Some(watch) = watchman.jobs.get(&(job.side, job.id)) {
+            for &(pid, _) in watch.last_gpu_pids.keys() {
+                managed.insert(pid);
+            }
+        }
+    }
+    if let Some(ninfer_pid) = s.ninfer.host_pid {
+        managed.extend(procs::tree(ninfer_pid, &snapshot.parents));
+    }
+
+    let denom = snapshot.clk_tck * dt;
+    let mut next_un_niced_ticks: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut by_thread: BTreeMap<String, Vec<HotCpuProc>> = BTreeMap::new();
+
+    for p in &snapshot.procs {
+        if p.nice > 0 || p.policy == procs::SCHED_IDLE_POLICY {
+            continue;
+        }
+        if managed.contains(&p.pid) || is_excluded_daemon_comm(&p.comm) {
+            continue;
+        }
+        let key = (p.pid, p.birth);
+        let Some(&prev_ticks) = watchman.host_cpu_prev_ticks.get(&key) else {
+            continue;
+        };
+        let raw_cpu_pct = (p.cpu_ticks.saturating_sub(prev_ticks) as f64 / denom) * 100.0;
+        if !raw_cpu_pct.is_finite() || raw_cpu_pct < HOST_CPU_CANDIDATE_MIN_PCT {
+            continue;
+        }
+
+        // For multi-threaded processes whose main thread is `NI <= 0`, avoid false positives on
+        // processes that push CPU work onto `nice > 0` or `SCHED_IDLE` worker threads.
+        let cpu_pct = if p.num_threads > 1 {
+            match probe.task_cpu_breakdown(p.pid) {
+                Some(tb) if tb.has_niced_or_idle_threads => {
+                    let prev_un_niced = watchman.host_cpu_prev_un_niced_ticks.get(&key).copied();
+                    next_un_niced_ticks.insert(key, tb.un_niced_ticks);
+                    match prev_un_niced {
+                        Some(prev) if tb.un_niced_ticks >= prev => {
+                            let delta_pct = ((tb.un_niced_ticks - prev) as f64 / denom) * 100.0;
+                            delta_pct.min(raw_cpu_pct)
+                        }
+                        _ if tb.total_ticks > 0 => {
+                            raw_cpu_pct * (tb.un_niced_ticks as f64 / tb.total_ticks as f64)
+                        }
+                        _ => 0.0,
+                    }
+                }
+                _ => raw_cpu_pct,
+            }
+        } else {
+            raw_cpu_pct
+        };
+        if !cpu_pct.is_finite() || cpu_pct < HOST_CPU_CANDIDATE_MIN_PCT {
+            continue;
+        }
+
+        let meta = watchman.host_cpu_thread_cache.entry(key).or_insert_with(|| {
+            let agent_id = probe
+                .thread_id_for_pid(p.pid, &snapshot.parents)
+                .filter(|id| t3_thread_id(id).is_some());
+            let excluded_by_cmdline = if agent_id.is_some() {
+                is_excluded_daemon_cmdline(&probe.cmdline(p.pid))
+            } else {
+                false
+            };
+            HostCpuProcMeta {
+                agent_id,
+                excluded_by_cmdline,
+            }
+        });
+        if meta.excluded_by_cmdline {
+            continue;
+        }
+        let Some(agent_id) = meta.agent_id.as_ref() else {
+            continue;
+        };
+        by_thread.entry(agent_id.clone()).or_default().push(HotCpuProc {
+            pid: p.pid,
+            cpu_pct,
+            num_threads: p.num_threads,
+            nice: p.nice,
+        });
+    }
+
+    // Update tick baselines and prune caches to live processes.
+    watchman.host_cpu_prev_at = Some(now);
+    watchman.host_cpu_prev_ticks = next_ticks;
+    watchman.host_cpu_prev_un_niced_ticks = next_un_niced_ticks;
+    watchman
+        .host_cpu_thread_cache
+        .retain(|&(pid, birth), _| snapshot.births.get(&pid) == Some(&birth));
+
+    let cooldown = secs(d.config.host_cpu_alert_cooldown_secs);
+    let busy_dur = secs(d.config.host_cpu_gpu_busy_secs);
+    let anytime_dur = secs(d.config.host_cpu_anytime_secs);
+
+    // Clear sustained timers for threads that are no longer hot on this scan.
+    for (agent_id, watch) in watchman.host_cpu_threads.iter_mut() {
+        if !by_thread.contains_key(agent_id) {
+            watch.gpu_busy_since = None;
+            watch.anytime_since = None;
+        }
+    }
+
+    for (agent_id, mut entries) in by_thread {
+        let total_cpu_pct: f64 = entries.iter().map(|e| e.cpu_pct).sum();
+        let total_threads: u64 = entries.iter().map(|e| e.num_threads).sum();
+        let watch = watchman.host_cpu_threads.entry(agent_id.clone()).or_default();
+
+        if local_gpu_active && total_cpu_pct >= d.config.host_cpu_gpu_busy_pct {
+            watch.gpu_busy_since.get_or_insert(prev_at);
+        } else {
+            watch.gpu_busy_since = None;
+        }
+        if total_cpu_pct >= d.config.host_cpu_anytime_pct {
+            watch.anytime_since.get_or_insert(prev_at);
+        } else {
+            watch.anytime_since = None;
+        }
+
+        let busy_elapsed = watch
+            .gpu_busy_since
+            .map(|since| now.saturating_duration_since(since))
+            .filter(|&dur| local_gpu_active && dur >= busy_dur);
+        let anytime_elapsed = watch
+            .anytime_since
+            .map(|since| now.saturating_duration_since(since))
+            .filter(|&dur| dur >= anytime_dur);
+
+        let (reason, elapsed_secs) = match (busy_elapsed, anytime_elapsed) {
+            (Some(b), _) => ("while a local GPU job is running", b.as_secs()),
+            (None, Some(a)) => ("host CPU overload", a.as_secs()),
+            (None, None) => continue,
+        };
+
+        if watch
+            .last_alerted
+            .is_some_and(|prev| now.saturating_duration_since(prev) < cooldown)
+        {
+            continue;
+        }
+        watch.last_alerted = Some(now);
+        watchman.alert_seq += 1;
+
+        entries.sort_by(|a, b| {
+            b.cpu_pct
+                .total_cmp(&a.cpu_pct)
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        let first_pid = entries[0].pid;
+        let renice_pids = entries
+            .iter()
+            .take(HOST_CPU_MAX_PIDS_IN_RENICE)
+            .map(|e| e.pid.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut proc_parts: Vec<String> = entries
+            .iter()
+            .take(HOST_CPU_MAX_PROCS_IN_MSG)
+            .map(|e| {
+                let cmd = truncate_text(&probe.cmdline(e.pid), CMDLINE_MAX_CHARS);
+                format!(
+                    "pid={} ({:.0}% CPU, {} threads, NI={}): `{cmd}`",
+                    e.pid, e.cpu_pct, e.num_threads, e.nice
+                )
+            })
+            .collect();
+        if entries.len() > HOST_CPU_MAX_PROCS_IN_MSG {
+            proc_parts.push(format!(
+                "(+{} more PID(s))",
+                entries.len() - HOST_CPU_MAX_PROCS_IN_MSG
+            ));
+        }
+
+        let tid = t3_thread_id(&agent_id).unwrap_or("unknown");
+        let body = format!(
+            "Off-GPU NI<=0 CPU starvation ({reason}): {:.0}% total CPU across {} PID(s) / {} thread(s) for {}s: {}. \
+             Immediate fix: `renice -n 19 -p {renice_pids}` (or stop runaway processes). \
+             Launch fix: prefix off-GPU scripts/builds with `nice -n 19 ionice -c 3 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 ...` \
+             and scope `pytest` to targeted test files instead of whole-repo runs.",
+            total_cpu_pct,
+            entries.len(),
+            total_threads,
+            elapsed_secs,
+            proc_parts.join("; "),
+        );
+        d.t3.steer(
+            &agent_id,
+            format!("gpu-switch:host-cpu:{tid}:{}", watchman.alert_seq),
+            format!("host-cpu:{first_pid}"),
+            "NI<=0 host CPU starvation".into(),
+            body,
+        );
+    }
+
+    watchman.host_cpu_threads.retain(|_, watch| {
+        watch.gpu_busy_since.is_some()
+            || watch.anytime_since.is_some()
+            || watch
+                .last_alerted
+                .is_some_and(|prev| now.saturating_duration_since(prev) < cooldown)
+    });
+}
+
 fn job_owned_pids(
     job: &Job,
     parents: &HashMap<u32, u32>,
@@ -814,6 +1203,7 @@ mod tests {
         cmdlines: HashMap<u32, String>,
         wchans: HashMap<u32, String>,
         systemd_pids: HashSet<u32>,
+        task_breakdowns: HashMap<u32, procs::TaskCpuBreakdown>,
     }
 
     impl ProcProbe for MockProbe {
@@ -844,6 +1234,10 @@ mod tests {
 
         fn is_init_or_systemd(&self, ppid: u32) -> bool {
             ppid == 1 || self.systemd_pids.contains(&ppid)
+        }
+
+        fn task_cpu_breakdown(&self, pid: u32) -> Option<procs::TaskCpuBreakdown> {
+            self.task_breakdowns.get(&pid).copied()
         }
     }
 
@@ -1348,5 +1742,311 @@ mod tests {
             );
         });
         assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+    }
+
+    fn host_proc(
+        pid: u32,
+        ppid: u32,
+        birth: u64,
+        cpu_ticks: u64,
+        nice: i32,
+        policy: u32,
+        num_threads: u64,
+        comm: &str,
+    ) -> procs::HostCpuProc {
+        procs::HostCpuProc {
+            pid,
+            ppid,
+            birth,
+            cpu_ticks,
+            nice,
+            policy,
+            num_threads,
+            comm: comm.to_string(),
+        }
+    }
+
+    fn host_snapshot(procs_list: Vec<procs::HostCpuProc>) -> procs::HostCpuSnapshot {
+        let mut parents = HashMap::new();
+        let mut births = HashMap::new();
+        for p in &procs_list {
+            parents.insert(p.pid, p.ppid);
+            births.insert(p.pid, p.birth);
+        }
+        procs::HostCpuSnapshot {
+            procs: procs_list,
+            parents,
+            births,
+            clk_tck: 100.0,
+        }
+    }
+
+    #[test]
+    fn host_cpu_watchman_steers_ni0_hog_while_gpu_running_and_respects_cooldown() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let _gpu_job = running_job(&d, "T3-gpu-owner", None, Mode::Exclusive, 2000, None);
+
+        let mut probe = MockProbe::default();
+        probe
+            .threads
+            .insert(5000, "T3-ce-head-subagent-thread".into());
+        probe.cmdlines.insert(
+            5001,
+            "python3 -u /tmp/cce_sim/exp4_fast_cone.py".into(),
+        );
+
+        let t0 = Instant::now();
+        // 5001 burns ~960% CPU (960 ticks/s at clk_tck=100) across 31 OpenMP threads at NI=0.
+        let snap_at = |step: u64| {
+            let mut s = host_snapshot(vec![
+                host_proc(2000, 1, 100, step * 5 * 500, -1, 0, 16, "python3.13"),
+                host_proc(5000, 1, 200, 0, 0, 0, 1, "bash"),
+                host_proc(5001, 5000, 201, step * 5 * 960, 0, 0, 31, "python3"),
+            ]);
+            s.parents.insert(2000, 1);
+            s
+        };
+
+        // t=0: baseline.
+        d.with(|s| observe_host_cpu_with(&d, s, &snap_at(0), t0, &probe));
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        // t=5, 10, 15, 20: below 25s sustained window -> no alert yet.
+        for step in 1..=4 {
+            d.with(|s| {
+                observe_host_cpu_with(
+                    &d,
+                    s,
+                    &snap_at(step),
+                    t0 + Duration::from_secs(step * 5),
+                    &probe,
+                )
+            });
+            assert!(
+                d.t3.sent_log.lock().unwrap().is_empty(),
+                "should not fire at step {step}"
+            );
+        }
+
+        // t=25: crosses 25s threshold -> steers owning T3 thread with PID, CPU%, threads, NI, cmdline, fix.
+        d.with(|s| {
+            observe_host_cpu_with(&d, s, &snap_at(5), t0 + Duration::from_secs(25), &probe)
+        });
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "ce-head-subagent-thread");
+            assert!(log[0].1.starts_with("gpu-switch:host-cpu:ce-head-subagent-thread:"));
+            assert!(log[0].2.contains("while a local GPU job is running"));
+            assert!(log[0].2.contains("pid=5001"));
+            assert!(log[0].2.contains("960% CPU"));
+            assert!(log[0].2.contains("31 threads"));
+            assert!(log[0].2.contains("NI=0"));
+            assert!(log[0].2.contains("exp4_fast_cone.py"));
+            assert!(log[0].2.contains("renice -n 19 -p 5001"));
+            assert!(log[0].2.contains("OMP_NUM_THREADS=2"));
+            assert!(!log[0].2.contains("2000"));
+        }
+
+        // t=30..t=320: inside 300s per-thread cooldown -> no duplicate alert.
+        d.with(|s| {
+            observe_host_cpu_with(&d, s, &snap_at(6), t0 + Duration::from_secs(30), &probe)
+        });
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+
+        // Advance smoothly across cooldown boundary to t=330s (305s after first alert).
+        for step in 7..=66 {
+            d.with(|s| {
+                observe_host_cpu_with(
+                    &d,
+                    s,
+                    &snap_at(step),
+                    t0 + Duration::from_secs(step * 5),
+                    &probe,
+                )
+            });
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_ne!(log[0].1, log[1].1);
+        }
+    }
+
+    #[test]
+    fn host_cpu_watchman_aggregates_multi_process_fanout_and_handles_anytime_threshold() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        // No local GPU job running!
+
+        let mut probe = MockProbe::default();
+        probe.threads.insert(6000, "T3-pytest-fanout".into());
+        for pid in 6001..=6005 {
+            probe
+                .cmdlines
+                .insert(pid, "python3 -m pytest tests/".into());
+        }
+
+        let t0 = Instant::now();
+        // 3 workers * 90% = 270%: below 400% anytime threshold -> must stay silent without GPU job.
+        let snap_low = |step: u64| {
+            host_snapshot(vec![
+                host_proc(6000, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(6001, 6000, 11, step * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6002, 6000, 12, step * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6003, 6000, 13, step * 5 * 90, 0, 0, 1, "python3"),
+            ])
+        };
+        for step in 0..=8 {
+            d.with(|s| {
+                observe_host_cpu_with(
+                    &d,
+                    s,
+                    &snap_low(step),
+                    t0 + Duration::from_secs(step * 5),
+                    &probe,
+                )
+            });
+        }
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        // Now 5 workers * 90% = 450% (>= 400% anytime threshold) across 30s -> triggers!
+        let base_t = t0 + Duration::from_secs(40);
+        let snap_high = |k: u64| {
+            let offset = 8 * 5 * 90;
+            host_snapshot(vec![
+                host_proc(6000, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(6001, 6000, 11, offset + k * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6002, 6000, 12, offset + k * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6003, 6000, 13, offset + k * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6004, 6000, 14, k * 5 * 90, 0, 0, 1, "python3"),
+                host_proc(6005, 6000, 15, k * 5 * 90, 0, 0, 1, "python3"),
+            ])
+        };
+        // k=1 adds 6004/6005 into baseline (only 6001..6003 had prior ticks = 270%).
+        // k=2..k=7 gives 6 consecutive 5s windows (30s) at 450%.
+        for k in 1..=6 {
+            d.with(|s| {
+                observe_host_cpu_with(
+                    &d,
+                    s,
+                    &snap_high(k),
+                    base_t + Duration::from_secs(k * 5),
+                    &probe,
+                )
+            });
+            assert!(
+                d.t3.sent_log.lock().unwrap().is_empty(),
+                "must wait full 30s anytime window (k={k})"
+            );
+        }
+        d.with(|s| {
+            observe_host_cpu_with(
+                &d,
+                s,
+                &snap_high(7),
+                base_t + Duration::from_secs(35),
+                &probe,
+            )
+        });
+        let log = d.t3.sent_log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, "pytest-fanout");
+        assert!(log[0].2.contains("host CPU overload"));
+        assert!(log[0].2.contains("450% total CPU across 5 PID(s)"));
+        assert!(log[0].2.contains("renice -n 19 -p 6001 6002 6003 6004 6005"));
+    }
+
+    #[test]
+    fn host_cpu_watchman_excludes_leased_trees_niced_sched_idle_daemons_and_transient_bursts() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let _run_job = running_job(&d, "T3-gpu-run", None, Mode::Exclusive, 2000, None);
+        let stop_id = running_job(&d, "T3-gpu-stop", None, Mode::Shared, 3000, None);
+        d.with(|s| {
+            s.job_mut(SIDE, stop_id).unwrap().state = JobState::Stopping;
+            s.ninfer.host_pid = Some(4000);
+        });
+
+        let mut probe = MockProbe::default();
+        // Attribute every test root to a T3 thread so any missed exclusion would alert!
+        for root in [2000, 3000, 4000, 7000, 7100, 7200, 7300, 7400, 7500] {
+            probe.threads.insert(root, format!("T3-thread-{root}"));
+        }
+        probe
+            .cmdlines
+            .insert(7401, "/nix/store/xyz-node/bin/node /nix/store/abc/libexec/t3code/dist/bin.mjs serve".into());
+        probe
+            .cmdlines
+            .insert(7501, "python3 -u burst.py".into());
+
+        // 7201 has NI=0 main thread, but all CPU is burned by SCHED_IDLE worker threads.
+        let t0 = Instant::now();
+        for step in 0..=8u64 {
+            probe.task_breakdowns.insert(
+                7201,
+                procs::TaskCpuBreakdown {
+                    un_niced_ticks: 10, // static main thread ticks -> 0 delta
+                    total_ticks: 10 + step * 5 * 600,
+                    has_niced_or_idle_threads: true,
+                },
+            );
+            // 7501 bursts for 15s (steps 1..3), drops idle on step 4, bursts again steps 5..7 (15s) -> never hits 25s.
+            let burst_ticks = match step {
+                0 => 0,
+                1 => 5 * 500,
+                2 => 10 * 500,
+                3 => 15 * 500,
+                4 => 15 * 500, // idle window resets streak
+                5 => 20 * 500,
+                6 => 25 * 500,
+                7 => 30 * 500,
+                _ => 30 * 500,
+            };
+            let snap = host_snapshot(vec![
+                // Running GPU job child at 800% CPU, NI=0 -> excluded.
+                host_proc(2000, 1, 100, 0, 0, 0, 1, "python3"),
+                host_proc(2001, 2000, 101, step * 5 * 800, 0, 0, 8, "python3"),
+                // Stopping GPU job child at 800% CPU, NI=0 -> excluded.
+                host_proc(3000, 1, 100, 0, 0, 0, 1, "python3"),
+                host_proc(3001, 3000, 102, step * 5 * 800, 0, 0, 8, "python3"),
+                // NInfer child at 800% CPU, NI=0 -> excluded.
+                host_proc(4000, 1, 100, step * 5 * 800, 0, 0, 8, "vllm"),
+                // Nice=19 worker at 800% CPU -> excluded.
+                host_proc(7000, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7001, 7000, 11, step * 5 * 800, 19, 0, 8, "python3"),
+                // SCHED_IDLE (policy=5, NI=0) at 800% CPU -> excluded.
+                host_proc(7100, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7101, 7100, 12, step * 5 * 800, 0, procs::SCHED_IDLE_POLICY, 8, "python3"),
+                // Hybrid process (NI=0 main + SCHED_IDLE workers) -> excluded.
+                host_proc(7200, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7201, 7200, 13, step * 5 * 600, 0, 0, 9, "python3"),
+                // Daemon / harness comm exclusions (`sccache`, `agy`, `compile-queue`, `claude`, `nix-daemon`).
+                host_proc(7300, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7301, 7300, 14, step * 5 * 800, 0, 0, 16, "sccache"),
+                host_proc(7302, 7300, 15, step * 5 * 800, 0, 0, 16, "agy"),
+                host_proc(7303, 7300, 16, step * 5 * 800, 0, 0, 16, "compile-queue"),
+                host_proc(7304, 7300, 17, step * 5 * 800, 0, 0, 16, "claude"),
+                host_proc(7305, 7300, 18, step * 5 * 800, 0, 0, 16, "nix-daemon"),
+                // Node-hosted T3Code harness excluded by cmdline.
+                host_proc(7400, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7401, 7400, 19, step * 5 * 800, 0, 0, 16, "node"),
+                // Transient bursts (< 25s continuous) -> excluded.
+                host_proc(7500, 1, 10, 0, 0, 0, 1, "bash"),
+                host_proc(7501, 7500, 20, burst_ticks, 0, 0, 8, "python3"),
+            ]);
+            d.with(|s| {
+                observe_host_cpu_with(
+                    &d,
+                    s,
+                    &snap,
+                    t0 + Duration::from_secs(step * 5),
+                    &probe,
+                )
+            });
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "unexpected alerts: {:?}",
+            d.t3.sent_log.lock().unwrap()
+        );
     }
 }

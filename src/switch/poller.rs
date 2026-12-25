@@ -131,6 +131,7 @@ pub async fn run(d: Arc<Daemon>) {
     let mut bump = d.subscribe();
     let mut last_host_walk: Option<Instant> = None;
     let mut last_host_roots: Vec<u32> = Vec::new();
+    let mut last_host_cpu_scan: Option<Instant> = None;
     loop {
         let started = Instant::now();
         let tick = super::state::monotonic_ns();
@@ -181,8 +182,33 @@ pub async fn run(d: Arc<Daemon>) {
             };
             (walked, probed)
         };
+        let host_cpu = if d.config.host_cpu_scan_interval_secs > 0.0
+            && last_host_cpu_scan.is_none_or(|t| {
+                started.saturating_duration_since(t) >= secs(d.config.host_cpu_scan_interval_secs)
+            }) {
+            last_host_cpu_scan = Some(started);
+            tokio::task::spawn_blocking(procs::host_cpu_snapshot)
+                .await
+                .ok()
+        } else {
+            None
+        };
         if let Some(processes) = processes {
-            d.observe(|s| apply(&d, s, sample, processes, full_host_walk, &probed_pids, started, tick));
+            d.observe(|s| {
+                apply(
+                    &d,
+                    s,
+                    sample,
+                    processes,
+                    full_host_walk,
+                    &probed_pids,
+                    host_cpu.as_ref(),
+                    started,
+                    tick,
+                )
+            });
+        } else if let Some(snap) = host_cpu.as_ref() {
+            d.observe(|s| super::watchman::observe_host_cpu(&d, s, snap, started));
         }
         tokio::time::sleep(wanted).await;
         bump.borrow_and_update();
@@ -241,6 +267,7 @@ fn apply(
     processes: procs::Processes,
     full_host_walk: bool,
     probed_pids: &[u32],
+    host_cpu: Option<&procs::HostCpuSnapshot>,
     now: Instant,
     tick: u64,
 ) {
@@ -320,6 +347,9 @@ fn apply(
     }
 
     let Some(Heard::Read(sample)) = sample.map(|sample| card::observe(d, s, sample)) else {
+        if let Some(snap) = host_cpu {
+            super::watchman::observe_host_cpu(d, s, snap, now);
+        }
         return;
     };
     let parents = std::mem::take(&mut s.view.parents);
@@ -339,6 +369,9 @@ fn apply(
     s.view.births = births;
     super::daemon::observe_unattributed_vram(d, s, &sample, now);
     super::watchman::observe(d, s, &sample, now);
+    if let Some(snap) = host_cpu {
+        super::watchman::observe_host_cpu(d, s, snap, now);
+    }
 }
 
 /// Update each active or preparing job's live host RSS and CPU core usage from its process tree.
@@ -1094,7 +1127,19 @@ mod tests {
         };
 
         // First poll establishes CPU tick baseline and populates RSS immediately.
-        d.with(|s| apply(&d, s, None, walk(10 * clk, 20 * clk, 5 * clk), true, &[], now, 10 * S));
+        d.with(|s| {
+            apply(
+                &d,
+                s,
+                None,
+                walk(10 * clk, 20 * clk, 5 * clk),
+                true,
+                &[],
+                None,
+                now,
+                10 * S,
+            )
+        });
         // Second poll 1.0s later: running tree uses 1.5 cores (1.0 + 0.5), preparing place uses 0.5 cores.
         d.with(|s| {
             apply(
@@ -1104,6 +1149,7 @@ mod tests {
                 walk(11 * clk, 20 * clk + clk / 2, 5 * clk + clk / 2),
                 true,
                 &[],
+                None,
                 now + std::time::Duration::from_secs(1),
                 11 * S,
             );

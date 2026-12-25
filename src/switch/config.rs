@@ -203,6 +203,25 @@ pub struct SwitchConfig {
     /// considered drained after a local departure (default 256 MiB).
     #[serde(default = "d_departing_vram_slack_bytes")]
     pub departing_vram_slack_bytes: u64,
+    /// Interval (seconds) between full `/proc` scans for the Heuristic 5 `NI <= 0` off-GPU host CPU
+    /// starvation watchman; `0.0` disables Heuristic 5 (default 5.0).
+    #[serde(default = "d_host_cpu_scan_interval")]
+    pub host_cpu_scan_interval_secs: f64,
+    /// Sustained per-T3-thread `NI <= 0` off-GPU CPU% threshold while a local GPU job is active (default 200%).
+    #[serde(default = "d_host_cpu_gpu_busy_pct")]
+    pub host_cpu_gpu_busy_pct: f64,
+    /// Continuous duration (seconds) at `>= host_cpu_gpu_busy_pct` while a local GPU job is active before steering (default 25s).
+    #[serde(default = "d_host_cpu_gpu_busy_secs")]
+    pub host_cpu_gpu_busy_secs: f64,
+    /// Sustained per-T3-thread `NI <= 0` off-GPU CPU% threshold anytime, even without an active GPU job (default 400%).
+    #[serde(default = "d_host_cpu_anytime_pct")]
+    pub host_cpu_anytime_pct: f64,
+    /// Continuous duration (seconds) at `>= host_cpu_anytime_pct` anytime before steering (default 30s).
+    #[serde(default = "d_host_cpu_anytime_secs")]
+    pub host_cpu_anytime_secs: f64,
+    /// Minimum interval (seconds) between Heuristic 5 CPU-starvation alerts for the same T3 thread (default 300s).
+    #[serde(default = "d_host_cpu_alert_cooldown")]
+    pub host_cpu_alert_cooldown_secs: f64,
 }
 
 fn d_linger() -> f64 {
@@ -334,6 +353,24 @@ fn d_departing_vram_post_exit_timeout() -> f64 {
 fn d_departing_vram_slack_bytes() -> u64 {
     256 << 20
 }
+fn d_host_cpu_scan_interval() -> f64 {
+    5.0
+}
+fn d_host_cpu_gpu_busy_pct() -> f64 {
+    200.0
+}
+fn d_host_cpu_gpu_busy_secs() -> f64 {
+    25.0
+}
+fn d_host_cpu_anytime_pct() -> f64 {
+    400.0
+}
+fn d_host_cpu_anytime_secs() -> f64 {
+    30.0
+}
+fn d_host_cpu_alert_cooldown() -> f64 {
+    300.0
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -430,6 +467,12 @@ impl SwitchConfig {
                 "departing_vram_post_exit_timeout_secs",
                 self.departing_vram_post_exit_timeout_secs,
             ),
+            ("host_cpu_scan_interval_secs", self.host_cpu_scan_interval_secs),
+            ("host_cpu_gpu_busy_pct", self.host_cpu_gpu_busy_pct),
+            ("host_cpu_gpu_busy_secs", self.host_cpu_gpu_busy_secs),
+            ("host_cpu_anytime_pct", self.host_cpu_anytime_pct),
+            ("host_cpu_anytime_secs", self.host_cpu_anytime_secs),
+            ("host_cpu_alert_cooldown_secs", self.host_cpu_alert_cooldown_secs),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {

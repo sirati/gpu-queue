@@ -98,6 +98,165 @@ pub fn clk_tck() -> f64 {
     if n > 0 { n as f64 } else { 100.0 }
 }
 
+/// Linux `SCHED_IDLE` scheduling policy number (`/proc/<pid>/stat` field 41).
+pub const SCHED_IDLE_POLICY: u32 = 5;
+
+/// One user-space process row captured from a lightweight full `/proc/<pid>/stat` scan.
+#[derive(Debug, Clone)]
+pub struct HostCpuProc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub birth: u64,
+    pub cpu_ticks: u64,
+    pub nice: i32,
+    pub policy: u32,
+    pub num_threads: u64,
+    pub comm: String,
+}
+
+/// Periodic host-wide CPU snapshot used by the `NI <= 0` starvation watchman.
+#[derive(Debug, Clone, Default)]
+pub struct HostCpuSnapshot {
+    pub procs: Vec<HostCpuProc>,
+    pub parents: HashMap<u32, u32>,
+    pub births: HashMap<u32, u64>,
+    pub clk_tck: f64,
+}
+
+/// Thread-level CPU tick breakdown for a multi-threaded process whose main thread is `NI <= 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskCpuBreakdown {
+    /// Cumulative `utime + stime` across live threads with `nice <= 0 && policy != SCHED_IDLE`.
+    pub un_niced_ticks: u64,
+    /// Cumulative `utime + stime` across all live threads in `/proc/<pid>/task`.
+    pub total_ticks: u64,
+    /// True when at least one live thread runs with `nice > 0` or `SCHED_IDLE`.
+    pub has_niced_or_idle_threads: bool,
+}
+
+/// Parses `(comm, ppid, birth, utime + stime, nice, num_threads, policy)` from one `/proc/<pid>/stat` line.
+fn parse_host_cpu_stat(stat: &str) -> Option<(&str, u32, u64, u64, i32, u64, u32)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let tail = stat.get(close + 2..)?;
+    let mut fields = tail.split_whitespace();
+    // Fields after `(comm) `: 0=state, 1=ppid, 11=utime, 12=stime, 16=nice, 17=num_threads, 19=starttime, 38=policy.
+    let ppid: u32 = fields.nth(1)?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let nice: i32 = fields.nth(3)?.parse().ok()?;
+    let num_threads: u64 = fields.next()?.parse::<i64>().ok()?.max(1) as u64;
+    let birth: u64 = fields.nth(1)?.parse().ok()?;
+    let policy: u32 = fields.nth(18).and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some((
+        comm,
+        ppid,
+        birth,
+        utime.saturating_add(stime),
+        nice,
+        num_threads,
+        policy,
+    ))
+}
+
+/// Reads `/proc/<pid>/stat` for every numeric PID in `/proc` using reusable buffers, returning
+/// complete host parent/birth maps plus user-space process CPU ticks, nice value, policy, and thread count.
+pub fn host_cpu_snapshot() -> HostCpuSnapshot {
+    use std::fmt::Write as _;
+    let mut out = HostCpuSnapshot {
+        clk_tck: clk_tck(),
+        ..HostCpuSnapshot::default()
+    };
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    let mut path = String::with_capacity(48);
+    let mut buffer = Vec::with_capacity(4096);
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        path.clear();
+        let _ = write!(path, "/proc/{pid}/stat");
+        let Ok(read) = read_proc_line(std::path::Path::new(path.as_str()), &mut buffer) else {
+            continue;
+        };
+        let Ok(stat) = std::str::from_utf8(read) else {
+            continue;
+        };
+        let Some((comm, ppid, birth, cpu_ticks, nice, num_threads, policy)) =
+            parse_host_cpu_stat(stat)
+        else {
+            continue;
+        };
+        out.parents.insert(pid, ppid);
+        out.births.insert(pid, birth);
+        // Skip kernel threads (`kthreadd` PID 2 and its children).
+        if pid != 2 && ppid != 2 {
+            out.procs.push(HostCpuProc {
+                pid,
+                ppid,
+                birth,
+                cpu_ticks,
+                nice,
+                policy,
+                num_threads,
+                comm: comm.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// Inspects `/proc/<pid>/task/*/stat` to separate un-niced (`nice <= 0 && policy != SCHED_IDLE`)
+/// threads from `nice > 0` or `SCHED_IDLE` worker threads.
+pub fn task_cpu_breakdown(pid: u32) -> Option<TaskCpuBreakdown> {
+    use std::fmt::Write as _;
+    let dir = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    let mut path = String::with_capacity(64);
+    let mut buffer = Vec::with_capacity(4096);
+    let mut parsed = 0usize;
+    let mut un_niced_ticks = 0u64;
+    let mut total_ticks = 0u64;
+    let mut has_niced_or_idle_threads = false;
+    for entry in dir.flatten() {
+        let tid_os = entry.file_name();
+        let Some(tid_str) = tid_os.to_str() else {
+            continue;
+        };
+        if !tid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        path.clear();
+        let _ = write!(path, "/proc/{pid}/task/{tid_str}/stat");
+        let Ok(read) = read_proc_line(std::path::Path::new(path.as_str()), &mut buffer) else {
+            continue;
+        };
+        let Ok(stat) = std::str::from_utf8(read) else {
+            continue;
+        };
+        let Some((_, _, _, ticks, nice, _, policy)) = parse_host_cpu_stat(stat) else {
+            continue;
+        };
+        parsed += 1;
+        total_ticks = total_ticks.saturating_add(ticks);
+        if nice > 0 || policy == SCHED_IDLE_POLICY {
+            has_niced_or_idle_threads = true;
+        } else {
+            un_niced_ticks = un_niced_ticks.saturating_add(ticks);
+        }
+    }
+    (parsed > 0).then_some(TaskCpuBreakdown {
+        un_niced_ticks,
+        total_ticks,
+        has_niced_or_idle_threads,
+    })
+}
+
 pub fn processes() -> Processes {
     let mut out = Processes::default();
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -1169,6 +1328,35 @@ mod tests {
         unsafe { libc::kill(grandchild as libc::c_int, libc::SIGKILL) };
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn parse_host_cpu_stat_extracts_comm_nice_threads_birth_and_policy() {
+        let line = "4242 (python3 (sim)) R 1000 4242 1000 0 -1 4194304 10 0 0 0 1234 56 0 0 20 0 31 0 54668335 100000 500 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 4 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        let parsed = parse_host_cpu_stat(line).unwrap();
+        assert_eq!(parsed.0, "python3 (sim)");
+        assert_eq!(parsed.1, 1000);
+        assert_eq!(parsed.2, 54668335);
+        assert_eq!(parsed.3, 1290);
+        assert_eq!(parsed.4, 0);
+        assert_eq!(parsed.5, 31);
+        assert_eq!(parsed.6, 0);
+
+        // Verify SCHED_IDLE (policy=5) and nice=19 parsing.
+        let idle_line = "99 (worker) S 1 99 1 0 -1 0 0 0 0 0 100 20 0 0 39 19 4 0 77777 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 5 0\n";
+        let idle = parse_host_cpu_stat(idle_line).unwrap();
+        assert_eq!(idle.0, "worker");
+        assert_eq!(idle.3, 120);
+        assert_eq!(idle.4, 19);
+        assert_eq!(idle.5, 4);
+        assert_eq!(idle.6, SCHED_IDLE_POLICY);
+
+        // Live self snapshot must include our own PID.
+        let snap = host_cpu_snapshot();
+        let own = std::process::id();
+        assert!(snap.parents.contains_key(&own));
+        assert!(snap.births.contains_key(&own));
+        assert!(snap.procs.iter().any(|p| p.pid == own));
     }
 
     #[test]
