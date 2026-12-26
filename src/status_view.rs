@@ -2754,6 +2754,25 @@ mod tests {
         assert!(jlines.contains("yes") && jlines.contains("no"), "{jlines}");
         assert!(!jlines.contains("colab-g4:0"), "raw gpu_id must stay in tooltip:\n{jlines}");
 
+        // Short mode renders ultra-compact GPU labels ("P6k", "5090|P6k sm120") and "G Colab".
+        let mut short_prefs = LivePrefs::default();
+        short_prefs.toggle_all_short();
+        let short_frame = live_frame(&s, false, &short_prefs);
+        let short_running = short_frame.running_rows.join("\n");
+        let short_body = short_frame.body_rows.join("\n");
+        assert!(
+            short_running.contains("G Colab") && short_running.contains("P6k"),
+            "{short_running}"
+        );
+        assert!(
+            !short_running.contains("PRO 6000"),
+            "short mode must abbreviate RTX PRO 6000 to P6k: {short_running}"
+        );
+        assert!(
+            short_body.contains("5090|P6k sm120"),
+            "queued multi-class target must render compact 5090|P6k sm120: {short_body}"
+        );
+
         let prefs = LivePrefs::default();
         let prov_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(1), ColId::Provider).unwrap();
         let prov_body = prov_tip.lines.join("\n");

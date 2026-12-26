@@ -26,8 +26,9 @@ const MAX_WARNING_SUMMARY_CHARS: usize = 96;
 /// Canonical human-readable provider display name.
 ///
 /// Maps known providers to consistent full and short labels (`"Google Colab"` / `"G Colab"`,
-/// `"Vast.ai"` / `"Vast"`, `"Nebius"`, `"GCP"`, `"NVIDIA"`, `"LAN"`, `"local"`), and converts
-/// unknown providers into a safe title-cased/trimmed label without ever leaking raw UUIDs.
+/// `"Vast.ai"` / `"Vast"`, `"Nebius"`, `"GCP"`, `"AWS"`, `"NVIDIA"` / `"NV"`, `"LAN"`, `"local"`),
+/// and converts unknown providers into a safe title-cased/trimmed label without ever leaking raw
+/// UUIDs.
 pub fn format_provider_name(provider: &str, short: bool) -> String {
     let trimmed = provider.trim();
     if trimmed.is_empty() {
@@ -43,7 +44,7 @@ pub fn format_provider_name(provider: &str, short: bool) -> String {
                 "Google Colab".into()
             };
         }
-        "nebius" => return "Nebius".into(),
+        "nebius" | "nebius-cloud" | "nebius_cloud" => return "Nebius".into(),
         "vast" | "vast.ai" | "vast_ai" | "vast-ai" | "vastai" => {
             return if short {
                 "Vast".into()
@@ -52,7 +53,14 @@ pub fn format_provider_name(provider: &str, short: bool) -> String {
             };
         }
         "gcp" | "google_cloud" | "google-cloud" | "google cloud" => return "GCP".into(),
-        "nvidia" => return "NVIDIA".into(),
+        "aws" => return "AWS".into(),
+        "nvidia" | "nv" => {
+            return if short {
+                "NV".into()
+            } else {
+                "NVIDIA".into()
+            };
+        }
         "lan" | "owned" | "home" | "self" => return "LAN".into(),
         _ => {}
     }
@@ -446,7 +454,7 @@ pub fn short_gpu_model(nvml_name: &str) -> String {
 }
 
 /// Abbreviated short GPU model name (e.g. `"NVIDIA GeForce RTX 5090"` -> `"5090"`,
-/// `"NVIDIA RTX PRO 6000 Blackwell Server Edition"` -> `"PRO 6000"`, `"NVIDIA H200 SXM"` -> `"H200"`).
+/// `"NVIDIA RTX PRO 6000 Blackwell Server Edition"` -> `"P6k"`, `"NVIDIA H200 SXM"` -> `"H200"`).
 pub fn abbrev_gpu_model(nvml_name: &str) -> String {
     format_gpu_model(nvml_name, true)
 }
@@ -470,10 +478,28 @@ pub fn format_gpu_model(nvml_name: &str, short: bool) -> String {
     let has_tok = |needle: &str| tokens.contains(&needle);
 
     if compact.contains("rtxpro6000") || compact.contains("rtx6000pro") {
-        return if short { "PRO 6000" } else { "RTX PRO 6000" }.into();
+        return if short { "P6k" } else { "RTX PRO 6000" }.into();
+    }
+    if compact.contains("rtxpro5000") || compact.contains("rtx5000pro") {
+        return if short { "P5k" } else { "RTX PRO 5000" }.into();
+    }
+    if compact.contains("rtxpro4500") || compact.contains("rtx4500pro") {
+        return if short { "P4.5k" } else { "RTX PRO 4500" }.into();
+    }
+    if compact.contains("rtxpro4000") || compact.contains("rtx4000pro") {
+        return if short { "P4k" } else { "RTX PRO 4000" }.into();
     }
     if compact.contains("rtx6000ada") {
-        return if short { "6000 Ada" } else { "RTX 6000 Ada" }.into();
+        return if short { "6kAda" } else { "RTX 6000 Ada" }.into();
+    }
+    if compact.contains("rtxa6000") {
+        return if short { "A6k" } else { "RTX A6000" }.into();
+    }
+    if compact.contains("rtxa5000") {
+        return if short { "A5k" } else { "RTX A5000" }.into();
+    }
+    if compact.contains("rtxa4000") {
+        return if short { "A4k" } else { "RTX A4000" }.into();
     }
     if compact.contains("rtx5090") {
         return if short { "5090" } else { "RTX 5090" }.into();
@@ -482,13 +508,16 @@ pub fn format_gpu_model(nvml_name: &str, short: bool) -> String {
         return if short { "5080" } else { "RTX 5080" }.into();
     }
     if compact.contains("rtx5070ti") {
-        return if short { "5070 Ti" } else { "RTX 5070 Ti" }.into();
+        return if short { "5070Ti" } else { "RTX 5070 Ti" }.into();
     }
     if compact.contains("rtx5070") {
         return if short { "5070" } else { "RTX 5070" }.into();
     }
     if compact.contains("rtx4090") {
         return if short { "4090" } else { "RTX 4090" }.into();
+    }
+    if compact.contains("rtx4080") {
+        return if short { "4080" } else { "RTX 4080" }.into();
     }
     if compact.contains("rtx3090") {
         return if short { "3090" } else { "RTX 3090" }.into();
@@ -603,24 +632,31 @@ pub fn format_gpu_class(class: &str, short: bool) -> String {
     }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "blackwell" => return if short { "sm100/120" } else { "Blackwell" }.into(),
-        "hopper" => return if short { "sm90" } else { "Hopper" }.into(),
-        "ampere" => return if short { "sm80/86" } else { "Ampere" }.into(),
-        "ada" | "ada_lovelace" => return if short { "sm89" } else { "Ada" }.into(),
-        "turing" => return if short { "sm75" } else { "Turing" }.into(),
+        "blackwell" => return if short { "BW" } else { "Blackwell" }.into(),
+        "hopper" => return if short { "Hpr" } else { "Hopper" }.into(),
+        "ampere" => return if short { "Amp" } else { "Ampere" }.into(),
+        "ada" | "ada_lovelace" => return "Ada".into(),
+        "turing" => return if short { "Tur" } else { "Turing" }.into(),
         _ => {}
     }
 
     let norm = normalize_gpu_class(trimmed);
     match norm.as_str() {
+        "rtx_pro_6000" => if short { "P6k" } else { "RTX PRO 6000" }.into(),
+        "rtx_pro_5000" => if short { "P5k" } else { "RTX PRO 5000" }.into(),
+        "rtx_pro_4500" => if short { "P4.5k" } else { "RTX PRO 4500" }.into(),
+        "rtx_pro_4000" => if short { "P4k" } else { "RTX PRO 4000" }.into(),
+        "rtx_6000_ada" => if short { "6kAda" } else { "RTX 6000 Ada" }.into(),
+        "rtx_a6000" => if short { "A6k" } else { "RTX A6000" }.into(),
+        "rtx_a5000" => if short { "A5k" } else { "RTX A5000" }.into(),
+        "rtx_a4000" => if short { "A4k" } else { "RTX A4000" }.into(),
         "rtx_5090" => if short { "5090" } else { "RTX 5090" }.into(),
-        "rtx_pro_6000" => if short { "PRO 6000" } else { "RTX PRO 6000" }.into(),
         "rtx_5080" => if short { "5080" } else { "RTX 5080" }.into(),
-        "rtx_5070_ti" => if short { "5070 Ti" } else { "RTX 5070 Ti" }.into(),
+        "rtx_5070_ti" => if short { "5070Ti" } else { "RTX 5070 Ti" }.into(),
         "rtx_5070" => if short { "5070" } else { "RTX 5070" }.into(),
         "rtx_4090" => if short { "4090" } else { "RTX 4090" }.into(),
+        "rtx_4080" => if short { "4080" } else { "RTX 4080" }.into(),
         "rtx_3090" => if short { "3090" } else { "RTX 3090" }.into(),
-        "rtx_6000_ada" => if short { "6000 Ada" } else { "RTX 6000 Ada" }.into(),
         "gb300" => "GB300".into(),
         "gb200" => "GB200".into(),
         "b300" => "B300".into(),
@@ -812,11 +848,18 @@ fn format_pcie_bw_constraint(bw_gbps: f64, short: bool) -> String {
 
 fn known_compute_cap_for_class(class: &str) -> Option<[u32; 2]> {
     match class {
-        "rtx_5090" | "rtx_5080" | "rtx_5070_ti" | "rtx_5070" | "rtx_pro_6000" => Some([12, 0]),
+        "rtx_5090"
+        | "rtx_5080"
+        | "rtx_5070_ti"
+        | "rtx_5070"
+        | "rtx_pro_6000"
+        | "rtx_pro_5000"
+        | "rtx_pro_4500"
+        | "rtx_pro_4000" => Some([12, 0]),
         "b100" | "b200" | "b300" | "gb200" | "gb300" => Some([10, 0]),
         "h100" | "h200" => Some([9, 0]),
-        "rtx_4090" | "rtx_6000_ada" | "l40s" | "l40" | "l4" => Some([8, 9]),
-        "rtx_3090" | "a10" | "a10g" => Some([8, 6]),
+        "rtx_4090" | "rtx_4080" | "rtx_6000_ada" | "l40s" | "l40" | "l4" => Some([8, 9]),
+        "rtx_3090" | "rtx_a6000" | "rtx_a5000" | "rtx_a4000" | "a10" | "a10g" => Some([8, 6]),
         "a100" => Some([8, 0]),
         "t4" => Some([7, 5]),
         "v100" => Some([7, 0]),
@@ -1701,8 +1744,34 @@ fn infer_known_gpu_from_id(gpu_id: &str) -> Option<&'static str> {
         .collect();
     if compact.contains("rtxpro6000") || compact.contains("rtx6000pro") {
         Some("rtx_pro_6000")
+    } else if compact.contains("rtxpro5000") || compact.contains("rtx5000pro") {
+        Some("rtx_pro_5000")
+    } else if compact.contains("rtxpro4500") || compact.contains("rtx4500pro") {
+        Some("rtx_pro_4500")
+    } else if compact.contains("rtxpro4000") || compact.contains("rtx4000pro") {
+        Some("rtx_pro_4000")
+    } else if compact.contains("rtx6000ada") {
+        Some("rtx_6000_ada")
+    } else if compact.contains("rtxa6000") {
+        Some("rtx_a6000")
+    } else if compact.contains("rtxa5000") {
+        Some("rtx_a5000")
+    } else if compact.contains("rtxa4000") {
+        Some("rtx_a4000")
     } else if compact.contains("rtx5090") {
         Some("rtx_5090")
+    } else if compact.contains("rtx5080") {
+        Some("rtx_5080")
+    } else if compact.contains("rtx5070ti") {
+        Some("rtx_5070_ti")
+    } else if compact.contains("rtx5070") {
+        Some("rtx_5070")
+    } else if compact.contains("rtx4090") {
+        Some("rtx_4090")
+    } else if compact.contains("rtx4080") {
+        Some("rtx_4080")
+    } else if compact.contains("rtx3090") {
+        Some("rtx_3090")
     } else if compact.contains("gb300") {
         Some("gb300")
     } else if compact.contains("gb200") {
@@ -2666,8 +2735,10 @@ mod tests {
         assert_eq!(format_provider_name("vast", true), "Vast");
         assert_eq!(format_provider_name("gcp", false), "GCP");
         assert_eq!(format_provider_name("gcp", true), "GCP");
+        assert_eq!(format_provider_name("aws", false), "AWS");
+        assert_eq!(format_provider_name("aws", true), "AWS");
         assert_eq!(format_provider_name("nvidia", false), "NVIDIA");
-        assert_eq!(format_provider_name("nvidia", true), "NVIDIA");
+        assert_eq!(format_provider_name("nvidia", true), "NV");
         assert_eq!(format_provider_name("lan", false), "LAN");
         assert_eq!(format_provider_name("lan", true), "LAN");
         assert_eq!(format_provider_name("owned", false), "LAN");
@@ -2843,17 +2914,28 @@ mod tests {
         let model_cases = [
             ("NVIDIA GeForce RTX 5090", "RTX 5090", "5090"),
             ("NVIDIA GeForce RTX 5080", "RTX 5080", "5080"),
+            ("NVIDIA GeForce RTX 5070 Ti", "RTX 5070 Ti", "5070Ti"),
+            ("NVIDIA GeForce RTX 5070", "RTX 5070", "5070"),
             ("NVIDIA GeForce RTX 4090", "RTX 4090", "4090"),
+            ("NVIDIA GeForce RTX 4080", "RTX 4080", "4080"),
+            ("NVIDIA GeForce RTX 3090", "RTX 3090", "3090"),
             (
                 "NVIDIA RTX PRO 6000 Blackwell Server Edition",
                 "RTX PRO 6000",
-                "PRO 6000",
+                "P6k",
             ),
             (
                 "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
                 "RTX PRO 6000",
-                "PRO 6000",
+                "P6k",
             ),
+            ("NVIDIA RTX PRO 5000 Blackwell", "RTX PRO 5000", "P5k"),
+            ("NVIDIA RTX PRO 4500 Blackwell", "RTX PRO 4500", "P4.5k"),
+            ("NVIDIA RTX PRO 4000 Blackwell", "RTX PRO 4000", "P4k"),
+            ("NVIDIA RTX 6000 Ada Generation", "RTX 6000 Ada", "6kAda"),
+            ("NVIDIA RTX A6000", "RTX A6000", "A6k"),
+            ("NVIDIA RTX A5000", "RTX A5000", "A5k"),
+            ("NVIDIA RTX A4000", "RTX A4000", "A4k"),
             ("NVIDIA H200 SXM", "H200 SXM", "H200"),
             ("NVIDIA H200", "H200", "H200"),
             ("NVIDIA H100 80GB HBM3", "H100 SXM", "H100"),
@@ -2868,6 +2950,7 @@ mod tests {
             ("NVIDIA L40S", "L40S", "L40S"),
             ("NVIDIA L4", "L4", "L4"),
             ("NVIDIA T4", "T4", "T4"),
+            ("NVIDIA V100", "V100", "V100"),
         ];
         for (raw, full, short) in model_cases {
             assert_eq!(short_gpu_model(raw), full, "full model for {raw}");
@@ -2875,10 +2958,21 @@ mod tests {
         }
 
         let class_cases = [
+            ("rtx_pro_6000", "RTX PRO 6000", "P6k"),
+            ("rtx_pro_5000", "RTX PRO 5000", "P5k"),
+            ("rtx_pro_4500", "RTX PRO 4500", "P4.5k"),
+            ("rtx_pro_4000", "RTX PRO 4000", "P4k"),
+            ("rtx_6000_ada", "RTX 6000 Ada", "6kAda"),
+            ("rtx_a6000", "RTX A6000", "A6k"),
+            ("rtx_a5000", "RTX A5000", "A5k"),
+            ("rtx_a4000", "RTX A4000", "A4k"),
             ("rtx_5090", "RTX 5090", "5090"),
-            ("rtx_pro_6000", "RTX PRO 6000", "PRO 6000"),
             ("rtx_5080", "RTX 5080", "5080"),
+            ("rtx_5070_ti", "RTX 5070 Ti", "5070Ti"),
+            ("rtx_5070", "RTX 5070", "5070"),
             ("rtx_4090", "RTX 4090", "4090"),
+            ("rtx_4080", "RTX 4080", "4080"),
+            ("rtx_3090", "RTX 3090", "3090"),
             ("b200", "B200", "B200"),
             ("b300", "B300", "B300"),
             ("gb200", "GB200", "GB200"),
@@ -2889,9 +2983,13 @@ mod tests {
             ("l40s", "L40S", "L40S"),
             ("l4", "L4", "L4"),
             ("t4", "T4", "T4"),
-            ("blackwell", "Blackwell", "sm100/120"),
-            ("hopper", "Hopper", "sm90"),
-            ("ampere", "Ampere", "sm80/86"),
+            ("v100", "V100", "V100"),
+            ("blackwell", "Blackwell", "BW"),
+            ("hopper", "Hopper", "Hpr"),
+            ("ada", "Ada", "Ada"),
+            ("ada_lovelace", "Ada", "Ada"),
+            ("ampere", "Ampere", "Amp"),
+            ("turing", "Turing", "Tur"),
         ];
         for (raw, full, short) in class_cases {
             assert_eq!(format_gpu_class(raw, false), full, "full class {raw}");
@@ -2917,7 +3015,7 @@ mod tests {
         let mut running_ext = own(1, JobState::Running);
         running_ext.assigned_gpu = Some(colab.gpu_id.clone());
         assert_eq!(format_job_gpu(&running_ext, Some(&local), &exts, false), "RTX PRO 6000");
-        assert_eq!(format_job_gpu(&running_ext, Some(&local), &exts, true), "PRO 6000");
+        assert_eq!(format_job_gpu(&running_ext, Some(&local), &exts, true), "P6k");
 
         let mut running_loc = own(2, JobState::Running);
         running_loc.assigned_gpu = Some("local".into());
@@ -2932,7 +3030,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_gpu_requirement(Some(&t1), Some(&local), &exts, false), "RTX PRO 6000");
-        assert_eq!(format_gpu_requirement(Some(&t1), Some(&local), &exts, true), "PRO 6000");
+        assert_eq!(format_gpu_requirement(Some(&t1), Some(&local), &exts, true), "P6k");
 
         // 3. Queued with 2 allowed_gpu_classes.
         let t2 = ExecutionTarget {
@@ -2947,7 +3045,7 @@ mod tests {
         );
         assert_eq!(
             format_gpu_requirement(Some(&t2), Some(&local), &exts, true),
-            "5090|6000"
+            "5090|P6k"
         );
         let t2_short = ExecutionTarget {
             allow_local: true,
@@ -2966,6 +3064,21 @@ mod tests {
         };
         assert_eq!(format_gpu_requirement(Some(&t3), Some(&local), &exts, false), "RTX 5090+2");
         assert_eq!(format_gpu_requirement(Some(&t3), Some(&local), &exts, true), "5090+2");
+
+        let t3_p6k = ExecutionTarget {
+            allow_local: true,
+            allow_external: true,
+            allowed_gpu_classes: vec!["rtx_pro_6000".into(), "rtx_5090".into(), "b200".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_gpu_requirement(Some(&t3_p6k), Some(&local), &exts, false),
+            "RTX PRO 6000+2"
+        );
+        assert_eq!(
+            format_gpu_requirement(Some(&t3_p6k), Some(&local), &exts, true),
+            "P6k+2"
+        );
 
         // 5. Compute cap exact / min / range / max.
         assert_eq!(format_compute_cap_range(Some([12, 0]), Some([12, 0])).as_deref(), Some("sm120"));
@@ -3017,7 +3130,7 @@ mod tests {
         assert_eq!(format_gpu_requirement(Some(&t_sm), Some(&local), &exts, false), ">=170 SM");
         assert_eq!(format_gpu_requirement(Some(&t_sm), Some(&local), &exts, true), "170SM+");
 
-        // 8. Combined constraints (compute cap + min VRAM).
+        // 8. Combined constraints (compute cap + min VRAM, class + min VRAM).
         let t_combo = ExecutionTarget {
             allow_local: true,
             allow_external: true,
@@ -3034,6 +3147,22 @@ mod tests {
             "sm120+ 48G+"
         );
 
+        let t_class_vram = ExecutionTarget {
+            allow_local: true,
+            allow_external: true,
+            allowed_gpu_classes: vec!["rtx_pro_6000".into()],
+            min_vram_bytes: Some(48u64 << 30),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_gpu_requirement(Some(&t_class_vram), Some(&local), &exts, false),
+            "RTX PRO 6000 >=48G"
+        );
+        assert_eq!(
+            format_gpu_requirement(Some(&t_class_vram), Some(&local), &exts, true),
+            "P6k 48G+"
+        );
+
         // 9. Pinned GPU ID (known vs unknown, never raw 35-char UID).
         let t_pin_known = ExecutionTarget {
             allow_local: false,
@@ -3047,7 +3176,7 @@ mod tests {
         );
         assert_eq!(
             format_gpu_requirement(Some(&t_pin_known), Some(&local), &exts, true),
-            "PRO 6000"
+            "P6k"
         );
 
         let t_pin_unknown = ExecutionTarget {

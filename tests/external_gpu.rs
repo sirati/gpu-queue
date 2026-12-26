@@ -3234,7 +3234,8 @@ fn rental_ledger_and_unified_display_end_to_end() {
     let short_frame = status_view::live_frame(&st, false, &short_prefs);
     assert!(short_frame.header.contains("PROV") && short_frame.header.contains("GPU") && short_frame.header.contains("OPS"));
     let short_running = short_frame.running_rows.join("\n");
-    assert!(short_running.contains("G Colab") && short_running.contains("PRO 6000"), "{short_running}");
+    assert!(short_running.contains("G Colab") && short_running.contains("P6k"), "{short_running}");
+    assert!(!short_running.contains("PRO 6000"), "short mode must use P6k: {short_running}");
     assert!(short_running.contains("yes") && short_running.contains("no"), "{short_running}");
     assert!(!short_running.contains(raw_uid), "raw cloud UID leaked into short frame:\n{short_running}");
 

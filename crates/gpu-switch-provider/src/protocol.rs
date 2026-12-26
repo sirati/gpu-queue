@@ -395,6 +395,27 @@ pub fn normalize_gpu_class(raw: &str) -> String {
     if compact.contains("rtxpro6000") || compact.contains("rtx6000pro") {
         return "rtx_pro_6000".into();
     }
+    if compact.contains("rtxpro5000") || compact.contains("rtx5000pro") {
+        return "rtx_pro_5000".into();
+    }
+    if compact.contains("rtxpro4500") || compact.contains("rtx4500pro") {
+        return "rtx_pro_4500".into();
+    }
+    if compact.contains("rtxpro4000") || compact.contains("rtx4000pro") {
+        return "rtx_pro_4000".into();
+    }
+    if compact.contains("rtx6000ada") {
+        return "rtx_6000_ada".into();
+    }
+    if compact.contains("rtxa6000") {
+        return "rtx_a6000".into();
+    }
+    if compact.contains("rtxa5000") {
+        return "rtx_a5000".into();
+    }
+    if compact.contains("rtxa4000") {
+        return "rtx_a4000".into();
+    }
     if compact.contains("rtx5090") {
         return "rtx_5090".into();
     }
@@ -409,6 +430,9 @@ pub fn normalize_gpu_class(raw: &str) -> String {
     }
     if compact.contains("rtx4090") {
         return "rtx_4090".into();
+    }
+    if compact.contains("rtx4080") {
+        return "rtx_4080".into();
     }
     if compact.contains("rtx3090") {
         return "rtx_3090".into();
@@ -442,9 +466,6 @@ pub fn normalize_gpu_class(raw: &str) -> String {
     }
     if compact.contains("l40") {
         return "l40".into();
-    }
-    if compact.contains("rtx6000ada") {
-        return "rtx_6000_ada".into();
     }
     // Generic slug fallback: drop vendor prefix words and join remaining tokens with `_`.
     let tokens: Vec<String> = lower
@@ -1489,7 +1510,15 @@ mod tests {
     #[test]
     fn provider_wire_round_trip_and_hardware_parsers() {
         assert_eq!(normalize_gpu_class("NVIDIA RTX PRO 6000 Blackwell Server Edition"), "rtx_pro_6000");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX PRO 5000 Blackwell"), "rtx_pro_5000");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX PRO 4500 Blackwell"), "rtx_pro_4500");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX PRO 4000 Blackwell"), "rtx_pro_4000");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX 6000 Ada Generation"), "rtx_6000_ada");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX A6000"), "rtx_a6000");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX A5000"), "rtx_a5000");
+        assert_eq!(normalize_gpu_class("NVIDIA RTX A4000"), "rtx_a4000");
         assert_eq!(normalize_gpu_class("NVIDIA GeForce RTX 5090"), "rtx_5090");
+        assert_eq!(normalize_gpu_class("NVIDIA GeForce RTX 4080"), "rtx_4080");
         assert_eq!(normalize_gpu_class("NVIDIA GB200"), "gb200");
         assert_eq!(normalize_gpu_class("NVIDIA GB300"), "gb300");
         assert_eq!(normalize_gpu_class("NVIDIA B200"), "b200");

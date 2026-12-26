@@ -14,8 +14,8 @@ use crate::cells::{printable, printable_cow, width};
 use crate::live::{LiveLayout, Window};
 use crate::local_time;
 use crate::protocol::{
-    infer_gpu_class, normalize_gpu_class, JobState, OwnJob, PluginAlign, PluginTabView,
-    PluginTableColumn, Status, Telemetry,
+    infer_gpu_class, JobState, OwnJob, PluginAlign, PluginTabView, PluginTableColumn, Status,
+    Telemetry,
 };
 use crate::status_view::{Align, LiveFrame, RowKey, Table, Tooltip};
 use crate::switch::rentals::{LocalGpuSummary, RentalRecord, RentalsSnapshot};
@@ -63,67 +63,20 @@ pub fn display_provider(provider: &str) -> String {
 }
 
 /// Formats a concise GPU SKU label (e.g. `"RTX 5090"`, `"RTX PRO 6000"`) for narrow table cells,
-/// keeping the full NVML name for tooltips and `--json`.
+/// delegating to `gpu_display` while keeping the full NVML name for tooltips and `--json`.
 pub fn short_gpu_model(gpu_name: &str, gpu_class: &str) -> String {
-    let class = if !gpu_class.trim().is_empty() && gpu_class != "unknown" {
-        normalize_gpu_class(gpu_class)
-    } else {
-        normalize_gpu_class(gpu_name)
-    };
-    let mapped = match class.as_str() {
-        "rtx_pro_6000" => Some("RTX PRO 6000"),
-        "rtx_6000_ada" => Some("RTX 6000 Ada"),
-        "rtx_5090" => Some("RTX 5090"),
-        "rtx_5080" => Some("RTX 5080"),
-        "rtx_5070_ti" => Some("RTX 5070 Ti"),
-        "rtx_5070" => Some("RTX 5070"),
-        "rtx_4090" => Some("RTX 4090"),
-        "rtx_3090" => Some("RTX 3090"),
-        "gb300" => Some("GB300"),
-        "gb200" => Some("GB200"),
-        "b300" => Some("B300"),
-        "b200" => Some("B200"),
-        "b100" => Some("B100"),
-        "h200" => Some("H200"),
-        "h100" => Some("H100"),
-        "a100" => Some("A100"),
-        "l40s" => Some("L40S"),
-        "l40" => Some("L40"),
-        "l4" => Some("L4"),
-        "t4" => Some("T4"),
-        _ => None,
-    };
-    if let Some(short) = mapped {
-        return short.into();
+    let trimmed_class = gpu_class.trim();
+    if !trimmed_class.is_empty()
+        && !trimmed_class.eq_ignore_ascii_case("unknown")
+        && !trimmed_class.eq_ignore_ascii_case("local")
+    {
+        return crate::gpu_display::format_gpu_class(trimmed_class, false);
     }
-    let clean = printable(gpu_name);
-    let mut trimmed = clean.trim();
-    for prefix in ["NVIDIA ", "GeForce ", "Tesla "] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            trimmed = rest.trim();
-        }
-    }
-    for suffix in [
-        " Blackwell Server Edition",
-        " Blackwell Workstation Edition",
-        " Server Edition",
-        " Workstation Edition",
-        " PCIe",
-        " SXM5",
-        " SXM4",
-    ] {
-        if let Some(head) = trimmed.strip_suffix(suffix) {
-            trimmed = head.trim();
-        }
-    }
-    if trimmed.is_empty() {
+    let trimmed_name = gpu_name.trim();
+    if trimmed_name.is_empty() {
         return "-".into();
     }
-    if trimmed.chars().count() > 20 {
-        trimmed.chars().take(20).collect()
-    } else {
-        trimmed.to_string()
-    }
+    crate::gpu_display::short_gpu_model(trimmed_name)
 }
 
 /// Compact human duration (`42s`, `3m04s`, `1h20m`, `2d03h`).
@@ -1179,7 +1132,13 @@ mod tests {
             short_gpu_model("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtx_pro_6000"),
             "RTX PRO 6000"
         );
+        assert_eq!(
+            short_gpu_model("NVIDIA RTX PRO 5000 Blackwell", "rtx_pro_5000"),
+            "RTX PRO 5000"
+        );
+        assert_eq!(short_gpu_model("NVIDIA RTX A6000", "rtx_a6000"), "RTX A6000");
         assert_eq!(short_gpu_model("NVIDIA B200", "b200"), "B200");
+        assert_eq!(short_gpu_model("", ""), "-");
         assert_eq!(format_spend(142.5, "CU", false), "142.50 CU");
         assert_eq!(format_spend(12.4, "USD", false), "$12.40");
         assert_eq!(format_spend(3.25, "USD", true), "~$3.25");
