@@ -8,18 +8,21 @@ use gpu_arbiter::agent_detect;
 use gpu_arbiter::cli;
 use gpu_arbiter::client::{self, checked, find_job, get_status, request};
 use gpu_arbiter::git_meta;
+use gpu_arbiter::gpu_display::GpuDisplayContext;
 use gpu_arbiter::live;
 use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
-    build_identity, format_priority, normalize_gpu_class, parse_compute_cap, parse_priority_arg,
-    parse_vram, Category, DeferWorkRequest, ExecutionTarget, JobSpec, JobState, LeaseRequest,
-    Mode, OwnJob, PendingWorkView, Request, Status, WatchdogPolicy,
+    build_identity, format_priority, normalize_gpu_class, now_unix, parse_compute_cap,
+    parse_priority_arg, parse_vram, Category, DeferWorkRequest, ExecutionTarget, JobSpec,
+    JobState, LeaseRequest, Mode, OwnJob, PendingWorkView, Request, Status, WatchdogPolicy,
 };
+use gpu_arbiter::rentals_view;
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
     size, what,
 };
+use gpu_arbiter::switch::rentals::{RentalsSnapshot, RentalsSummary};
 
 const USAGE: &str = "\
 usage: gpu-run [--socket PATH] COMMAND
@@ -86,6 +89,8 @@ usage: gpu-run [--socket PATH] COMMAND
   status [ID|T3-UUID] [--json] [--command] [--live]  serving state, the card, every job; --live redraws it
                                  (ID: also a job finished long ago, from the history on disk;
                                   T3-UUID: filter status to jobs scheduled by that agent)
+  gpus [--json]                  active local/rented GPUs and past rental ledger with spend,
+                                 utilisation, and bring-up/job-prep/teardown waste accounting
   history [--limit N] [--json]   your finished jobs on disk, the last finished first (N: 50); --json
                                  prints one job per line, as status ID --json does
   switch-gpu                     stop NInfer and hand the GPU to the queued work
@@ -180,6 +185,7 @@ fn main() -> ExitCode {
         cli::CANCEL_RESTART if rest.is_empty() => simple(&socket, Request::CancelRestart),
         cli::PLACE => Ok(place(&socket, rest)),
         cli::STATUS => status(&socket, &rest_str),
+        cli::GPUS => gpus_cmd(&socket, &rest_str),
         cli::SWITCH_GPU if rest.is_empty() => simple(&socket, Request::SwitchGpu),
         cli::SWITCH_NINFER if rest.is_empty() => simple(&socket, Request::SwitchNinfer),
         cli::WAIT => {
@@ -1292,11 +1298,16 @@ fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
         return live_status(socket, show_command, agent_filter);
     }
     if let Some(id) = id {
-        let j = find_job(socket, id)?;
+        let s = get_status(socket)?;
+        let j = match s.jobs.iter().find(|j| j.id == id).cloned() {
+            Some(job) => job,
+            None => find_job(socket, id)?,
+        };
         if json {
             println!("{}", serde_json::to_string_pretty(&j).expect("serializable"));
         } else {
-            print_job(&j, show_command);
+            let ctx = GpuDisplayContext::from_status(&s, s.local_machine_alias.as_deref());
+            print_job(&j, &ctx, show_command);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1313,6 +1324,41 @@ fn status(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     }
     for line in status_view::snapshot(&s, show_command) {
         println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn gpus_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let json = match args {
+        [] => false,
+        [flag] if flag == cli::JSON => true,
+        _ => return Err("usage: gpu-run gpus [--json]".into()),
+    };
+    let s = get_status(socket)?;
+    let rentals = s.rentals.clone().unwrap_or_else(|| {
+        let alias = s.local_machine_alias.as_deref().unwrap_or("local");
+        let local = rentals_view::local_gpu_from_status(&s, alias);
+        RentalsSnapshot {
+            generated_at: now_unix(),
+            local_gpus: vec![local],
+            active_rentals: Vec::new(),
+            past_rentals: Vec::new(),
+            summary: RentalsSummary {
+                active_local_gpus: 1,
+                active_total_gpus: 1,
+                ..Default::default()
+            },
+        }
+    });
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rentals).expect("serializable")
+        );
+    } else {
+        for line in rentals_view::render_cli(&rentals) {
+            println!("{line}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1401,7 +1447,7 @@ fn dash(value: Option<String>) -> String {
     value.unwrap_or_else(|| "-".into())
 }
 
-fn print_job(j: &OwnJob, show_command: bool) {
+fn print_job(j: &OwnJob, ctx: &GpuDisplayContext, show_command: bool) {
     println!(
         "expected GPU runtime: {}",
         dash(duration(j.expected_runtime_secs.map(|n| n as f64)))
@@ -1461,10 +1507,8 @@ fn print_job(j: &OwnJob, show_command: bool) {
             String::new()
         }
     );
-    if let Some(gpu) = &j.assigned_gpu {
-        println!("device: {gpu}");
-    } else if let Some(machine) = &j.prepared_machine {
-        println!("device: {machine} ({})", display_state(j));
+    for line in ctx.job_device_detail_lines(j) {
+        println!("{line}");
     }
     if let Some(t) = &j.execution_target {
         let mut parts = Vec::new();

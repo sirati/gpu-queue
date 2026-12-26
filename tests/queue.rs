@@ -1509,10 +1509,26 @@ fn status_is_one_job_table_beside_the_card_and_each_job_process() {
     let out = h.run_ok(Who::Host, &["status"]);
     assert!(
         out.lines()
-            .any(|line| line.starts_with("GPU             POWER   TEMP   UTIL  VRAM") && line.ends_with("RAM"))
+            .any(|line| line.starts_with("MACHINE") && line.contains("PROVIDER") && line.contains("HOST RAM"))
             && out.lines().any(|line| {
-                line.starts_with("Mock GPU  580 / 600 W   75 C  100 %   2112 / 32768 MiB")
+                line.starts_with("local")
+                    && line.contains("local trusted")
                     && (line.ends_with("GiB") || line.ends_with("MiB"))
+            })
+            && out.lines().any(|line| {
+                line.starts_with("GPU")
+                    && line.contains("MODEL")
+                    && line.contains("STATE")
+                    && line.contains("POWER")
+                    && line.contains("VRAM")
+            })
+            && out.lines().any(|line| {
+                line.starts_with("local:0")
+                    && line.contains("Mock GPU")
+                    && line.contains("580/600 W")
+                    && line.contains("75 C")
+                    && line.contains("100 %")
+                    && line.contains("2112/32768 MiB")
             }),
         "{out}"
     );

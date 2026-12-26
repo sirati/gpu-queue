@@ -72,6 +72,8 @@ struct Saved {
     external_gpus: Vec<super::external::SavedExternalGpu>,
     #[serde(default)]
     external_loss_seq: u64,
+    #[serde(default)]
+    machine_aliases: crate::gpu_display::MachineAliasRegistry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restart_drain: Option<super::durable::RestartDrain>,
 }
@@ -376,6 +378,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
         clusters,
         external_gpus: s.external_gpus.values().map(|g| g.save()).collect(),
         external_loss_seq: s.external_loss_seq,
+        machine_aliases: s.machine_aliases.clone(),
         restart_drain: s.restart_drain.clone(),
     }
 }
@@ -473,6 +476,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             Optional::Absent => {
                 eprintln!("gpu-switch: no saved state at {}; starting empty", file.display());
                 super::durable::restore_durable(d, true)?;
+                restore_rentals(d, false)?;
                 return Ok(());
             }
             Optional::Failed(error) => return Err(error),
@@ -481,8 +485,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
         if same_boot {
             d.t3.restore_clusters(saved.clusters.clone());
         }
-        d.with(|s| apply(s, saved, same_boot, grace));
+        d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
         super::durable::restore_durable(d, !same_boot)?;
+        restore_rentals(d, same_boot)?;
         eprintln!("gpu-switch: state restored from {}", file.display());
         return Ok(());
     }
@@ -500,8 +505,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             if same_boot {
                 d.t3.restore_clusters(saved.clusters.clone());
             }
-            d.with(|s| apply(s, saved, same_boot, grace));
+            d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
             super::durable::restore_durable(d, !same_boot)?;
+            restore_rentals(d, same_boot)?;
             // Seed `last_prefs` from disk if `prefs.json` already exists so we do not rewrite it unless changed.
             if let Optional::Present(disk_prefs) = saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
                 *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_prefs);
@@ -520,8 +526,9 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             if same_boot {
                 d.t3.restore_clusters(saved.clusters.clone());
             }
-            d.with(|s| apply(s, saved, same_boot, grace));
+            d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
             super::durable::restore_durable(d, !same_boot)?;
+            restore_rentals(d, same_boot)?;
             save(d);
             if runtime_file.exists() && prefs_file.exists() {
                 let _ = std::fs::remove_file(&legacy_file);
@@ -543,12 +550,14 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             d.with(|s| apply_prefs(s, &prefs));
             *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
             super::durable::restore_durable(d, true)?;
+            restore_rentals(d, false)?;
             eprintln!("gpu-switch: preferences restored from {}", prefs_file.display());
             Ok(())
         }
         Optional::Failed(error) => Err(error),
         Optional::Absent => {
             super::durable::restore_durable(d, true)?;
+            restore_rentals(d, false)?;
             eprintln!(
                 "gpu-switch: no saved state at {} or {}; starting empty",
                 runtime_file.display(),
@@ -557,6 +566,90 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Telemetry-only save throttle interval for `state_dir/rentals.json`.
+const RENTALS_TELEMETRY_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+fn rentals_dir(d: &Daemon) -> Option<&Path> {
+    d.state_dir().or_else(|| d.checkpoint_dir())
+}
+
+/// Atomically persists `s.rentals` to `state_dir/rentals.json` immediately (used on rental
+/// registration, state transitions, job admission/completion, unregister, and shutdown).
+pub(crate) fn save_rentals(d: &Daemon, s: &mut State) {
+    let Some(dir) = rentals_dir(d) else {
+        s.rentals_dirty = false;
+        return;
+    };
+    let target = super::rentals::RentalLedger::path(dir);
+    if let Err(e) = s.rentals.save_to(&target) {
+        eprintln!("gpu-switch: saving {}: {e}", target.display());
+    } else {
+        s.rentals_last_saved = Some(Instant::now());
+        s.rentals_dirty = false;
+    }
+}
+
+/// Throttled persistence for steady telemetry updates so disk I/O stays <= 1 write / 30 s while
+/// shutdown and lifecycle transitions still flush immediately.
+pub(crate) fn save_rentals_throttled(d: &Daemon, s: &mut State) {
+    s.rentals_dirty = true;
+    if s.rentals_last_saved
+        .is_none_or(|t| t.elapsed() >= RENTALS_TELEMETRY_SAVE_INTERVAL)
+    {
+        save_rentals(d, s);
+    }
+}
+
+/// Restores `state_dir/rentals.json` on startup and closes any orphaned active rental records
+/// whose GPU did not survive a reboot or crash.
+fn restore_rentals(d: &Daemon, same_boot: bool) -> Result<(), String> {
+    let Some(dir) = rentals_dir(d) else {
+        return Ok(());
+    };
+    let file = super::rentals::RentalLedger::path(dir);
+    let mut ledger = super::rentals::RentalLedger::load_from(&file)?;
+    let now_ts = crate::protocol::now_unix();
+    let mut closed_any = false;
+    d.with(|s| {
+        let orphaned: Vec<(String, f64)> = ledger
+            .active_rentals()
+            .iter()
+            .filter(|r| !same_boot || !s.external_gpus.contains_key(&r.wire_gpu_id))
+            .map(|r| (r.wire_gpu_id.clone(), r.last_tick_at))
+            .collect();
+        let reason = if same_boot {
+            "daemon restarted while disconnected"
+        } else {
+            "host rebooted"
+        };
+        for (wire_id, last_tick) in orphaned {
+            let end_ts = if last_tick > 0.0 { last_tick } else { now_ts };
+            if ledger
+                .on_gpu_unregistered_with_details(&wire_id, None, None, Some(reason), end_ts)
+                .is_some()
+            {
+                closed_any = true;
+            }
+        }
+        // Keep `machine_aliases` synchronized with any live restored rentals so aliases stay stable.
+        for r in ledger.active_rentals() {
+            if !r.machine_alias.trim().is_empty() {
+                s.machine_aliases.register_machine(
+                    &r.provider,
+                    &r.raw_instance_id,
+                    Some(&r.machine_alias),
+                );
+            }
+        }
+        s.rentals = ledger;
+        s.rentals_dirty = false;
+        if closed_any {
+            save_rentals(d, s);
+        }
+    });
+    Ok(())
 }
 
 /// The saved state, in the version this build writes.
@@ -585,7 +678,13 @@ fn apply_prefs(s: &mut State, prefs: &SavedPrefs) {
     s.host_cache_current = prefs.host_cache_current;
 }
 
-fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
+fn apply(
+    s: &mut State,
+    saved: Saved,
+    same_boot: bool,
+    grace: Duration,
+    machine_name: Option<&str>,
+) {
     let clock = Clock::new();
     let at = |ns: Option<u64>| ns.map(|n| clock.instant(n));
     s.serve_wanted = saved.serve_wanted;
@@ -618,8 +717,24 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
     let until = clock.now + grace;
     let wall = crate::protocol::now_unix();
     s.external_loss_seq = saved.external_loss_seq;
+    s.machine_aliases = saved.machine_aliases;
+    if let Some(name) = machine_name.map(str::trim).filter(|n| !n.is_empty()) {
+        if s.machine_aliases.local_alias() != name {
+            let mut updated = crate::gpu_display::MachineAliasRegistry::new(Some(name));
+            for g in &saved.external_gpus {
+                let prev = s
+                    .machine_aliases
+                    .get_alias(&g.provider, &g.instance_id)
+                    .map(str::to_string);
+                updated.register_machine(&g.provider, &g.instance_id, prev.as_deref());
+            }
+            s.machine_aliases = updated;
+        }
+    }
     for saved_gpu in saved.external_gpus {
         let gpu_id = saved_gpu.gpu_id.clone();
+        s.machine_aliases
+            .register_machine(&saved_gpu.provider, &saved_gpu.instance_id, None);
         s.external_gpus
             .insert(gpu_id, super::external::ExternalGpu::restore(saved_gpu, until));
     }
@@ -799,6 +914,11 @@ impl Saver {
         let _ = stop.send(());
         let _ = task.await;
         save_covering(d);
+        d.with(|s| {
+            if s.rentals_dirty {
+                save_rentals(d, s);
+            }
+        });
     }
 }
 

@@ -24,6 +24,7 @@ pub mod persist;
 pub mod poller;
 pub mod preparation;
 mod ready_memory;
+pub mod rentals;
 pub mod retention;
 pub mod room;
 pub mod runtime;

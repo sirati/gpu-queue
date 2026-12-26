@@ -133,7 +133,10 @@ pub enum ColId {
     State,
     Pos,
     Mode,
-    Device,
+    #[serde(rename = "provider", alias = "device")]
+    Provider,
+    #[serde(rename = "gpu_model")]
+    GpuModel,
     Opsec,
     Vram,
     Ram,
@@ -168,7 +171,8 @@ impl ColId {
         ColId::State,
         ColId::Pos,
         ColId::Mode,
-        ColId::Device,
+        ColId::Provider,
+        ColId::GpuModel,
         ColId::Opsec,
         ColId::Vram,
         ColId::Ram,
@@ -203,7 +207,8 @@ impl ColId {
             ColId::State => "STATE",
             ColId::Pos => "POS",
             ColId::Mode => "MODE",
-            ColId::Device => "DEVICE",
+            ColId::Provider => "PROVIDER",
+            ColId::GpuModel => "GPU",
             ColId::Opsec => "OPSEC",
             ColId::Vram => "VRAM",
             ColId::Ram => "RAM",
@@ -212,7 +217,7 @@ impl ColId {
             ColId::Coop => "COOP",
             ColId::Expect => "EXPECT",
             ColId::Prep => "PREP",
-            ColId::Gpu => "GPU",
+            ColId::Gpu => "GPU TIME",
             ColId::NoVram => "NO-VRAM",
             ColId::NoUtil => "NO-UTIL",
             ColId::Util => "UTIL MEAN/P90",
@@ -239,8 +244,9 @@ impl ColId {
             ColId::State => "STATE",
             ColId::Pos => "POS",
             ColId::Mode => "M",
-            ColId::Device => "DEV",
-            ColId::Opsec => "SEC",
+            ColId::Provider => "PROV",
+            ColId::GpuModel => "GPU",
+            ColId::Opsec => "OPS",
             ColId::Vram => "VRAM",
             ColId::Ram => "RAM",
             ColId::Prio => "PRIO",
@@ -248,7 +254,7 @@ impl ColId {
             ColId::Coop => "C",
             ColId::Expect => "EXP",
             ColId::Prep => "PREP",
-            ColId::Gpu => "GPU",
+            ColId::Gpu => "GPU-T",
             ColId::NoVram => "nVRAM",
             ColId::NoUtil => "nUTIL",
             ColId::Util => "UTIL",
@@ -323,13 +329,28 @@ pub fn reconcile_columns(columns: &mut Vec<ColumnPref>) {
     let default_new_enabled = !(enabled_count > 0 && disabled_count > enabled_count);
     for (idx, &id) in ColId::ALL.iter().enumerate() {
         if seen.insert(id) {
+            // When `device` migrated to `provider` (or `provider` already exists without
+            // `gpu_model`), place `gpu_model` right after `provider` inheriting its `enabled`
+            // and `short` flags so users get `PROVIDER` + `GPU` side by side automatically.
+            if id == ColId::GpuModel {
+                if let Some(prov_pos) = columns.iter().position(|c| c.id == ColId::Provider) {
+                    let prov = &columns[prov_pos];
+                    let pref = ColumnPref {
+                        id,
+                        enabled: prov.enabled,
+                        short: prov.short,
+                    };
+                    columns.insert(prov_pos + 1, pref);
+                    continue;
+                }
+            }
             let pref = ColumnPref {
                 id,
                 enabled: default_new_enabled,
                 short: inherit_short,
             };
             // Insert newly added columns right after their nearest existing predecessor in
-            // `ColId::ALL` (e.g. `Device` right after `Mode`) instead of pushing them off-screen.
+            // `ColId::ALL` (e.g. `Provider` right after `Mode`) instead of pushing them off-screen.
             let insert_at = ColId::ALL[..idx]
                 .iter()
                 .rev()
@@ -832,11 +853,11 @@ mod tests {
         assert_eq!(prefs.columns[0].id, ColId::State);
         assert!(prefs.columns[0].short);
 
-        // Existing full pre-Device layout inserts `Device` right after `Mode` and inherits `short`.
+        // Existing full pre-Provider layout inserts `Provider` + `GpuModel` right after `Mode` and inherits `short`.
         let mut legacy_cols: Vec<ColumnPref> = ColId::ALL
             .iter()
             .copied()
-            .filter(|&id| id != ColId::Device)
+            .filter(|id| !matches!(id, ColId::Provider | ColId::GpuModel))
             .map(|id| ColumnPref {
                 id,
                 enabled: true,
@@ -845,9 +866,52 @@ mod tests {
             .collect();
         reconcile_columns(&mut legacy_cols);
         let mode_pos = legacy_cols.iter().position(|c| c.id == ColId::Mode).unwrap();
-        assert_eq!(legacy_cols[mode_pos + 1].id, ColId::Device);
-        assert!(legacy_cols[mode_pos + 1].enabled);
-        assert!(legacy_cols[mode_pos + 1].short);
+        assert_eq!(legacy_cols[mode_pos + 1].id, ColId::Provider);
+        assert_eq!(legacy_cols[mode_pos + 2].id, ColId::GpuModel);
+        assert!(legacy_cols[mode_pos + 1].enabled && legacy_cols[mode_pos + 2].enabled);
+        assert!(legacy_cols[mode_pos + 1].short && legacy_cols[mode_pos + 2].short);
+
+        // Legacy live.json with `"device"` migrates seamlessly to `Provider` + `GpuModel` side by side,
+        // inheriting `device`'s `enabled` and `short` flags even in trimmed layouts, while preserving `"gpu"`.
+        let legacy_json = serde_json::json!({
+            "columns": [
+                {"id": "state", "enabled": true, "short": true},
+                {"id": "device", "enabled": true, "short": true},
+                {"id": "gpu", "enabled": true, "short": false},
+                {"id": "name", "enabled": true, "short": false},
+                {"id": "vram", "enabled": false, "short": true},
+                {"id": "ram", "enabled": false, "short": true},
+                {"id": "prio", "enabled": false, "short": true},
+                {"id": "category", "enabled": false, "short": true},
+                {"id": "coop", "enabled": false, "short": true},
+                {"id": "expect", "enabled": false, "short": true},
+                {"id": "prep", "enabled": false, "short": true}
+            ]
+        });
+        let mut parsed = parse_columns_lenient(&legacy_json["columns"]);
+        reconcile_columns(&mut parsed);
+        let enabled_ids: Vec<ColId> = parsed
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            enabled_ids,
+            vec![
+                ColId::State,
+                ColId::Provider,
+                ColId::GpuModel,
+                ColId::Gpu,
+                ColId::Name,
+            ],
+            "provider + gpu_model preserve legacy device position among enabled columns"
+        );
+        let prov_pos = parsed.iter().position(|c| c.id == ColId::Provider).unwrap();
+        assert_eq!(parsed[prov_pos + 1].id, ColId::GpuModel, "gpu_model inserts right after provider");
+        assert!(parsed[prov_pos + 1].enabled, "gpu_model inherits provider.enabled=true even in trimmed layout");
+        assert!(parsed[prov_pos + 1].short, "gpu_model inherits provider.short=true");
+        let gpu_time = parsed.iter().find(|c| c.id == ColId::Gpu).unwrap();
+        assert!(gpu_time.enabled && !gpu_time.short, "legacy gpu runtime column stays intact");
     }
 
     #[test]
@@ -919,13 +983,13 @@ mod tests {
     #[test]
     fn reconcile_schema_evolution_preserves_trimmed_layout_and_majority_short_mode() {
         // Carefully trimmed layout (only 5 visible columns, rest explicitly disabled) missing
-        // newly introduced Device and Opsec keeps the new columns hidden instead of cluttering
-        // the user's minimal view.
+        // newly introduced Provider, GpuModel, and Opsec keeps the new columns hidden instead of
+        // cluttering the user's minimal view.
         let keep = [ColId::State, ColId::Id, ColId::Mode, ColId::Vram, ColId::Name];
         let mut trimmed: Vec<ColumnPref> = ColId::ALL
             .iter()
             .copied()
-            .filter(|id| !matches!(id, ColId::Device | ColId::Opsec))
+            .filter(|id| !matches!(id, ColId::Provider | ColId::GpuModel | ColId::Opsec))
             .map(|id| ColumnPref {
                 id,
                 enabled: keep.contains(&id),
@@ -937,11 +1001,13 @@ mod tests {
         let state_col = trimmed.remove(state_idx);
         trimmed.insert(0, state_col);
         reconcile_columns(&mut trimmed);
-        let dev = trimmed.iter().find(|c| c.id == ColId::Device).unwrap();
+        let prov = trimmed.iter().find(|c| c.id == ColId::Provider).unwrap();
+        let gpu_m = trimmed.iter().find(|c| c.id == ColId::GpuModel).unwrap();
         let opsec = trimmed.iter().find(|c| c.id == ColId::Opsec).unwrap();
-        assert!(!dev.enabled, "new column stays hidden in trimmed layout");
+        assert!(!prov.enabled, "new column stays hidden in trimmed layout");
+        assert!(!gpu_m.enabled, "new gpu_model column inherits hidden provider in trimmed layout");
         assert!(!opsec.enabled, "new column stays hidden in trimmed layout");
-        assert!(dev.short && opsec.short);
+        assert!(prov.short && gpu_m.short && opsec.short);
         let visible_ids: Vec<ColId> = trimmed
             .iter()
             .filter(|c| c.enabled)

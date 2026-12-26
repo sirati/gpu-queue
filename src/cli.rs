@@ -17,6 +17,7 @@ pub const PREPARE_RESTART: &str = "prepare-restart";
 pub const CANCEL_RESTART: &str = "cancel-restart";
 pub const PLACE: &str = "place";
 pub const STATUS: &str = "status";
+pub const GPUS: &str = "gpus";
 pub const SWITCH_GPU: &str = "switch-gpu";
 pub const SWITCH_NINFER: &str = "switch-ninfer";
 pub const WAIT: &str = "wait";
@@ -40,6 +41,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     CANCEL_RESTART,
     PLACE,
     STATUS,
+    GPUS,
     SWITCH_GPU,
     SWITCH_NINFER,
     WAIT,
@@ -443,6 +445,7 @@ pub fn complete(
             );
             v
         }
+        GPUS if before.is_empty() => vec![JSON.into()],
         CHANGE_PRIORITY if before.is_empty() => status()
             .map(|s| s.jobs.iter()
                 .filter(|j| j.state == crate::protocol::JobState::Queued)

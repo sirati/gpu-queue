@@ -17,6 +17,10 @@ pub struct Listen {
 #[serde(deny_unknown_fields)]
 pub struct SwitchConfig {
     pub listen: Vec<Listen>,
+    /// Optional short human-friendly display alias for the local machine (e.g. `"papa"`).
+    /// Defaults to the short hostname prefix when omitted.
+    #[serde(default)]
+    pub machine_name: Option<String>,
     /// The NVIDIA driver's NVML library (`libnvidia-ml.so.1`); none reads no GPU telemetry.
     #[serde(default)]
     pub nvml: Option<PathBuf>,

@@ -764,6 +764,10 @@ impl ExternalGpu {
             gpu_id: self.gpu_id.clone(),
             provider: self.provider.clone(),
             instance_id: self.instance_id.clone(),
+            machine_alias: s
+                .machine_aliases
+                .get_alias(&self.provider, &self.instance_id)
+                .map(str::to_string),
             device_ordinal: self.device_ordinal,
             name: self.name.clone(),
             gpu_class: self.gpu_class.clone(),
@@ -1200,6 +1204,16 @@ fn validate_registration(
             return Err("rented_since must be a non-negative finite unix timestamp".into());
         }
     }
+    if let Some(prov_start) = reg.provision_started_at {
+        if !prov_start.is_finite() || prov_start < 0.0 {
+            return Err("provision_started_at must be a non-negative finite unix timestamp".into());
+        }
+    }
+    if let Some(alias) = &reg.machine_alias {
+        if alias.len() > 64 {
+            return Err("machine_alias must be at most 64 bytes".into());
+        }
+    }
     if reg.allowed_runners.is_empty() {
         return Err("allowed_runners must be non-empty".into());
     }
@@ -1243,9 +1257,10 @@ pub fn register_gpu(
             _ => {}
         }
     }
+    let now_ts = now_unix();
     let (registered_at, mut telemetry) = match s.external_gpus.get(&reg.gpu_id) {
         Some(prev) => (prev.registered_at, prev.telemetry.clone()),
-        None => (now_unix(), ExternalTelemetry::default()),
+        None => (now_ts, ExternalTelemetry::default()),
     };
     if reg.host_ram_used_bytes.is_some() {
         telemetry.host_ram_used_bytes = reg.host_ram_used_bytes;
@@ -1260,6 +1275,15 @@ pub fn register_gpu(
         .filter(|c| !c.is_empty())
         .or_else(|| infer_gpu_class(&reg.name))
         .unwrap_or_else(|| "unknown".into());
+    let alias = s.machine_aliases.register_machine(
+        &reg.provider,
+        &reg.instance_id,
+        reg.machine_alias.as_deref(),
+    );
+    let mut rental_reg =
+        super::rentals::RentalRegistration::from_external_registration(&reg, now_ts);
+    rental_reg.machine_alias = Some(alias.clone());
+    rental_reg.device_alias = Some(format!("{alias}:{}", reg.device_ordinal));
     let gpu_id = reg.gpu_id.clone();
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
@@ -1294,8 +1318,10 @@ pub fn register_gpu(
         },
     };
     s.external_gpus.insert(gpu_id.clone(), gpu);
+    s.rentals.on_gpu_registered(rental_reg, now_ts);
+    super::persist::save_rentals(d, s);
     d.keep();
-    eprintln!("gpu-switch: external GPU {gpu_id} registered (uid {peer_uid})");
+    eprintln!("gpu-switch: external GPU {gpu_id} registered (uid {peer_uid}, alias {alias})");
     Ok(())
 }
 
@@ -1381,12 +1407,15 @@ pub(crate) fn update_telemetry_at(
         return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
     }
     let mut persist = false;
+    let mut state_transition: Option<ExternalGpuState> = None;
     if let Some(new_state) = upd.state {
         if gpu.state != new_state {
             gpu.state = new_state;
+            state_transition = Some(new_state);
             persist = true;
         }
     }
+    let upd_spent = upd.billing.as_ref().and_then(|b| b.spent);
     if let Some(billing) = upd.billing {
         if gpu.billing.as_ref() != Some(&billing) {
             gpu.billing = Some(billing);
@@ -1471,6 +1500,25 @@ pub(crate) fn update_telemetry_at(
         })
         .map(|j| (j.side, j.id, j.handle.clone(), j.mode()))
         .collect();
+    let now_ts = now_unix();
+    let has_preparing_waiter = active_jobs.is_empty() && has_preparing_waiter_for_gpu(s, &gpu_id);
+    if has_card_metrics || upd_spent.is_some() || state_transition.is_none() {
+        s.rentals.on_gpu_telemetry(
+            &gpu_id,
+            upd.gpu_util_pct,
+            upd.power_watts,
+            upd_spent,
+            active_jobs.len(),
+            has_preparing_waiter,
+            now_ts,
+        );
+    }
+    if let Some(new_state) = state_transition {
+        s.rentals.on_gpu_state_changed(&gpu_id, new_state, now_ts);
+        super::persist::save_rentals(d, s);
+    } else {
+        super::persist::save_rentals_throttled(d, s);
+    }
     if active_jobs.is_empty() {
         return Ok(lookahead_grew);
     }
@@ -1656,8 +1704,17 @@ pub fn report_job_event(
             ev.gpu_id
         ));
     }
+    let mut state_changed = None;
     if let Some(new_state) = ev.gpu_state {
-        gpu.state = new_state;
+        if gpu.state != new_state {
+            gpu.state = new_state;
+            state_changed = Some(new_state);
+        }
+    }
+    if let Some(new_state) = state_changed {
+        s.rentals
+            .on_gpu_state_changed(&ev.gpu_id, new_state, now_unix());
+        super::persist::save_rentals(d, s);
     }
     let target_key = s
         .jobs()
@@ -1721,9 +1778,15 @@ pub fn drain_gpu(
     if gpu.active_conn() != Some(conn_id) {
         return Err(format!("external gpu_id {gpu_id:?} is owned by another connection"));
     }
+    let was_draining = gpu.state == ExternalGpuState::Draining;
     gpu.state = ExternalGpuState::Draining;
     if let Some(why) = reason.filter(|r| !r.is_empty()) {
         gpu.note = Some(why.chars().take(256).collect());
+    }
+    if !was_draining {
+        s.rentals
+            .on_gpu_state_changed(gpu_id, ExternalGpuState::Draining, now_unix());
+        super::persist::save_rentals(d, s);
     }
     d.keep();
     eprintln!("gpu-switch: external GPU {gpu_id} draining");
@@ -1900,6 +1963,10 @@ fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
     };
     let last_good = gpu.telemetry.last_telemetry_at.or(Some(gpu.registered_at));
     let now = now_unix();
+    let final_spent = gpu.billing.as_ref().and_then(|b| b.spent);
+    s.rentals
+        .on_gpu_unregistered_with_details(gpu_id, final_spent, None, Some(reason), now);
+    super::persist::save_rentals(d, s);
     s.external_loss_seq = s.external_loss_seq.saturating_add(1);
     let loss = DeviceLoss {
         incarnation: d.incarnation.clone(),
@@ -1989,15 +2056,32 @@ pub fn notify_assigned(s: &State, gpu_id: &str, handle: &str, mode: Mode, vram: 
     }
 }
 
-/// Emits `ProviderEvent::JobReleased` if `gpu_id` is currently registered.
+/// Emits `ProviderEvent::JobReleased` if `gpu_id` is currently registered, records the finished
+/// job in `s.rentals`, and persists `rentals.json`.
 /// When `verify_on_release` is set on the GPU and no other jobs remain on it, atomically
 /// transitions the GPU from `Ready` to `Cleaning` before the next reconcile admission pass so
 /// no queued job can race post-release NVML teardown verification.
-pub fn notify_released(s: &mut State, gpu_id: &str, handle: &str, state: JobState) {
+#[allow(clippy::too_many_arguments)]
+pub fn notify_released(
+    d: &Daemon,
+    s: &mut State,
+    gpu_id: &str,
+    handle: &str,
+    state: JobState,
+    gpu_secs: f64,
+    job_prep_secs: f64,
+    finished_ts: f64,
+) {
+    if let Some(outcome) = super::rentals::RentalJobOutcome::from_job_state(state) {
+        s.rentals
+            .on_job_finished(gpu_id, outcome, gpu_secs, job_prep_secs, finished_ts);
+    }
     let no_other_running = s.external_running(gpu_id).next().is_none();
+    let mut entered_cleaning = false;
     if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
         if gpu.verify_on_release && gpu.state == ExternalGpuState::Ready && no_other_running {
             gpu.state = ExternalGpuState::Cleaning;
+            entered_cleaning = true;
         }
         gpu.send(ProviderEvent::JobReleased {
             gpu_id: gpu_id.to_string(),
@@ -2006,6 +2090,45 @@ pub fn notify_released(s: &mut State, gpu_id: &str, handle: &str, state: JobStat
             gpu_state: gpu.state,
         });
     }
+    if entered_cleaning {
+        s.rentals
+            .on_gpu_state_changed(gpu_id, ExternalGpuState::Cleaning, finished_ts);
+    }
+    super::persist::save_rentals(d, s);
+}
+
+/// True when any queued external job targeting `gpu_id` (or its machine) is actively preparing
+/// (`!admissible()` and told/unparked/unstalled) while this GPU sits empty waiting for it.
+fn has_preparing_waiter_for_gpu(s: &State, gpu_id: &str) -> bool {
+    let Some(gpu) = s.external_gpus.get(gpu_id) else {
+        return false;
+    };
+    s.jobs().any(|j| {
+        if j.state != JobState::Queued || j.admissible() || j.spec.idle_only {
+            return false;
+        }
+        let Some(place) = j.place.as_ref() else {
+            return false;
+        };
+        if !place.told() || place.parked || place.stalled || place.ready.is_some() {
+            return false;
+        }
+        if place.prepared_gpu_hint() == Some(gpu_id) {
+            return true;
+        }
+        if place.prepared_host() == Some((gpu.provider.as_str(), gpu.instance_id.as_str())) {
+            return true;
+        }
+        if j.spec
+            .execution_target
+            .as_ref()
+            .and_then(|t| t.gpu_id.as_deref())
+            == Some(gpu_id)
+        {
+            return true;
+        }
+        place.prepared_host().is_none() && gpu.matches_lookahead(s, j)
+    })
 }
 
 /// Pushes a primary -> secondary queue control signal (`yield`, `cancel`, `kill`) immediately to
@@ -3193,18 +3316,39 @@ mod tests {
             assert_eq!(json_val["prepared_machine"], "colab-gpu-g4-s-pair");
             let status_view = crate::switch::view::status(&d, s, side, None, t0);
             let panel_text = crate::status_view::panel(&status_view).join("\n");
-            assert!(panel_text.contains("colab-gpu-g4-s-pair"), "{panel_text}");
+            assert!(
+                panel_text.contains("colab-1")
+                    && panel_text.contains("Google Colab")
+                    && !panel_text.contains("gpu-g4-s-pair"),
+                "{panel_text}"
+            );
             let table_text = crate::status_view::jobs(&status_view, false, crate::status_view::Listing::Whole).join("\n");
             let row = table_text
                 .lines()
                 .find(|l| l.contains(&format!("execution-{}", own.handle)))
                 .unwrap_or_else(|| panic!("missing row for {} in:\n{table_text}", own.handle));
             assert!(
-                row.contains("preparing") && row.contains("colab-gpu-g4-s-pair") && !row.contains(" auto "),
-                "preparing remote job must show machine in DEVICE, not auto: {row}"
+                row.contains("preparing")
+                    && row.contains("Google Colab")
+                    && !row.contains(" auto ")
+                    && !row.contains("gpu-g4-s-pair"),
+                "preparing remote job must show human provider (no raw UID, not auto): {row}"
+            );
+            let prov_tip = crate::status_view::cell_tooltip(
+                &status_view,
+                false,
+                &crate::live_config::LivePrefs::default(),
+                &crate::status_view::RowKey::Own(own.id),
+                crate::live_config::ColId::Provider,
+            )
+            .expect("provider tooltip");
+            let tip_body = prov_tip.lines.join("\n");
+            assert!(
+                tip_body.contains("colab-1") && tip_body.contains("gpu-g4-s-pair"),
+                "provider tooltip must include full instance metadata: {tip_body}"
             );
 
-            // 2. Mark Ready: DEVICE still shows remote machine (`colab-gpu-g4-s-pair`).
+            // 2. Mark Ready: PROVIDER still shows remote machine (`Google Colab`), not `auto`.
             preparation::ready(
                 s.job_mut(side, place_id).unwrap(),
                 ReadyFigures {
@@ -3225,8 +3369,11 @@ mod tests {
                 .find(|l| l.contains(&format!("execution-{}", own_ready.handle)))
                 .unwrap_or_else(|| panic!("missing ready row for {} in:\n{table_ready}", own_ready.handle));
             assert!(
-                ready_row.contains("ready") && ready_row.contains("colab-gpu-g4-s-pair") && !ready_row.contains(" auto "),
-                "ready remote job must show machine in DEVICE, not auto: {ready_row}"
+                ready_row.contains("ready")
+                    && ready_row.contains("Google Colab")
+                    && !ready_row.contains(" auto ")
+                    && !ready_row.contains("gpu-g4-s-pair"),
+                "ready remote job must show human provider (no raw UID, not auto): {ready_row}"
             );
 
             // 3. Multi-GPU same-machine admission: free `m:1` AND `a-other:0` while `m:0` stays busy.

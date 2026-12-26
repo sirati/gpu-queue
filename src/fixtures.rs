@@ -96,5 +96,7 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
         plugin_tabs: Vec::new(),
         restart_drain: None,
         pending_work: Vec::new(),
+        local_machine_alias: None,
+        rentals: None,
     }
 }

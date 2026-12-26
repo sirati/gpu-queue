@@ -759,6 +759,14 @@ pub struct State {
     pub external_plugin_tabs: BTreeMap<(u64, String), super::external::ExternalPluginTab>,
     /// Monotonic sequence number for external GPU loss events.
     pub external_loss_seq: u64,
+    /// Deterministic short machine alias registry (`papa`, `colab-1`, ...), persisted in `state.json`.
+    pub machine_aliases: crate::gpu_display::MachineAliasRegistry,
+    /// Durable GPU rental session ledger (`state_dir/rentals.json`).
+    pub rentals: super::rentals::RentalLedger,
+    /// Monotonic timestamp of the last `rentals.json` flush (used to throttle telemetry-only writes).
+    pub rentals_last_saved: Option<Instant>,
+    /// True when `rentals` has unflushed telemetry changes pending the next throttled or shutdown save.
+    pub rentals_dirty: bool,
     /// Reboot-durable pending work queue and zero-process T3 completion watches (`state_dir/pending_work.json`).
     pub durable: super::durable::DurableState,
     /// Active `gpu-run prepare-restart` drain freezing admissions until all jobs and NInfer exit.
@@ -818,6 +826,10 @@ impl State {
             external_plugins: BTreeMap::new(),
             external_plugin_tabs: BTreeMap::new(),
             external_loss_seq: 0,
+            machine_aliases: crate::gpu_display::MachineAliasRegistry::default(),
+            rentals: super::rentals::RentalLedger::new(),
+            rentals_last_saved: None,
+            rentals_dirty: false,
             durable: super::durable::DurableState::default(),
             restart_drain: None,
             cached_profile: None,

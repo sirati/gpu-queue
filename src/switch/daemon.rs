@@ -111,13 +111,16 @@ impl Daemon {
         let (card_bump, _) = watch::channel(0);
         let (kept, worth_keeping) = watch::channel(0);
         let (live_watch_state, _) = watch::channel(false);
+        let mut initial_state = State::new(backoff, card.configured());
+        initial_state.machine_aliases =
+            crate::gpu_display::MachineAliasRegistry::new(config.machine_name.as_deref());
         Ok(Arc::new(Daemon {
             config,
             config_path,
             secret,
             state_dir,
             runtime_dir,
-            state: Mutex::new(State::new(backoff, card.configured())),
+            state: Mutex::new(initial_state),
             bump,
             card_bump,
             live_watchers: AtomicUsize::new(0),
@@ -1349,6 +1352,8 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
         (job.handle.clone(), job.spec.mode, job.reserved_vram())
     };
     super::external::notify_assigned(s, &gpu_id, &handle, mode, vram);
+    s.rentals.on_job_admitted(&gpu_id, now_unix());
+    super::persist::save_rentals(d, s);
     d.keep();
     eprintln!("gpu-switch: job {handle} admitted on external GPU {gpu_id}");
 }
@@ -2400,6 +2405,7 @@ pub fn finish_run(
         place.clear_prepared_target();
     }
     let finished_ts = now_unix();
+    let (rental_gpu_secs, rental_prep_secs) = external_run_rental_durations(job, finished_ts);
     let assigned_label = external.clone().or_else(|| Some("local".into()));
     let yielded = job.spec.cooperative && exit == Some(76) && job.end_reason.is_none();
     let restart_saved = job.checkpoint_saved || exit == Some(crate::protocol::RESTART_EXIT);
@@ -2439,7 +2445,16 @@ pub fn finish_run(
         job.main_phase_started_at = None;
         eprintln!("gpu-switch: job {} yielded (76), re-queued", job.handle);
         if let Some(gpu_id) = external {
-            super::external::notify_released(s, &gpu_id, &handle, JobState::Yielded);
+            super::external::notify_released(
+                d,
+                s,
+                &gpu_id,
+                &handle,
+                JobState::Yielded,
+                rental_gpu_secs,
+                rental_prep_secs,
+                finished_ts,
+            );
         }
         return;
     }
@@ -2475,7 +2490,16 @@ pub fn finish_run(
             job.handle
         );
         if let Some(gpu_id) = external {
-            super::external::notify_released(s, &gpu_id, &handle, JobState::Preempted);
+            super::external::notify_released(
+                d,
+                s,
+                &gpu_id,
+                &handle,
+                JobState::Preempted,
+                rental_gpu_secs,
+                rental_prep_secs,
+                finished_ts,
+            );
         }
         return;
     }
@@ -2529,9 +2553,45 @@ pub fn finish_run(
     );
     d.t3.finish_job(job, finished_ts);
     if let Some(gpu_id) = external {
-        super::external::notify_released(s, &gpu_id, &handle, state);
+        super::external::notify_released(
+            d,
+            s,
+            &gpu_id,
+            &handle,
+            state,
+            rental_gpu_secs,
+            rental_prep_secs,
+            finished_ts,
+        );
     }
     super::durable::on_job_finished(d, s, side, id);
+}
+
+/// Extracts `(gpu_secs, in_lease_job_prep_secs)` for the run that just ended (`run_ended` already
+/// stopped `job.timing`), avoiding counting un-polled fast jobs as 100% job-prep waste.
+fn external_run_rental_durations(job: &Job, finished_ts: f64) -> (f64, f64) {
+    let turn = job
+        .timing
+        .as_ref()
+        .and_then(|t| t.last_run_timing(job.runs));
+    let gpu_secs = turn
+        .as_ref()
+        .map(|t| t.gpu_seconds)
+        .unwrap_or_else(|| {
+            job.started_at
+                .map(|st| (finished_ts - st).max(0.0))
+                .unwrap_or(0.0)
+        });
+    let observed_any_telemetry = job.police.allocated || job.telemetry.summary().is_some();
+    let job_prep_secs = if observed_any_telemetry {
+        turn.as_ref()
+            .map(|t| t.preparation_seconds)
+            .unwrap_or(0.0)
+            .min(gpu_secs)
+    } else {
+        0.0
+    };
+    (gpu_secs, job_prep_secs)
 }
 
 /// The run stops holding its grant: its timing stops, niceness restores, and the contract judges its working phase.
@@ -2545,7 +2605,7 @@ fn run_ended(d: &Daemon, job: &mut Job) {
 
 /// End a job that never runs again (cancelled, connection gone).
 pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, error: String) {
-    let (was_running, external, handle, pid_host, process_started, gpu_pids) = {
+    let (was_running, external, handle, pid_host, process_started, gpu_pids, rental_gpu_secs, rental_prep_secs, finished_ts) = {
         let Some(job) = s.job_mut(side, id) else {
             return;
         };
@@ -2563,6 +2623,11 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
         let process_started = job.process_started;
         let gpu_pids: Vec<(u32, u64)> = job.gpu_processes.iter().map(|p| (p.pid, p.birth)).collect();
         let finished_ts = now_unix();
+        let (rental_gpu_secs, rental_prep_secs) = if was_running && external.is_some() {
+            external_run_rental_durations(job, finished_ts)
+        } else {
+            (0.0, 0.0)
+        };
         job.state = state;
         job.error = Some(error);
         job.finished_at = Some(finished_ts);
@@ -2585,11 +2650,20 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             eprintln!("gpu-queue: {error}");
         }
         d.t3.finish_job(job, finished_ts);
-        (was_running, external, handle, pid_host, process_started, gpu_pids)
+        (was_running, external, handle, pid_host, process_started, gpu_pids, rental_gpu_secs, rental_prep_secs, finished_ts)
     };
     if was_running {
         if let Some(gpu_id) = external {
-            super::external::notify_released(s, &gpu_id, &handle, state);
+            super::external::notify_released(
+                d,
+                s,
+                &gpu_id,
+                &handle,
+                state,
+                rental_gpu_secs,
+                rental_prep_secs,
+                finished_ts,
+            );
         } else {
             let now = Instant::now();
             s.left_gpu_at = Some(now);
@@ -8757,6 +8831,8 @@ mod tests {
                             host_ram_total_bytes: Some(168 * GIB),
                             host_ram_used_bytes: Some(10 * GIB),
                             rented_since: None,
+                            machine_alias: None,
+                            provision_started_at: None,
                             trusted: false,
                             interruptible: false,
                             prefer_busy: true,
@@ -8990,6 +9066,8 @@ mod tests {
                             host_ram_total_bytes: Some(168 * GIB),
                             host_ram_used_bytes: Some(10 * GIB),
                             rented_since: None,
+                            machine_alias: None,
+                            provision_started_at: None,
                             trusted: false,
                             interruptible: false,
                             prefer_busy: false,

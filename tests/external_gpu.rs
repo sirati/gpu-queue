@@ -519,7 +519,32 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     assert_eq!(st_idle.external_plugins[0].plugin, "vast");
     assert_eq!(st_idle.external_plugins[0].gpus, 0);
     let idle_panel = live_frame(&st_idle, false, &LivePrefs::default()).panel.join("\n");
-    assert!(idle_panel.contains("PLUGIN") && idle_panel.contains("budget $0.00/$10.00"), "{idle_panel}");
+    assert!(!idle_panel.contains("PLUGIN"), "healthy plugin must not print PLUGIN table: {idle_panel}");
+    // Degraded/paused plugin emits a compact warning line without a PLUGIN table.
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_plugin_status",
+            "state": "paused",
+            "summary": "budget cap reached ($10.00/$10.00)"
+        }))["ok"],
+        true
+    );
+    let st_paused: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let paused_panel = live_frame(&st_paused, false, &LivePrefs::default()).panel.join("\n");
+    assert!(!paused_panel.contains("PLUGIN"), "{paused_panel}");
+    assert!(
+        paused_panel.contains("warning: plugin vast [paused]")
+            && paused_panel.contains("budget cap reached"),
+        "{paused_panel}"
+    );
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_plugin_status",
+            "state": "idle",
+            "summary": "budget $0.00/$10.00 cap $0.45/hr"
+        }))["ok"],
+        true
+    );
     let cont_idle = h.status(Who::Cont);
     assert!(
         cont_idle.get("external_plugins").is_none()
@@ -658,24 +683,25 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let panel_text = frame.panel.join("\n");
     assert!(
         panel_text.contains("MACHINE")
-            && panel_text.contains("RTX PRO 6000 [vast-40:0]")
+            && panel_text.contains("vast-1:0")
+            && panel_text.contains("RTX PRO 6000")
             && panel_text.contains("MEM")
             && panel_text.contains("CLOCK")
             && panel_text.contains("THROTTLE"),
         "{panel_text}"
     );
-    assert!(panel_text.contains("vast-40:0"), "{panel_text}");
+    assert!(!panel_text.contains("vast-40:0"), "raw gpu_id must not leak into panel: {panel_text}");
     assert!(
         panel_text.contains("52 %")
             && panel_text.contains("2640 MHz")
-            && panel_text.contains("power,heat,hw"),
+            && panel_text.contains("power,thermal,hw"),
         "{panel_text}"
     );
     assert!(panel_text.contains("running opsec"), "{panel_text}");
     let running_text = frame.running_rows.join("\n");
     assert!(
-        running_text.contains("vast-40:0"),
-        "running remote job must be pinned in running_rows with DEVICE=vast-40:0: {running_text}"
+        running_text.contains("Vast.ai") && running_text.contains("RTX PRO 6000"),
+        "running remote job must be pinned in running_rows with PROVIDER=Vast.ai and GPU=RTX PRO 6000: {running_text}"
     );
     assert!(
         running_text.contains("96 %")
@@ -695,8 +721,15 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let multi_status: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
     let multi_panel = live_frame(&multi_status, false, &LivePrefs::default()).panel.join("\n");
     assert!(
-        multi_panel.contains("colab-g4-pro6000-shared") && multi_panel.contains("vast-40"),
+        multi_panel.contains("colab-1")
+            && multi_panel.contains("Google Colab")
+            && multi_panel.contains("vast-1")
+            && multi_panel.contains("Vast.ai"),
         "single provider session must group multi-cloud GPUs cleanly: {multi_panel}"
+    );
+    assert!(
+        !multi_panel.contains("g4-pro6000-shared"),
+        "raw instance_id must not appear in unified panel: {multi_panel}"
     );
     assert_eq!(
         p.cmd(&json!({"op": "unregister_gpu", "gpu_id": "colab-taiwan-g4:0", "reason": "done"}))["ok"],
@@ -831,7 +864,7 @@ fn external_gpu_preemption_records_receipt_and_preserves_queue_position() {
     // appear in `gpu-run status` AND `gpu-run status --live`!
     let status_text = jobs(&st_requeued, false, Listing::Recent).join("\n");
     assert!(status_text.contains("preempted"), "{status_text}");
-    assert!(status_text.contains("vast-spot-1:0"), "{status_text}");
+    assert!(status_text.contains("Vast.ai"), "{status_text}");
     assert_eq!(
         status_text.matches("opsec-test-cell-1").count(),
         2,
@@ -840,7 +873,7 @@ fn external_gpu_preemption_records_receipt_and_preserves_queue_position() {
     let frame = live_frame(&st_requeued, false, &LivePrefs::default());
     let body_text = frame.body_rows.join("\n");
     assert!(
-        body_text.contains("preempted") && body_text.contains("vast-spot-1:0"),
+        body_text.contains("preempted") && body_text.contains("Vast.ai"),
         "{body_text}"
     );
     assert!(
@@ -1210,19 +1243,19 @@ fn opsec_scheduled_jobs_populate_json_cli_table_and_live_tui_opsec_column() {
         line.get(s..e.min(line.len())).unwrap_or("").trim().to_string()
     };
 
-    // Full mode TUI frame.
+    // Full mode TUI frame: OPSEC always renders `yes` / `no`.
     let full_frame = status_view::live_frame(&status, false, &LivePrefs::default());
-    assert_eq!(cell(&full_frame, status_view::RowKey::Own(plain_id)), "");
-    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_auto_id)), "opsec");
-    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_local_id)), "opsec");
-    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_runner_id)), "opsec");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(plain_id)), "no");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_auto_id)), "yes");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_local_id)), "yes");
+    assert_eq!(cell(&full_frame, status_view::RowKey::Own(opsec_runner_id)), "yes");
     assert_eq!(cell(&full_frame, status_view::RowKey::Own(no_opsec_id)), "no");
 
-    // Short mode TUI frame reconciled from a pre-OpSec legacy `live.json`.
+    // Short mode TUI frame reconciled from a pre-Provider legacy `live.json` still renders `yes` / `no`.
     let mut legacy_cols: Vec<ColumnPref> = ColId::ALL
         .iter()
         .copied()
-        .filter(|id| !matches!(id, ColId::Device | ColId::Opsec))
+        .filter(|id| !matches!(id, ColId::Provider | ColId::GpuModel | ColId::Opsec))
         .map(|id| ColumnPref {
             id,
             enabled: true,
@@ -1238,11 +1271,11 @@ fn opsec_scheduled_jobs_populate_json_cli_table_and_live_tui_opsec_column() {
             layouts: Default::default(),
         },
     );
-    assert_eq!(cell(&short_frame, status_view::RowKey::Own(plain_id)), "");
-    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_auto_id)), "Y");
-    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_local_id)), "Y");
-    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_runner_id)), "Y");
-    assert_eq!(cell(&short_frame, status_view::RowKey::Own(no_opsec_id)), "N");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(plain_id)), "no");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_auto_id)), "yes");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_local_id)), "yes");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(opsec_runner_id)), "yes");
+    assert_eq!(cell(&short_frame, status_view::RowKey::Own(no_opsec_id)), "no");
 
     for id in [opsec_auto_id, opsec_local_id, opsec_runner_id, no_opsec_id, plain_id] {
         h.run_ok(Who::Host, &["cancel", &id.to_string()]);
@@ -1746,8 +1779,9 @@ fn remote_gpu_processes_populate_own_job_and_native_status_panel() {
     assert_eq!(j.cpu_cores, Some(4.0));
 
     let rendered = panel(&st).join("\n");
-    assert!(rendered.contains("acc_sirati_taiwan") && rendered.contains("13.08 CU/hr") && rendered.contains("142.50 CU"), "{rendered}");
-    assert!(rendered.contains("NVIDIA RTX PRO 6000 Blackwell [colab-proc:0]"), "{rendered}");
+    assert!(rendered.contains("sirati_taiwan") && rendered.contains("13.08 CU/hr") && rendered.contains("142.50 CU"), "{rendered}");
+    assert!(rendered.contains("colab-1:0") && rendered.contains("RTX PRO 6000") && rendered.contains("Google Colab"), "{rendered}");
+    assert!(!rendered.contains("colab-proc:0"), "raw gpu_id must stay in tooltip:\n{rendered}");
     assert!(rendered.contains("88421") && rendered.contains("23552 MiB") && rendered.contains("avikernel_g4"), "{rendered}");
     assert!(rendered.contains("1024 MiB"), "expected 1024 MiB other remainder under remote GPU:\n{rendered}");
 
@@ -3056,5 +3090,204 @@ fn multi_gpu_external_lookahead_spreads_targets_and_admission_prefers_prestaged_
         "admission must prefer the job's pre-staged Prepare target GPU"
     );
     lease1.release();
+    h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn rental_ledger_and_unified_display_end_to_end() {
+    use gpu_arbiter::live_config::LivePrefs;
+    use gpu_arbiter::protocol::{now_unix, Status};
+    use gpu_arbiter::rentals_view;
+    use gpu_arbiter::status_view;
+    use gpu_arbiter::switch::rentals::RentalsSnapshot;
+
+    let h = Harness::start("ext-rentals-e2e", Opts::default());
+
+    // Keep local GPU occupied so our external job routes cleanly onto the rented Colab GPU.
+    let local_hold = h.submit(Who::Host, &["--exclusive", "--name", "local-hold"], &["sleep", "30"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    let (mut p, _) = ProviderSession::open_with(&h, Who::Host, &["opsec"]);
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_plugin_status",
+            "state": "active",
+            "summary": "1 colab runtime healthy, 0 errors"
+        }))["ok"],
+        true
+    );
+
+    let raw_uid = "gpu-g4-s-usw4a0-28ucopd8ck92f";
+    let wire_gpu_id = format!("colab-{raw_uid}:0");
+    let prov_start = now_unix() - 12.0;
+    let mut reg = reg_msg(&wire_gpu_id, 0, true);
+    reg["provider"] = json!("colab");
+    reg["instance_id"] = json!(raw_uid);
+    reg["name"] = json!("NVIDIA RTX PRO 6000 Blackwell Server Edition");
+    reg["gpu_class"] = json!("rtx_pro_6000");
+    reg["compute_cap"] = json!([12, 0]);
+    reg["vram_total_bytes"] = json!(96u64 << 30);
+    reg["state"] = json!("provisioning");
+    reg["provision_started_at"] = json!(prov_start);
+    reg["verify_on_release"] = json!(true);
+    reg["billing"] = json!({
+        "account": "acc_sirati_tw",
+        "unit": "CU",
+        "cost_per_hour": 13.08,
+        "remaining_budget": 142.5,
+        "spent": 0.0,
+    });
+    assert_eq!(p.cmd(&reg)["ok"], true);
+
+    // Transition Provisioning -> Ready via telemetry update.
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": wire_gpu_id,
+            "state": "ready",
+            "gpu_util_pct": 0,
+            "power_watts": 65.0,
+            "power_limit_watts": 600.0,
+            "temp_c": 38,
+            "vram_used_bytes": 0u64,
+        }))["ok"],
+        true
+    );
+
+    // Submit an OpSec external job -> admitted onto the Colab GPU.
+    let job_id = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--name",
+            "colab-kernel-e2e",
+            "--opsec",
+            "--external-only",
+            "--gpu-class",
+            "rtx_pro_6000",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, job_id, "running");
+    let handle = h.job(Who::Host, job_id)["handle"].as_str().unwrap().to_string();
+
+    // Feed live active NVML telemetry and spend update.
+    assert_eq!(
+        p.cmd(&json!({
+            "op": "update_gpu_telemetry",
+            "gpu_id": wire_gpu_id,
+            "gpu_util_pct": 98,
+            "mem_util_pct": 64,
+            "vram_used_bytes": 48u64 << 30,
+            "power_watts": 440.0,
+            "power_limit_watts": 600.0,
+            "temp_c": 62,
+            "sm_clock_mhz": 2700,
+            "throttle_reasons": 0u64,
+            "billing": {
+                "account": "acc_sirati_tw",
+                "unit": "CU",
+                "cost_per_hour": 13.08,
+                "remaining_budget": 140.0,
+                "spent": 2.50,
+            },
+            "processes": [{
+                "pid": 4410,
+                "vram_bytes": 47u64 << 30,
+                "ram_bytes": 16u64 << 30,
+                "cpu_cores": 2.0,
+                "sm_util_pct": 98,
+                "mem_util_pct": 64,
+                "job_handle": handle,
+            }],
+        }))["ok"],
+        true
+    );
+
+    // 1. Inspect Status + unified status_view rendering (full & short) while running.
+    let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    assert!(st.local_machine_alias.is_some());
+    let active_rentals = st.rentals.as_ref().expect("host status carries rentals");
+    assert_eq!(active_rentals.active_rentals.len(), 1);
+    let active_rec = &active_rentals.active_rentals[0];
+    assert_eq!(active_rec.machine_alias, "colab-1");
+    assert_eq!(active_rec.device_alias, "colab-1:0");
+    assert!(active_rec.bringup_secs >= 11.0, "bringup={}", active_rec.bringup_secs);
+    assert_eq!(active_rec.active_jobs, 1);
+
+    // Container must NOT see host rentals.
+    let cont_status = h.status(Who::Cont);
+    assert!(cont_status.get("rentals").is_none(), "container must not see rentals: {cont_status}");
+
+    let snap_text = status_view::snapshot(&st, false).join("\n");
+    assert!(!snap_text.contains("PLUGIN"), "healthy state must not render PLUGIN header:\n{snap_text}");
+    assert!(snap_text.contains("Google Colab"), "{snap_text}");
+    assert!(snap_text.contains("RTX PRO 6000"), "{snap_text}");
+    assert!(snap_text.contains("PROVIDER") && snap_text.contains("GPU") && snap_text.contains("OPSEC"), "{snap_text}");
+    assert!(snap_text.contains("yes") && snap_text.contains("no"), "{snap_text}");
+    assert!(!snap_text.contains(raw_uid), "raw cloud UID leaked into status snapshot:\n{snap_text}");
+
+    let mut short_prefs = LivePrefs::default();
+    short_prefs.toggle_all_short();
+    let short_frame = status_view::live_frame(&st, false, &short_prefs);
+    assert!(short_frame.header.contains("PROV") && short_frame.header.contains("GPU") && short_frame.header.contains("OPS"));
+    let short_running = short_frame.running_rows.join("\n");
+    assert!(short_running.contains("G Colab") && short_running.contains("PRO 6000"), "{short_running}");
+    assert!(short_running.contains("yes") && short_running.contains("no"), "{short_running}");
+    assert!(!short_running.contains(raw_uid), "raw cloud UID leaked into short frame:\n{short_running}");
+
+    // Single-job `gpu-run status <id>` exposes both human provider/GPU and full raw cloud UID.
+    let job_detail = h.run_ok(Who::Host, &["status", &job_id.to_string()]);
+    assert!(job_detail.contains("provider: Google Colab"), "{job_detail}");
+    assert!(job_detail.contains("gpu: RTX PRO 6000"), "{job_detail}");
+    assert!(job_detail.contains("opsec: yes"), "{job_detail}");
+    assert!(job_detail.contains(raw_uid), "{job_detail}");
+
+    // 2. Finish job -> GPU enters Cleaning -> Drain -> Unregister -> rental moves to past_rentals!
+    h.run_ok(Who::Host, &["cancel", &job_id.to_string()]);
+    h.wait_job_state(Who::Host, job_id, "cancelled");
+    assert_eq!(
+        p.cmd(&json!({"op": "drain_gpu", "gpu_id": wire_gpu_id, "reason": "idle drain"}))["ok"],
+        true
+    );
+    assert_eq!(
+        p.cmd(&json!({"op": "unregister_gpu", "gpu_id": wire_gpu_id, "reason": "released"}))["ok"],
+        true
+    );
+
+    // 3. Verify `gpu-run gpus` and `gpu-run gpus --json` + `rentals_view::render_cli` + on-disk `rentals.json`.
+    let gpus_json_text = h.run_ok(Who::Host, &["gpus", "--json"]);
+    let gpus_snap: RentalsSnapshot = serde_json::from_str(&gpus_json_text).expect("valid gpus json");
+    assert!(gpus_snap.active_rentals.is_empty());
+    assert_eq!(gpus_snap.past_rentals.len(), 1);
+    let past = &gpus_snap.past_rentals[0];
+    assert_eq!(past.machine_alias, "colab-1");
+    assert_eq!(past.device_alias, "colab-1:0");
+    assert_eq!(past.jobs_ran, 1);
+    assert_eq!(past.jobs_cancelled, 1);
+    assert_eq!(past.total_spent, Some(2.50));
+    assert!(past.bringup_secs >= 11.0);
+
+    let gpus_cli = h.run_ok(Who::Host, &["gpus"]);
+    let expected_cli = rentals_view::render_cli(&gpus_snap).join("\n");
+    assert!(gpus_cli.contains("Currently Available GPUs"), "{gpus_cli}");
+    assert!(gpus_cli.contains("Past Rentals (1)"), "{gpus_cli}");
+    assert!(gpus_cli.contains("Google Colab") && gpus_cli.contains("RTX PRO 6000"), "{gpus_cli}");
+    assert!(gpus_cli.contains("2.50 CU"), "{gpus_cli}");
+    assert!(!gpus_cli.contains(raw_uid), "raw UID leaked into gpu-run gpus:\n{gpus_cli}");
+    assert!(expected_cli.contains("Past Rentals (1)"), "{expected_cli}");
+
+    // Verify durable `rentals.json` was written in state_dir.
+    let rentals_path = h.dir.join("switch-state/rentals.json");
+    assert!(
+        rentals_path.is_file(),
+        "rentals.json must be persisted in daemon state_dir at {}",
+        rentals_path.display()
+    );
+    let rentals_disk = std::fs::read_to_string(&rentals_path).unwrap();
+    assert!(rentals_disk.contains("\"colab-1\""), "{rentals_disk}");
+
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }

@@ -10,12 +10,13 @@ use serde_json::value::RawValue;
 
 use crate::procs::PidNamespace;
 use crate::protocol::{
-    Counts, DeviceLoss, ExternalGpuView, ExternalPluginView, GpuProcess, HostMemory, JobState,
-    LineEntry, LineKind, OtherJob, OwnJob, PendingWorkView, PluginTabView, RestartDrainView,
-    ServeStatus, Status, Telemetry,
+    infer_gpu_class, now_unix, Counts, DeviceLoss, ExternalGpuView, ExternalPluginView, GpuProcess,
+    HostMemory, JobState, LineEntry, LineKind, OtherJob, OwnJob, PendingWorkView, PluginTabView,
+    RestartDrainView, ServeStatus, Status, Telemetry,
 };
 use crate::switch::daemon::Daemon;
-use crate::switch::state::{Conn, Entry, Job, NPhase, Side, State, TerminalJsonCache};
+use crate::switch::rentals::{LocalGpuSummary, RentalsSnapshot};
+use crate::switch::state::{Conn, Entry, Job, NPhase, Side, SideJobs, State, TerminalJsonCache};
 use crate::switch::t3_notify::ThreadTitleInfo;
 
 pub fn serve_word(s: &State, now: Instant) -> &'static str {
@@ -340,6 +341,120 @@ pub struct StatusWire {
     restart_drain: Option<RestartDrainView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pending_work: Vec<PendingWorkView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_machine_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rentals: Option<RentalsSnapshot>,
+}
+
+fn local_machine_alias(d: &Daemon, s: &State) -> String {
+    d.config
+        .machine_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| s.machine_aliases.local_alias().to_string())
+}
+
+fn build_local_gpu_summary(
+    card: &Telemetry,
+    owner: &str,
+    sj: Option<&SideJobs>,
+    machine_alias: &str,
+) -> LocalGpuSummary {
+    let alias = if machine_alias.trim().is_empty() {
+        "local".to_string()
+    } else {
+        crate::cells::printable(machine_alias.trim())
+    };
+    let mut active_jobs = 0usize;
+    let mut jobs_ran = 0u64;
+    let mut jobs_succeeded = 0u64;
+    let mut jobs_failed = 0u64;
+    if let Some(side_jobs) = sj {
+        for j in side_jobs
+            .jobs
+            .values()
+            .filter(|j| j.assigned_gpu_label().as_deref().is_none_or(|g| g == "local"))
+        {
+            if matches!(j.state, JobState::Running | JobState::Stopping) {
+                active_jobs += 1;
+            } else if j.state.is_terminal() && j.runs > 0 {
+                jobs_ran += 1;
+                match j.state {
+                    JobState::Done | JobState::Yielded => jobs_succeeded += 1,
+                    JobState::Failed | JobState::Killed | JobState::Preempted => jobs_failed += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    match card {
+        Telemetry::Read(c) => {
+            let gpu_class = c
+                .gpu_class
+                .clone()
+                .or_else(|| infer_gpu_class(&c.name))
+                .unwrap_or_else(|| "local".into());
+            let state = if active_jobs > 0 {
+                format!("busy({active_jobs})")
+            } else if owner.eq_ignore_ascii_case("ninfer") {
+                "serving".into()
+            } else {
+                "ready".into()
+            };
+            LocalGpuSummary {
+                machine_alias: alias.clone(),
+                device_alias: format!("{alias}:0"),
+                device_ordinal: 0,
+                gpu_name: c.name.clone(),
+                gpu_class,
+                state,
+                vram_used_bytes: Some(c.memory_used_mib.saturating_mul(1 << 20)),
+                vram_total_bytes: Some(c.memory_total_mib.saturating_mul(1 << 20)),
+                gpu_util_pct: Some(c.utilization),
+                power_watts: Some(c.power_draw),
+                power_limit_watts: Some(c.power_limit),
+                temp_c: Some(c.temperature),
+                active_jobs,
+                jobs_ran,
+                jobs_succeeded,
+                jobs_failed,
+                uptime_secs: None,
+                note: None,
+            }
+        }
+        Telemetry::Unavailable { error } => LocalGpuSummary {
+            machine_alias: alias.clone(),
+            device_alias: format!("{alias}:0"),
+            device_ordinal: 0,
+            gpu_name: "unavailable".into(),
+            gpu_class: "unknown".into(),
+            state: "unavailable".into(),
+            active_jobs,
+            jobs_ran,
+            jobs_succeeded,
+            jobs_failed,
+            note: Some(error.clone()),
+            ..Default::default()
+        },
+    }
+}
+
+fn build_rentals_snapshot(
+    s: &State,
+    viewer: Side,
+    card: &Telemetry,
+    owner: &str,
+    local_alias: &str,
+    now_ts: f64,
+) -> Option<RentalsSnapshot> {
+    if !matches!(viewer, Side::Host(_)) {
+        return None;
+    }
+    let local = build_local_gpu_summary(card, owner, s.sides.get(&viewer), local_alias);
+    Some(s.rentals.snapshot_with_local(now_ts, vec![local]))
 }
 
 /// Wire-compatible twin of `Reply { ok: true, status: Some(status), .. }`.
@@ -370,6 +485,17 @@ pub fn status_wire(
     viewer: Side,
     requester: Option<&PidNamespace>,
     now: Instant,
+) -> StatusWire {
+    status_wire_at(d, s, viewer, requester, now, now_unix())
+}
+
+fn status_wire_at(
+    d: &Daemon,
+    s: &mut State,
+    viewer: Side,
+    requester: Option<&PidNamespace>,
+    now: Instant,
+    now_ts: f64,
 ) -> StatusWire {
     let l = line(s, viewer);
     let own_ids: Vec<u64> = s
@@ -415,7 +541,7 @@ pub fn status_wire(
             total_mib: total_kib / 1024,
         }
     });
-    let owner = if s.ninfer_owns() { "ninfer" } else { "queue" }.into();
+    let owner = if s.ninfer_owns() { "ninfer" } else { "queue" }.to_string();
     let host_cache_current_mib = s.host_cache_current;
     let host_cache_pending_mib = if next_cache != s.host_cache_current {
         next_cache
@@ -450,6 +576,8 @@ pub fn status_wire(
         .collect();
     let restart_drain = super::durable::restart_drain_view(s);
     let pending_work = super::durable::list_pending(s, viewer);
+    let local_alias = local_machine_alias(d, s);
+    let rentals = build_rentals_snapshot(s, viewer, &card, &owner, &local_alias, now_ts);
 
     let title_ver = d.t3.title_version();
     let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
@@ -531,6 +659,8 @@ pub fn status_wire(
         plugin_tabs,
         restart_drain,
         pending_work,
+        local_machine_alias: Some(local_alias),
+        rentals,
     }
 }
 
@@ -542,6 +672,17 @@ pub fn status(
     viewer: Side,
     requester: Option<&PidNamespace>,
     now: Instant,
+) -> Status {
+    status_at(d, s, viewer, requester, now, now_unix())
+}
+
+fn status_at(
+    d: &Daemon,
+    s: &State,
+    viewer: Side,
+    requester: Option<&PidNamespace>,
+    now: Instant,
+    now_ts: f64,
 ) -> Status {
     let l = line(s, viewer);
     let own: Vec<&Job> = s.jobs().filter(|j| j.side == viewer).collect();
@@ -561,11 +702,15 @@ pub fn status(
         }
     });
     let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
+    let owner = if s.ninfer_owns() { "ninfer" } else { "queue" }.to_string();
+    let card = super::card::telemetry(d, s);
+    let local_alias = local_machine_alias(d, s);
+    let rentals = build_rentals_snapshot(s, viewer, &card, &owner, &local_alias, now_ts);
     Status {
         summary,
         serve,
         serve_wanted: s.serve_wanted,
-        owner: if s.ninfer_owns() { "ninfer" } else { "queue" }.into(),
+        owner,
         profiles: d.config.profiles.clone(),
         host_cache_current_mib: s.host_cache_current,
         host_cache_pending_mib: if next_cache != s.host_cache_current {
@@ -575,7 +720,7 @@ pub fn status(
         },
         host_memory,
         gpu_processes: s.view.card.processes(),
-        card: super::card::telemetry(d, s),
+        card,
         device_lost: s.view.card.loss().cloned(),
         jobs: own
             .iter()
@@ -628,6 +773,8 @@ pub fn status(
             .collect(),
         restart_drain: super::durable::restart_drain_view(s),
         pending_work: super::durable::list_pending(s, viewer),
+        local_machine_alias: Some(local_alias),
+        rentals,
     }
 }
 
@@ -703,6 +850,7 @@ mod tests {
         let (queued_id, _) = enter(&d, SIDE, sp, false, None);
 
         let now = Instant::now();
+        let now_ts = 1_800_000_123.0;
         d.with(|s| {
             let job = s.job_mut(SIDE, done_id).unwrap();
             job.state = JobState::Done;
@@ -715,10 +863,10 @@ mod tests {
         let (plain_val, wire_val) = d.with(|s| {
             let plain = Reply {
                 ok: true,
-                status: Some(status(&d, s, SIDE, None, now)),
+                status: Some(status_at(&d, s, SIDE, None, now, now_ts)),
                 ..Reply::default()
             };
-            let wire = StatusReplyWire::ok(status_wire(&d, s, SIDE, None, now));
+            let wire = StatusReplyWire::ok(status_wire_at(&d, s, SIDE, None, now, now_ts));
             assert!(
                 s.job(SIDE, done_id).unwrap().cached_terminal_json.is_some(),
                 "terminal job should populate wire JSON cache"
@@ -755,10 +903,10 @@ mod tests {
             },
         );
         let (wire_after_title, plain_after_title) = d.with(|s| {
-            let wire = StatusReplyWire::ok(status_wire(&d, s, SIDE, None, now));
+            let wire = StatusReplyWire::ok(status_wire_at(&d, s, SIDE, None, now, now_ts));
             let plain = Reply {
                 ok: true,
-                status: Some(status(&d, s, SIDE, None, now)),
+                status: Some(status_at(&d, s, SIDE, None, now, now_ts)),
                 ..Reply::default()
             };
             (

@@ -30,7 +30,9 @@ use crate::cells;
 use crate::compile_tab::COMPILE_TAB_ID;
 use crate::live_config::{default_columns, ColId, ColumnPref, DiskMeta, LivePrefs, LoadedLivePrefs};
 use crate::protocol::{PluginTabView, Status};
+use crate::rentals_view::{self, RentalsFrame, GPUS_TAB_ID, GPUS_TAB_TITLE};
 use crate::status_view::{self, LiveFrame, Tooltip};
+use crate::switch::rentals::{RentalsSnapshot, RentalsSummary};
 
 pub const GPU_TAB_ID: &str = "gpu-queue";
 
@@ -46,6 +48,13 @@ impl TabEntry {
         Self {
             id: GPU_TAB_ID.into(),
             title: "GPU Queue".into(),
+        }
+    }
+
+    pub fn gpus() -> Self {
+        Self {
+            id: GPUS_TAB_ID.into(),
+            title: GPUS_TAB_TITLE.into(),
         }
     }
 }
@@ -2594,7 +2603,7 @@ fn collect_tabs(
     update: Option<&LiveUpdate>,
     local_tab: Option<&PluginTabView>,
 ) -> Vec<TabEntry> {
-    let mut tabs = vec![TabEntry::gpu()];
+    let mut tabs = vec![TabEntry::gpu(), TabEntry::gpus()];
     let mut has_compile = false;
     if let Some(LiveUpdate::Status(s)) = update {
         for t in &s.plugin_tabs {
@@ -2622,33 +2631,62 @@ fn collect_tabs(
     tabs
 }
 
-fn render_active_tab(
+fn rentals_snapshot_from_update(update: Option<&LiveUpdate>) -> RentalsSnapshot {
+    let Some(LiveUpdate::Status(s)) = update else {
+        return RentalsSnapshot::default();
+    };
+    if let Some(snap) = &s.rentals {
+        return snap.clone();
+    }
+    let alias = s.local_machine_alias.as_deref().unwrap_or("local");
+    let local = rentals_view::local_gpu_from_status(s, alias);
+    RentalsSnapshot {
+        generated_at: crate::protocol::now_unix(),
+        local_gpus: vec![local],
+        active_rentals: Vec::new(),
+        past_rentals: Vec::new(),
+        summary: RentalsSummary {
+            active_local_gpus: 1,
+            active_total_gpus: 1,
+            ..Default::default()
+        },
+    }
+}
+
+fn render_active_view(
     active_tab: &str,
     update: Option<&LiveUpdate>,
     local_tab: Option<&PluginTabView>,
     show_command: bool,
     prefs: &LivePrefs,
-) -> LiveFrame {
+) -> (LiveFrame, Option<(RentalsSnapshot, RentalsFrame)>) {
+    if active_tab == GPUS_TAB_ID {
+        let snap = rentals_snapshot_from_update(update);
+        let rframe = rentals_view::render_live_frame(&snap);
+        let live = rframe.live.clone();
+        return (live, Some((snap, rframe)));
+    }
     if active_tab != GPU_TAB_ID {
         if let Some(LiveUpdate::Status(s)) = update {
             if let Some(tab) = s.plugin_tabs.iter().find(|t| t.tab_id == active_tab) {
-                return status_view::plugin_tab_frame(tab);
+                return (status_view::plugin_tab_frame(tab), None);
             }
         }
         if let Some(tab) = local_tab {
             if tab.tab_id == active_tab {
-                return status_view::plugin_tab_frame(tab);
+                return (status_view::plugin_tab_frame(tab), None);
             }
         }
     }
-    match update {
+    let frame = match update {
         Some(LiveUpdate::Status(s)) => status_view::live_frame(s, show_command, prefs),
         Some(LiveUpdate::Error(msg)) => LiveFrame {
             panel: vec![msg.clone()],
             ..LiveFrame::default()
         },
         Some(LiveUpdate::LocalTab(_)) | None => LiveFrame::default(),
-    }
+    };
+    (frame, None)
 }
 
 fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), String> {
@@ -2682,9 +2720,11 @@ fn drive_loop(
     show_command: bool,
     updates: &Updates,
 ) -> Result<(), String> {
+    state.sync_tabs(collect_tabs(None, None));
     let mut last_update: Option<LiveUpdate> = None;
     let mut local_tab: Option<PluginTabView> = None;
     let mut frame = LiveFrame::default();
+    let mut active_rentals: Option<(RentalsSnapshot, RentalsFrame)> = None;
     let mut esc_buf = EscapeBuffer::default();
     let mut last_size = (0, 0);
     let mut dirty = true;
@@ -2706,26 +2746,43 @@ fn drive_loop(
             state.window = bounded;
             dirty = true;
         }
-        let next_tooltip = if state.is_gpu_tab() && !state.dialog_open() && state.drag_col.is_none()
-        {
-            state.hover.and_then(|(mx, my)| {
-                let status = match last_update.as_ref() {
-                    Some(LiveUpdate::Status(s)) => s.as_ref(),
-                    _ => return None,
-                };
-                resolve_hover_tooltip_with_tabs(
-                    status,
-                    show_command,
-                    &state.prefs,
-                    &frame,
-                    state.window,
-                    rows,
-                    tab_rows,
-                    mx,
-                    my,
-                )
-                .map(|tip| (mx, my, tip))
-            })
+        let next_tooltip = if !state.dialog_open() && state.drag_col.is_none() {
+            if state.is_gpu_tab() {
+                state.hover.and_then(|(mx, my)| {
+                    let status = match last_update.as_ref() {
+                        Some(LiveUpdate::Status(s)) => s.as_ref(),
+                        _ => return None,
+                    };
+                    resolve_hover_tooltip_with_tabs(
+                        status,
+                        show_command,
+                        &state.prefs,
+                        &frame,
+                        state.window,
+                        rows,
+                        tab_rows,
+                        mx,
+                        my,
+                    )
+                    .map(|tip| (mx, my, tip))
+                })
+            } else if state.active_tab == GPUS_TAB_ID {
+                state.hover.and_then(|(mx, my)| {
+                    let (snap, rframe) = active_rentals.as_ref()?;
+                    rentals_view::hover_tooltip(
+                        rframe,
+                        snap,
+                        state.window,
+                        rows,
+                        tab_rows,
+                        mx,
+                        my,
+                    )
+                    .map(|tip| (mx, my, tip))
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2783,13 +2840,15 @@ fn drive_loop(
                     if !filtered.is_empty() {
                         let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&filtered);
                         if prefs_changed {
-                            frame = render_active_tab(
+                            let (next_frame, next_rentals) = render_active_view(
                                 &state.active_tab,
                                 last_update.as_ref(),
                                 local_tab.as_ref(),
                                 show_command,
                                 &state.prefs,
                             );
+                            frame = next_frame;
+                            active_rentals = next_rentals;
                             dirty = true;
                         } else if text_dirty {
                             dirty = true;
@@ -2821,15 +2880,16 @@ fn drive_loop(
                         dirty = true;
                     }
                     if status_updated || tab_changed || !state.is_gpu_tab() {
-                        let next_frame = render_active_tab(
+                        let (next_frame, next_rentals) = render_active_view(
                             &state.active_tab,
                             last_update.as_ref(),
                             local_tab.as_ref(),
                             show_command,
                             &state.prefs,
                         );
-                        if next_frame != frame {
+                        if next_frame != frame || next_rentals != active_rentals {
                             frame = next_frame;
+                            active_rentals = next_rentals;
                             dirty = true;
                         }
                     }
@@ -2859,13 +2919,15 @@ fn drive_loop(
                 return Ok(());
             }
             if rerender {
-                frame = render_active_tab(
+                let (next_frame, next_rentals) = render_active_view(
                     &state.active_tab,
                     last_update.as_ref(),
                     local_tab.as_ref(),
                     show_command,
                     &state.prefs,
                 );
+                frame = next_frame;
+                active_rentals = next_rentals;
                 dirty = true;
             } else if key_dirty {
                 dirty = true;
@@ -3851,5 +3913,119 @@ mod tests {
         assert!(reopened_state.prefs.all_short());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_gpus_tab_appears_second_renders_rentals_and_preserves_layout_prefs() {
+        use crate::fixtures::status;
+        use crate::protocol::{ExternalGpuState, MachineBilling};
+        use crate::switch::rentals::{LocalGpuSummary, RentalLedger, RentalRegistration};
+
+        let mut ledger = RentalLedger::new();
+        let raw_uid = "gpu-g4-s-usw4a0-secretuid9999";
+        let reg = RentalRegistration {
+            wire_gpu_id: format!("colab-{raw_uid}:0"),
+            provider: "colab".into(),
+            raw_instance_id: raw_uid.into(),
+            device_ordinal: 0,
+            gpu_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            gpu_class: Some("rtx_pro_6000".into()),
+            vram_total_bytes: 96u64 << 30,
+            trusted: false,
+            interruptible: true,
+            opsec_only: true,
+            billing: Some(MachineBilling {
+                account: "acc_sirati_tw".into(),
+                unit: "CU".into(),
+                cost_per_hour: 10.0,
+                remaining_budget: Some(100.0),
+                spent: Some(5.0),
+            }),
+            state: ExternalGpuState::Ready,
+            ..Default::default()
+        };
+        ledger.on_gpu_registered(reg, 1000.0);
+        let local = LocalGpuSummary {
+            machine_alias: "papa".into(),
+            device_alias: "papa:0".into(),
+            gpu_name: "NVIDIA GeForce RTX 5090".into(),
+            gpu_class: "rtx_5090".into(),
+            state: "ready".into(),
+            ..Default::default()
+        };
+        let mut st_snap = status(Vec::new(), Vec::new());
+        st_snap.local_machine_alias = Some("papa".into());
+        st_snap.rentals = Some(ledger.snapshot_with_local(1360.0, vec![local]));
+        let update = LiveUpdate::Status(Box::new(st_snap));
+
+        let compile_tab = PluginTabView {
+            tab_id: COMPILE_TAB_ID.into(),
+            plugin: "compile".into(),
+            title: "Compile Queue".into(),
+            panel: vec!["compile".into()],
+            columns: Vec::new(),
+            running_rows: Vec::new(),
+            body_rows: Vec::new(),
+            warnings: Vec::new(),
+            updated_at: 1360.0,
+        };
+        let tabs = collect_tabs(Some(&update), Some(&compile_tab));
+        assert_eq!(
+            tabs.iter().map(|t| (t.id.as_str(), t.title.as_str())).collect::<Vec<_>>(),
+            vec![
+                (GPU_TAB_ID, "GPU Queue"),
+                (GPUS_TAB_ID, "GPUs"),
+                (COMPILE_TAB_ID, "Compile Queue"),
+            ]
+        );
+
+        let mut prefs = LivePrefs::default();
+        prefs.toggle_all_short();
+        let saved_prefs = prefs.clone();
+        let mut live_st = LiveState::new(prefs);
+        live_st.sync_tabs(tabs);
+        assert_eq!(live_st.tab_bar_rows(), 1);
+
+        let (gpu_frame, gpu_rentals) =
+            render_active_view(&live_st.active_tab, Some(&update), Some(&compile_tab), false, &live_st.prefs);
+        assert!(gpu_rentals.is_none());
+
+        // Press `2` -> switches to native GPUs tab; layout prefs remain untouched.
+        let (_, rerender, _) = live_st.handle_key(Key::TabSelect(1), &gpu_frame, 24, 120);
+        assert!(rerender);
+        assert_eq!(live_st.active_tab, GPUS_TAB_ID);
+        assert_eq!(live_st.prefs, saved_prefs);
+
+        let (frame, rentals_pair) =
+            render_active_view(&live_st.active_tab, Some(&update), Some(&compile_tab), false, &live_st.prefs);
+        let (snap, rframe) = rentals_pair.expect("GPUs tab renders native RentalsFrame");
+        assert!(frame.header.contains("MACHINE") && frame.header.contains("BRINGUP"));
+        let joined = frame.running_rows.join("\n");
+        assert!(joined.contains("papa:0") && joined.contains("colab-1:0") && joined.contains("Google Colab"));
+        assert!(!joined.contains(raw_uid), "raw UID must not appear in table cells: {joined}");
+
+        // Native hover tooltip on active Colab rental exposes full raw instance UID.
+        let layout = LiveLayout::compute_with_tabs(&frame, 24, live_st.tab_bar_rows());
+        let table_start = layout.header_y + layout.header_rows;
+        let tip = rentals_view::hover_tooltip(
+            &rframe,
+            &snap,
+            live_st.window,
+            24,
+            live_st.tab_bar_rows(),
+            4,
+            (table_start + 1) as u16,
+        )
+        .expect("hover on colab-1:0 row");
+        assert!(tip.lines.join("\n").contains(raw_uid));
+
+        // Tab -> Compile Queue, Shift+Tab -> GPUs, `1` -> GPU Queue.
+        live_st.handle_key(Key::TabNext, &frame, 24, 120);
+        assert_eq!(live_st.active_tab, COMPILE_TAB_ID);
+        live_st.handle_key(Key::TabPrev, &frame, 24, 120);
+        assert_eq!(live_st.active_tab, GPUS_TAB_ID);
+        live_st.handle_key(Key::TabSelect(0), &frame, 24, 120);
+        assert_eq!(live_st.active_tab, GPU_TAB_ID);
+        assert_eq!(live_st.prefs, saved_prefs);
     }
 }

@@ -724,6 +724,12 @@ pub struct ExternalGpuRegistration {
     /// Unix timestamp when this remote machine rental began (falls back to `registered_at` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rented_since: Option<f64>,
+    /// Optional human-friendly short machine alias requested by the provider (e.g. `"colab-1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_alias: Option<String>,
+    /// Optional Unix timestamp when VM/container provisioning started before registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_started_at: Option<f64>,
     /// False (default, fail-closed) for untrusted external hosts (rented clouds): only OpSec jobs may run.
     /// True for trusted external hosts owned/controlled by the user: admits both OpSec and non-OpSec jobs.
     #[serde(default)]
@@ -781,6 +787,8 @@ impl ExternalGpuRegistration {
             host_ram_total_bytes: None,
             host_ram_used_bytes: None,
             rented_since: None,
+            machine_alias: None,
+            provision_started_at: None,
             trusted: false,
             interruptible: false,
             prefer_busy: true,
@@ -824,6 +832,8 @@ impl ExternalGpuRegistration {
             host_ram_total_bytes: None,
             host_ram_used_bytes: None,
             rented_since: None,
+            machine_alias: None,
+            provision_started_at: None,
             trusted: true,
             interruptible: false,
             prefer_busy: true,
@@ -866,6 +876,16 @@ impl ExternalGpuRegistration {
 
     pub fn with_rented_since(mut self, unix_secs: Option<f64>) -> Self {
         self.rented_since = unix_secs;
+        self
+    }
+
+    pub fn with_machine_alias(mut self, alias: Option<impl Into<String>>) -> Self {
+        self.machine_alias = alias.map(Into::into);
+        self
+    }
+
+    pub fn with_provision_started_at(mut self, unix_secs: Option<f64>) -> Self {
+        self.provision_started_at = unix_secs;
         self
     }
 
@@ -1332,6 +1352,8 @@ pub struct ExternalGpuView {
     pub gpu_id: String,
     pub provider: String,
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_alias: Option<String>,
     pub device_ordinal: u32,
     pub name: String,
     pub gpu_class: String,

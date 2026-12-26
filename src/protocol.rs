@@ -1101,6 +1101,13 @@ impl TerminalStatus {
 }
 
 impl OwnJob {
+    /// True when this job is OpSec-cleared (allowed to run on untrusted external GPUs).
+    pub fn is_opsec(&self) -> bool {
+        self.execution_target
+            .as_ref()
+            .is_some_and(ExecutionTarget::effective_opsec)
+    }
+
     /// What the holder must read about its grants: each broken GPU usage contract rule (deduplicated with xN),
     /// each operational alert, then each card loss.
     pub fn warnings(&self, holder: &str) -> Vec<String> {
@@ -1767,6 +1774,12 @@ pub struct Status {
     /// Viewer's own disk-backed pending/deferred/checkpointed work items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_work: Vec<PendingWorkView>,
+    /// Short display alias of the local host machine (e.g. `"papa"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_alias: Option<String>,
+    /// Live and historical GPU rental accounting snapshot for host viewers (`GPUs` tab / `gpu-run gpus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rentals: Option<crate::switch::rentals::RentalsSnapshot>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----

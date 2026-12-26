@@ -11,6 +11,7 @@ pub mod front_end;
 pub mod fixtures;
 pub mod git_meta;
 pub mod gpu;
+pub mod gpu_display;
 pub mod heap;
 pub mod hook;
 pub mod http;
@@ -31,6 +32,7 @@ pub mod proxy;
 #[cfg(feature = "python")]
 mod python;
 pub mod relay;
+pub mod rentals_view;
 #[cfg(test)]
 pub mod roles;
 pub mod runner;
