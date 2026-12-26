@@ -1230,6 +1230,9 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
         return;
     };
     job.assigned_gpu = None;
+    if let Some(place) = &mut job.place {
+        place.clear_prepared_target();
+    }
     job.state = JobState::Running;
     job.started_at = Some(now_unix());
     job.runs += 1;
@@ -1264,6 +1267,9 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
             return;
         };
         job.assigned_gpu = Some(gpu_id.clone());
+        if let Some(place) = &mut job.place {
+            place.clear_prepared_target();
+        }
         job.state = JobState::Running;
         job.started_at = Some(now_unix());
         job.runs += 1;
@@ -2334,6 +2340,9 @@ pub fn finish_run(
         return;
     };
     run_ended(d, job);
+    if let Some(place) = &mut job.place {
+        place.clear_prepared_target();
+    }
     let finished_ts = now_unix();
     let assigned_label = external.clone().or_else(|| Some("local".into()));
     let yielded = job.spec.cooperative && exit == Some(76) && job.end_reason.is_none();
@@ -2488,6 +2497,9 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             return;
         }
         run_ended(d, job);
+        if let Some(place) = &mut job.place {
+            place.clear_prepared_target();
+        }
         let was_running = matches!(job.state, JobState::Running | JobState::Stopping);
         let external = job.assigned_gpu.clone();
         let handle = job.handle.clone();
@@ -8613,6 +8625,145 @@ mod tests {
                         "local-hardware-incompatible allow_local=true place {id} must wake via external lookahead"
                     );
                 }
+            }
+
+            #[test]
+            fn multi_gpu_same_machine_handover_admits_onto_free_sibling_and_clears_prepared_target() {
+                use crate::protocol::{
+                    ExecutionTarget, ExternalGpuRegistration, ExternalGpuState, ReadyFigures,
+                };
+                use tokio::sync::mpsc;
+
+                let (d, _dir) = daemon(serde_json::json!({
+                    "preparation_places": 4,
+                    "preparation_memory_throttle": false,
+                }));
+                let t0 = Instant::now();
+                let uid = match SIDE {
+                    Side::Host(u) => u,
+                    Side::Container => 1000,
+                };
+                let (tx_m, _rx_m) = mpsc::unbounded_channel();
+                let (tx_o, _rx_o) = mpsc::unbounded_channel();
+
+                let make_reg = |gpu_id: &str, provider: &str, inst: &str, ord: u32| {
+                    let mut reg = ExternalGpuRegistration::untrusted_opsec(
+                        gpu_id,
+                        provider,
+                        inst,
+                        ord,
+                        "NVIDIA RTX PRO 6000 Blackwell",
+                        [12, 0],
+                        96 * GIB,
+                        serde_json::json!({"host": format!("{inst}.internal"), "port": 22000 + ord}),
+                    );
+                    reg.verify_on_release = false;
+                    reg
+                };
+
+                d.with(|s| {
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        1,
+                        uid,
+                        tx_m.clone(),
+                        make_reg("m-host:0", "colab", "gpu-g4-s-multi", 0),
+                    )
+                    .unwrap();
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        1,
+                        uid,
+                        tx_m.clone(),
+                        make_reg("m-host:1", "colab", "gpu-g4-s-multi", 1),
+                    )
+                    .unwrap();
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        2,
+                        uid,
+                        tx_o.clone(),
+                        make_reg("a-other:0", "vast", "other-cold", 0),
+                    )
+                    .unwrap();
+                });
+
+                let ext_only = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    opsec: Some(true),
+                    ..Default::default()
+                };
+                let make_spec = |gpu_id: Option<&str>| {
+                    let mut t = ext_only.clone();
+                    t.gpu_id = gpu_id.map(str::to_string);
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        execution_target: Some(t),
+                        ..spec(Some("uid-1000"))
+                    }
+                };
+
+                // Occupy all 3 GPUs initially.
+                let (h0, _) = enter(&d, SIDE, make_spec(Some("m-host:0")), false, None);
+                let (h1, _) = enter(&d, SIDE, make_spec(Some("m-host:1")), false, None);
+                let (ho, _) = enter(&d, SIDE, make_spec(Some("a-other:0")), false, None);
+                d.with(|s| schedule_at(&d, s, t0));
+                for id in [h0, h1, ho] {
+                    assert_eq!(d.with(|s| s.job(SIDE, id).unwrap().state), JobState::Running);
+                }
+
+                // Queue a place that can run on any external GPU; wake it onto m-host:0 explicitly
+                // (or via lookahead) and verify `prepared_machine` is `colab-gpu-g4-s-multi`.
+                let (p_id, _p_rx) = enter(&d, SIDE, make_spec(None), true, None);
+                d.with(|s| {
+                    // Make a-other:0 Draining briefly so lookahead assigns m-host:0.
+                    s.external_gpus.get_mut("a-other:0").unwrap().state = ExternalGpuState::Draining;
+                    schedule_at(&d, s, t0);
+                    let job = s.job(SIDE, p_id).unwrap();
+                    let p = job.place.as_ref().unwrap();
+                    assert_eq!(p.prepared_gpu_id.as_deref(), Some("m-host:0"));
+                    assert_eq!(p.prepared_machine.as_deref(), Some("colab-gpu-g4-s-multi"));
+                    assert_eq!(job.prepared_machine_label().as_deref(), Some("colab-gpu-g4-s-multi"));
+
+                    // Bring a-other:0 back to Ready, mark p_id Ready, and free BOTH m-host:1 and a-other:0
+                    // while m-host:0 stays busy!
+                    s.external_gpus.get_mut("a-other:0").unwrap().state = ExternalGpuState::Ready;
+                    crate::switch::preparation::ready(
+                        s.job_mut(SIDE, p_id).unwrap(),
+                        ReadyFigures {
+                            vram: 0,
+                            expected_runtime_secs: Some(60),
+                            max_runtime_secs: None,
+                            shutdown_grace_secs: Some(5.0),
+                        },
+                    )
+                    .unwrap();
+                    finish_run(&d, s, SIDE, h1, Some(0), None);
+                    finish_run(&d, s, SIDE, ho, Some(0), None);
+                    schedule_at(&d, s, t0 + Duration::from_secs(1));
+
+                    let admitted = s.job(SIDE, p_id).unwrap();
+                    assert_eq!(admitted.state, JobState::Running);
+                    assert_eq!(
+                        admitted.assigned_gpu.as_deref(),
+                        Some("m-host:1"),
+                        "ready job prepared on m-host:0 must immediately admit onto free sibling m-host:1 ahead of a-other:0"
+                    );
+                    assert_eq!(admitted.prepared_machine_label(), None);
+                    let p_after = admitted.place.as_ref().unwrap();
+                    assert_eq!(p_after.target, None);
+                    assert_eq!(p_after.prepared_gpu_id, None);
+                    assert_eq!(p_after.prepared_provider, None);
+                    assert_eq!(p_after.prepared_instance_id, None);
+                    assert_eq!(p_after.prepared_machine, None);
+                });
             }
         }
     }

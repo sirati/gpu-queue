@@ -7,9 +7,9 @@ use crate::cells::{printable, printable_cow, width};
 use crate::live::Page;
 use crate::live_config::{ColId, ColumnPref, LivePrefs};
 use crate::protocol::{
-    format_priority, now_unix, Card, Category, ExternalGpuView, ExternalPluginView, HostMemory,
-    JobKind, JobState, JobTiming, LineKind, Mode, OtherJob, OwnJob, PluginAlign, PluginTabView,
-    Status, Telemetry, TerminalStatus, ThrottleCause, TurnReceipt,
+    format_machine_id, format_priority, now_unix, Card, Category, ExternalGpuView,
+    ExternalPluginView, HostMemory, JobKind, JobState, JobTiming, LineKind, Mode, OtherJob, OwnJob,
+    PluginAlign, PluginTabView, Status, Telemetry, TerminalStatus, ThrottleCause, TurnReceipt,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -741,6 +741,7 @@ pub fn receipt_own_job(j: &OwnJob, r: &TurnReceipt) -> OwnJob {
         reason: None,
         blocker: None,
         assigned_gpu: r.assigned_gpu.clone(),
+        prepared_machine: None,
         turn_receipts: Vec::new(),
         ..j.clone()
     }
@@ -1033,6 +1034,13 @@ fn device_cell(j: &OwnJob, short: bool) -> String {
         }
         return if short { trunc_16(gpu) } else { gpu.clone() };
     }
+    if let Some(machine) = &j.prepared_machine {
+        return if short {
+            trunc_16(machine)
+        } else {
+            machine.clone()
+        };
+    }
     match &j.execution_target {
         Some(t) if t.allow_external && t.allow_local => "auto".into(),
         Some(t) if t.allow_external => match &t.gpu_id {
@@ -1163,13 +1171,7 @@ fn external_machines_panel(gpus: &[ExternalGpuView], jobs: &[OwnJob]) -> Vec<Str
                 .cmp(&b.device_ordinal)
                 .then_with(|| a.gpu_id.cmp(&b.gpu_id))
         });
-        let machine_label = if instance_id.starts_with(&format!("{provider}-"))
-            || instance_id.starts_with(&format!("{provider}:"))
-        {
-            instance_id.clone()
-        } else {
-            format!("{provider}-{instance_id}")
-        };
+        let machine_label = format_machine_id(&provider, &instance_id);
         let ram_used = slots
             .iter()
             .filter_map(|g| g.host_ram_used_bytes)
@@ -2079,6 +2081,9 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
             if full.as_ref() != displayed {
                 lines.push(format!("state: {full}"));
             }
+            if let Some(machine) = &j.prepared_machine {
+                lines.push(format!("prepared on: {machine}"));
+            }
             if let Some(prep) = &j.preparation {
                 if let Some(waiting) = prep.waiting.as_deref().filter(|w| !w.is_empty()) {
                     lines.push(format!("waiting: {waiting}"));
@@ -2129,6 +2134,9 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
             if let Some(gpu) = &j.assigned_gpu {
                 lines.push(format!("assigned: {gpu}"));
             }
+            if let Some(machine) = &j.prepared_machine {
+                lines.push(format!("prepared: {machine}"));
+            }
             if let Some(t) = &j.execution_target {
                 if let Some(r) = &t.runner {
                     lines.push(format!("runner:   {r}"));
@@ -2168,7 +2176,10 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
                     lines.push(format!("pinned:   {id}"));
                 }
             }
-            (short || lines.len() > 1 || j.assigned_gpu.as_deref().is_some_and(|g| g != displayed))
+            (short
+                || lines.len() > 1
+                || j.assigned_gpu.as_deref().is_some_and(|g| g != displayed)
+                || j.prepared_machine.is_some())
                 .then(|| Tooltip {
                     title: Some("DEVICE".into()),
                     lines: if lines.is_empty() {
@@ -2241,6 +2252,9 @@ fn own_cell_tooltip(j: &OwnJob, col: &ColumnPref, show_command: bool) -> Option<
         ColId::Prep => {
             let total = prep_seconds(j)?;
             let mut lines = vec![format!("total prep: {total:.2} s")];
+            if let Some(machine) = &j.prepared_machine {
+                lines.push(format!("machine:    {machine}"));
+            }
             if let Some(p) = &j.preparation {
                 if let Some(told) = p.told_at {
                     let end = p
@@ -3529,5 +3543,110 @@ mod tests {
         assert!(hist[1].contains("opsec"), "{}", hist[1]);
         assert!(hist[2].contains("no"), "{}", hist[2]);
         assert!(!hist[3].contains("opsec"), "{}", hist[3]);
+    }
+
+    #[test]
+    fn device_column_and_tooltips_show_prepared_remote_machine_for_preparing_and_ready_jobs() {
+        use crate::protocol::{ExecutionTarget, PreparationView};
+
+        let now = now_unix();
+        let target = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            prefer_external: Some(true),
+            opsec: Some(true),
+            ..Default::default()
+        };
+        let machine = format_machine_id("colab", "gpu-g4-s-abc12345");
+        assert_eq!(machine, "colab-gpu-g4-s-abc12345");
+
+        let mut untold = own(1, JobState::Queued);
+        untold.position = Some(3);
+        untold.execution_target = Some(target.clone());
+        untold.preparation = Some(PreparationView {
+            told_at: None,
+            ready_at: None,
+            waiting: None,
+            parked: false,
+            stalled: false,
+        });
+
+        let mut preparing = own(2, JobState::Queued);
+        preparing.position = Some(2);
+        preparing.execution_target = Some(target.clone());
+        preparing.prepared_machine = Some(machine.clone());
+        preparing.preparation = Some(PreparationView {
+            told_at: Some(now - 8.0),
+            ready_at: None,
+            waiting: None,
+            parked: false,
+            stalled: false,
+        });
+
+        let mut ready = own(3, JobState::Queued);
+        ready.position = Some(1);
+        ready.execution_target = Some(ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: false,
+            allow_external: true,
+            opsec: Some(true),
+            ..Default::default()
+        });
+        ready.prepared_machine = Some(machine.clone());
+        ready.preparation = Some(PreparationView {
+            told_at: Some(100.0),
+            ready_at: Some(115.0),
+            waiting: None,
+            parked: false,
+            stalled: false,
+        });
+
+        let mut running = own(4, JobState::Running);
+        running.assigned_gpu = Some("colab-gpu-g4-s-abc12345:1".into());
+        running.prepared_machine = Some("should-be-ignored-once-assigned".into());
+        running.execution_target = Some(target);
+
+        assert_eq!(device_cell(&untold, false), "auto");
+        assert_eq!(device_cell(&preparing, false), "colab-gpu-g4-s-abc12345");
+        assert_eq!(device_cell(&preparing, true), "colab-gpu-g4-s-a");
+        assert_eq!(device_cell(&ready, false), "colab-gpu-g4-s-abc12345");
+        assert_eq!(device_cell(&ready, true), "colab-gpu-g4-s-a");
+        assert_eq!(device_cell(&running, false), "colab-gpu-g4-s-abc12345:1");
+
+        let s = with_card(status(vec![untold, preparing, ready, running], Vec::new()));
+        let full_prefs = LivePrefs::default();
+        let dev_tip = cell_tooltip(&s, false, &full_prefs, &RowKey::Own(2), ColId::Device).unwrap();
+        assert!(
+            dev_tip.lines.iter().any(|l| l == "prepared: colab-gpu-g4-s-abc12345"),
+            "{:?}",
+            dev_tip.lines
+        );
+        let prep_tip = cell_tooltip(&s, false, &full_prefs, &RowKey::Own(3), ColId::Prep).unwrap();
+        assert!(
+            prep_tip.lines.iter().any(|l| l == "machine:    colab-gpu-g4-s-abc12345"),
+            "{:?}",
+            prep_tip.lines
+        );
+        let state_tip =
+            cell_tooltip(&s, false, &full_prefs, &RowKey::Own(2), ColId::State).unwrap();
+        assert!(
+            state_tip
+                .lines
+                .iter()
+                .any(|l| l == "prepared on: colab-gpu-g4-s-abc12345"),
+            "{:?}",
+            state_tip.lines
+        );
+
+        let mut short_prefs = LivePrefs::default();
+        short_prefs.toggle_all_short();
+        let short_tip =
+            cell_tooltip(&s, false, &short_prefs, &RowKey::Own(3), ColId::Device).unwrap();
+        assert!(
+            short_tip.lines.iter().any(|l| l == "prepared: colab-gpu-g4-s-abc12345"),
+            "{:?}",
+            short_tip.lines
+        );
     }
 }

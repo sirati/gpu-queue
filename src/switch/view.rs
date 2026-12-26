@@ -258,6 +258,7 @@ fn own_job_with_title(
         reason: j.reason.clone(),
         blocker: j.blocker.clone(),
         assigned_gpu: j.assigned_gpu_label(),
+        prepared_machine: j.prepared_machine_label(),
         execution_target: j.spec.execution_target.clone(),
         turn_receipts: j.turn_receipts.clone(),
     }

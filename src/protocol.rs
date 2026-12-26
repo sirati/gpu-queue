@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 
 pub use gpu_switch_provider::protocol::{
-    default_host_socket_path, format_gpu_id, infer_gpu_class, normalize_gpu_class,
-    parse_compute_cap, sanitize_gpu_id_segment, truncate_note, validate_gpu_id_token, Category,
-    ClassDemand, ExecutionTarget, ExternalGpuJobSummary, ExternalGpuProcess,
-    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
-    ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
-    ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
-    JobState, MachineBilling, Mode, PluginAlign, PluginTabView, PluginTableColumn, ProviderCmd,
-    ProviderEvent, QueueDemand, COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH,
-    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
+    default_host_socket_path, format_gpu_id, format_machine_id, infer_gpu_class,
+    normalize_gpu_class, parse_compute_cap, sanitize_gpu_id_segment, truncate_note,
+    validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalGpuJobSummary,
+    ExternalGpuProcess, ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate,
+    ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
+    ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
+    GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
+    PluginTableColumn, ProviderCmd, ProviderEvent, QueueDemand, COLD_START_DEFAULT_SECS,
+    DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER,
+    QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1248,6 +1249,10 @@ pub struct OwnJob {
     /// Assigned GPU ID once admitted (`"local"` or an external `gpu_id`); None while queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_gpu: Option<String>,
+    /// Canonical remote machine display ID where a queued place is currently preparing or ready
+    /// (matching the remote GPU panel's `MACHINE` column); None once admitted, terminal, or local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_machine: Option<String>,
     /// Execution routing target declared by this job (owner-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<ExecutionTarget>,

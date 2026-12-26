@@ -62,6 +62,7 @@ pub fn own(id: u64, state: JobState) -> OwnJob {
         reason: None,
         blocker: None,
         assigned_gpu: None,
+        prepared_machine: None,
         execution_target: None,
         turn_receipts: Vec::new(),
     }

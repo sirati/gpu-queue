@@ -384,6 +384,18 @@ impl Job {
         }
     }
 
+    /// Canonical remote machine display ID where a queued place is currently preparing or ready
+    /// (pre-staged into remote host RAM); None once admitted, terminal, untold, parked, or local.
+    pub fn prepared_machine_label(&self) -> Option<String> {
+        if self.state != JobState::Queued {
+            return None;
+        }
+        self.place
+            .as_ref()
+            .filter(|p| p.told() && !p.parked)
+            .and_then(|p| p.prepared_machine_id())
+    }
+
     /// Appends a receipt for a turn that just ended via cooperative yield or preemption.
     pub fn record_turn_receipt(
         &mut self,

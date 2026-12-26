@@ -59,6 +59,9 @@ impl Journal {
         }
         if let Some(target) = &telling.target {
             value["target_gpu_id"] = json!(target.gpu_id);
+            if let Some(machine) = target.machine_id() {
+                value["target_machine"] = json!(machine);
+            }
         }
         value["prepare_lead_secs"] = json!(telling.prepare_lead_secs);
         value

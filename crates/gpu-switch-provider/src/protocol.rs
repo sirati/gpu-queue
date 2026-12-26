@@ -193,6 +193,33 @@ impl GpuAssignment {
             endpoint: None,
         }
     }
+
+    /// Canonical remote machine display ID for external assignments, matching the `MACHINE`
+    /// column of the remote GPU panel. Returns `None` for local assignments.
+    pub fn machine_id(&self) -> Option<String> {
+        if self.location != GpuLocation::External {
+            return None;
+        }
+        match (self.provider.as_deref(), self.instance_id.as_deref()) {
+            (Some(provider), Some(instance_id)) if !instance_id.trim().is_empty() => {
+                Some(format_machine_id(provider, instance_id))
+            }
+            (None, Some(instance_id)) if !instance_id.trim().is_empty() => {
+                Some(instance_id.trim().to_string())
+            }
+            _ => {
+                let base = self
+                    .gpu_id
+                    .rsplit_once(':')
+                    .filter(|(_, tail)| {
+                        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .map(|(head, _)| head)
+                    .unwrap_or(&self.gpu_id);
+                (!base.is_empty()).then(|| base.to_string())
+            }
+        }
+    }
 }
 
 /// Optional execution routing and GPU hardware affinity policy on a job/lease.
@@ -450,6 +477,22 @@ pub fn sanitize_gpu_id_segment(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Formats the canonical remote machine display ID (`"<provider>-<instance_id>"`, without
+/// duplicating `"<provider>-"` or `"<provider>:"` when `instance_id` already starts with it).
+/// Shared between the remote GPU panel's `MACHINE` column and queued remote jobs' `DEVICE` column.
+pub fn format_machine_id(provider: &str, instance_id: &str) -> String {
+    let prov = provider.trim();
+    let inst = instance_id.trim();
+    if prov.is_empty()
+        || inst.starts_with(&format!("{prov}-"))
+        || inst.starts_with(&format!("{prov}:"))
+    {
+        inst.to_string()
+    } else {
+        format!("{prov}-{inst}")
+    }
 }
 
 /// Formats a canonical external `gpu_id` token (`"<provider>-<instance>:<ordinal>"`) guaranteed to
@@ -1485,5 +1528,51 @@ mod tests {
                 demand_by_class: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn machine_id_formatting_and_gpu_assignment_instance_id_round_trip() {
+        assert_eq!(format_machine_id("colab", "g4"), "colab-g4");
+        assert_eq!(
+            format_machine_id("colab", "gpu-g4-s-1234"),
+            "colab-gpu-g4-s-1234"
+        );
+        assert_eq!(
+            format_machine_id("colab", "colab-gpu-g4-s-1234"),
+            "colab-gpu-g4-s-1234"
+        );
+        assert_eq!(format_machine_id("vast", "vast:99"), "vast:99");
+        assert_eq!(format_machine_id("owned", "lan-box2"), "owned-lan-box2");
+        assert_eq!(format_machine_id("", "box-1"), "box-1");
+
+        let ext = GpuAssignment {
+            gpu_id: "colab-gpu-g4-s-1234:1".into(),
+            location: GpuLocation::External,
+            provider: Some("colab".into()),
+            instance_id: Some("gpu-g4-s-1234".into()),
+            device_ordinal: Some(1),
+            endpoint: Some(serde_json::json!({"host": "10.0.0.1"})),
+        };
+        assert_eq!(ext.machine_id().as_deref(), Some("colab-gpu-g4-s-1234"));
+        let val = serde_json::to_value(&ext).unwrap();
+        assert_eq!(val["instance_id"], "gpu-g4-s-1234");
+        let decoded: GpuAssignment = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded, ext);
+
+        // Legacy JSON without `instance_id` still deserializes and derives machine_id cleanly.
+        let legacy: GpuAssignment = serde_json::from_value(serde_json::json!({
+            "gpu_id": "vast-42:0",
+            "location": "external",
+            "provider": "vast"
+        }))
+        .unwrap();
+        assert_eq!(legacy.instance_id, None);
+        assert_eq!(legacy.machine_id().as_deref(), Some("vast-42"));
+
+        assert_eq!(GpuAssignment::local().machine_id(), None);
+        assert!(serde_json::to_value(GpuAssignment::local())
+            .unwrap()
+            .get("instance_id")
+            .is_none());
     }
 }

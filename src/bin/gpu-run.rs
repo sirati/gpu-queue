@@ -1417,7 +1417,12 @@ fn print_job(j: &OwnJob, show_command: bool) {
             } else {
                 "in progress"
             };
-            println!("pre-GPU preparation: {prep:.3}s ({status})");
+            match &j.prepared_machine {
+                Some(machine) => {
+                    println!("pre-GPU preparation: {prep:.3}s ({status}, machine: {machine})")
+                }
+                None => println!("pre-GPU preparation: {prep:.3}s ({status})"),
+            }
         }
     }
     if let Some(t) = &j.timing {
@@ -1458,6 +1463,8 @@ fn print_job(j: &OwnJob, show_command: bool) {
     );
     if let Some(gpu) = &j.assigned_gpu {
         println!("device: {gpu}");
+    } else if let Some(machine) = &j.prepared_machine {
+        println!("device: {machine} ({})", display_state(j));
     }
     if let Some(t) = &j.execution_target {
         let mut parts = Vec::new();

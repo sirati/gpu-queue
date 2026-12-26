@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    infer_gpu_class, normalize_gpu_class, now_unix, validate_gpu_id_token, AlertKind, Category,
-    ClassDemand, DeviceLoss, ExternalGpuJobSummary, ExternalGpuProcess, ExternalGpuRegistration,
-    ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView, ExternalJobAction,
-    ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate, ExternalPluginTabUpdate,
-    ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation, JobAlert, JobState,
-    MachineBilling, Mode, PluginTabView, PluginTableColumn, ProviderEvent, Sig,
+    format_machine_id, infer_gpu_class, normalize_gpu_class, now_unix, validate_gpu_id_token,
+    AlertKind, Category, ClassDemand, DeviceLoss, ExternalGpuJobSummary, ExternalGpuProcess,
+    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
+    ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
+    ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
+    JobAlert, JobState, MachineBilling, Mode, PluginTabView, PluginTableColumn, ProviderEvent, Sig,
     QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use crate::switch::daemon::Daemon;
@@ -435,6 +435,10 @@ impl ExternalGpu {
             pcie_bw_gbps: self.pcie_bw_gbps,
             trusted: self.trusted,
         }
+    }
+
+    pub fn machine_id(&self) -> String {
+        format_machine_id(&self.provider, &self.instance_id)
     }
 
     pub fn assignment(&self) -> GpuAssignment {
@@ -1904,12 +1908,45 @@ fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
         published: now,
         cause: format!("external GPU {gpu_id} lost: {reason}"),
     };
+    let remaining_sibling: Option<GpuAssignment> = s
+        .external_gpus
+        .values()
+        .filter(|g| g.provider == gpu.provider && g.instance_id == gpu.instance_id)
+        .min_by_key(|g| (g.active_conn().is_none(), g.device_ordinal, g.gpu_id.clone()))
+        .map(ExternalGpu::assignment);
     let mut affected = Vec::new();
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
         if job.state == JobState::Queued {
             if let Some(place) = job.place.as_mut() {
-                if place.target.as_ref().is_some_and(|t| t.gpu_id == gpu_id) {
-                    place.target = None;
+                let same_machine = place.prepared_host()
+                    == Some((gpu.provider.as_str(), gpu.instance_id.as_str()));
+                let same_gpu = place.prepared_gpu_hint() == Some(gpu_id)
+                    || place.target.as_ref().is_some_and(|t| t.gpu_id == gpu_id);
+                if same_machine || same_gpu {
+                    match &remaining_sibling {
+                        Some(sib) => {
+                            // Keep machine-level preparation metadata intact while at least one
+                            // sibling GPU with the same `(provider, instance_id)` stays registered.
+                            if place.prepared_provider.is_none() {
+                                place.prepared_provider = Some(gpu.provider.clone());
+                            }
+                            if place.prepared_instance_id.is_none() {
+                                place.prepared_instance_id = Some(gpu.instance_id.clone());
+                            }
+                            if place.prepared_machine.is_none() {
+                                place.prepared_machine = Some(gpu.machine_id());
+                            }
+                            if place.prepared_gpu_id.as_deref() == Some(gpu_id) {
+                                place.prepared_gpu_id = None;
+                            }
+                            if place.target.as_ref().is_some_and(|t| t.gpu_id == gpu_id) {
+                                place.target = Some(sib.clone());
+                            }
+                        }
+                        None => {
+                            place.clear_prepared_target();
+                        }
+                    }
                 }
             }
         }
@@ -2008,36 +2045,51 @@ pub fn has_waiter_for_gpu(s: &State, gpu_id: &str) -> bool {
 
 /// Chooses the best matching free external GPU for `job`.
 /// When `prefer_busy_only` is true, considers only `prefer_busy` external GPUs.
-/// Deterministic tie-break: `prefer_busy` first, then lower `cost_per_hour` (owned/unmetered = 0.0), then `gpu_id`.
+/// Ranking:
+/// 1. `same_machine_rank`: `0` for any free GPU on the exact `(provider, instance_id)` where `job`
+///    prepared (enabling zero-WAN sibling-GPU handover across `:0`, `:1`, ..., `:N-1`), `1` otherwise.
+/// 2. `prefer_busy` (`true` before `false`).
+/// 3. Lower `cost_per_hour` (owned/unmetered = `0.0`).
+/// 4. `same_gpu_hint_rank`: `0` if `gpu_id == prepared_gpu_id`, `1` otherwise (late tie-breaker
+///    among simultaneously free GPUs on the same machine).
+/// 5. Deterministic `gpu_id` order.
 pub fn pick_external_gpu(s: &State, job: &Job, prefer_busy_only: bool) -> Option<String> {
-    let hinted_gpu = job
+    let prepared_gpu = job.place.as_ref().and_then(|p| p.prepared_gpu_hint());
+    let prepared_host = job
         .place
         .as_ref()
-        .and_then(|p| p.target.as_ref())
-        .map(|t| t.gpu_id.as_str());
-    let hinted_instance = job
-        .place
-        .as_ref()
-        .and_then(|p| p.target.as_ref())
-        .and_then(|t| Some((t.provider.as_deref()?, t.instance_id.as_deref()?)));
+        .and_then(|p| p.prepared_host())
+        .or_else(|| {
+            prepared_gpu
+                .and_then(|gid| s.external_gpus.get(gid))
+                .map(|g| (g.provider.as_str(), g.instance_id.as_str()))
+        });
+    let rank = |gpu: &ExternalGpu| {
+        let same_machine_rank: u8 =
+            if prepared_host == Some((gpu.provider.as_str(), gpu.instance_id.as_str())) {
+                0
+            } else {
+                1
+            };
+        let same_gpu_hint_rank: u8 = if prepared_gpu == Some(gpu.gpu_id.as_str()) {
+            0
+        } else {
+            1
+        };
+        let cost = gpu.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);
+        (same_machine_rank, !gpu.prefer_busy, cost, same_gpu_hint_rank)
+    };
     s.external_gpus
         .values()
         .filter(|gpu| !prefer_busy_only || gpu.prefer_busy)
         .filter(|gpu| gpu.matches_job(s, job) && gpu.room_fits(s, job))
         .min_by(|a, b| {
-            let a_exact = hinted_gpu == Some(a.gpu_id.as_str());
-            let b_exact = hinted_gpu == Some(b.gpu_id.as_str());
-            let a_same_host = hinted_instance == Some((a.provider.as_str(), a.instance_id.as_str()));
-            let b_same_host = hinted_instance == Some((b.provider.as_str(), b.instance_id.as_str()));
-            b.prefer_busy
-                .cmp(&a.prefer_busy)
-                .then_with(|| b_exact.cmp(&a_exact))
-                .then_with(|| b_same_host.cmp(&a_same_host))
-                .then_with(|| {
-                    let pa = a.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);
-                    let pb = b.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);
-                    pa.total_cmp(&pb)
-                })
+            let (am, apb, ac, ag) = rank(a);
+            let (bm, bpb, bc, bg) = rank(b);
+            am.cmp(&bm)
+                .then_with(|| apb.cmp(&bpb))
+                .then_with(|| ac.total_cmp(&bc))
+                .then_with(|| ag.cmp(&bg))
                 .then_with(|| a.gpu_id.cmp(&b.gpu_id))
         })
         .map(|gpu| gpu.gpu_id.clone())
@@ -3019,6 +3071,308 @@ mod tests {
             assert_eq!(snap.no_vram_seconds, 0.0);
             assert_eq!(snap.no_utilisation_seconds, 0.0);
             assert!(job.police.used_compute);
+        });
+    }
+
+    #[test]
+    fn prepared_remote_machine_tracks_lifecycle_sibling_unregister_and_same_machine_admission() {
+        use crate::protocol::{
+            ExecutionTarget, ExternalGpuRegistration, ExternalGpuState, JobSpec, MachineBilling,
+            Mode, ReadyFigures,
+        };
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::preparation;
+
+        let side = Side::Host(1000);
+        let (d, _dir) = daemon(serde_json::json!({
+            "preparation_places": 4,
+            "preparation_memory_throttle": false,
+            "external_preparation_places_per_gpu": 4,
+        }));
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let t0 = Instant::now();
+
+        let make_reg = |gpu_id: &str,
+                        provider: &str,
+                        instance_id: &str,
+                        ord: u32,
+                        prefer_busy: bool,
+                        cost: Option<f64>| {
+            let mut reg = ExternalGpuRegistration::untrusted_opsec(
+                gpu_id,
+                provider,
+                instance_id,
+                ord,
+                "NVIDIA RTX PRO 6000 Blackwell",
+                [12, 0],
+                96u64 << 30,
+                serde_json::json!({"host": format!("{instance_id}.internal"), "port": 22000 + ord}),
+            );
+            reg.prefer_busy = prefer_busy;
+            reg.verify_on_release = false;
+            reg.billing = cost.map(|c| MachineBilling {
+                account: "acc".into(),
+                unit: "USD".into(),
+                cost_per_hour: c,
+                remaining_budget: Some(100.0),
+                spent: None,
+            });
+            reg
+        };
+
+        // Machine M has 2 GPUs (`m:0`, `m:1`) with `prefer_busy=false` and cost $4/hr.
+        // Machine Other (`a-other:0`) sorts lexicographically earlier, is cheaper ($1/hr), AND has `prefer_busy=true`!
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx1.clone(), make_reg("m:0", "colab", "gpu-g4-s-pair", 0, false, Some(4.0))).unwrap();
+            register_gpu(&d, s, 1, 1000, tx1.clone(), make_reg("m:1", "colab", "gpu-g4-s-pair", 1, false, Some(4.0))).unwrap();
+            register_gpu(&d, s, 2, 1000, tx2.clone(), make_reg("a-other:0", "vast", "other-1", 0, true, Some(1.0))).unwrap();
+
+            // Verify ExternalGpu::assignment() populates instance_id cleanly.
+            let a0 = s.external_gpus.get("m:0").unwrap().assignment();
+            assert_eq!(a0.provider.as_deref(), Some("colab"));
+            assert_eq!(a0.instance_id.as_deref(), Some("gpu-g4-s-pair"));
+            assert_eq!(a0.machine_id().as_deref(), Some("colab-gpu-g4-s-pair"));
+            assert_eq!(s.external_gpus.get("m:0").unwrap().machine_id(), "colab-gpu-g4-s-pair");
+        });
+
+        let auto_target = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            prefer_external: Some(true),
+            opsec: Some(true),
+            ..Default::default()
+        };
+
+        // Occupy `m:0` and `a-other:0` (and keep `m:1` occupied initially) so lookahead wakes a place on `m:0`.
+        let make_job = |target: ExecutionTarget| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            expected_runtime_secs: Some(60),
+            execution_target: Some(target),
+            ..spec(Some("uid-1000"))
+        };
+        let (hold_m0, _) = enter(&d, side, make_job(auto_target.clone()), false, None);
+        let (hold_m1, _) = enter(&d, side, make_job(auto_target.clone()), false, None);
+        let (hold_other, _) = enter(&d, side, make_job(auto_target.clone()), false, None);
+        d.with(|s| {
+            for (id, gid) in [(hold_m0, "m:0"), (hold_m1, "m:1"), (hold_other, "a-other:0")] {
+                let j = s.job_mut(side, id).unwrap();
+                j.state = JobState::Running;
+                j.assigned_gpu = Some(gid.into());
+                j.runs = 1;
+            }
+        });
+
+        // Enter a hybrid (`auto`) place and record its external preparation on `m:0`.
+        let (place_id, _) = enter(&d, side, make_job(auto_target.clone()), true, None);
+        d.with(|s| {
+            let assign_m0 = s.external_gpus.get("m:0").unwrap().assignment();
+            let job = s.job_mut(side, place_id).unwrap();
+            let p = job.place.as_mut().unwrap();
+            p.told_at = Some(now_unix());
+            p.told_instant = Some(t0);
+            p.set_prepared_target(Some(assign_m0));
+
+            // 1. Place fields + OwnJob view + JSON + DEVICE column while `preparing`.
+            assert_eq!(p.prepared_gpu_id.as_deref(), Some("m:0"));
+            assert_eq!(p.prepared_provider.as_deref(), Some("colab"));
+            assert_eq!(p.prepared_instance_id.as_deref(), Some("gpu-g4-s-pair"));
+            assert_eq!(p.prepared_machine.as_deref(), Some("colab-gpu-g4-s-pair"));
+            let own = crate::switch::view::own_job_of(s, side, s.job(side, place_id).unwrap());
+            assert_eq!(own.prepared_machine.as_deref(), Some("colab-gpu-g4-s-pair"));
+            let json_val = serde_json::to_value(&own).unwrap();
+            assert_eq!(json_val["prepared_machine"], "colab-gpu-g4-s-pair");
+            let status_view = crate::switch::view::status(&d, s, side, None, t0);
+            let panel_text = crate::status_view::panel(&status_view).join("\n");
+            assert!(panel_text.contains("colab-gpu-g4-s-pair"), "{panel_text}");
+            let table_text = crate::status_view::jobs(&status_view, false, crate::status_view::Listing::Whole).join("\n");
+            let row = table_text
+                .lines()
+                .find(|l| l.contains(&format!("execution-{}", own.handle)))
+                .unwrap_or_else(|| panic!("missing row for {} in:\n{table_text}", own.handle));
+            assert!(
+                row.contains("preparing") && row.contains("colab-gpu-g4-s-pair") && !row.contains(" auto "),
+                "preparing remote job must show machine in DEVICE, not auto: {row}"
+            );
+
+            // 2. Mark Ready: DEVICE still shows remote machine (`colab-gpu-g4-s-pair`).
+            preparation::ready(
+                s.job_mut(side, place_id).unwrap(),
+                ReadyFigures {
+                    vram: 0,
+                    expected_runtime_secs: Some(60),
+                    max_runtime_secs: None,
+                    shutdown_grace_secs: Some(5.0),
+                },
+            )
+            .unwrap();
+            let own_ready = crate::switch::view::own_job_of(s, side, s.job(side, place_id).unwrap());
+            assert_eq!(own_ready.prepared_machine.as_deref(), Some("colab-gpu-g4-s-pair"));
+            assert_eq!(crate::status_view::display_state(&own_ready), "ready");
+            let status_ready = crate::switch::view::status(&d, s, side, None, t0);
+            let table_ready = crate::status_view::jobs(&status_ready, false, crate::status_view::Listing::Whole).join("\n");
+            let ready_row = table_ready
+                .lines()
+                .find(|l| l.contains(&format!("execution-{}", own_ready.handle)))
+                .unwrap_or_else(|| panic!("missing ready row for {} in:\n{table_ready}", own_ready.handle));
+            assert!(
+                ready_row.contains("ready") && ready_row.contains("colab-gpu-g4-s-pair") && !ready_row.contains(" auto "),
+                "ready remote job must show machine in DEVICE, not auto: {ready_row}"
+            );
+
+            // 3. Multi-GPU same-machine admission: free `m:1` AND `a-other:0` while `m:0` stays busy.
+            //    Even though `a-other:0` has prefer_busy=true, lower cost, and earlier gpu_id,
+            //    `m:1` (same machine as `m:0`) MUST win (same_machine_rank = 0 < 1)!
+            s.job_mut(side, hold_m1).unwrap().state = JobState::Done;
+            s.job_mut(side, hold_other).unwrap().state = JobState::Done;
+            let picked = pick_external_gpu(s, s.job(side, place_id).unwrap(), false);
+            assert_eq!(
+                picked.as_deref(),
+                Some("m:1"),
+                "job prepared on m:0 must admit onto free sibling m:1 ahead of cold a-other:0"
+            );
+
+            // 4. When BOTH `m:0` and `m:1` on the same machine are free, same_gpu_hint_rank breaks tie to `m:0`.
+            s.job_mut(side, hold_m0).unwrap().state = JobState::Done;
+            let picked_both = pick_external_gpu(s, s.job(side, place_id).unwrap(), false);
+            assert_eq!(
+                picked_both.as_deref(),
+                Some("m:0"),
+                "when both sibling GPUs on the same machine are free, hint tie-breaker prefers m:0"
+            );
+
+            // 5. Unregister `m:0` while sibling `m:1` remains registered: machine target MUST be preserved,
+            //    stale `prepared_gpu_id` cleared, and `m:1` STILL beats `a-other:0`!
+            unregister_gpu(&d, s, 1, 1000, "m:0", "gpu 0 down").unwrap();
+            let p_after_m0 = s.job(side, place_id).unwrap().place.as_ref().unwrap();
+            assert_eq!(p_after_m0.prepared_gpu_id, None);
+            assert_eq!(p_after_m0.prepared_provider.as_deref(), Some("colab"));
+            assert_eq!(p_after_m0.prepared_instance_id.as_deref(), Some("gpu-g4-s-pair"));
+            assert_eq!(p_after_m0.prepared_machine.as_deref(), Some("colab-gpu-g4-s-pair"));
+            assert_eq!(
+                p_after_m0.target.as_ref().map(|t| t.gpu_id.as_str()),
+                Some("m:1"),
+                "replay target retargets to live sibling GPU"
+            );
+            assert_eq!(
+                pick_external_gpu(s, s.job(side, place_id).unwrap(), false).as_deref(),
+                Some("m:1"),
+                "preserved machine metadata still ranks sibling m:1 ahead of cold a-other:0"
+            );
+
+            // 6. Unregister last GPU `m:1` on machine M: ZERO GPUs remain -> ALL prepared fields clear!
+            unregister_gpu(&d, s, 1, 1000, "m:1", "machine terminated").unwrap();
+            let p_after_m1 = s.job(side, place_id).unwrap().place.as_ref().unwrap();
+            assert_eq!(p_after_m1.target, None);
+            assert_eq!(p_after_m1.prepared_gpu_id, None);
+            assert_eq!(p_after_m1.prepared_provider, None);
+            assert_eq!(p_after_m1.prepared_instance_id, None);
+            assert_eq!(p_after_m1.prepared_machine, None);
+            let own_cleared = crate::switch::view::own_job_of(s, side, s.job(side, place_id).unwrap());
+            assert_eq!(own_cleared.prepared_machine, None);
+            assert!(serde_json::to_value(&own_cleared).unwrap().get("prepared_machine").is_none());
+            // Falls back cleanly to remaining external GPU `a-other:0`.
+            assert_eq!(
+                pick_external_gpu(s, s.job(side, place_id).unwrap(), false).as_deref(),
+                Some("a-other:0")
+            );
+        });
+
+        // 7. Parking a told external place clears prepared target fields.
+        let (park_id, _) = enter(&d, side, make_job(auto_target.clone()), true, None);
+        d.with(|s| {
+            let assign_other = s.external_gpus.get("a-other:0").unwrap().assignment();
+            let j = s.job_mut(side, park_id).unwrap();
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(now_unix());
+            p.set_prepared_target(Some(assign_other));
+            assert_eq!(j.prepared_machine_label().as_deref(), Some("vast-other-1"));
+            preparation::wait(j, "host claim queued".into(), true).unwrap();
+            assert!(j.place.as_ref().unwrap().parked);
+            assert_eq!(j.place.as_ref().unwrap().prepared_machine, None);
+            assert_eq!(j.place.as_ref().unwrap().target, None);
+            assert_eq!(j.prepared_machine_label(), None);
+        });
+
+        // 8. Multi-GPU `ext_used` / `machine_used` lookahead budget accounting:
+        //    Register a 2-GPU machine (128 GiB total, 100 GiB used -> 28 GiB free - 16 GiB reserve = 12 GiB usable ->
+        //    6 GiB/GPU -> 1 slot/GPU, 2 slots/machine). Prepare 1 job on :0, then drain :0 while :1 stays Ready:
+        //    `:1` becomes sole active GPU (12 GiB / 4 GiB = 3 slots), and the job already staged on the machine
+        //    counts as 1 used against `:1` so exactly 2 additional jobs wake (total 3 staged on the machine).
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        d.with(|s| {
+            // Clear prior queued jobs and `a-other:0` so only the 2-GPU machine participates in lookahead.
+            disconnect_provider(&d, s, 2);
+            crate::switch::daemon::end_job(&d, s, side, place_id, JobState::Cancelled, "cleanup".into());
+            crate::switch::daemon::end_job(&d, s, side, park_id, JobState::Cancelled, "cleanup".into());
+            for ord in [0u32, 1u32] {
+                let mut reg = make_reg(&format!("pair:{ord}"), "vast", "pair-ram", ord, true, None);
+                reg.host_ram_total_bytes = Some(128u64 << 30);
+                reg.host_ram_used_bytes = Some(100u64 << 30);
+                register_gpu(&d, s, 3, 1000, tx3.clone(), reg).unwrap();
+            }
+        });
+        let ext_only = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: false,
+            allow_external: true,
+            opsec: Some(true),
+            ..Default::default()
+        };
+        let (busy0, _) = enter(&d, side, make_job(ext_only.clone()), false, None);
+        let (busy1, _) = enter(&d, side, make_job(ext_only.clone()), false, None);
+        let mut q_ids = Vec::new();
+        for _ in 0..5 {
+            q_ids.push(enter(&d, side, make_job(ext_only.clone()), true, None).0);
+        }
+        d.with(|s| {
+            s.job_mut(side, busy0).unwrap().state = JobState::Running;
+            s.job_mut(side, busy0).unwrap().assigned_gpu = Some("pair:0".into());
+            s.job_mut(side, busy1).unwrap().state = JobState::Running;
+            s.job_mut(side, busy1).unwrap().assigned_gpu = Some("pair:1".into());
+
+            // Both GPUs Ready: 1 slot each -> 2 places wake (1 on pair:0, 1 on pair:1), both showing machine `vast-pair-ram`.
+            preparation::tell(&d, s, t0);
+            let woken: Vec<(u64, Option<String>, Option<String>)> = q_ids
+                .iter()
+                .filter_map(|&id| {
+                    let p = s.job(side, id).unwrap().place.as_ref().unwrap();
+                    p.told().then(|| (id, p.prepared_gpu_id.clone(), p.prepared_machine.clone()))
+                })
+                .collect();
+            assert_eq!(woken.len(), 2, "2-GPU tight-RAM machine wakes 1 per GPU: {woken:?}");
+            assert_eq!(woken[0].1.as_deref(), Some("pair:0"));
+            assert_eq!(woken[1].1.as_deref(), Some("pair:1"));
+            assert_eq!(woken[0].2.as_deref(), Some("vast-pair-ram"));
+            assert_eq!(woken[1].2.as_deref(), Some("vast-pair-ram"));
+
+            // Drain `pair:0`: now `pair:1` is the sole accepting GPU (12 GiB usable -> cap = 3).
+            // The 2 jobs ALREADY staged on `vast-pair-ram` (1 hinted `pair:0`, 1 hinted `pair:1`) must BOTH
+            // count against `vast-pair-ram`'s budget, so ONLY 1 more job wakes (bringing total staged to 3, not 4!).
+            s.external_gpus.get_mut("pair:0").unwrap().state = ExternalGpuState::Draining;
+            preparation::tell(&d, s, t0);
+            let woken_after_drain: Vec<u64> = q_ids
+                .iter()
+                .copied()
+                .filter(|&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                .collect();
+            assert_eq!(
+                woken_after_drain.len(),
+                3,
+                "staged job from draining sibling pair:0 must still count against pair-ram budget: {woken_after_drain:?}"
+            );
+            assert_eq!(
+                s.job(side, woken_after_drain[2])
+                    .unwrap()
+                    .place
+                    .as_ref()
+                    .unwrap()
+                    .prepared_gpu_id
+                    .as_deref(),
+                Some("pair:1")
+            );
         });
     }
 }

@@ -51,6 +51,20 @@ pub struct Place {
     /// Persisted in `state.json` so reattaching clients receive the same target on replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<GpuAssignment>,
+    /// Hint GPU ID assigned when external lookahead woke this place (e.g. `"colab-g4:0"`).
+    /// Cleared if that specific GPU unregisters while sibling GPUs on the same machine remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_gpu_id: Option<String>,
+    /// Provider name of the remote machine where this place is preparing or staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_provider: Option<String>,
+    /// Instance ID of the remote machine where this place is preparing or staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_instance_id: Option<String>,
+    /// Canonical remote machine display ID (`format_machine_id(provider, instance_id)`),
+    /// matching the remote GPU panel's `MACHINE` column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_machine: Option<String>,
     /// Auto-parked after blocking runnable ready jobs for `preparation_stall_secs`; never persisted across
     /// restarts so a reattached place gets a fresh grace window.
     #[serde(skip)]
@@ -71,6 +85,94 @@ pub struct Place {
 impl Place {
     pub fn told(&self) -> bool {
         self.told_at.is_some()
+    }
+    pub fn set_prepared_target(&mut self, target: Option<GpuAssignment>) {
+        self.target = target;
+        match self
+            .target
+            .as_ref()
+            .filter(|t| t.location == GpuLocation::External)
+        {
+            Some(t) => {
+                self.prepared_gpu_id = Some(t.gpu_id.clone());
+                self.prepared_provider = t.provider.clone();
+                self.prepared_instance_id = t.instance_id.clone();
+                self.prepared_machine = t.machine_id();
+            }
+            None => {
+                self.prepared_gpu_id = None;
+                self.prepared_provider = None;
+                self.prepared_instance_id = None;
+                self.prepared_machine = None;
+            }
+        }
+    }
+    pub fn clear_prepared_target(&mut self) {
+        self.target = None;
+        self.prepared_gpu_id = None;
+        self.prepared_provider = None;
+        self.prepared_instance_id = None;
+        self.prepared_machine = None;
+    }
+    /// True when this place has an active external preparation target or machine assignment.
+    pub fn is_external_prepared(&self) -> bool {
+        self.prepared_machine.is_some()
+            || self.prepared_instance_id.is_some()
+            || self.prepared_gpu_id.is_some()
+            || self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.location == GpuLocation::External)
+    }
+    /// Remote `(provider, instance_id)` where this place is preparing or staged, falling back to
+    /// legacy persisted `target` fields when `prepared_*` were absent on disk.
+    pub fn prepared_host(&self) -> Option<(&str, &str)> {
+        match (
+            self.prepared_provider.as_deref(),
+            self.prepared_instance_id.as_deref(),
+        ) {
+            (Some(provider), Some(instance_id)) => Some((provider, instance_id)),
+            _ => self
+                .target
+                .as_ref()
+                .filter(|t| t.location == GpuLocation::External)
+                .and_then(|t| Some((t.provider.as_deref()?, t.instance_id.as_deref()?))),
+        }
+    }
+    /// Specific remote GPU ID hinted at telling time, if still active. When machine-level
+    /// `prepared_*` fields are populated, `prepared_gpu_id` is authoritative (so clearing it when
+    /// `:0` unregisters does not fall back to a retargeted sibling `target`).
+    pub fn prepared_gpu_hint(&self) -> Option<&str> {
+        if self.prepared_gpu_id.is_some()
+            || self.prepared_provider.is_some()
+            || self.prepared_instance_id.is_some()
+            || self.prepared_machine.is_some()
+        {
+            self.prepared_gpu_id.as_deref()
+        } else {
+            self.target
+                .as_ref()
+                .filter(|t| t.location == GpuLocation::External)
+                .map(|t| t.gpu_id.as_str())
+        }
+    }
+    /// Canonical remote machine display ID (`format_machine_id(provider, instance_id)`), falling
+    /// back to `target.machine_id()` for legacy checkpoints restored without `prepared_machine`.
+    pub fn prepared_machine_id(&self) -> Option<String> {
+        self.prepared_machine
+            .clone()
+            .or_else(|| {
+                match (
+                    self.prepared_provider.as_deref(),
+                    self.prepared_instance_id.as_deref(),
+                ) {
+                    (Some(p), Some(i)) if !i.trim().is_empty() => {
+                        Some(crate::protocol::format_machine_id(p, i))
+                    }
+                    _ => None,
+                }
+            })
+            .or_else(|| self.target.as_ref().and_then(GpuAssignment::machine_id))
     }
     pub fn told_age_secs(&self, now: Instant, now_ts: f64) -> Option<f64> {
         if let Some(inst) = self.told_instant {
@@ -1566,10 +1668,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     };
     let is_external_targeted = |j: &Job| {
         !super::external::local_eligible(s, j)
-            || j.place
-                .as_ref()
-                .and_then(|p| p.target.as_ref())
-                .is_some_and(|t| t.location == GpuLocation::External)
+            || j.place.as_ref().is_some_and(Place::is_external_prepared)
     };
     let now_ts = now_unix();
     let line = s.line();
@@ -1664,6 +1763,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         && (places > 0 || per_share > 0);
     let mut ext_capacity: HashMap<String, usize> = HashMap::new();
     let mut ext_used: HashMap<String, usize> = HashMap::new();
+    let mut machine_capacity: HashMap<(String, String), usize> = HashMap::new();
+    let mut machine_used: HashMap<(String, String), usize> = HashMap::new();
     if external_lookahead_enabled {
         let mut sibling_counts: HashMap<(&str, &str), usize> = HashMap::new();
         for gpu in s.external_gpus.values().filter(|g| g.accepts_lookahead_now()) {
@@ -1680,9 +1781,15 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             if cap > 0 {
                 ext_capacity.insert(gpu.gpu_id.clone(), cap);
                 ext_used.insert(gpu.gpu_id.clone(), 0);
+                let host = (gpu.provider.clone(), gpu.instance_id.clone());
+                *machine_capacity.entry(host.clone()).or_default() += cap;
+                machine_used.entry(host).or_default();
             }
         }
-        // Credit already-told/ready queued places with an explicit external target first.
+        // Credit already-told/ready queued places with an explicit external machine/target first.
+        // Multi-GPU machines share one host-RAM lookahead budget: count each staged job against its
+        // machine's total budget and credit the hinted GPU if it accepts lookahead, otherwise credit
+        // the least-filled accepting sibling GPU on that same `(provider, instance_id)`.
         for (_, entry) in s.line() {
             let Entry::Job(side, id) = entry else {
                 continue;
@@ -1694,18 +1801,56 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let Some(place) = job
                 .place
                 .as_ref()
-                .filter(|p| p.told() && !p.parked && !p.stalled)
+                .filter(|p| p.told() && !p.parked && !p.stalled && p.is_external_prepared())
             else {
                 continue;
             };
-            if let Some(target) = &place.target {
-                if let Some(used) = ext_used.get_mut(&target.gpu_id) {
+            let hinted_gpu = place.prepared_gpu_hint();
+            let host: Option<(String, String)> = place
+                .prepared_host()
+                .map(|(p, i)| (p.to_string(), i.to_string()))
+                .or_else(|| {
+                    hinted_gpu
+                        .and_then(|gid| s.external_gpus.get(gid))
+                        .map(|g| (g.provider.clone(), g.instance_id.clone()))
+                });
+            let Some(host) = host else {
+                continue;
+            };
+            if !machine_capacity.contains_key(&host) {
+                continue;
+            }
+            if let Some(m_used) = machine_used.get_mut(&host) {
+                *m_used = m_used.saturating_add(1);
+            }
+            if let Some(gid) = hinted_gpu.filter(|gid| ext_used.contains_key(*gid)) {
+                if let Some(used) = ext_used.get_mut(gid) {
+                    *used = used.saturating_add(1);
+                }
+            } else if let Some(sib_id) = s
+                .external_gpus
+                .values()
+                .filter(|g| {
+                    g.provider == host.0
+                        && g.instance_id == host.1
+                        && ext_used.contains_key(&g.gpu_id)
+                })
+                .min_by_key(|g| {
+                    (
+                        ext_used.get(&g.gpu_id).copied().unwrap_or(0),
+                        g.device_ordinal,
+                        g.gpu_id.clone(),
+                    )
+                })
+                .map(|g| g.gpu_id.clone())
+            {
+                if let Some(used) = ext_used.get_mut(&sib_id) {
                     *used = used.saturating_add(1);
                 }
             }
         }
-        // Credit already-told allow_external places without an explicit target (e.g. legacy or
-        // locally-woken hybrid places) against the least-filled matching external GPU.
+        // Credit already-told allow_external places without an explicit external machine/target
+        // (e.g. legacy or locally-woken hybrid places) against the least-filled matching external GPU.
         for (_, entry) in s.line() {
             let Entry::Job(side, id) = entry else {
                 continue;
@@ -1721,16 +1866,19 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             else {
                 continue;
             };
-            if place.target.is_some() {
+            if place.is_external_prepared() {
                 continue;
             }
-            if let Some(gpu_id) = s
+            if let Some((gpu_id, host)) = s
                 .external_gpus
                 .values()
                 .filter(|g| {
                     let used = ext_used.get(&g.gpu_id).copied().unwrap_or(0);
                     let cap = ext_capacity.get(&g.gpu_id).copied().unwrap_or(0);
-                    used < cap && g.matches_lookahead(s, job)
+                    let m_key = (g.provider.clone(), g.instance_id.clone());
+                    let m_used = machine_used.get(&m_key).copied().unwrap_or(0);
+                    let m_cap = machine_capacity.get(&m_key).copied().unwrap_or(0);
+                    used < cap && m_used < m_cap && g.matches_lookahead(s, job)
                 })
                 .min_by_key(|g| {
                     (
@@ -1738,10 +1886,13 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                         g.gpu_id.clone(),
                     )
                 })
-                .map(|g| g.gpu_id.clone())
+                .map(|g| (g.gpu_id.clone(), (g.provider.clone(), g.instance_id.clone())))
             {
                 if let Some(used) = ext_used.get_mut(&gpu_id) {
                     *used = used.saturating_add(1);
+                }
+                if let Some(m_used) = machine_used.get_mut(&host) {
+                    *m_used = m_used.saturating_add(1);
                 }
             }
         }
@@ -1773,6 +1924,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                              untold: &mut HashMap<(Side, u64), Blocker>,
                              already_told: &mut HashSet<(Side, u64)>,
                              ext_used: &mut HashMap<String, usize>,
+                             machine_used: &mut HashMap<(String, String), usize>,
                              total_preparing_host_bytes: &mut u64| {
         if ext_capacity.is_empty() {
             return;
@@ -1803,7 +1955,11 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 .filter(|g| {
                     let used = ext_used.get(&g.gpu_id).copied().unwrap_or(0);
                     let cap = ext_capacity.get(&g.gpu_id).copied().unwrap_or(0);
+                    let m_key = (g.provider.clone(), g.instance_id.clone());
+                    let m_used = machine_used.get(&m_key).copied().unwrap_or(0);
+                    let m_cap = machine_capacity.get(&m_key).copied().unwrap_or(0);
                     used < cap
+                        && m_used < m_cap
                         && (!require_prefer_busy || g.prefer_busy)
                         && g.matches_lookahead(s, job)
                 })
@@ -1824,6 +1980,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 continue;
             };
             let gpu_id = gpu.gpu_id.clone();
+            let host_key = (gpu.provider.clone(), gpu.instance_id.clone());
             let cap = ext_capacity.get(&gpu_id).copied().unwrap_or(0);
             let is_free_now = gpu.state.admits_new() && gpu.room_fits(s, job);
             let next_local_bytes = external_job_local_bytes(job);
@@ -1837,6 +1994,9 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 total_preparing_host_bytes.saturating_add(next_local_bytes);
             if let Some(used) = ext_used.get_mut(&gpu_id) {
                 *used = used.saturating_add(1);
+            }
+            if let Some(m_used) = machine_used.get_mut(&host_key) {
+                *m_used = m_used.saturating_add(1);
             }
             already_told.insert((side, id));
             untold.remove(&(side, id));
@@ -1869,6 +2029,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         &mut untold,
         &mut already_told,
         &mut ext_used,
+        &mut machine_used,
         &mut total_preparing_host_bytes,
     );
 
@@ -2428,6 +2589,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         &mut untold,
         &mut already_told,
         &mut ext_used,
+        &mut machine_used,
         &mut total_preparing_host_bytes,
     );
     let mut records = Vec::new();
@@ -2436,7 +2598,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         let place = job.place.as_mut().expect("a place");
         place.told_at = Some(now_unix());
         place.told_instant = Some(now);
-        place.target = telling.target.clone();
+        place.set_prepared_target(telling.target.clone());
         place.told_in_wave0 = telling.target.is_none() && !job.spec.idle_only && telling.wave == 0;
         d.keep();
         records.push(super::journal::Journal::told_entry(job, telling));
@@ -2585,6 +2747,9 @@ pub fn wait(job: &mut Job, reason: String, parked: bool) -> Result<(), String> {
     let place = told(job)?;
     let reason: String = reason.lines().next().unwrap_or("").chars().take(200).collect();
     place.parked = parked && !reason.is_empty();
+    if place.parked {
+        place.clear_prepared_target();
+    }
     if reason.is_empty() {
         place.stalled = false;
         place.blocking_since = None;
@@ -2603,6 +2768,9 @@ pub fn summary(job: &Job) -> Option<serde_json::Value> {
         });
         if let Some(target) = &place.target {
             summary["target"] = serde_json::json!(target);
+        }
+        if let Some(machine) = place.prepared_machine_id() {
+            summary["prepared_machine"] = serde_json::json!(machine);
         }
         summary
     })
