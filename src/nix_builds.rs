@@ -20,6 +20,142 @@ use serde::{Deserialize, Serialize};
 /// Default runtime directory holding active Nix build state JSON files.
 pub const DEFAULT_NIX_ACTIVE_BUILDS_DIR: &str = "/run/nix-active-builds";
 
+/// Nix `ActivityType` / `ResultType` constants from `nix/util/logging.hh` (Nix 2.35).
+pub const NIX_ACT_COPY_PATH: u64 = 100;
+pub const NIX_ACT_COPY_PATHS: u64 = 103;
+pub const NIX_ACT_BUILD: u64 = 105;
+pub const NIX_RES_BUILD_LOG_LINE: u64 = 101;
+pub const NIX_RES_SET_PHASE: u64 = 104;
+
+fn is_http_store_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
+/// Parses a Nix `--log-format internal-json` (`@nix {...}`) stderr line emitted by
+/// `nix __build-remote` and returns the new remote-build phase (`"connecting"`,
+/// `"upload-wait"`, `"uploading"`, `"building"`, or `"downloading"`), if any.
+///
+/// Uses `current_phase` to prevent backwards transitions (e.g. a `copying path` line during
+/// output download never overwrites `"downloading"` back to `"uploading"`).
+pub fn detect_phase_from_nix_log(
+    trimmed: &str,
+    current_phase: Option<&str>,
+) -> Option<&'static str> {
+    let payload = trimmed.strip_prefix("@nix ")?;
+    let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
+    let action = parsed
+        .as_ref()
+        .and_then(|v| v.get("action"))
+        .and_then(|s| s.as_str());
+    let act_type = parsed
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|t| t.as_u64());
+    let fields = parsed
+        .as_ref()
+        .and_then(|v| v.get("fields"))
+        .and_then(|f| f.as_array());
+
+    let text_owned: String;
+    let haystack = if let Some(ref v) = parsed {
+        let mut parts = Vec::new();
+        for key in ["text", "msg", "raw_msg"] {
+            if let Some(s) = v.get(key).and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(s);
+            }
+        }
+        if parts.is_empty() {
+            ""
+        } else {
+            text_owned = parts.join(" ");
+            &text_owned
+        }
+    } else {
+        payload
+    };
+    let lower = haystack.to_ascii_lowercase();
+    let is_building = current_phase == Some("building");
+    let is_downloading = current_phase == Some("downloading");
+
+    // 1. Explicit download markers (never regress once downloading).
+    if lower.contains("copying outputs") {
+        return Some("downloading");
+    }
+    if action == Some("start") && act_type == Some(NIX_ACT_COPY_PATH) {
+        if is_downloading {
+            return Some("downloading");
+        }
+        let src_store = fields.and_then(|f| f.get(1)).and_then(|v| v.as_str());
+        let dst_store = fields.and_then(|f| f.get(2)).and_then(|v| v.as_str());
+        if dst_store == Some("local") && src_store.is_some_and(|s| !is_http_store_uri(s)) {
+            return Some("downloading");
+        }
+        if is_building
+            && lower.contains(" from '")
+            && !lower.contains(" to '")
+            && !lower.contains("http://")
+            && !lower.contains("https://")
+        {
+            return Some("downloading");
+        }
+    }
+
+    // 2. Building markers (actBuild start, build log lines, stdenv setPhase, or text).
+    if !is_downloading {
+        if action == Some("start") && act_type == Some(NIX_ACT_BUILD) {
+            return Some("building");
+        }
+        if action == Some("setPhase") {
+            return Some("building");
+        }
+        if action == Some("result")
+            && matches!(act_type, Some(NIX_RES_BUILD_LOG_LINE | NIX_RES_SET_PHASE))
+        {
+            return Some("building");
+        }
+        if lower.contains("building '") || lower.contains("building \"") {
+            return Some("building");
+        }
+    }
+
+    // 3. Upload-wait, uploading, and connecting markers (never regress from building/downloading).
+    if !is_building && !is_downloading {
+        if lower.contains("waiting for the upload lock") {
+            return Some("upload-wait");
+        }
+        if lower.contains("copying dependencies") || lower.contains("hogging the upload lock") {
+            return Some("uploading");
+        }
+        if action == Some("start") && act_type == Some(NIX_ACT_COPY_PATH) {
+            let src_store = fields.and_then(|f| f.get(1)).and_then(|v| v.as_str());
+            if src_store == Some("local")
+                || lower.contains(" to '")
+                || (fields.is_none()
+                    && lower.contains("copying path")
+                    && !lower.contains(" from '"))
+            {
+                return Some("uploading");
+            }
+        }
+        if lower.contains("copying path") && lower.contains(" to '") {
+            return Some("uploading");
+        }
+        if action == Some("start")
+            && act_type == Some(NIX_ACT_COPY_PATHS)
+            && lower.contains("copying ")
+        {
+            return Some("uploading");
+        }
+        if lower.contains("connecting to '")
+            && matches!(current_phase, None | Some("connecting"))
+        {
+            return Some("connecting");
+        }
+    }
+
+    None
+}
+
 /// Environment variable overriding [`DEFAULT_NIX_ACTIVE_BUILDS_DIR`].
 pub const NIX_ACTIVE_BUILDS_DIR_ENV: &str = "NIX_ACTIVE_BUILDS_DIR";
 
@@ -938,5 +1074,180 @@ Host matthias-spider
         assert_eq!(live[2].drv_name, "queued-crate");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_nix_235_remote_build_phase_transitions() {
+        let mut phase = Some("connecting");
+
+        let step = |line: &str, phase: &mut Option<&'static str>| {
+            if let Some(next) = detect_phase_from_nix_log(line, *phase) {
+                *phase = Some(next);
+            }
+            *phase
+        };
+
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":1,"level":4,"parent":0,"text":"connecting to 'oxssh://sirati@10.210.1.16:2323'","type":0}"#,
+                &mut phase
+            ),
+            Some("connecting")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":2,"level":4,"parent":1,"text":"waiting for the upload lock to 'oxssh://sirati@10.210.1.16:2323'","type":0}"#,
+                &mut phase
+            ),
+            Some("upload-wait")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":3,"level":4,"parent":1,"text":"copying dependencies to 'oxssh://sirati@10.210.1.16:2323'","type":0}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/aaa-dep","local","oxssh://sirati@10.210.1.16:2323"],"id":4,"level":3,"parent":3,"text":"copying path '/nix/store/aaa-dep' to 'oxssh://sirati@10.210.1.16:2323'","type":100}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        // Remote Worker empty actBuilds(104)/actCopyPaths(103) and cache.nixos.org substitute queries stay uploading.
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":5,"level":0,"parent":1,"text":"","type":104}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":6,"level":0,"parent":1,"text":"","type":103}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/bbb-sub","https://cache.nixos.org","local"],"id":7,"level":3,"parent":6,"text":"copying path '/nix/store/bbb-sub' from 'https://cache.nixos.org'","type":100}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        // actBuild (type 105) flips to building.
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/ccc-pkg.drv","",1,1],"id":8,"level":3,"parent":1,"text":"building '/nix/store/ccc-pkg.drv'","type":105}"#,
+                &mut phase
+            ),
+            Some("building")
+        );
+        // copying outputs flips to downloading, and subsequent copy paths do NOT revert to uploading.
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":9,"level":4,"parent":1,"text":"copying outputs from 'oxssh://sirati@10.210.1.16:2323'","type":0}"#,
+                &mut phase
+            ),
+            Some("downloading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":10,"level":3,"parent":1,"text":"copying 1 paths","type":103}"#,
+                &mut phase
+            ),
+            Some("downloading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/ddd-out","oxssh://sirati@10.210.1.16:2323","local"],"id":11,"level":3,"parent":1,"text":"copying path '/nix/store/ddd-out' from 'oxssh://sirati@10.210.1.16:2323'","type":100}"#,
+                &mut phase
+            ),
+            Some("downloading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","id":12,"level":3,"parent":1,"text":"copying path '/nix/store/ddd-out' from 'oxssh://sirati@10.210.1.16:2323' to 'local'","type":100}"#,
+                &mut phase
+            ),
+            Some("downloading")
+        );
+    }
+
+    #[test]
+    fn detects_building_from_act_build_type_log_lines_and_set_phase_without_text() {
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"start","fields":["/nix/store/ccc-pkg.drv","",1,1],"id":8,"level":3,"parent":1,"text":"","type":105}"#,
+                Some("uploading")
+            ),
+            Some("building")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"start","id":8,"level":3,"parent":1,"type":105}"#,
+                Some("uploading")
+            ),
+            Some("building")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"result","fields":["compiling foo v0.1.0"],"id":8,"type":101}"#,
+                Some("uploading")
+            ),
+            Some("building")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"result","fields":["buildPhase"],"id":8,"type":104}"#,
+                Some("uploading")
+            ),
+            Some("building")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"setPhase","phase":"configurePhase"}"#,
+                Some("uploading")
+            ),
+            Some("building")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"result","fields":["trailing"],"id":8,"type":101}"#,
+                Some("downloading")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_upload_and_download_from_copy_path_when_talkative_lines_absent() {
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"start","fields":["/nix/store/aaa-dep","local","ssh-ng://hetzner3"],"id":4,"level":3,"parent":1,"text":"copying path '/nix/store/aaa-dep' to 'ssh-ng://hetzner3'","type":100}"#,
+                Some("connecting")
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"msg","level":3,"msg":"somebody is hogging the upload lock for 'oxssh://matthias-spider:2323', continuing..."}"#,
+                Some("upload-wait")
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"start","fields":["/nix/store/ddd-out","oxssh://sirati@10.210.1.16:2323","local"],"id":11,"level":3,"parent":1,"text":"copying path '/nix/store/ddd-out' from 'oxssh://sirati@10.210.1.16:2323'","type":100}"#,
+                Some("building")
+            ),
+            Some("downloading")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log("building '/nix/store/foo.drv'", Some("uploading")),
+            None
+        );
     }
 }

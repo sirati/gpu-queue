@@ -513,18 +513,49 @@ fn match_local_nix_build(
     None
 }
 
+fn is_syncing_nix_phase(phase: Option<&str>) -> bool {
+    let Some(p) = phase.map(str::trim) else {
+        return false;
+    };
+    p.eq_ignore_ascii_case("connecting")
+        || p.eq_ignore_ascii_case("uploading")
+        || p.eq_ignore_ascii_case("upload-wait")
+        || p.eq_ignore_ascii_case("downloading")
+        || p.eq_ignore_ascii_case("syncing")
+}
+
+fn is_syncing_nix_job(raw_state: &str, phase: Option<&str>) -> bool {
+    raw_state.trim().eq_ignore_ascii_case("syncing") || is_syncing_nix_phase(phase)
+}
+
+fn syncing_nix_type(phase: Option<&str>) -> String {
+    let Some(p) = phase.map(str::trim) else {
+        return "sync".into();
+    };
+    if p.eq_ignore_ascii_case("uploading") || p.eq_ignore_ascii_case("upload-wait") {
+        "upload".into()
+    } else if p.eq_ignore_ascii_case("downloading") {
+        "download".into()
+    } else if p.eq_ignore_ascii_case("connecting") {
+        "connect".into()
+    } else {
+        "sync".into()
+    }
+}
+
 fn collect_nix_rows(
     broker_status: Option<&Value>,
     local_nix_builds: &[ActiveNixBuild],
     now_secs: f64,
-) -> (Vec<NixRowEntry>, Vec<NixRowEntry>) {
+) -> (Vec<NixRowEntry>, Vec<NixRowEntry>, Vec<NixRowEntry>) {
     let mut running_entries: Vec<NixRowEntry> = Vec::new();
+    let mut syncing_entries: Vec<NixRowEntry> = Vec::new();
     let mut queued_entries: Vec<NixRowEntry> = Vec::new();
     let mut matched_local: HashSet<usize> = HashSet::new();
-    let mut seen_running_hashes: HashSet<String> = HashSet::new();
+    let mut seen_active_hashes: HashSet<String> = HashSet::new();
     let mut seen_queued_hashes: HashSet<String> = HashSet::new();
 
-    // 1. Running Nix builds from cute-remote-broker (enriched with local /run/nix-active-builds).
+    // 1. Active & syncing Nix builds from cute-remote-broker (enriched with local /run/nix-active-builds).
     if let Some(nix_jobs) = broker_status.and_then(|st| st["nix_jobs"].as_array()) {
         for j in nix_jobs {
             let matched_idx = match_local_nix_build(j, local_nix_builds, &matched_local, false);
@@ -537,6 +568,7 @@ fn collect_nix_rows(
             let raw_state = non_empty_str(&j["state"]).unwrap_or("running");
             let phase = non_empty_str(&j["phase"])
                 .or_else(|| matched.and_then(|b| b.phase.as_deref()).filter(|s| !s.is_empty()));
+            let syncing = is_syncing_nix_job(raw_state, phase);
             let state_cell = phase.unwrap_or(raw_state).to_string();
 
             let machine_uri = non_empty_str(&j["machine_uri"])
@@ -547,15 +579,31 @@ fn collect_nix_rows(
                 .or_else(|| machine_uri.map(nix_builds::backend_from_machine_uri))
                 .unwrap_or_else(|| "-".into());
 
-            let cpus = j["cpus"].as_f64().unwrap_or(0.0);
-            let kind = if cpus > 0.0 {
+            let cpus = if syncing {
+                0.0
+            } else {
+                j["cpus"].as_f64().unwrap_or(0.0)
+            };
+            let kind = if syncing {
+                syncing_nix_type(phase)
+            } else if cpus > 0.0 {
                 format!("build({cpus:.1}c)")
             } else {
                 "build".to_string()
             };
-            let rss = j["rss_bytes"].as_u64().unwrap_or(0);
-            let slots = j["slots"].as_u64().filter(|s| *s > 0);
-            let ram = if rss > 0 {
+            let rss = if syncing {
+                0
+            } else {
+                j["rss_bytes"].as_u64().unwrap_or(0)
+            };
+            let slots = if syncing {
+                None
+            } else {
+                j["slots"].as_u64().filter(|s| *s > 0)
+            };
+            let ram = if syncing {
+                "-".into()
+            } else if rss > 0 {
                 fmt_bytes(rss)
             } else if let Some(s) = slots {
                 format!("{s}c")
@@ -571,7 +619,7 @@ fn collect_nix_rows(
 
             let (drv_path, drv_hash, drv_name) = extract_drv_identity(j, matched);
             if let Some(ref h) = drv_hash {
-                seen_running_hashes.insert(h.clone());
+                seen_active_hashes.insert(h.clone());
             }
 
             let step_label = non_empty_str(&j["step_label"]).map(nix_builds::strip_nix_hashes_in_text);
@@ -631,7 +679,7 @@ fn collect_nix_rows(
                 &elapsed,
             );
 
-            running_entries.push(NixRowEntry {
+            let entry = NixRowEntry {
                 row: vec![
                     id,
                     "nix".into(),
@@ -644,7 +692,12 @@ fn collect_nix_rows(
                     label_cell,
                 ],
                 tooltip,
-            });
+            };
+            if syncing {
+                syncing_entries.push(entry);
+            } else {
+                running_entries.push(entry);
+            }
         }
     }
 
@@ -655,11 +708,11 @@ fn collect_nix_rows(
         {
             continue;
         }
-        if !b.drv_hash.is_empty() && seen_running_hashes.contains(&b.drv_hash) {
+        if !b.drv_hash.is_empty() && seen_active_hashes.contains(&b.drv_hash) {
             continue;
         }
         if !b.drv_hash.is_empty() {
-            seen_running_hashes.insert(b.drv_hash.clone());
+            seen_active_hashes.insert(b.drv_hash.clone());
         }
         let id = match b.kind {
             NixBuildKind::Remote => short_id(&format!("nix-r-{}", b.pid)),
@@ -673,7 +726,13 @@ fn collect_nix_rows(
             b.state.trim()
         };
         let phase = b.phase.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let syncing = is_syncing_nix_job(raw_state, phase);
         let state_cell = phase.unwrap_or(raw_state).to_string();
+        let kind = if syncing {
+            syncing_nix_type(phase)
+        } else {
+            "build".into()
+        };
         let elapsed = fmt_secs((now_secs - b.started_at).max(0.0));
         let clean_name = {
             let n = clean_drv_name(&b.drv_name);
@@ -706,20 +765,25 @@ fn collect_nix_rows(
             Some(b.pid),
             &elapsed,
         );
-        running_entries.push(NixRowEntry {
+        let entry = NixRowEntry {
             row: vec![
                 id,
                 "nix".into(),
                 state_cell,
                 backend,
-                "build".into(),
+                kind,
                 "-".into(),
                 "-".into(),
                 elapsed,
                 label_cell,
             ],
             tooltip,
-        });
+        };
+        if syncing {
+            syncing_entries.push(entry);
+        } else {
+            running_entries.push(entry);
+        }
     }
 
     // 3. Queued Nix builds from cute-remote-broker (`nix_queued_jobs`).
@@ -733,7 +797,7 @@ fn collect_nix_rows(
 
             let (drv_path, drv_hash, drv_name) = extract_drv_identity(j, matched);
             if let Some(ref h) = drv_hash {
-                if seen_running_hashes.contains(h) || seen_queued_hashes.contains(h) {
+                if seen_active_hashes.contains(h) || seen_queued_hashes.contains(h) {
                     continue;
                 }
                 seen_queued_hashes.insert(h.clone());
@@ -847,7 +911,7 @@ fn collect_nix_rows(
             continue;
         }
         if !b.drv_hash.is_empty()
-            && (seen_running_hashes.contains(&b.drv_hash)
+            && (seen_active_hashes.contains(&b.drv_hash)
                 || seen_queued_hashes.contains(&b.drv_hash))
         {
             continue;
@@ -915,7 +979,7 @@ fn collect_nix_rows(
         });
     }
 
-    (running_entries, queued_entries)
+    (running_entries, syncing_entries, queued_entries)
 }
 
 /// Pure projection from `doggy-compile` + `cute-remote-broker` JSON into a `PluginTabView`.
@@ -943,7 +1007,7 @@ pub fn build_compile_tab_with_nix(
         return None;
     }
 
-    let (nix_running_entries, nix_queued_entries) =
+    let (nix_running_entries, nix_syncing_entries, nix_queued_entries) =
         collect_nix_rows(broker_status, local_nix_builds, now_secs);
 
     let mut panel: Vec<String> = Vec::new();
@@ -993,17 +1057,30 @@ pub fn build_compile_tab_with_nix(
         let mlir_q = st["async_queued"].as_u64().unwrap_or(0);
         let exec_run = st["exec_running"].as_u64().unwrap_or(0);
         let exec_q = st["exec_queued"].as_u64().unwrap_or(0);
-        let nix_run = st["nix_running"]
+        let has_nix_jobs = st.get("nix_jobs").and_then(Value::as_array).is_some();
+        let nix_sync = st["nix_syncing"]
             .as_u64()
             .unwrap_or(0)
-            .max(nix_running_entries.len() as u64);
+            .max(nix_syncing_entries.len() as u64);
+        let nix_run = if st.get("nix_syncing").is_some() || !has_nix_jobs {
+            st["nix_running"]
+                .as_u64()
+                .unwrap_or(0)
+                .max(nix_running_entries.len() as u64)
+        } else {
+            nix_running_entries.len() as u64
+        };
         let nix_queued = st["nix_queued"]
             .as_u64()
             .unwrap_or(0)
             .max(nix_queued_entries.len() as u64);
         let nix_cores = st["nix_cpu_cores"].as_f64().unwrap_or(0.0);
-        let nix_part = if nix_run > 0 || nix_queued > 0 {
-            format!(", nix {nix_run} run / {nix_queued} queued ({nix_cores:.1}c)")
+        let nix_part = if nix_run > 0 || nix_sync > 0 || nix_queued > 0 {
+            if nix_sync > 0 {
+                format!(", nix {nix_run} run / {nix_sync} upload / {nix_queued} queued ({nix_cores:.1}c)")
+            } else {
+                format!(", nix {nix_run} run / {nix_queued} queued ({nix_cores:.1}c)")
+            }
         } else {
             String::new()
         };
@@ -1052,18 +1129,29 @@ pub fn build_compile_tab_with_nix(
                         format!("{in_flight}/{max_w}")
                     };
                     let nix_n = b["nix_running"].as_u64().unwrap_or(0);
+                    let nix_s = b["nix_syncing"].as_u64().unwrap_or(0);
                     let nix_c = b["nix_cpu_cores"].as_f64().unwrap_or(0.0);
                     let nix_occ = b["nix_occupied_slots"].as_u64().unwrap_or(0);
                     let ext_c = b["external_cpu_cores"].as_f64().unwrap_or(0.0);
-                    let nix_ext = if nix_n > 0 && ext_occ > nix_occ && ext_c > nix_c + 0.5 {
+                    let mut nix_ext = if nix_n > 0 && ext_occ > nix_occ && ext_c > nix_c + 0.5 {
                         format!("{nix_n} ({nix_c:.1}c) +ext")
                     } else if nix_n > 0 {
                         format!("{nix_n} ({nix_c:.1}c)")
                     } else if ext_occ > 0 {
                         format!("ext {ext_c:.1}c")
                     } else {
-                        "-".into()
+                        String::new()
                     };
+                    if nix_s > 0 {
+                        if nix_ext.is_empty() {
+                            nix_ext = format!("{nix_s}up");
+                        } else {
+                            nix_ext.push_str(&format!(" +{nix_s}up"));
+                        }
+                    }
+                    if nix_ext.is_empty() {
+                        nix_ext = "-".into();
+                    }
                     let load = b["remote_loadavg"]
                         .as_array()
                         .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)))
@@ -1104,9 +1192,17 @@ pub fn build_compile_tab_with_nix(
                 panel.extend(tbl.lines());
             }
         }
-    } else if !nix_running_entries.is_empty() || !nix_queued_entries.is_empty() {
+    } else if !nix_running_entries.is_empty()
+        || !nix_syncing_entries.is_empty()
+        || !nix_queued_entries.is_empty()
+    {
+        let upload_part = if !nix_syncing_entries.is_empty() {
+            format!(" / {} upload", nix_syncing_entries.len())
+        } else {
+            String::new()
+        };
         panel.push(format!(
-            "nix-active-builds: nix {} run / {} queued (0.0c)",
+            "nix-active-builds: nix {} run{upload_part} / {} queued (0.0c)",
             nix_running_entries.len(),
             nix_queued_entries.len(),
         ));
@@ -1128,6 +1224,13 @@ pub fn build_compile_tab_with_nix(
     let mut running_tooltips: Vec<Option<PluginTooltip>> = Vec::new();
     let mut body_rows: Vec<Vec<String>> = Vec::new();
     let mut body_tooltips: Vec<Option<PluginTooltip>> = Vec::new();
+
+    // Syncing Nix transfers (uploading / downloading / connecting) sit right below the running
+    // divider, before queued rows, without inflating active CPU builds.
+    for entry in nix_syncing_entries {
+        body_rows.push(entry.row);
+        body_tooltips.push(Some(entry.tooltip));
+    }
 
     // 1. Local doggy-compile jobs & host memory claims
     if let Some(loc) = local {
@@ -1858,23 +1961,25 @@ mod tests {
         let tab = build_compile_tab(None, Some(&broker_status), None, None, 200.0)
             .expect("tab built");
         let panel_text = tab.panel.join("\n");
-        assert!(panel_text.contains("nix 2 run / 0 queued (12.1c)"), "{panel_text}");
+        assert!(panel_text.contains("nix 1 run / 1 upload / 0 queued (12.1c)"), "{panel_text}");
         assert!(panel_text.contains("1+11/12"), "{panel_text}");
         assert!(panel_text.contains("1 (11.1c)"), "{panel_text}");
         assert!(panel_text.contains("0+8/24"), "{panel_text}");
         assert!(panel_text.contains("1 (1.0c) +ext"), "{panel_text}");
-        assert_eq!(tab.running_rows.len(), 2, "{:?}", tab.running_rows);
+        assert_eq!(tab.running_rows.len(), 1, "{:?}", tab.running_rows);
         assert_eq!(tab.running_rows[0][0], "nix-2335918");
         assert_eq!(tab.running_rows[0][1], "nix");
         assert_eq!(tab.running_rows[0][2], "running");
         assert_eq!(tab.running_rows[0][3], "hetzner3");
         assert_eq!(tab.running_rows[0][4], "build(11.1c)");
         assert_eq!(tab.running_rows[0][6], "512M");
-        assert_eq!(tab.running_rows[1][0], "nix-r-3439172");
-        assert_eq!(tab.running_rows[1][2], "syncing");
-        assert_eq!(tab.running_rows[1][3], "matthias-spider");
-        assert_eq!(tab.running_rows[1][6], "1c");
-        assert_eq!(tab.running_rows[1][8], "sirati-nixos#t3code-macos");
+        assert_eq!(tab.body_rows.len(), 1, "{:?}", tab.body_rows);
+        assert_eq!(tab.body_rows[0][0], "nix-r-3439172");
+        assert_eq!(tab.body_rows[0][2], "syncing");
+        assert_eq!(tab.body_rows[0][3], "matthias-spider");
+        assert_eq!(tab.body_rows[0][4], "sync");
+        assert_eq!(tab.body_rows[0][6], "-");
+        assert_eq!(tab.body_rows[0][8], "sirati-nixos#t3code-macos");
     }
 
     #[test]
@@ -2003,12 +2108,12 @@ mod tests {
         .expect("tab built");
 
         let panel_text = tab.panel.join("\n");
-        assert!(panel_text.contains("nix 2 run / 2 queued (8.5c)"), "{panel_text}");
+        assert!(panel_text.contains("nix 1 run / 1 upload / 2 queued (8.5c)"), "{panel_text}");
 
-        assert_eq!(tab.running_rows.len(), 2, "{:?}", tab.running_rows);
-        assert_eq!(tab.body_rows.len(), 2, "{:?}", tab.body_rows);
-        assert_eq!(tab.running_tooltips.len(), 2);
-        assert_eq!(tab.body_tooltips.len(), 2);
+        assert_eq!(tab.running_rows.len(), 1, "{:?}", tab.running_rows);
+        assert_eq!(tab.body_rows.len(), 3, "{:?}", tab.body_rows);
+        assert_eq!(tab.running_tooltips.len(), 1);
+        assert_eq!(tab.body_tooltips.len(), 3);
 
         // Table rows MUST NEVER contain any 32-char Nix derivation hash or `/nix/store/`.
         let frame = crate::status_view::plugin_tab_frame(&tab);
@@ -2023,13 +2128,15 @@ mod tests {
         // Clean hashless derivation names + non-redundant step label + live phase.
         assert_eq!(tab.running_rows[0][2], "building");
         assert_eq!(tab.running_rows[0][8], "rust_gpu-arbiter-0.1.0 (rustc: clap_builder)");
-        assert_eq!(tab.running_rows[1][2], "uploading");
-        assert_eq!(tab.running_rows[1][3], "hetzner2");
-        assert_eq!(tab.running_rows[1][8], "clippy-gpu-arbiter");
-        assert_eq!(tab.body_rows[0][2], "queued");
-        assert_eq!(tab.body_rows[0][8], "rust_tokio-1.55.0");
+        assert_eq!(tab.body_rows[0][2], "uploading");
+        assert_eq!(tab.body_rows[0][3], "hetzner2");
+        assert_eq!(tab.body_rows[0][4], "upload");
+        assert_eq!(tab.body_rows[0][6], "-");
+        assert_eq!(tab.body_rows[0][8], "clippy-gpu-arbiter");
         assert_eq!(tab.body_rows[1][2], "queued");
-        assert_eq!(tab.body_rows[1][8], "rust_ratatui-0.30.2");
+        assert_eq!(tab.body_rows[1][8], "rust_tokio-1.55.0");
+        assert_eq!(tab.body_rows[2][2], "queued");
+        assert_eq!(tab.body_rows[2][8], "rust_ratatui-0.30.2");
 
         // Hovering pinned running rows and scrolled body rows resolves full derivation + 32-char hash tooltips.
         let rows = 24;
@@ -2062,18 +2169,166 @@ mod tests {
         let queued1_tip = crate::status_view::plugin_tab_hover_tooltip(
             &tab,
             &frame,
-            Window { top: 1, left: 0 },
+            Window { top: 2, left: 0 },
             rows,
             tab_bar_rows,
             10,
             body_start as u16,
         )
-        .expect("hover on scrolled body row 1");
+        .expect("hover on scrolled body row 2");
         assert_eq!(queued1_tip.title.as_deref(), Some("rust_ratatui-0.30.2"));
         let queued1_text = queued1_tip.lines.join("\n");
         assert!(queued1_text.contains(&format!("Derivation: {drv_q_local}")), "{queued1_text}");
         assert!(queued1_text.contains(&format!("Hash: {h_queued_local}")), "{queued1_text}");
         assert!(queued1_text.contains("features: kvm"), "{queued1_text}");
+    }
+
+    #[test]
+    fn syncing_nix_rows_stay_below_running_divider_and_never_inflate_nix_run() {
+        let broker_status = json!({
+            "async_running": 0,
+            "async_queued": 0,
+            "exec_running": 0,
+            "exec_queued": 0,
+            "nix_running": 1,
+            "nix_syncing": 4,
+            "nix_queued": 1,
+            "nix_cpu_cores": 1.8,
+            "backends": [
+                {
+                    "name": "hetzner3",
+                    "tier": "remote",
+                    "healthy": true,
+                    "in_flight": 2,
+                    "external_occupied_slots": 2,
+                    "nix_occupied_slots": 2,
+                    "max_workers": 12,
+                    "nix_running": 2,
+                    "nix_syncing": 5,
+                    "nix_cpu_cores": 1.8,
+                    "external_cpu_cores": 1.8,
+                    "remote_loadavg": [3.0, 2.5, 2.0],
+                    "remote_mem_avail_gb": 100.0,
+                    "avg_compile_secs": 20.0,
+                    "completed": 10,
+                    "exec_completed": 1,
+                    "errors": 0,
+                    "exec_errors": 0
+                },
+                {
+                    "name": "matthias-spider",
+                    "tier": "remote",
+                    "healthy": true,
+                    "in_flight": 0,
+                    "external_occupied_slots": 0,
+                    "nix_occupied_slots": 0,
+                    "max_workers": 32,
+                    "nix_running": 0,
+                    "nix_syncing": 5,
+                    "nix_cpu_cores": 0.0,
+                    "external_cpu_cores": 0.0,
+                    "remote_loadavg": [1.0, 1.0, 1.0],
+                    "remote_mem_avail_gb": 64.0,
+                    "avg_compile_secs": 15.0,
+                    "completed": 50,
+                    "exec_completed": 5,
+                    "errors": 0,
+                    "exec_errors": 0
+                }
+            ],
+            "nix_jobs": [
+                {
+                    "job_id": "nix-8001",
+                    "backend": "hetzner3",
+                    "state": "running",
+                    "phase": "building",
+                    "cpus": 1.8,
+                    "slots": 2,
+                    "rss_bytes": 256u64 << 20,
+                    "elapsed_secs": 40.0,
+                    "drv_name": "active-crate"
+                },
+                {
+                    "job_id": "nix-r-9001",
+                    "backend": "matthias-spider",
+                    "state": "syncing",
+                    "phase": "uploading",
+                    "cpus": 0.0,
+                    "slots": 0,
+                    "elapsed_secs": 12.0,
+                    "drv_name": "uploading-crate"
+                },
+                {
+                    "job_id": "nix-r-9002",
+                    "backend": "matthias-spider",
+                    "state": "syncing",
+                    "phase": "upload-wait",
+                    "cpus": 0.0,
+                    "slots": 0,
+                    "elapsed_secs": 9.0,
+                    "drv_name": "waiting-crate"
+                },
+                {
+                    "job_id": "nix-r-9003",
+                    "backend": "matthias-spider",
+                    "state": "syncing",
+                    "phase": "downloading",
+                    "cpus": 0.0,
+                    "slots": 0,
+                    "elapsed_secs": 4.0,
+                    "drv_name": "downloading-crate"
+                },
+                {
+                    "job_id": "nix-r-9004",
+                    "backend": "matthias-spider",
+                    "state": "syncing",
+                    "phase": "connecting",
+                    "cpus": 0.0,
+                    "slots": 0,
+                    "elapsed_secs": 1.0,
+                    "drv_name": "connecting-crate"
+                }
+            ],
+            "nix_queued_jobs": [
+                {
+                    "job_id": "nix-q-1",
+                    "state": "queued",
+                    "phase": "queued",
+                    "elapsed_secs": 2.0,
+                    "drv_name": "queued-crate"
+                }
+            ]
+        });
+
+        let tab = build_compile_tab(None, Some(&broker_status), None, None, 200.0)
+            .expect("tab built");
+        let panel_text = tab.panel.join("\n");
+        assert!(panel_text.contains("nix 1 run / 4 upload / 1 queued (1.8c)"), "{panel_text}");
+        assert!(panel_text.contains("2 (1.8c) +5up"), "{panel_text}");
+        assert!(panel_text.contains("0/32") && panel_text.contains("5up"), "{panel_text}");
+
+        // Only the actively building Nix row sits above the running divider.
+        assert_eq!(tab.running_rows.len(), 1, "{:?}", tab.running_rows);
+        assert_eq!(tab.running_rows[0][0], "nix-8001");
+        assert_eq!(tab.running_rows[0][2], "building");
+        assert_eq!(tab.running_rows[0][4], "build(1.8c)");
+
+        // Syncing rows appear below the running divider right before queued rows, with RAM = "-".
+        assert_eq!(tab.body_rows.len(), 5, "{:?}", tab.body_rows);
+        assert_eq!(tab.body_rows[0][2], "uploading");
+        assert_eq!(tab.body_rows[0][4], "upload");
+        assert_eq!(tab.body_rows[0][6], "-");
+        assert_eq!(tab.body_rows[1][2], "upload-wait");
+        assert_eq!(tab.body_rows[1][4], "upload");
+        assert_eq!(tab.body_rows[1][6], "-");
+        assert_eq!(tab.body_rows[2][2], "downloading");
+        assert_eq!(tab.body_rows[2][4], "download");
+        assert_eq!(tab.body_rows[2][6], "-");
+        assert_eq!(tab.body_rows[3][2], "connecting");
+        assert_eq!(tab.body_rows[3][4], "connect");
+        assert_eq!(tab.body_rows[3][6], "-");
+        assert_eq!(tab.body_rows[4][2], "queued");
+        assert_eq!(tab.body_rows[4][8], "queued-crate");
     }
 
     #[test]

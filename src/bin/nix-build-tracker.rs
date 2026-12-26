@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use gpu_arbiter::nix_builds::{
-    active_builds_dir, parse_daemon_pid_from_sandbox, parse_drv_path, resolve_client_pid,
-    write_atomic_public, ActiveNixBuild, NixBuildKind,
+    active_builds_dir, detect_phase_from_nix_log, parse_daemon_pid_from_sandbox, parse_drv_path,
+    resolve_client_pid, write_atomic_public, ActiveNixBuild, NixBuildKind,
 };
 use gpu_arbiter::protocol::now_unix;
 
@@ -425,40 +425,6 @@ impl NixStdinForwarder {
     }
 }
 
-fn detect_phase_from_nix_log(trimmed: &str) -> Option<&'static str> {
-    let payload = trimmed.strip_prefix("@nix ")?;
-    let text_owned: String;
-    let haystack = if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-        let mut parts = Vec::new();
-        if let Some(s) = v.get("text").and_then(|s| s.as_str()) {
-            parts.push(s);
-        }
-        if let Some(s) = v.get("msg").and_then(|s| s.as_str()) {
-            parts.push(s);
-        }
-        if parts.is_empty() {
-            payload
-        } else {
-            text_owned = parts.join(" ");
-            &text_owned
-        }
-    } else {
-        payload
-    };
-    let lower = haystack.to_ascii_lowercase();
-    if lower.contains("waiting for the upload lock") {
-        Some("upload-wait")
-    } else if lower.contains("copying dependencies") {
-        Some("uploading")
-    } else if lower.contains("building '") {
-        Some("building")
-    } else if lower.contains("copying outputs") {
-        Some("downloading")
-    } else {
-        None
-    }
-}
-
 fn forward_stderr<R: Read>(
     child_stderr: R,
     shared: Arc<SharedHookState>,
@@ -569,8 +535,10 @@ fn forward_stderr<R: Read>(
                 .unwrap_or_default();
             remove_queued_if_owned(&state_dir, &drv_hash, daemon_pid);
         } else if trimmed.starts_with("@nix ") {
-            if let Some(new_phase) = detect_phase_from_nix_log(trimmed) {
-                if let Some(ref mut rec) = active_remote {
+            if let Some(ref mut rec) = active_remote {
+                if let Some(new_phase) =
+                    detect_phase_from_nix_log(trimmed, rec.phase.as_deref())
+                {
                     if rec.phase.as_deref() != Some(new_phase) {
                         rec.phase = Some(new_phase.to_string());
                         rec.updated_at = now_unix();
