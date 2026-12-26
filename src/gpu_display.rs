@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
 
-use crate::cells::printable;
+use crate::cells::{printable, width as cell_width};
 use crate::gpu::throttle_reasons_from_bits;
 use crate::protocol::{
     format_machine_id, infer_gpu_class, normalize_gpu_class, now_unix, Card, ExecutionTarget,
@@ -17,6 +19,7 @@ use crate::protocol::{
     ThrottleCause,
 };
 use crate::status_view::{what, Align, Table, Tooltip};
+use crate::theme;
 
 const MAX_ALIAS_CHARS: usize = 12;
 const MAX_ACCOUNT_CHARS: usize = 16;
@@ -1719,6 +1722,18 @@ impl GpuDisplayContext {
     pub fn render_panel_at(&self, status: &Status, now: f64) -> Vec<String> {
         render_unified_machines_panel_with_context(self, status, now)
     }
+
+    /// Renders the rich styled top panel (with background hierarchy, semantic telemetry colors,
+    /// mini utilization/VRAM/RAM bars, recessed per-GPU process tree, and tinted warning strips)
+    /// for `gpu-run status --live`.
+    pub fn render_live_panel(&self, status: &Status) -> Vec<Line<'static>> {
+        self.render_live_panel_at(status, now_unix())
+    }
+
+    /// Deterministic timestamp variant of [`Self::render_live_panel`].
+    pub fn render_live_panel_at(&self, status: &Status, now: f64) -> Vec<Line<'static>> {
+        render_live_machines_panel_with_context(self, status, now)
+    }
 }
 
 fn has_hardware_filter(t: &ExecutionTarget) -> bool {
@@ -2632,6 +2647,1270 @@ fn build_remote_gpu_row(
         processes,
         other_vram_mib: Some(used_mib.saturating_sub(known_mib)),
     }
+}
+
+// ---- Rich styled live top panel renderer (`gpu-run status --live`) ----
+//
+// Organizes the top panel into cohesive per-machine blocks (`papa`, `colab-2`, `nebius-1`, ...):
+//   Line 1 (machine header):  alias · provider · trust [· account]  │  RAM used/tot (%)  [│ billing]
+//   Line 2..K (GPU rows):     :ordinal  MODEL  STATE  │  UTIL  MEM  │  VRAM  │  POWER  TEMP  CLOCK  [throttle]
+//   Line 3..M (job rows):     └ #ID  GPU/REQ  │  VRAM  RAM  CPU  pid/pids  │  NAME   (or `└ idle`)
+//
+// Columns across all GPU rows and across all job rows stay vertically aligned across machines.
+// Multi-PID jobs are aggregated onto a single row so host RAM, CPU cores, and long job names
+// are never duplicated. Works cleanly in both restrained color mode and pure monochrome mode.
+
+fn format_mib_compact(mib: u64) -> String {
+    if mib >= 1024 {
+        format!("{:.1}G", mib as f64 / 1024.0)
+    } else {
+        format!("{mib}M")
+    }
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1}G", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{}M", bytes >> 20)
+    }
+}
+
+fn format_mib_pair(used_mib: u64, total_mib: u64) -> (String, String, f64) {
+    let ratio = if total_mib > 0 {
+        (used_mib as f64 / total_mib as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if total_mib >= 1024 {
+        let u = used_mib as f64 / 1024.0;
+        let t = total_mib as f64 / 1024.0;
+        (format!("{u:.1}"), format!("/{t:.1}G"), ratio)
+    } else {
+        (format!("{used_mib}"), format!("/{total_mib}M"), ratio)
+    }
+}
+
+fn format_billing_compact(amount: f64, unit: &str) -> String {
+    match unit.trim().to_ascii_uppercase().as_str() {
+        "USD" | "$" => format!("${amount:.2}"),
+        "EUR" | "€" => format!("€{amount:.2}"),
+        _ => {
+            if amount >= 100.0 {
+                format!("{amount:.1} {}", unit.trim())
+            } else {
+                format!("{amount:.2} {}", unit.trim())
+            }
+        }
+    }
+}
+
+struct LiveJobEntry {
+    id_tag: String,
+    pid_tag: String,
+    vram_text: String,
+    ram_text: String,
+    cores_text: String,
+    gpu_used_secs: Option<f64>,
+    gpu_req_secs: Option<u64>,
+    gpu_req_text: String,
+    name: String,
+}
+
+struct LiveGpuCardRow {
+    ordinal_tag: String,
+    model: String,
+    state: String,
+    power_w: Option<f64>,
+    power_lim_w: Option<f64>,
+    temp_c: Option<u32>,
+    util_pct: Option<u32>,
+    mem_pct: Option<u32>,
+    vram_used_mib: Option<u64>,
+    vram_total_mib: Option<u64>,
+    clock_mhz: Option<u32>,
+    throttle: String,
+    note: Option<String>,
+    jobs: Vec<LiveJobEntry>,
+    other_vram_mib: Option<u64>,
+}
+
+struct LiveMachineBlock {
+    alias: String,
+    is_local: bool,
+    provider: String,
+    trust_tag: String,
+    trusted: bool,
+    account: Option<String>,
+    ram_used_mib: Option<u64>,
+    ram_total_mib: Option<u64>,
+    rate: Option<String>,
+    spent: Option<String>,
+    budget: Option<String>,
+    left: Option<String>,
+    left_secs: Option<f64>,
+    rented: Option<String>,
+    gpus: Vec<LiveGpuCardRow>,
+}
+
+fn parse_gpu_req_numbers(j: &OwnJob) -> (Option<f64>, Option<u64>) {
+    (
+        j.timing.as_ref().map(|t| t.gpu_seconds),
+        j.expected_runtime_secs,
+    )
+}
+
+fn format_gpu_req_compact(j: &OwnJob) -> String {
+    let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
+    let req = j.expected_runtime_secs.map(|n| n.to_string());
+    match (used, req) {
+        (Some(u), Some(r)) => format!("{u}/{r}s"),
+        (Some(u), None) => format!("{u}/-s"),
+        (None, Some(r)) => format!("-/{r}s"),
+        (None, None) => "-".into(),
+    }
+}
+
+fn build_live_local_gpu_card(status: &Status) -> LiveGpuCardRow {
+    let state = local_gpu_state(status).to_string();
+    match &status.card {
+        Telemetry::Read(card) => {
+            let unsupported = |field: &str| card.unsupported.iter().any(|f| f == field);
+            let model = if unsupported("name") {
+                "n/a".into()
+            } else {
+                short_gpu_model(&card.name)
+            };
+            let power_w = (!unsupported("power_draw")).then_some(card.power_draw);
+            let power_lim_w = (!unsupported("power_limit")).then_some(card.power_limit);
+            let temp_c = (!unsupported("temperature")).then_some(card.temperature);
+            let util_pct = (!unsupported("utilization")).then_some(card.utilization);
+            let mem_pct = card.memory_utilization;
+            let clock_mhz = card.sm_clock_mhz;
+            let throttle = card
+                .throttle_reasons
+                .map(format_throttle_bits)
+                .unwrap_or_else(|| "-".into());
+            let note = status
+                .device_lost
+                .as_ref()
+                .map(|l| truncate_ellipsis(&printable(&l.cause), MAX_NOTE_PANEL_CHARS));
+
+            // Aggregate per-job GPU processes so a multi-PID job prints once with summed VRAM
+            // and non-duplicated host RAM, CPU cores, and job name.
+            let mut jobs = Vec::new();
+            let mut known_mib = 0u64;
+            for j in status
+                .jobs
+                .iter()
+                .filter(|j| j.assigned_gpu.as_deref().is_none_or(|g| g == "local"))
+            {
+                if j.gpu_processes.is_empty() {
+                    continue;
+                }
+                let mut job_vram_mib = 0u64;
+                let mut any_vram = false;
+                let mut first_pid = None;
+                let mut proc_ram_fallback = None;
+                let mut proc_cores_fallback = None;
+                for process in &j.gpu_processes {
+                    if first_pid.is_none() {
+                        first_pid = Some(process.pid);
+                    }
+                    if let Some(mib) = process.memory_mib {
+                        any_vram = true;
+                        job_vram_mib = job_vram_mib.saturating_add(mib);
+                        known_mib = known_mib.saturating_add(mib);
+                    }
+                    if proc_ram_fallback.is_none() {
+                        proc_ram_fallback = process.ram_mib.map(|mib| mib << 20);
+                    }
+                    if proc_cores_fallback.is_none() {
+                        proc_cores_fallback = process.cpu_cores;
+                    }
+                }
+                let pid_count = j.gpu_processes.len();
+                let pid_tag = if pid_count == 1 {
+                    format!("pid {}", first_pid.unwrap_or(0))
+                } else {
+                    format!("{pid_count} pids")
+                };
+                let vram_text = if any_vram {
+                    format_mib_compact(job_vram_mib)
+                } else {
+                    "-".into()
+                };
+                let ram_text = j
+                    .host_memory_used_bytes
+                    .or(proc_ram_fallback)
+                    .map(format_bytes_compact)
+                    .unwrap_or_else(|| "-".into());
+                let cores_text = j
+                    .cpu_cores
+                    .or(proc_cores_fallback)
+                    .map(|c| format!("{c:.1}c"))
+                    .unwrap_or_else(|| "-".into());
+                let (used_s, req_s) = parse_gpu_req_numbers(j);
+                jobs.push(LiveJobEntry {
+                    id_tag: format!("#{}", j.id),
+                    pid_tag,
+                    vram_text,
+                    ram_text,
+                    cores_text,
+                    gpu_used_secs: used_s,
+                    gpu_req_secs: req_s,
+                    gpu_req_text: format_gpu_req_compact(j),
+                    name: what(j),
+                });
+            }
+
+            LiveGpuCardRow {
+                ordinal_tag: ":0".into(),
+                model,
+                state,
+                power_w,
+                power_lim_w,
+                temp_c,
+                util_pct,
+                mem_pct,
+                vram_used_mib: Some(card.memory_used_mib),
+                vram_total_mib: Some(card.memory_total_mib),
+                clock_mhz,
+                throttle,
+                note,
+                jobs,
+                other_vram_mib: Some(card.memory_used_mib.saturating_sub(known_mib)),
+            }
+        }
+        Telemetry::Unavailable { error } => {
+            let note = status
+                .device_lost
+                .as_ref()
+                .map(|l| l.cause.as_str())
+                .unwrap_or(error.as_str());
+            let note = (!note.trim().is_empty())
+                .then(|| truncate_ellipsis(&printable(note.trim()), MAX_NOTE_PANEL_CHARS));
+            LiveGpuCardRow {
+                ordinal_tag: ":0".into(),
+                model: "-".into(),
+                state,
+                power_w: None,
+                power_lim_w: None,
+                temp_c: None,
+                util_pct: None,
+                mem_pct: None,
+                vram_used_mib: None,
+                vram_total_mib: None,
+                clock_mhz: None,
+                throttle: "-".into(),
+                note,
+                jobs: Vec::new(),
+                other_vram_mib: None,
+            }
+        }
+    }
+}
+
+fn build_live_remote_gpu_card(
+    g: &ExternalGpuView,
+    jobs: &[OwnJob],
+    jobs_by_handle: &HashMap<&str, &OwnJob>,
+) -> LiveGpuCardRow {
+    let model = short_gpu_model(&g.name);
+    let state = g.state.as_str().to_string();
+    let used_mib = g.vram_used_bytes.unwrap_or(g.vram_reserved_bytes) >> 20;
+    let total_mib = g.vram_total_bytes >> 20;
+    let throttle = g
+        .throttle_reasons
+        .map(format_throttle_bits)
+        .unwrap_or_else(|| "-".into());
+    let note = filter_non_redundant_gpu_note(g);
+
+    let gpu_jobs: Vec<&OwnJob> = jobs
+        .iter()
+        .filter(|j| {
+            matches!(j.state, JobState::Running | JobState::Stopping)
+                && j.assigned_gpu.as_deref() == Some(g.gpu_id.as_str())
+        })
+        .collect();
+    let sole_job = (gpu_jobs.len() == 1).then(|| gpu_jobs[0]);
+
+    let mut entries: Vec<LiveJobEntry> = Vec::new();
+    let mut known_mib = 0u64;
+    if !g.processes.is_empty() {
+        // Group remote processes belonging to the same matched OwnJob ID.
+        struct GroupAcc<'a> {
+            job: &'a OwnJob,
+            pids: Vec<u32>,
+            vram_mib: u64,
+            any_vram: bool,
+            ram_bytes: Option<u64>,
+            cpu_cores: Option<f64>,
+        }
+        let mut grouped_order: Vec<u64> = Vec::new();
+        let mut grouped_map: HashMap<u64, GroupAcc<'_>> = HashMap::new();
+        let mut ungrouped: Vec<LiveJobEntry> = Vec::new();
+
+        for proc in &g.processes {
+            let vram_mib = proc.vram_bytes.map(|b| b >> 20);
+            known_mib = known_mib.saturating_add(vram_mib.unwrap_or(0));
+            let matched_job = proc
+                .job_handle
+                .as_deref()
+                .and_then(|h| jobs_by_handle.get(h).copied())
+                .or(sole_job);
+            if let Some(j) = matched_job {
+                let acc = grouped_map.entry(j.id).or_insert_with(|| {
+                    grouped_order.push(j.id);
+                    GroupAcc {
+                        job: j,
+                        pids: Vec::new(),
+                        vram_mib: 0,
+                        any_vram: false,
+                        ram_bytes: None,
+                        cpu_cores: None,
+                    }
+                });
+                acc.pids.push(proc.pid);
+                if let Some(m) = vram_mib {
+                    acc.any_vram = true;
+                    acc.vram_mib = acc.vram_mib.saturating_add(m);
+                }
+                if let Some(r) = proc.ram_bytes {
+                    acc.ram_bytes = Some(acc.ram_bytes.map_or(r, |cur| cur.max(r)));
+                }
+                if let Some(c) = proc.cpu_cores {
+                    acc.cpu_cores = Some(acc.cpu_cores.map_or(c, |cur| cur + c));
+                }
+            } else {
+                let name = if let Some(n) = proc.name.as_deref().filter(|s| !s.is_empty()) {
+                    printable(n)
+                } else if let Some(h) = proc.job_handle.as_deref() {
+                    printable(h)
+                } else {
+                    "external".into()
+                };
+                ungrouped.push(LiveJobEntry {
+                    id_tag: "-".into(),
+                    pid_tag: format!("pid {}", proc.pid),
+                    vram_text: vram_mib
+                        .map(format_mib_compact)
+                        .unwrap_or_else(|| "-".into()),
+                    ram_text: proc
+                        .ram_bytes
+                        .map(format_bytes_compact)
+                        .unwrap_or_else(|| "-".into()),
+                    cores_text: proc
+                        .cpu_cores
+                        .map(|c| format!("{c:.1}c"))
+                        .unwrap_or_else(|| "-".into()),
+                    gpu_used_secs: None,
+                    gpu_req_secs: None,
+                    gpu_req_text: "-".into(),
+                    name,
+                });
+            }
+        }
+        for id in grouped_order {
+            if let Some(acc) = grouped_map.remove(&id) {
+                let pid_tag = if acc.pids.len() == 1 {
+                    format!("pid {}", acc.pids[0])
+                } else {
+                    format!("{} pids", acc.pids.len())
+                };
+                let (used_s, req_s) = parse_gpu_req_numbers(acc.job);
+                entries.push(LiveJobEntry {
+                    id_tag: format!("#{}", acc.job.id),
+                    pid_tag,
+                    vram_text: if acc.any_vram {
+                        format_mib_compact(acc.vram_mib)
+                    } else {
+                        "-".into()
+                    },
+                    ram_text: acc
+                        .ram_bytes
+                        .map(format_bytes_compact)
+                        .unwrap_or_else(|| "-".into()),
+                    cores_text: acc
+                        .cpu_cores
+                        .map(|c| format!("{c:.1}c"))
+                        .unwrap_or_else(|| "-".into()),
+                    gpu_used_secs: used_s,
+                    gpu_req_secs: req_s,
+                    gpu_req_text: format_gpu_req_compact(acc.job),
+                    name: what(acc.job),
+                });
+            }
+        }
+        entries.extend(ungrouped);
+    } else if !gpu_jobs.is_empty() {
+        for j in &gpu_jobs {
+            let (used_s, req_s) = parse_gpu_req_numbers(j);
+            let (pid_tag, vram_text, ram_text, cores_text) = if !j.gpu_processes.is_empty() {
+                let mut sum_vram = 0u64;
+                let mut any_vram = false;
+                let mut ram_opt = None;
+                let mut cores_opt = None;
+                for gp in &j.gpu_processes {
+                    if let Some(m) = gp.memory_mib {
+                        any_vram = true;
+                        sum_vram = sum_vram.saturating_add(m);
+                        known_mib = known_mib.saturating_add(m);
+                    }
+                    if ram_opt.is_none() {
+                        ram_opt = gp.ram_mib.map(|m| m << 20);
+                    }
+                    if cores_opt.is_none() {
+                        cores_opt = gp.cpu_cores;
+                    }
+                }
+                let pt = if j.gpu_processes.len() == 1 {
+                    format!("pid {}", j.gpu_processes[0].pid)
+                } else {
+                    format!("{} pids", j.gpu_processes.len())
+                };
+                (
+                    pt,
+                    if any_vram {
+                        format_mib_compact(sum_vram)
+                    } else {
+                        "-".into()
+                    },
+                    ram_opt
+                        .map(format_bytes_compact)
+                        .unwrap_or_else(|| "-".into()),
+                    cores_opt
+                        .map(|c| format!("{c:.1}c"))
+                        .unwrap_or_else(|| "-".into()),
+                )
+            } else {
+                let vram_mib = (j.vram > 0).then_some(j.vram >> 20);
+                known_mib = known_mib.saturating_add(vram_mib.unwrap_or(0));
+                (
+                    "-".into(),
+                    vram_mib
+                        .map(format_mib_compact)
+                        .unwrap_or_else(|| "-".into()),
+                    "-".into(),
+                    "-".into(),
+                )
+            };
+            entries.push(LiveJobEntry {
+                id_tag: format!("#{}", j.id),
+                pid_tag,
+                vram_text,
+                ram_text,
+                cores_text,
+                gpu_used_secs: used_s,
+                gpu_req_secs: req_s,
+                gpu_req_text: format_gpu_req_compact(j),
+                name: what(j),
+            });
+        }
+    } else if !g.active_job_details.is_empty() {
+        for d in &g.active_job_details {
+            entries.push(LiveJobEntry {
+                id_tag: format!("#{}", d.id),
+                pid_tag: "-".into(),
+                vram_text: "-".into(),
+                ram_text: "-".into(),
+                cores_text: "-".into(),
+                gpu_used_secs: None,
+                gpu_req_secs: None,
+                gpu_req_text: "-".into(),
+                name: printable(&d.name),
+            });
+        }
+    }
+
+    LiveGpuCardRow {
+        ordinal_tag: format!(":{}", g.device_ordinal),
+        model,
+        state,
+        power_w: g.power_watts,
+        power_lim_w: g.power_limit_watts,
+        temp_c: g.temp_c,
+        util_pct: g.gpu_util_pct,
+        mem_pct: g.mem_util_pct,
+        vram_used_mib: Some(used_mib),
+        vram_total_mib: Some(total_mib),
+        clock_mhz: g.sm_clock_mhz,
+        throttle,
+        note,
+        jobs: entries,
+        other_vram_mib: Some(used_mib.saturating_sub(known_mib)),
+    }
+}
+
+fn push_padded_span(
+    spans: &mut Vec<Span<'static>>,
+    text: String,
+    width: usize,
+    align: Align,
+    style: Style,
+) {
+    let w = cell_width(&text);
+    let pad = " ".repeat(width.saturating_sub(w));
+    let full = match align {
+        Align::Left => format!("{text}{pad}"),
+        Align::Right => format!("{pad}{text}"),
+    };
+    spans.push(Span::styled(full, style));
+}
+
+fn render_live_machines_panel_with_context(
+    ctx: &GpuDisplayContext,
+    status: &Status,
+    now: f64,
+) -> Vec<Line<'static>> {
+    use Align::{Left, Right};
+
+    let grouped = group_external_machines(&status.external_gpus);
+    let jobs_by_handle: HashMap<&str, &OwnJob> =
+        status.jobs.iter().map(|j| (j.handle.as_str(), j)).collect();
+
+    // ---- 1. Assemble grouped per-machine blocks (machine metadata + owned GPUs + grouped jobs) ----
+    let mut blocks: Vec<LiveMachineBlock> = Vec::with_capacity(1 + grouped.len());
+    blocks.push(LiveMachineBlock {
+        alias: ctx.local_machine_alias().to_string(),
+        is_local: true,
+        provider: format_provider_name("local", false),
+        trust_tag: "trusted".into(),
+        trusted: true,
+        account: None,
+        ram_used_mib: status.host_memory.as_ref().map(|h| h.used_mib),
+        ram_total_mib: status.host_memory.as_ref().map(|h| h.total_mib),
+        rate: None,
+        spent: None,
+        budget: None,
+        left: None,
+        left_secs: None,
+        rented: None,
+        gpus: vec![build_live_local_gpu_card(status)],
+    });
+
+    for (provider, instance_id, slots) in &grouped {
+        let alias = ctx.machine_alias(provider, instance_id);
+        let provider_label = format_provider_name(provider, false);
+        let tier = if slots.iter().any(|g| g.interruptible) {
+            "spot"
+        } else {
+            "fixed"
+        };
+        let trusted = slots.iter().all(|g| g.trusted);
+        let trust_tag = if trusted {
+            format!("{tier} trusted")
+        } else {
+            format!("{tier} untrusted")
+        };
+        let ram_used_mib = slots
+            .iter()
+            .filter_map(|g| g.host_ram_used_bytes)
+            .max()
+            .map(|b| b >> 20);
+        let ram_total_mib = slots
+            .iter()
+            .filter_map(|g| g.host_ram_total_bytes)
+            .max()
+            .map(|b| b >> 20);
+        let (account, rate, spent, budget, left, left_secs, rented) =
+            if let Some(b) = slots.iter().find_map(|g| g.billing.as_ref()) {
+                let earliest_rent = slots
+                    .iter()
+                    .filter_map(|g| {
+                        g.rented_since
+                            .or((g.registered_at > 0.0).then_some(g.registered_at))
+                    })
+                    .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+                let rented_secs = earliest_rent.map(|since| (now - since).max(0.0));
+                let rented_str = rented_secs.map(format_compact_duration);
+                let rate_str = format!("{}/h", format_billing_compact(b.cost_per_hour, &b.unit));
+                let budget_str = b.remaining_budget.map(|r| {
+                    // When spent already carries the non-currency unit (e.g. `CU`), avoid repeating
+                    // it on `bal` so the machine header stays compact on ~130-col terminals.
+                    let u = b.unit.trim().to_ascii_uppercase();
+                    if matches!(u.as_str(), "USD" | "$" | "EUR" | "€") {
+                        format_billing_compact(r, &b.unit)
+                    } else if r >= 100.0 {
+                        format!("{r:.1}")
+                    } else {
+                        format!("{r:.2}")
+                    }
+                });
+                let max_left = slots
+                    .iter()
+                    .filter_map(|g| g.max_runtime_remaining_secs)
+                    .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))))
+                    .or_else(|| b.max_runtime_remaining_secs());
+                let left_str = max_left.map(format_compact_duration);
+                let spent_str = match (b.spent, rented_secs) {
+                    (Some(s), _) => Some(format_billing_compact(s, &b.unit)),
+                    (None, Some(secs)) if b.cost_per_hour > 0.0 => Some(format!(
+                        "~{}",
+                        format_billing_compact(b.cost_per_hour * (secs / 3600.0), &b.unit)
+                    )),
+                    _ => None,
+                };
+                (
+                    Some(format_compact_account(&b.account)),
+                    Some(rate_str),
+                    spent_str,
+                    budget_str,
+                    left_str,
+                    max_left,
+                    rented_str,
+                )
+            } else {
+                (None, None, None, None, None, None, None)
+            };
+
+        let gpus = slots
+            .iter()
+            .map(|g| build_live_remote_gpu_card(g, &status.jobs, &jobs_by_handle))
+            .collect();
+        blocks.push(LiveMachineBlock {
+            alias,
+            is_local: false,
+            provider: provider_label,
+            trust_tag,
+            trusted,
+            account,
+            ram_used_mib,
+            ram_total_mib,
+            rate,
+            spent,
+            budget,
+            left,
+            left_secs,
+            rented,
+            gpus,
+        });
+    }
+
+    // ---- 2. Global alignment widths across ALL machines, GPUs, and active jobs ----
+    let w_alias = blocks
+        .iter()
+        .map(|m| cell_width(&m.alias))
+        .max()
+        .unwrap_or(4);
+    let machine_ident_w = blocks
+        .iter()
+        .map(|m| {
+            let mut w = w_alias + 2 + cell_width(&m.provider) + 3 + cell_width(&m.trust_tag);
+            if let Some(acc) = &m.account {
+                w += 3 + cell_width(acc);
+            }
+            w
+        })
+        .max()
+        .unwrap_or(24);
+    let w_host_ram_num = blocks
+        .iter()
+        .filter_map(|m| match (m.ram_used_mib, m.ram_total_mib) {
+            (Some(u), Some(t)) => {
+                let (us, ts, _) = format_mib_pair(u, t);
+                Some(us.len() + ts.len())
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(10)
+        .max(10);
+
+    let all_gpus: Vec<&LiveGpuCardRow> = blocks.iter().flat_map(|b| b.gpus.iter()).collect();
+    let w_ord = all_gpus
+        .iter()
+        .map(|g| cell_width(&g.ordinal_tag))
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    let w_model = all_gpus
+        .iter()
+        .map(|g| cell_width(&g.model))
+        .max()
+        .unwrap_or(8);
+    let w_state = all_gpus
+        .iter()
+        .map(|g| cell_width(&g.state))
+        .max()
+        .unwrap_or(5);
+    let w_vram_num = all_gpus
+        .iter()
+        .filter_map(|g| match (g.vram_used_mib, g.vram_total_mib) {
+            (Some(u), Some(t)) => {
+                let (us, ts, _) = format_mib_pair(u, t);
+                Some(us.len() + ts.len())
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let w_power = all_gpus
+        .iter()
+        .map(|g| match (g.power_w, g.power_lim_w) {
+            (Some(w), Some(l)) => format!("{w:.0}/{l:.0}W").len(),
+            (Some(w), None) => format!("{w:.0}W").len(),
+            (None, Some(l)) => format!("-/{l:.0}W").len(),
+            (None, None) => 1,
+        })
+        .max()
+        .unwrap_or(8)
+        .max(8);
+
+    let all_jobs: Vec<&LiveJobEntry> = all_gpus.iter().flat_map(|g| g.jobs.iter()).collect();
+    let w_jid = all_jobs
+        .iter()
+        .map(|j| cell_width(&j.id_tag))
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let w_jreq = all_jobs
+        .iter()
+        .map(|j| cell_width(&j.gpu_req_text))
+        .max()
+        .unwrap_or(8)
+        .max(8);
+    let w_jvram = all_jobs
+        .iter()
+        .map(|j| cell_width(&j.vram_text))
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let w_jram = all_jobs
+        .iter()
+        .map(|j| cell_width(&j.ram_text))
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let w_jcores = all_jobs
+        .iter()
+        .map(|j| cell_width(&j.cores_text))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let w_jpid = all_jobs
+        .iter()
+        .filter(|j| j.pid_tag != "-")
+        .map(|j| cell_width(&j.pid_tag))
+        .max()
+        .unwrap_or(0);
+
+    const UTIL_BAR_W: usize = 5;
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    // ---- 3. Render each Machine Card block ----
+    for m in &blocks {
+        // 3a. Machine header bar.
+        let hdr_bg = theme::bg_machine_hdr();
+        let sep_st = theme::rule(hdr_bg);
+        let dot_st = theme::dim(hdr_bg);
+        let mut h_spans: Vec<Span<'static>> = Vec::new();
+
+        let lead_glyph = if theme::is_mono() { "▸ " } else { "▌ " };
+        let lead_fg = if m.is_local {
+            theme::fg_cyan()
+        } else {
+            theme::fg_amber()
+        };
+        h_spans.push(Span::styled(lead_glyph, theme::bold(lead_fg, hdr_bg)));
+        push_padded_span(
+            &mut h_spans,
+            m.alias.clone(),
+            w_alias,
+            Left,
+            theme::bold(theme::fg_bright(), hdr_bg),
+        );
+        h_spans.push(Span::styled("  ", theme::bg_fill(hdr_bg)));
+        h_spans.push(Span::styled(
+            m.provider.clone(),
+            theme::style(theme::fg_text(), hdr_bg),
+        ));
+        h_spans.push(Span::styled(" · ", dot_st));
+        let trust_st = if !m.trusted {
+            theme::style(theme::fg_amber(), hdr_bg)
+        } else {
+            theme::muted(hdr_bg)
+        };
+        h_spans.push(Span::styled(m.trust_tag.clone(), trust_st));
+        let mut ident_used =
+            w_alias + 2 + cell_width(&m.provider) + 3 + cell_width(&m.trust_tag);
+        if let Some(acc) = &m.account {
+            h_spans.push(Span::styled(" · ", dot_st));
+            h_spans.push(Span::styled(
+                acc.clone(),
+                theme::style(theme::fg_text(), hdr_bg),
+            ));
+            ident_used += 3 + cell_width(acc);
+        }
+        if machine_ident_w > ident_used {
+            h_spans.push(Span::styled(
+                " ".repeat(machine_ident_w - ident_used),
+                theme::bg_fill(hdr_bg),
+            ));
+        }
+
+        // Host RAM cluster.
+        h_spans.push(Span::styled(" │ ", sep_st));
+        h_spans.push(Span::styled("RAM ", theme::muted(hdr_bg)));
+        match (m.ram_used_mib, m.ram_total_mib) {
+            (Some(u), Some(t)) => {
+                let (us, ts, ratio) = format_mib_pair(u, t);
+                let pad = " ".repeat(w_host_ram_num.saturating_sub(us.len() + ts.len()));
+                if !pad.is_empty() {
+                    h_spans.push(Span::styled(pad, theme::bg_fill(hdr_bg)));
+                }
+                let ram_fg = if ratio >= 0.90 {
+                    theme::fg_red()
+                } else if ratio >= 0.75 {
+                    theme::fg_amber()
+                } else {
+                    theme::fg_bright()
+                };
+                h_spans.push(Span::styled(us, theme::bold(ram_fg, hdr_bg)));
+                h_spans.push(Span::styled(ts, theme::muted(hdr_bg)));
+                let pct = (ratio * 100.0).round() as u32;
+                let pct_st = if ratio >= 0.90 {
+                    theme::bold(theme::fg_red(), hdr_bg)
+                } else if ratio >= 0.75 {
+                    theme::style(theme::fg_amber(), hdr_bg)
+                } else {
+                    theme::muted(hdr_bg)
+                };
+                h_spans.push(Span::styled(format!(" {pct:>3}%"), pct_st));
+            }
+            (None, Some(t)) => {
+                push_padded_span(
+                    &mut h_spans,
+                    format_mib_compact(t),
+                    w_host_ram_num + 5,
+                    Left,
+                    theme::muted(hdr_bg),
+                );
+            }
+            _ => {
+                push_padded_span(
+                    &mut h_spans,
+                    "-".into(),
+                    w_host_ram_num + 5,
+                    Left,
+                    theme::dim(hdr_bg),
+                );
+            }
+        }
+
+        // Billing cluster (metered machines only — zero empty column wasteland on local host).
+        let has_billing = m.rate.is_some()
+            || m.spent.is_some()
+            || m.budget.is_some()
+            || m.left.is_some()
+            || m.rented.is_some();
+        if has_billing {
+            h_spans.push(Span::styled(" │ ", sep_st));
+            let mut wrote = false;
+            if let Some(spent) = &m.spent {
+                h_spans.push(Span::styled(
+                    spent.clone(),
+                    theme::bold(theme::fg_amber(), hdr_bg),
+                ));
+                if let Some(rented) = &m.rented {
+                    h_spans.push(Span::styled(
+                        format!(" ({rented})"),
+                        theme::muted(hdr_bg),
+                    ));
+                }
+                wrote = true;
+            } else if let Some(rented) = &m.rented {
+                h_spans.push(Span::styled("up ", theme::muted(hdr_bg)));
+                h_spans.push(Span::styled(
+                    rented.clone(),
+                    theme::style(theme::fg_text(), hdr_bg),
+                ));
+                wrote = true;
+            }
+            if let Some(budget) = &m.budget {
+                if wrote {
+                    h_spans.push(Span::styled(" · ", dot_st));
+                }
+                h_spans.push(Span::styled("bal ", theme::muted(hdr_bg)));
+                h_spans.push(Span::styled(
+                    budget.clone(),
+                    theme::style(theme::fg_text(), hdr_bg),
+                ));
+                if let Some(left) = &m.left {
+                    let left_fg = match m.left_secs {
+                        Some(s) if s < 1800.0 => theme::fg_red(),
+                        Some(s) if s < 7200.0 => theme::fg_amber(),
+                        _ => theme::fg_muted(),
+                    };
+                    h_spans.push(Span::styled(
+                        format!(" ({left})"),
+                        theme::style(left_fg, hdr_bg),
+                    ));
+                }
+                wrote = true;
+            } else if let Some(left) = &m.left {
+                if wrote {
+                    h_spans.push(Span::styled(" · ", dot_st));
+                }
+                let left_fg = match m.left_secs {
+                    Some(s) if s < 1800.0 => theme::fg_red(),
+                    Some(s) if s < 7200.0 => theme::fg_amber(),
+                    _ => theme::fg_muted(),
+                };
+                h_spans.push(Span::styled("left ", theme::muted(hdr_bg)));
+                h_spans.push(Span::styled(left.clone(), theme::style(left_fg, hdr_bg)));
+                wrote = true;
+            }
+            if let Some(rate) = &m.rate {
+                if wrote {
+                    h_spans.push(Span::styled(" · ", dot_st));
+                }
+                h_spans.push(Span::styled(rate.clone(), theme::muted(hdr_bg)));
+            }
+        }
+        out.push(Line::from(h_spans).style(theme::bg_fill(hdr_bg)));
+
+        // 3b. GPU hardware rows + grouped job rows inside this machine card.
+        for g in &m.gpus {
+            let gpu_bg = theme::bg_card();
+            let rail_st = theme::rule(gpu_bg);
+            let div_st = theme::rule(gpu_bg);
+            let lbl_st = theme::muted(gpu_bg);
+            let has_jobs = !g.jobs.is_empty();
+
+            let mut g_spans: Vec<Span<'static>> = Vec::new();
+            g_spans.push(Span::styled("│ ", rail_st));
+            push_padded_span(
+                &mut g_spans,
+                g.ordinal_tag.clone(),
+                w_ord,
+                Left,
+                theme::muted(gpu_bg),
+            );
+            g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+            push_padded_span(
+                &mut g_spans,
+                g.model.clone(),
+                w_model,
+                Left,
+                theme::bold(theme::fg_bright(), gpu_bg),
+            );
+            g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+            push_padded_span(
+                &mut g_spans,
+                g.state.clone(),
+                w_state,
+                Left,
+                theme::state_style(&g.state, gpu_bg),
+            );
+
+            // Compute group: UTIL + mini bar + MEM
+            g_spans.push(Span::styled(" │ ", div_st));
+            g_spans.push(Span::styled("UTIL ", lbl_st));
+            if let Some(u) = g.util_pct {
+                let u_fg = theme::util_color(f64::from(u), has_jobs);
+                g_spans.push(Span::styled(format!("{u:>3}% "), theme::bold(u_fg, gpu_bg)));
+                g_spans.extend(theme::mini_bar(
+                    f64::from(u) / 100.0,
+                    UTIL_BAR_W,
+                    u_fg,
+                    gpu_bg,
+                ));
+            } else {
+                g_spans.push(Span::styled(
+                    format!("{:>width$}", "-", width = 5 + UTIL_BAR_W),
+                    theme::dim(gpu_bg),
+                ));
+            }
+            g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+            g_spans.push(Span::styled("MEM ", lbl_st));
+            if let Some(mem) = g.mem_pct {
+                let mem_st = if mem >= 60 {
+                    theme::style(theme::fg_text(), gpu_bg)
+                } else {
+                    theme::muted(gpu_bg)
+                };
+                g_spans.push(Span::styled(format!("{mem:>3}%"), mem_st));
+            } else {
+                g_spans.push(Span::styled("   -", theme::dim(gpu_bg)));
+            }
+
+            // VRAM group
+            g_spans.push(Span::styled(" │ ", div_st));
+            g_spans.push(Span::styled("VRAM ", lbl_st));
+            if let (Some(u), Some(t)) = (g.vram_used_mib, g.vram_total_mib) {
+                let (us, ts, ratio) = format_mib_pair(u, t);
+                let pad = " ".repeat(w_vram_num.saturating_sub(us.len() + ts.len()));
+                if !pad.is_empty() {
+                    g_spans.push(Span::styled(pad, theme::bg_fill(gpu_bg)));
+                }
+                let v_fg = if ratio >= 0.94 {
+                    theme::fg_red()
+                } else if ratio >= 0.82 {
+                    theme::fg_amber()
+                } else {
+                    theme::fg_bright()
+                };
+                g_spans.push(Span::styled(us, theme::bold(v_fg, gpu_bg)));
+                g_spans.push(Span::styled(ts, theme::muted(gpu_bg)));
+            } else {
+                push_padded_span(&mut g_spans, "-".into(), w_vram_num, Left, theme::dim(gpu_bg));
+            }
+
+            // Power / Temp / Clock / Throttle group
+            g_spans.push(Span::styled(" │ ", div_st));
+            match (g.power_w, g.power_lim_w) {
+                (Some(w), Some(l)) => {
+                    let ws = format!("{w:.0}");
+                    let ls = format!("/{l:.0}W");
+                    let pad = " ".repeat(w_power.saturating_sub(ws.len() + ls.len()));
+                    if !pad.is_empty() {
+                        g_spans.push(Span::styled(pad, theme::bg_fill(gpu_bg)));
+                    }
+                    let ratio = if l > 0.0 { w / l } else { 0.0 };
+                    let p_st = if ratio >= 0.85 {
+                        theme::bold(theme::fg_bright(), gpu_bg)
+                    } else if ratio >= 0.35 {
+                        theme::style(theme::fg_text(), gpu_bg)
+                    } else {
+                        theme::muted(gpu_bg)
+                    };
+                    g_spans.push(Span::styled(ws, p_st));
+                    g_spans.push(Span::styled(ls, theme::muted(gpu_bg)));
+                }
+                (Some(w), None) => {
+                    push_padded_span(
+                        &mut g_spans,
+                        format!("{w:.0}W"),
+                        w_power,
+                        Right,
+                        theme::style(theme::fg_text(), gpu_bg),
+                    );
+                }
+                _ => {
+                    push_padded_span(&mut g_spans, "-".into(), w_power, Right, theme::dim(gpu_bg));
+                }
+            }
+            g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+            if let Some(t) = g.temp_c {
+                let t_fg = theme::temp_color(t);
+                g_spans.push(Span::styled(format!("{t:>2}"), theme::bold(t_fg, gpu_bg)));
+                g_spans.push(Span::styled("°C", theme::muted(gpu_bg)));
+            } else {
+                g_spans.push(Span::styled("   -", theme::dim(gpu_bg)));
+            }
+            g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+            if let Some(mhz) = g.clock_mhz {
+                g_spans.push(Span::styled(
+                    format!("{mhz:>4}"),
+                    theme::style(theme::fg_text(), gpu_bg),
+                ));
+                g_spans.push(Span::styled("MHz", theme::muted(gpu_bg)));
+            } else {
+                g_spans.push(Span::styled("      -", theme::dim(gpu_bg)));
+            }
+
+            // Show throttle ONLY when actively throttling (silence "none", "idle", and idle P8
+            // SW_POWER_CAP noise when a GPU is at 0% utilization and <25% power limit).
+            let idle_power_cap_noise = g.throttle == "power"
+                && g.util_pct == Some(0)
+                && matches!((g.power_w, g.power_lim_w), (Some(w), Some(l)) if l > 0.0 && (w / l) < 0.25);
+            if g.throttle != "none" && g.throttle != "-" && g.throttle != "idle" && !idle_power_cap_noise {
+                g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+                let th_fg = if g.throttle == "power" {
+                    theme::fg_amber()
+                } else {
+                    theme::fg_red()
+                };
+                g_spans.push(Span::styled(g.throttle.clone(), theme::bold(th_fg, gpu_bg)));
+            }
+
+            // Fold significant `other` VRAM overhead inline on active GPUs instead of burning a row.
+            if has_jobs {
+                if let Some(other_mib) = g.other_vram_mib.filter(|&m| m >= 512) {
+                    g_spans.push(Span::styled("  ", theme::bg_fill(gpu_bg)));
+                    let oth_st = if other_mib >= 2048 {
+                        theme::bold(theme::fg_amber(), gpu_bg)
+                    } else {
+                        theme::muted(gpu_bg)
+                    };
+                    g_spans.push(Span::styled(
+                        format!("(+{} other)", format_mib_compact(other_mib)),
+                        oth_st,
+                    ));
+                }
+            }
+
+            if let Some(note) = &g.note {
+                g_spans.push(Span::styled(" │ ", div_st));
+                g_spans.push(Span::styled(
+                    note.clone(),
+                    theme::style(theme::fg_amber(), gpu_bg),
+                ));
+            }
+            out.push(Line::from(g_spans).style(theme::bg_fill(gpu_bg)));
+
+            // 3c. Active job row(s) or clean `idle` line under this GPU.
+            let job_bg = theme::bg_recessed();
+            let j_rail = theme::rule(job_bg);
+            let j_lbl = theme::muted(job_bg);
+
+            if g.jobs.is_empty() {
+                let mut i_spans = vec![
+                    Span::styled("│   └ ", j_rail),
+                    Span::styled("idle", theme::dim(job_bg)),
+                ];
+                if let Some(other_mib) = g.other_vram_mib.filter(|&m| m >= 64) {
+                    let oth_st = if other_mib >= 2048 {
+                        theme::bold(theme::fg_amber(), job_bg)
+                    } else {
+                        theme::dim(job_bg)
+                    };
+                    i_spans.push(Span::styled(
+                        format!("  ({} other VRAM)", format_mib_compact(other_mib)),
+                        oth_st,
+                    ));
+                }
+                out.push(Line::from(i_spans).style(theme::bg_fill(job_bg)));
+            } else {
+                for (j_idx, job) in g.jobs.iter().enumerate() {
+                    let branch = if j_idx + 1 == g.jobs.len() {
+                        "│   └ "
+                    } else {
+                        "│   ├ "
+                    };
+                    let mut j_spans = vec![Span::styled(branch, j_rail)];
+                    push_padded_span(
+                        &mut j_spans,
+                        job.id_tag.clone(),
+                        w_jid,
+                        Left,
+                        theme::bold(theme::fg_bright(), job_bg),
+                    );
+                    j_spans.push(Span::styled("  ", theme::bg_fill(job_bg)));
+
+                    // Elapsed / requested runtime (highlight only if over budget)
+                    if let Some((used_part, rest_part)) = job.gpu_req_text.split_once('/') {
+                        let pad = " ".repeat(w_jreq.saturating_sub(cell_width(&job.gpu_req_text)));
+                        if !pad.is_empty() {
+                            j_spans.push(Span::styled(pad, theme::bg_fill(job_bg)));
+                        }
+                        let used_st = match (job.gpu_used_secs, job.gpu_req_secs) {
+                            (Some(u), Some(r)) if r > 0 && u > (r as f64) * 1.25 => {
+                                theme::bold(theme::fg_red(), job_bg)
+                            }
+                            (Some(u), Some(r)) if r > 0 && u > (r as f64) => {
+                                theme::bold(theme::fg_amber(), job_bg)
+                            }
+                            _ => theme::style(theme::fg_text(), job_bg),
+                        };
+                        j_spans.push(Span::styled(used_part.to_string(), used_st));
+                        j_spans.push(Span::styled(format!("/{rest_part}"), theme::muted(job_bg)));
+                    } else {
+                        push_padded_span(
+                            &mut j_spans,
+                            job.gpu_req_text.clone(),
+                            w_jreq,
+                            Right,
+                            theme::dim(job_bg),
+                        );
+                    }
+
+                    j_spans.push(Span::styled(" │ ", j_rail));
+                    j_spans.push(Span::styled("VRAM ", j_lbl));
+                    push_padded_span(
+                        &mut j_spans,
+                        job.vram_text.clone(),
+                        w_jvram,
+                        Right,
+                        if job.vram_text == "-" {
+                            theme::dim(job_bg)
+                        } else {
+                            theme::style(theme::fg_text(), job_bg)
+                        },
+                    );
+                    j_spans.push(Span::styled("  RAM ", j_lbl));
+                    push_padded_span(
+                        &mut j_spans,
+                        job.ram_text.clone(),
+                        w_jram,
+                        Right,
+                        if job.ram_text == "-" {
+                            theme::dim(job_bg)
+                        } else {
+                            theme::style(theme::fg_text(), job_bg)
+                        },
+                    );
+                    j_spans.push(Span::styled("  CPU ", j_lbl));
+                    push_padded_span(
+                        &mut j_spans,
+                        job.cores_text.clone(),
+                        w_jcores,
+                        Right,
+                        if job.cores_text == "-" {
+                            theme::dim(job_bg)
+                        } else {
+                            theme::style(theme::fg_text(), job_bg)
+                        },
+                    );
+                    if w_jpid > 0 {
+                        j_spans.push(Span::styled("  ", theme::bg_fill(job_bg)));
+                        let pid_display = if job.pid_tag == "-" {
+                            String::new()
+                        } else {
+                            job.pid_tag.clone()
+                        };
+                        push_padded_span(
+                            &mut j_spans,
+                            pid_display,
+                            w_jpid,
+                            Left,
+                            theme::muted(job_bg),
+                        );
+                    }
+                    j_spans.push(Span::styled(" │ ", j_rail));
+                    j_spans.push(Span::styled(
+                        job.name.clone(),
+                        theme::style(theme::fg_bright(), job_bg),
+                    ));
+                    out.push(Line::from(j_spans).style(theme::bg_fill(job_bg)));
+                }
+            }
+        }
+    }
+
+    // ---- 4. Abnormal-only plugin warning banners ----
+    for p in status.external_plugins.iter().filter(|p| is_plugin_abnormal(p)) {
+        let name = printable(p.plugin.trim());
+        let state = printable(
+            p.state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("degraded"),
+        );
+        let summary = printable(p.summary.trim());
+        let body = if summary.is_empty() {
+            format!("plugin {name} [{state}]")
+        } else {
+            format!(
+                "plugin {name} [{state}]: {}",
+                truncate_ellipsis(&summary, MAX_WARNING_SUMMARY_CHARS)
+            )
+        };
+        let is_err = matches!(
+            state.to_ascii_lowercase().as_str(),
+            "error" | "failed" | "down" | "crash" | "fatal"
+        );
+        if is_err {
+            out.push(theme::err_banner("ERR", &body));
+        } else {
+            out.push(theme::warn_banner("WARN", &body));
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -3683,5 +4962,137 @@ mod tests {
         assert!(details.contains("colab-1:0"), "{details}");
         assert!(details.contains("gpu-g4-s-usw4a0-28ucopd8ck92f"), "{details}");
         assert!(details.contains("acc_sirati_tw"), "{details}");
+    }
+
+    #[test]
+    fn live_panel_groups_machines_aggregates_multi_pid_and_hides_idle_power_cap_noise() {
+        let mut s = status(Vec::new(), Vec::new());
+        let mut local = card_5090();
+        local.throttle_reasons = Some(SW_POWER_CAP_BIT);
+        s.card = Telemetry::Read(local);
+        s.host_memory = Some(crate::protocol::HostMemory {
+            used_mib: 65_536,
+            total_mib: 94_106,
+        });
+
+        let mut j1 = own(14050, JobState::Running);
+        j1.label = Some("wave25_taguchi R12".into());
+        j1.expected_runtime_secs = Some(1900);
+        j1.host_memory_used_bytes = Some(10 * (1u64 << 30));
+        j1.cpu_cores = Some(1.1);
+        j1.timing = Some(JobTiming {
+            gpu_seconds: 284.0,
+            ..Default::default()
+        });
+        j1.gpu_processes = vec![
+            GpuProcess {
+                pid: 2030872,
+                memory_mib: Some(5064),
+                ram_mib: Some(10240),
+                cpu_cores: Some(1.1),
+            },
+            GpuProcess {
+                pid: 2035450,
+                memory_mib: Some(5064),
+                ram_mib: Some(10240),
+                cpu_cores: Some(1.1),
+            },
+        ];
+        s.jobs.push(j1);
+
+        let raw_uid = "gpu-g4-s-use5a2-i9vc21gjek06";
+        let mut colab = ext_gpu(
+            "colab",
+            raw_uid,
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96,
+            1000.0,
+        );
+        colab.power_watts = Some(30.0);
+        colab.power_limit_watts = Some(600.0);
+        colab.gpu_util_pct = Some(0);
+        colab.mem_util_pct = Some(0);
+        colab.vram_used_bytes = Some(636 << 20);
+        colab.throttle_reasons = Some(SW_POWER_CAP_BIT);
+        colab.billing = Some(MachineBilling {
+            account: "acc_krupp_benedikt2".into(),
+            unit: "CU".into(),
+            cost_per_hour: 12.35,
+            remaining_budget: Some(2478.7),
+            spent: Some(7.75),
+        });
+        s.external_gpus.push(colab);
+
+        let lines = theme::with_colors_enabled(true, || {
+            let ctx = GpuDisplayContext::from_status(&s, Some("papa"));
+            ctx.render_live_panel_at(&s, 3258.0)
+        });
+        let plain: Vec<String> = lines.iter().map(theme::line_plain_text).collect();
+        let joined = plain.join("\n");
+
+        // Cohesive 6-line panel: 3 lines for papa + 3 lines for colab-1 (no repeated PID/VRAM sub-headers).
+        assert_eq!(plain.len(), 6, "{joined}");
+        assert!(!joined.contains("PID") && !joined.contains("GPU/REQ"), "{joined}");
+        assert!(!joined.contains(raw_uid), "raw UID must never leak into live panel:\n{joined}");
+
+        // Multi-PID job aggregated into ONE line with summed VRAM (~9.9G) and `2 pids`, name printed once.
+        assert_eq!(joined.matches("wave25_taguchi R12").count(), 1, "{joined}");
+        assert!(plain[2].contains("#14050") && plain[2].contains("2 pids") && plain[2].contains("9.9G"), "{}", plain[2]);
+
+        // Local 600/600W keeps `power` throttle; idle 30/600W Colab silences P8 idle `power` noise.
+        assert!(plain[1].contains("power"), "{}", plain[1]);
+        assert!(!plain[4].contains("power"), "idle 30/600W card should not flash power throttle: {}", plain[4]);
+        assert!(plain[3].contains("Google Colab") && plain[3].contains("krupp_benedikt2") && plain[3].contains("7.75 CU (37m38s)"), "{}", plain[3]);
+        assert!(plain[5].contains("idle") && plain[5].contains("636M other VRAM"), "{}", plain[5]);
+    }
+
+    #[test]
+    fn live_panel_monochrome_mode_emits_no_rgb_or_indexed_colors() {
+        let mut s = status(Vec::new(), Vec::new());
+        s.card = Telemetry::Read(card_5090());
+        let colab = ext_gpu(
+            "colab",
+            "gpu-g4-s-mono-test",
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96,
+            1000.0,
+        );
+        s.external_gpus.push(colab);
+
+        let lines = theme::with_colors_enabled(false, || {
+            let ctx = GpuDisplayContext::from_status(&s, Some("papa"));
+            ctx.render_live_panel_at(&s, 1120.0)
+        });
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(
+                matches!(line.style.fg, None | Some(ratatui::style::Color::Reset)),
+                "line fg leaked color in mono mode: {:?}",
+                line.style
+            );
+            assert!(
+                matches!(line.style.bg, None | Some(ratatui::style::Color::Reset)),
+                "line bg leaked color in mono mode: {:?}",
+                line.style
+            );
+            for span in &line.spans {
+                assert!(
+                    matches!(span.style.fg, None | Some(ratatui::style::Color::Reset)),
+                    "span fg leaked color in mono mode: {:?} on {:?}",
+                    span.style,
+                    span.content
+                );
+                assert!(
+                    matches!(span.style.bg, None | Some(ratatui::style::Color::Reset)),
+                    "span bg leaked color in mono mode: {:?} on {:?}",
+                    span.style,
+                    span.content
+                );
+            }
+        }
     }
 }

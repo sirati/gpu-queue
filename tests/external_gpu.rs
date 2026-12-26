@@ -534,7 +534,7 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let paused_panel = live_frame(&st_paused, false, &LivePrefs::default()).panel.join("\n");
     assert!(!paused_panel.contains("PLUGIN"), "{paused_panel}");
     assert!(
-        paused_panel.contains("warning: plugin vast [paused]")
+        paused_panel.contains("plugin vast [paused]")
             && paused_panel.contains("budget cap reached"),
         "{paused_panel}"
     );
@@ -683,18 +683,17 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let frame = live_frame(&host_status, false, &prefs);
     let panel_text = frame.panel.join("\n");
     assert!(
-        panel_text.contains("MACHINE")
-            && panel_text.contains("vast-1:0")
+        panel_text.contains("vast-1")
+            && panel_text.contains("Vast.ai")
+            && panel_text.contains(":0")
             && panel_text.contains("RTX PRO 6000")
-            && panel_text.contains("MEM")
-            && panel_text.contains("CLOCK")
-            && panel_text.contains("THROTTLE"),
+            && panel_text.contains("MEM"),
         "{panel_text}"
     );
     assert!(!panel_text.contains("vast-40:0"), "raw gpu_id must not leak into panel: {panel_text}");
     assert!(
-        panel_text.contains("52 %")
-            && panel_text.contains("2640 MHz")
+        panel_text.contains("52%")
+            && panel_text.contains("2640MHz")
             && panel_text.contains("power,thermal,hw"),
         "{panel_text}"
     );
@@ -1270,6 +1269,7 @@ fn opsec_scheduled_jobs_populate_json_cli_table_and_live_tui_opsec_column() {
         &LivePrefs {
             columns: legacy_cols,
             layouts: Default::default(),
+            colors: true,
         },
     );
     assert_eq!(cell(&short_frame, status_view::RowKey::Own(plain_id)), "no");

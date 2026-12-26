@@ -11,6 +11,9 @@ use crate::protocol::{
     format_priority, now_unix, Category, JobKind, JobState, JobTiming, LineKind, Mode, OtherJob,
     OwnJob, PluginAlign, PluginTabView, Status, TerminalStatus, ThrottleCause, TurnReceipt,
 };
+use crate::theme;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -887,6 +890,176 @@ fn build_jobs_table(
     listing: Listing,
     prefs: &LivePrefs,
 ) -> (Vec<String>, Vec<(ColId, usize, usize)>, usize, Vec<RowKey>) {
+    let (lines, _, spans, running_count, row_keys) =
+        build_jobs_table_styled(s, show_command, listing, prefs);
+    (lines, spans, running_count, row_keys)
+}
+
+fn job_cell_style(
+    col: ColId,
+    cell: &str,
+    bg: Color,
+    quiet_finished: bool,
+    is_running: bool,
+    is_failed: bool,
+) -> Style {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return theme::bg_fill(bg);
+    }
+    if col == ColId::State {
+        return theme::state_style(trimmed, bg);
+    }
+    if quiet_finished {
+        // Calm, legible recessed history rows: only real utilization / waste signals get soft color.
+        return match col {
+            ColId::Name => theme::style(theme::rgb(174, 184, 200), bg),
+            ColId::Util => match theme::parse_first_f64(trimmed) {
+                Some(pct) if pct >= 80.0 => theme::style(theme::fg_green_dim(), bg),
+                Some(pct) if pct >= 35.0 => theme::style(theme::rgb(184, 152, 86), bg),
+                Some(_) => theme::style(theme::rgb(184, 102, 112), bg),
+                None => theme::dim(bg),
+            },
+            ColId::NoVram | ColId::NoUtil => {
+                if theme::is_zero_metric(trimmed) {
+                    theme::dim(bg)
+                } else {
+                    match theme::parse_first_f64(trimmed) {
+                        Some(v) if v >= 30.0 => theme::style(theme::fg_red(), bg),
+                        Some(v) if v >= 5.0 => theme::style(theme::fg_amber(), bg),
+                        _ => theme::muted(bg),
+                    }
+                }
+            }
+            ColId::Subname | ColId::Agent | ColId::Subagent | ColId::Provider | ColId::GpuModel => {
+                theme::muted(bg)
+            }
+            ColId::Expect | ColId::Prep | ColId::Gpu | ColId::MemCtrl | ColId::Power => {
+                if theme::is_zero_metric(trimmed) || trimmed.contains("-/-") {
+                    theme::dim(bg)
+                } else {
+                    theme::muted(bg)
+                }
+            }
+            _ => theme::dim(bg),
+        };
+    }
+
+    // Active & queued rows: restrained neutral hierarchy; color ONLY on real semantic signals.
+    match col {
+        ColId::Id | ColId::Queued | ColId::Mode | ColId::Category | ColId::Kind | ColId::Expect => {
+            theme::muted(bg)
+        }
+        ColId::Pos => match trimmed.parse::<usize>() {
+            Ok(1..=3) => theme::bold(theme::fg_bright(), bg),
+            Ok(_) => theme::muted(bg),
+            Err(_) => theme::dim(bg),
+        },
+        ColId::Provider | ColId::GpuModel => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "local" || lower == "5090" || lower == "rtx 5090" {
+                theme::style(theme::fg_text(), bg)
+            } else if lower == "any" || lower == "-" {
+                theme::dim(bg)
+            } else {
+                theme::bold(theme::fg_bright(), bg)
+            }
+        }
+        ColId::Opsec | ColId::Coop => {
+            if trimmed == "yes" || trimmed == "Y" {
+                theme::style(theme::fg_text(), bg)
+            } else {
+                theme::dim(bg)
+            }
+        }
+        ColId::Vram | ColId::Ram => theme::style(theme::fg_text(), bg),
+        ColId::Prio => {
+            if trimmed == "0" {
+                theme::dim(bg)
+            } else if trimmed.starts_with("max") || trimmed.parse::<i64>().is_ok_and(|p| p > 0) {
+                theme::bold(theme::fg_amber(), bg)
+            } else {
+                theme::muted(bg)
+            }
+        }
+        ColId::Prep | ColId::Gpu | ColId::Shared => {
+            if theme::is_zero_metric(trimmed) {
+                theme::dim(bg)
+            } else if is_running && col == ColId::Gpu {
+                theme::bold(theme::fg_bright(), bg)
+            } else {
+                theme::style(theme::fg_text(), bg)
+            }
+        }
+        ColId::NoVram | ColId::NoUtil => {
+            if theme::is_zero_metric(trimmed) {
+                theme::dim(bg)
+            } else {
+                match theme::parse_first_f64(trimmed) {
+                    Some(v) if v >= 30.0 => theme::bold(theme::fg_red(), bg),
+                    Some(v) if v >= 5.0 => theme::style(theme::fg_amber(), bg),
+                    _ => theme::muted(bg),
+                }
+            }
+        }
+        ColId::Util => match theme::parse_first_f64(trimmed) {
+            Some(pct) => {
+                let fg = theme::util_color(pct, is_running);
+                if is_running {
+                    theme::bold(fg, bg)
+                } else {
+                    theme::style(fg, bg)
+                }
+            }
+            None => theme::dim(bg),
+        },
+        ColId::MemCtrl => match theme::parse_first_f64(trimmed) {
+            Some(_) => theme::style(theme::fg_text(), bg),
+            None => theme::dim(bg),
+        },
+        ColId::Power => match theme::parse_first_f64(trimmed) {
+            Some(w) if w >= 400.0 => theme::bold(theme::fg_bright(), bg),
+            Some(_) => theme::style(theme::fg_text(), bg),
+            None => theme::dim(bg),
+        },
+        ColId::PowerLimited | ColId::HeatLimited | ColId::HwSlowdown => {
+            if theme::is_zero_metric(trimmed) {
+                theme::dim(bg)
+            } else {
+                match theme::parse_first_f64(trimmed) {
+                    Some(v) if v >= 20.0 => theme::bold(theme::fg_red(), bg),
+                    Some(v) if v > 0.0 => theme::style(theme::fg_amber(), bg),
+                    _ => theme::dim(bg),
+                }
+            }
+        }
+        ColId::Name => {
+            if is_running || is_failed {
+                theme::bold(theme::fg_bright(), bg)
+            } else {
+                theme::style(theme::fg_bright(), bg)
+            }
+        }
+        ColId::Subname => theme::style(theme::fg_text(), bg),
+        ColId::GitBranch | ColId::GitCommit | ColId::Agent | ColId::Subagent => theme::muted(bg),
+        ColId::State => unreachable!(),
+    }
+}
+
+/// Builds both plain-text lines and cell-for-cell styled `Line`s using identical column widths
+/// so mouse hover/drag coordinates stay pixel-accurate.
+fn build_jobs_table_styled(
+    s: &Status,
+    show_command: bool,
+    listing: Listing,
+    prefs: &LivePrefs,
+) -> (
+    Vec<String>,
+    Vec<Line<'static>>,
+    Vec<(ColId, usize, usize)>,
+    usize,
+    Vec<RowKey>,
+) {
     let ctx = GpuDisplayContext::from_status(s, s.local_machine_alias.as_deref());
     let cols = prefs.enabled_columns();
     let specs: Vec<(&'static str, Align)> = cols
@@ -941,7 +1114,14 @@ fn build_jobs_table(
     rows.sort_by(|a, b| listing.order(&a.0, &b.0));
     let running_count = rows.iter().take_while(|(p, _, _)| p.is_running()).count();
     let mut row_keys = Vec::with_capacity(rows.len());
-    for (_, key, cells) in rows {
+    let mut raw_rows: Vec<(bool, Vec<String>)> = Vec::with_capacity(rows.len());
+    for (p, key, cells) in rows {
+        let is_run = p.is_running();
+        let clean: Vec<String> = cells
+            .iter()
+            .map(|c| printable(c.as_deref().unwrap_or("")))
+            .collect();
+        raw_rows.push((is_run, clean));
         row_keys.push(key);
         table.row(cells);
     }
@@ -956,7 +1136,87 @@ fn build_jobs_table(
             cursor += 2; // "  " column gap
         }
     }
-    (table.lines(), spans, running_count, row_keys)
+
+    let plain_lines = table.lines();
+    let state_col_idx = cols.iter().position(|c| c.id == ColId::State);
+    let mut styled_lines: Vec<Line<'static>> = Vec::with_capacity(plain_lines.len());
+
+    // Styled header line matching `plain_lines[0]` exact cell widths.
+    if !cols.is_empty() {
+        let hdr_bg = theme::bg_table_hdr();
+        let hdr_st = theme::table_header_style(hdr_bg);
+        let last = cols.len() - 1;
+        let mut h_spans = Vec::with_capacity(cols.len() * 2);
+        for (idx, ((title, align), col_w)) in specs.iter().zip(&widths).enumerate() {
+            if idx > 0 {
+                h_spans.push(Span::styled("  ", hdr_st));
+            }
+            let pad = " ".repeat(col_w.saturating_sub(width(title)));
+            let txt = match (*align, idx == last) {
+                (Align::Left, true) => (*title).to_string(),
+                (Align::Left, false) => format!("{title}{pad}"),
+                (Align::Right, _) => format!("{pad}{title}"),
+            };
+            h_spans.push(Span::styled(txt, hdr_st));
+        }
+        styled_lines.push(Line::from(h_spans).style(hdr_st));
+    } else {
+        styled_lines.push(Line::default());
+    }
+
+    // Restrained row surfaces: active running tint, subtle queue zebra, quieter finished zebra,
+    // and crimson highlight ONLY on failed/killed rows.
+    let mut run_idx = 0usize;
+    let mut queue_idx = 0usize;
+    let mut done_idx = 0usize;
+    let mut fail_idx = 0usize;
+    let last = cols.len().saturating_sub(1);
+    for (is_run, cells) in &raw_rows {
+        let state_str = state_col_idx
+            .and_then(|i| cells.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let quiet_finished = !*is_run && theme::is_quiet_finished_state(state_str);
+        let is_failed = !*is_run && theme::is_failure_state(state_str);
+
+        let bg = if *is_run {
+            let b = theme::bg_running(run_idx);
+            run_idx += 1;
+            b
+        } else if is_failed {
+            let b = theme::bg_fail_row(fail_idx);
+            fail_idx += 1;
+            b
+        } else if quiet_finished {
+            let b = theme::bg_finished(done_idx);
+            done_idx += 1;
+            b
+        } else {
+            let b = theme::bg_row(queue_idx);
+            queue_idx += 1;
+            b
+        };
+
+        let mut r_spans = Vec::with_capacity(cols.len() * 2);
+        for (idx, ((cell, (col, align)), col_w)) in
+            cells.iter().zip(cols.iter().zip(specs.iter().map(|s| s.1))).zip(&widths).enumerate()
+        {
+            if idx > 0 {
+                r_spans.push(Span::styled("  ", theme::bg_fill(bg)));
+            }
+            let pad = " ".repeat(col_w.saturating_sub(width(cell)));
+            let txt = match (align, idx == last) {
+                (Align::Left, true) => cell.clone(),
+                (Align::Left, false) => format!("{cell}{pad}"),
+                (Align::Right, _) => format!("{pad}{cell}"),
+            };
+            let st = job_cell_style(col.id, cell, bg, quiet_finished, *is_run, is_failed);
+            r_spans.push(Span::styled(txt, st));
+        }
+        styled_lines.push(Line::from(r_spans).style(theme::bg_fill(bg)));
+    }
+
+    (plain_lines, styled_lines, spans, running_count, row_keys)
 }
 
 /// One table of every job the viewer may see, in `listing`'s order: its own listed ones, the other side's, and
@@ -985,68 +1245,399 @@ pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
     table.lines()
 }
 
+fn style_plugin_panel_line(line: &str, idx: usize, in_device_table: &mut bool) -> Line<'static> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("COMPILE DEVICE") {
+        *in_device_table = true;
+        let st = theme::section_header_style();
+        return Line::from(Span::styled(line.to_string(), st)).style(st);
+    }
+    if trimmed.starts_with("local compile-queue")
+        || trimmed.starts_with("remote-compile-broker")
+    {
+        *in_device_table = false;
+        let bg = theme::bg_machine_hdr();
+        if let Some((head, rest)) = line.split_once(':') {
+            let lead = if theme::is_mono() { "▸ " } else { "▌ " };
+            let mut spans = vec![
+                Span::styled(lead, theme::bold(theme::fg_cyan(), bg)),
+                Span::styled(format!("{head}:"), theme::bold(theme::fg_bright(), bg)),
+            ];
+            for (p_idx, part) in rest.split(", ").enumerate() {
+                if p_idx > 0 {
+                    spans.push(Span::styled(" │ ", theme::style(theme::fg_rule(), bg)));
+                }
+                let p_trim = part.trim();
+                let st = if p_trim.contains("DRAINING") || p_trim.contains("spillover on") {
+                    theme::bold(theme::fg_amber(), bg)
+                } else if p_trim.contains("spillover off") {
+                    theme::muted(bg)
+                } else {
+                    theme::style(theme::fg_text(), bg)
+                };
+                if p_idx == 0 && part.starts_with(' ') {
+                    spans.push(Span::styled(" ", theme::bg_fill(bg)));
+                }
+                spans.push(Span::styled(p_trim.to_string(), st));
+            }
+            return Line::from(spans).style(theme::bg_fill(bg));
+        }
+        return theme::styled_summary_banner_line(line);
+    }
+    if *in_device_table && !trimmed.is_empty() {
+        let bg = theme::bg_row(idx);
+        let mut tokens: Vec<(usize, usize, bool)> = Vec::new();
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let is_space = bytes[pos] == b' ';
+            let start = pos;
+            while pos < bytes.len() && (bytes[pos] == b' ') == is_space {
+                pos += 1;
+            }
+            tokens.push((start, pos, is_space));
+        }
+        let mut spans = Vec::with_capacity(tokens.len());
+        let mut word_idx = 0usize;
+        for (t_i, &(start, end, is_space)) in tokens.iter().enumerate() {
+            let slice = &line[start..end];
+            if is_space {
+                spans.push(Span::styled(slice.to_string(), theme::bg_fill(bg)));
+                continue;
+            }
+            let next_word = tokens[t_i + 1..]
+                .iter()
+                .find(|(_, _, sp)| !*sp)
+                .map(|&(s, e, _)| &line[s..e]);
+            let prev_word = tokens[..t_i]
+                .iter()
+                .rev()
+                .find(|(_, _, sp)| !*sp)
+                .map(|&(s, e, _)| &line[s..e]);
+            let is_last_word = next_word.is_none();
+
+            let st = if word_idx == 0 {
+                theme::bold(theme::fg_bright(), bg)
+            } else if slice == "healthy" {
+                theme::bold(theme::fg_green(), bg)
+            } else if slice == "down" || slice == "unhealthy" || slice == "offline" {
+                theme::bold(theme::fg_red(), bg)
+            } else if slice == "remote" {
+                theme::muted(bg)
+            } else if slice == "spillover" {
+                theme::style(theme::fg_amber(), bg)
+            } else if slice == "-" {
+                theme::dim(bg)
+            } else if slice == "+ext" || slice == "ext" || (prev_word == Some("ext") && slice.ends_with('c')) {
+                theme::bold(theme::fg_amber(), bg)
+            } else if next_word == Some("GiB") || next_word == Some("MiB") {
+                let gb = if next_word == Some("MiB") {
+                    slice.parse::<f64>().unwrap_or(0.0) / 1024.0
+                } else {
+                    slice.parse::<f64>().unwrap_or(99.0)
+                };
+                if gb < 8.0 {
+                    theme::bold(theme::fg_red(), bg)
+                } else if gb < 24.0 {
+                    theme::bold(theme::fg_amber(), bg)
+                } else {
+                    theme::style(theme::fg_text(), bg)
+                }
+            } else if slice == "GiB" || slice == "MiB" {
+                theme::muted(bg)
+            } else if slice.contains('/') {
+                if let Some((a, b)) = slice.split_once('/') {
+                    if slice.contains('+') {
+                        let used: u64 = a.split('+').filter_map(|n| n.parse::<u64>().ok()).sum();
+                        let cap: u64 = b.parse().unwrap_or(0);
+                        if cap > 0 && used >= cap {
+                            theme::bold(theme::fg_amber(), bg)
+                        } else {
+                            theme::style(theme::fg_text(), bg)
+                        }
+                    } else if a.contains('.') && b.contains('.') {
+                        let load1: f64 = a.parse().unwrap_or(0.0);
+                        if load1 >= 30.0 {
+                            theme::bold(theme::fg_red(), bg)
+                        } else if load1 >= 14.0 {
+                            theme::bold(theme::fg_amber(), bg)
+                        } else {
+                            theme::style(theme::fg_text(), bg)
+                        }
+                    } else if word_idx == 3 {
+                        let u: u64 = a.parse().unwrap_or(0);
+                        let c: u64 = b.parse().unwrap_or(0);
+                        if c > 0 && u >= c {
+                            theme::bold(theme::fg_amber(), bg)
+                        } else if u == 0 {
+                            theme::muted(bg)
+                        } else {
+                            theme::style(theme::fg_text(), bg)
+                        }
+                    } else if is_last_word {
+                        let e1: u64 = a.parse().unwrap_or(0);
+                        let e2: u64 = b.parse().unwrap_or(0);
+                        if e1 + e2 > 0 {
+                            theme::style(theme::fg_red(), bg)
+                        } else {
+                            theme::dim(bg)
+                        }
+                    } else {
+                        theme::muted(bg)
+                    }
+                } else {
+                    theme::style(theme::fg_text(), bg)
+                }
+            } else if slice.ends_with('s') {
+                theme::muted(bg)
+            } else {
+                theme::style(theme::fg_text(), bg)
+            };
+            spans.push(Span::styled(slice.to_string(), st));
+            word_idx += 1;
+        }
+        return Line::from(spans).style(theme::bg_fill(bg));
+    }
+    if trimmed.is_empty() {
+        return Line::default().style(theme::bg_fill(theme::bg_canvas()));
+    }
+    theme::styled_summary_banner_line(line)
+}
+
+fn plugin_cell_style(
+    title: &str,
+    cell: &str,
+    bg: Color,
+    is_claim: bool,
+    is_running: bool,
+    is_quiet_done: bool,
+) -> Style {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return theme::dim(bg);
+    }
+    let col = title.trim().to_ascii_uppercase();
+    if col == "STATE" {
+        if is_claim && trimmed.eq_ignore_ascii_case("waiting") {
+            return theme::dim(bg);
+        }
+        if !is_claim && trimmed.eq_ignore_ascii_case("queued") {
+            return theme::bold(theme::fg_cyan(), bg);
+        }
+        return theme::state_style(trimmed, bg);
+    }
+    if is_claim {
+        return if col == "RAM" {
+            theme::muted(bg)
+        } else {
+            theme::dim(bg)
+        };
+    }
+    if is_quiet_done {
+        return match col.as_str() {
+            "DEVICE" | "LABEL / TARGET" | "LABEL" | "TARGET" => theme::muted(bg),
+            _ => theme::dim(bg),
+        };
+    }
+    match col.as_str() {
+        "ID" | "SOURCE" | "TYPE" | "KIND" => theme::muted(bg),
+        "DEVICE" | "BACKEND" | "HOST" | "RAM" => theme::style(theme::fg_text(), bg),
+        "PRIO" => {
+            if trimmed == "0" {
+                theme::dim(bg)
+            } else if trimmed.starts_with('-') {
+                theme::bold(theme::fg_amber(), bg)
+            } else {
+                theme::muted(bg)
+            }
+        }
+        "ELAPSED" | "DUR" => {
+            if is_running {
+                theme::style(theme::fg_text(), bg)
+            } else {
+                theme::muted(bg)
+            }
+        }
+        "LABEL / TARGET" | "LABEL" | "TARGET" => {
+            if is_running {
+                theme::bold(theme::fg_bright(), bg)
+            } else {
+                theme::style(theme::fg_text(), bg)
+            }
+        }
+        _ => theme::style(theme::fg_text(), bg),
+    }
+}
+
 /// Renders an arbitrary `PluginTabView` into the standard `LiveFrame` layout so every plugin tab
 /// (including the built-in Compile Queue tab) shares the exact same non-scrolling top panel,
-/// inverted header, pinned running rows, separator, and 2D-scrollable body.
+/// styled header, pinned running rows, separator, and 2D-scrollable body.
 pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     let panel: Vec<String> = tab.panel.iter().map(|l| printable(l)).collect();
+    let mut in_device_table = false;
+    let panel_styled: Vec<Line<'static>> = panel
+        .iter()
+        .enumerate()
+        .map(|(i, l)| style_plugin_panel_line(l, i, &mut in_device_table))
+        .collect();
+
     let col_count = tab.columns.len();
-    let (header, running_rows, mut body_rows) = if col_count == 0 {
-        (String::new(), Vec::new(), Vec::new())
-    } else {
-        let headers: Vec<String> = tab
-            .columns
-            .iter()
-            .map(|c| printable(&c.title))
-            .collect();
-        let sanitize = |rows: &[Vec<String>]| -> Vec<Vec<String>> {
-            rows.iter()
-                .map(|r| {
-                    (0..col_count)
-                        .map(|idx| r.get(idx).map(|s| printable(s)).unwrap_or_default())
-                        .collect()
+    let (header, header_styled, running_rows, running_styled, mut body_rows, mut body_styled) =
+        if col_count == 0 {
+            (
+                String::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let headers: Vec<String> = tab
+                .columns
+                .iter()
+                .map(|c| printable(&c.title))
+                .collect();
+            let sanitize = |rows: &[Vec<String>]| -> Vec<Vec<String>> {
+                rows.iter()
+                    .map(|r| {
+                        (0..col_count)
+                            .map(|idx| r.get(idx).map(|s| printable(s)).unwrap_or_default())
+                            .collect()
+                    })
+                    .collect()
+            };
+            let run_clean = sanitize(&tab.running_rows);
+            let body_clean = sanitize(&tab.body_rows);
+            let widths: Vec<usize> = (0..col_count)
+                .map(|col| {
+                    std::iter::once(&headers)
+                        .chain(&run_clean)
+                        .chain(&body_clean)
+                        .map(|row| width(&row[col]))
+                        .max()
+                        .unwrap_or(0)
                 })
-                .collect()
-        };
-        let run_clean = sanitize(&tab.running_rows);
-        let body_clean = sanitize(&tab.body_rows);
-        let widths: Vec<usize> = (0..col_count)
-            .map(|col| {
-                std::iter::once(&headers)
-                    .chain(&run_clean)
-                    .chain(&body_clean)
-                    .map(|row| width(&row[col]))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .collect();
-        let last = col_count - 1;
-        let format_row = |row: &[String]| -> String {
-            row.iter()
-                .zip(&tab.columns)
-                .zip(&widths)
-                .enumerate()
-                .map(|(idx, ((cell, col), col_w))| {
+                .collect();
+            let last = col_count - 1;
+            let format_row = |row: &[String]| -> String {
+                row.iter()
+                    .zip(&tab.columns)
+                    .zip(&widths)
+                    .enumerate()
+                    .map(|(idx, ((cell, col), col_w))| {
+                        let pad = " ".repeat(col_w.saturating_sub(width(cell)));
+                        match (col.align, idx == last) {
+                            (PluginAlign::Left, true) => cell.clone(),
+                            (PluginAlign::Left, false) => format!("{cell}{pad}"),
+                            (PluginAlign::Right, _) => format!("{pad}{cell}"),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ")
+                    .trim_end()
+                    .to_string()
+            };
+
+            let hdr_bg = theme::bg_table_hdr();
+            let hdr_st = theme::table_header_style(hdr_bg);
+            let mut h_spans = Vec::with_capacity(col_count * 2);
+            for (idx, ((title, col), col_w)) in
+                headers.iter().zip(&tab.columns).zip(&widths).enumerate()
+            {
+                if idx > 0 {
+                    h_spans.push(Span::styled("  ", hdr_st));
+                }
+                let pad = " ".repeat(col_w.saturating_sub(width(title)));
+                let txt = match (col.align, idx == last) {
+                    (PluginAlign::Left, true) => title.clone(),
+                    (PluginAlign::Left, false) => format!("{title}{pad}"),
+                    (PluginAlign::Right, _) => format!("{pad}{title}"),
+                };
+                h_spans.push(Span::styled(txt, hdr_st));
+            }
+            let header_styled = Some(Line::from(h_spans).style(hdr_st));
+
+            let src_idx = headers
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case("SOURCE"));
+            let state_idx = headers
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case("STATE"));
+
+            let style_row = |row: &[String], row_idx: usize, is_running: bool| -> Line<'static> {
+                let is_claim = src_idx
+                    .and_then(|i| row.get(i))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("claim"));
+                let state_s = state_idx
+                    .and_then(|i| row.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let is_quiet_done = !is_running && theme::is_quiet_finished_state(state_s);
+                let is_failed = !is_running && theme::is_failure_state(state_s);
+                let bg = if is_claim {
+                    theme::bg_claim(row_idx)
+                } else if is_running {
+                    theme::bg_running(row_idx)
+                } else if is_failed {
+                    theme::bg_fail_row(row_idx)
+                } else if is_quiet_done {
+                    theme::bg_finished(row_idx)
+                } else {
+                    theme::bg_row(row_idx)
+                };
+                let mut r_spans = Vec::with_capacity(col_count * 2);
+                for (idx, ((cell, col), col_w)) in
+                    row.iter().zip(&tab.columns).zip(&widths).enumerate()
+                {
+                    if idx > 0 {
+                        r_spans.push(Span::styled("  ", theme::bg_fill(bg)));
+                    }
                     let pad = " ".repeat(col_w.saturating_sub(width(cell)));
-                    match (col.align, idx == last) {
+                    let txt = match (col.align, idx == last) {
                         (PluginAlign::Left, true) => cell.clone(),
                         (PluginAlign::Left, false) => format!("{cell}{pad}"),
                         (PluginAlign::Right, _) => format!("{pad}{cell}"),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("  ")
-                .trim_end()
-                .to_string()
+                    };
+                    let st = plugin_cell_style(
+                        &headers[idx],
+                        cell,
+                        bg,
+                        is_claim,
+                        is_running,
+                        is_quiet_done,
+                    );
+                    r_spans.push(Span::styled(txt, st));
+                }
+                Line::from(r_spans).style(theme::bg_fill(bg))
+            };
+
+            let run_styled: Vec<Line<'static>> = run_clean
+                .iter()
+                .enumerate()
+                .map(|(i, r)| style_row(r, i, true))
+                .collect();
+            let body_styled: Vec<Line<'static>> = body_clean
+                .iter()
+                .enumerate()
+                .map(|(i, r)| style_row(r, i, false))
+                .collect();
+
+            (
+                format_row(&headers),
+                header_styled,
+                run_clean.iter().map(|r| format_row(r)).collect(),
+                run_styled,
+                body_clean.iter().map(|r| format_row(r)).collect(),
+                body_styled,
+            )
         };
-        (
-            format_row(&headers),
-            run_clean.iter().map(|r| format_row(r)).collect(),
-            body_clean.iter().map(|r| format_row(r)).collect(),
-        )
-    };
     let running_keys = vec![RowKey::Plugin; running_rows.len()];
-    body_rows.extend(tab.warnings.iter().map(|w| printable(w)));
+    for w in &tab.warnings {
+        let clean = printable(w);
+        body_styled.push(theme::warn_banner("WARN", &clean));
+        body_rows.push(clean);
+    }
     let body_keys = vec![RowKey::Plugin; body_rows.len()];
     let table_w = std::iter::once(&header)
         .chain(&running_rows)
@@ -1061,12 +1652,16 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     };
     LiveFrame {
         panel,
+        panel_styled,
         header,
+        header_styled,
         column_spans: Vec::new(),
         running_rows,
+        running_styled,
         running_keys,
         separator,
         body_rows,
+        body_styled,
         body_keys,
         table_width: table_w,
     }
@@ -1199,18 +1794,26 @@ pub fn snapshot(s: &Status, show_command: bool) -> Vec<String> {
 pub struct LiveFrame {
     /// Non-horizontally-scrolling top block (serving lines when serving + GPU card + active processes).
     pub panel: Vec<String>,
-    /// Inverted table header line (scrolls horizontally with the table).
+    /// Rich styled lines matching `panel` 1:1 when populated for `status --live`.
+    pub panel_styled: Vec<Line<'static>>,
+    /// Table header line (scrolls horizontally with the table).
     pub header: String,
+    /// Rich styled header line matching `header` column layout.
+    pub header_styled: Option<Line<'static>>,
     /// Display-column spans `(ColId, start_col, end_col)` in `header` for mouse drag-reordering and hover.
     pub column_spans: Vec<(ColId, usize, usize)>,
     /// Currently running/stopping job rows (pinned above `separator` when >= 8 scrolled rows fit).
     pub running_rows: Vec<String>,
+    /// Rich styled lines matching `running_rows` 1:1.
+    pub running_styled: Vec<Line<'static>>,
     /// Row keys matching `running_rows` 1:1.
     pub running_keys: Vec<RowKey>,
     /// Dashed line separating running rows from non-running rows (empty if `running_rows` is empty).
     pub separator: String,
     /// Queued and finished job rows plus contract warnings.
     pub body_rows: Vec<String>,
+    /// Rich styled lines matching `body_rows` 1:1.
+    pub body_styled: Vec<Line<'static>>,
     /// Row keys matching `body_rows` 1:1.
     pub body_keys: Vec<RowKey>,
     /// Cached widest table line's display width (computed once at frame build; 0 falls back to scanning).
@@ -1258,26 +1861,98 @@ impl LiveFrame {
     }
 }
 
+/// Builds styled top panel lines for `status --live` (serving banner when active, grouped
+/// per-machine GPU cards + active jobs, abnormal plugin banners, restart drain, pending).
+pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if s.serve_wanted {
+        let bg = theme::bg_card();
+        lines.push(
+            Line::from(Span::styled(
+                printable(&s.summary),
+                theme::bold(theme::fg_bright(), bg),
+            ))
+            .style(theme::bg_fill(bg)),
+        );
+        lines.push(
+            Line::from(Span::styled(
+                printable(&serving(s)),
+                theme::style(theme::fg_text(), bg),
+            ))
+            .style(theme::bg_fill(bg)),
+        );
+    }
+    let ctx = GpuDisplayContext::from_status(s, s.local_machine_alias.as_deref());
+    lines.extend(ctx.render_live_panel(s));
+    if let Some(drain) = &s.restart_drain {
+        let status_word = if drain.ready {
+            "READY TO RESTART"
+        } else {
+            "DRAINING"
+        };
+        let left = (drain.deadline - now_unix()).max(0.0);
+        let mut msg = format!(
+            "[{status_word}]: {} (active: {}, checkpointed: {}, saved queued: {}",
+            printable(&drain.reason),
+            drain.active_jobs_remaining,
+            drain.checkpointed_jobs,
+            drain.saved_queued_jobs
+        );
+        if !drain.ready {
+            msg.push_str(&format!(", deadline in {left:.0}s"));
+        }
+        msg.push(')');
+        lines.push(theme::warn_banner("DRAIN", &msg));
+    }
+    if !s.pending_work.is_empty() {
+        let total = s.pending_work.len();
+        let ready = s
+            .pending_work
+            .iter()
+            .filter(|w| w.status == crate::protocol::PendingWorkStatus::ReadyToLaunch)
+            .count();
+        let ckpts = s
+            .pending_work
+            .iter()
+            .filter(|w| w.checkpoint_path.is_some())
+            .count();
+        let msg = format!(
+            "{total} item(s) ({ready} ready, {ckpts} checkpointed) - run `gpu-run pending` or `gpu-run resume --all`"
+        );
+        lines.push(theme::warn_banner("PENDING", &msg));
+    }
+    lines
+}
+
 /// Builds a `LiveFrame` for `gpu-run status --live` using `prefs`.
 pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFrame {
-    let mut panel_lines: Vec<String> = match s.serve_wanted {
-        true => vec![printable(&s.summary), printable(&serving(s))],
-        false => Vec::new(),
-    };
-    panel_lines.extend(panel(s));
-    let (mut table_lines, column_spans, running_count, mut row_keys) =
-        build_jobs_table(s, show_command, Listing::Whole, prefs);
+    let panel_styled = live_panel_styled(s);
+    let panel_lines: Vec<String> = panel_styled.iter().map(theme::line_plain_text).collect();
+    let (mut table_lines, mut table_styled, column_spans, running_count, mut row_keys) =
+        build_jobs_table_styled(s, show_command, Listing::Whole, prefs);
     let header = if table_lines.is_empty() {
         String::new()
     } else {
         table_lines.remove(0)
     };
+    let header_styled = if table_styled.is_empty() {
+        None
+    } else {
+        Some(table_styled.remove(0))
+    };
     let split = running_count.min(table_lines.len());
     let running_rows: Vec<String> = table_lines.drain(..split).collect();
+    let running_styled: Vec<Line<'static>> = table_styled
+        .drain(..split.min(table_styled.len()))
+        .collect();
     let running_keys: Vec<RowKey> = row_keys.drain(..split.min(row_keys.len())).collect();
     let mut body_rows = table_lines;
+    let mut body_styled = table_styled;
     let mut body_keys = row_keys;
     let warn_lines = warnings(s, Listing::Whole);
+    for w in &warn_lines {
+        body_styled.push(theme::warn_banner("WARN", w));
+    }
     body_keys.extend(std::iter::repeat_n(RowKey::Warning, warn_lines.len()));
     body_rows.extend(warn_lines);
     let table_w = std::iter::once(&header)
@@ -1293,12 +1968,16 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
     };
     LiveFrame {
         panel: panel_lines,
+        panel_styled,
         header,
+        header_styled,
         column_spans,
         running_rows,
+        running_styled,
         running_keys,
         separator,
         body_rows,
+        body_styled,
         body_keys,
         table_width: table_w,
     }
@@ -2167,8 +2846,8 @@ mod tests {
         let mut s = with_card(status(vec![own(1, JobState::Running)], Vec::new()));
         s.summary = "OFF: serving is off".into();
         let view = live(&s, false);
-        assert!(view.fixed[0].starts_with("MACHINE "), "{view:#?}");
-        assert!(view.fixed.iter().any(|line| line.starts_with("GPU ")), "{view:#?}");
+        assert!(view.fixed[0].contains("local") && view.fixed[0].contains("RAM"), "{view:#?}");
+        assert!(view.fixed.iter().any(|line| line.contains(":0") && line.contains("RTX 5090")), "{view:#?}");
         assert!(!view.fixed.iter().chain(&view.scrolled).any(|line| line.contains("OFF: serving is off")));
         assert!(view.fixed.last().unwrap().starts_with("ID"), "the table's header stays in view: {view:#?}");
         assert!(view.scrolled[0].trim_start().starts_with('1'), "the rows scroll: {view:#?}");
@@ -3052,6 +3731,7 @@ mod tests {
         let legacy_prefs = LivePrefs {
             columns: legacy_cols,
             layouts: Default::default(),
+            colors: true,
         };
         let short_frame = live_frame(&s, false, &legacy_prefs);
         let (_, short_start, short_end) = short_frame

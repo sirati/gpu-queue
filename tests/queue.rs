@@ -1681,13 +1681,14 @@ fn the_live_view_shows_the_card_ten_times_a_second_and_writes_only_what_changed(
         .unwrap();
     // Each frame writes only the cells that changed, so a frame's text comes in pieces.
     let first = shown_until(&terminal, Duration::from_secs(20), |seen| {
-        seen.contains("MiB")
+        seen.contains("Mock GPU")
     });
-    assert!(first.contains("MiB"), "{first:?}");
-    // Nothing on the card or in the line changes: ten frames a second write next to nothing.
+    assert!(first.contains("Mock GPU"), "{first:?}");
+    // Nothing on the card or in the line changes: ten frames a second write next to nothing
+    // (a single 80x24 truecolor redraw is >6 KB; even a few host-RAM digit ticks stay well under 1.5 KB).
     let unchanged = shown_until(&terminal, Duration::from_secs(1), |_| false);
     assert!(
-        unchanged.len() < 400,
+        unchanged.len() < 1500,
         "{} bytes: {unchanged:?}",
         unchanged.len()
     );
@@ -1707,6 +1708,24 @@ fn the_live_view_shows_the_card_ten_times_a_second_and_writes_only_what_changed(
     h.run_ok(Who::Host, &["cancel", &job.to_string()]);
 }
 
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[test]
 fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_arrow_is_no_esc() {
     use std::io::Write;
@@ -1724,7 +1743,7 @@ fn the_live_view_quits_on_q_esc_and_sigterm_restoring_the_terminal_and_a_split_a
             .spawn()
             .unwrap()
     };
-    let drawn = |seen: &str| seen.contains("q quit");
+    let drawn = |seen: &str| strip_ansi(seen).contains("q quit");
     assert!(cooked(&terminal));
 
     let mut view = live();

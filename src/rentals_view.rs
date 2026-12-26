@@ -19,6 +19,9 @@ use crate::protocol::{
 };
 use crate::status_view::{Align, LiveFrame, RowKey, Table, Tooltip};
 use crate::switch::rentals::{LocalGpuSummary, RentalRecord, RentalsSnapshot};
+use crate::theme;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 
 /// Tab identifier for the native `GPUs` overview tab in `gpu-run status --live`.
 pub const GPUS_TAB_ID: &str = "gpus";
@@ -421,7 +424,7 @@ pub fn past_rentals_table(snapshot: &RentalsSnapshot) -> (Vec<String>, Vec<Optio
             .account
             .as_deref()
             .filter(|a| !a.trim().is_empty())
-            .map(|a| truncate_chars(a, 18))
+            .map(|a| truncate_chars(a, 22))
             .unwrap_or_else(|| "-".into());
         let spent = r
             .effective_spent(snapshot.generated_at)
@@ -474,44 +477,400 @@ pub fn render_cli(snapshot: &RentalsSnapshot) -> Vec<String> {
     lines
 }
 
+fn format_compact_account_cell(raw: &str) -> String {
+    let clean = printable(raw.trim());
+    let stripped = clean
+        .strip_prefix("acc_")
+        .or_else(|| clean.strip_prefix("account_"))
+        .unwrap_or(&clean);
+    truncate_chars(stripped, 22)
+}
+
+fn push_rentals_cell_spans(
+    out: &mut Vec<Span<'static>>,
+    title: &str,
+    clean: &str,
+    pad: &str,
+    align: Align,
+    is_last: bool,
+    bg: Color,
+) {
+    let lead_pad = match align {
+        Align::Right => pad,
+        Align::Left => "",
+    };
+    let trail_pad = match (align, is_last) {
+        (Align::Left, false) => pad,
+        _ => "",
+    };
+    if !lead_pad.is_empty() {
+        out.push(Span::styled(lead_pad.to_string(), Style::new().bg(bg)));
+    }
+    let t = clean.trim();
+    if matches!(title, "JOBS (OK/FAIL)" | "JOBS") {
+        // Multi-span `total (ok/fail)` coloring: ok green, non-zero fail red.
+        if let Some((total_part, rest)) = clean.split_once(" (") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                if let Some((ok_s, fail_s)) = inner.split_once('/') {
+                    let total_num: u64 = total_part.trim().parse().unwrap_or(0);
+                    let ok_num: u64 = ok_s.trim().parse().unwrap_or(0);
+                    let fail_num: u64 = fail_s.trim().parse().unwrap_or(0);
+                    let tot_st = if total_num == 0 {
+                        theme::style(theme::fg_dim(), bg)
+                    } else {
+                        theme::style(theme::fg_bright(), bg)
+                    };
+                    let ok_st = if ok_num > 0 {
+                        theme::style(theme::fg_green(), bg)
+                    } else {
+                        theme::style(theme::fg_dim(), bg)
+                    };
+                    let fail_st = if fail_num > 0 {
+                        theme::bold(theme::fg_red(), bg)
+                    } else {
+                        theme::style(theme::fg_dim(), bg)
+                    };
+                    let delim_st = theme::style(theme::fg_dim(), bg);
+                    out.push(Span::styled(total_part.to_string(), tot_st));
+                    out.push(Span::styled(" (", delim_st));
+                    out.push(Span::styled(ok_s.to_string(), ok_st));
+                    out.push(Span::styled("/", delim_st));
+                    out.push(Span::styled(fail_s.to_string(), fail_st));
+                    out.push(Span::styled(")", delim_st));
+                    if !trail_pad.is_empty() {
+                        out.push(Span::styled(trail_pad.to_string(), Style::new().bg(bg)));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if title == "GPU" {
+        // Multi-span `device_alias (MODEL)` coloring in Past Rentals table (restrained neutral + bold alias).
+        if let Some((alias, rest)) = clean.split_once(" (") {
+            if rest.ends_with(')') {
+                out.push(Span::styled(alias.to_string(), theme::bold(theme::fg_bright(), bg)));
+                out.push(Span::styled(format!(" ({rest}"), theme::muted(bg)));
+                if !trail_pad.is_empty() {
+                    out.push(Span::styled(trail_pad.to_string(), theme::bg_fill(bg)));
+                }
+                return;
+            }
+        }
+    }
+    let st = rentals_cell_style(title, t, bg);
+    out.push(Span::styled(clean.to_string(), st));
+    if !trail_pad.is_empty() {
+        out.push(Span::styled(trail_pad.to_string(), theme::bg_fill(bg)));
+    }
+}
+
+fn render_styled_rentals_table(
+    specs: &[(&'static str, Align)],
+    rows: &[Vec<String>],
+    header_bg: Color,
+    header_fg: Color,
+    is_active_section: bool,
+) -> (Vec<String>, Vec<Line<'static>>) {
+    let mut table = Table::new(specs);
+    for row in rows {
+        table.row(row.iter().map(|c| Some(c.clone())).collect());
+    }
+    let widths = table.widths();
+    let plain = table.lines();
+    let last = specs.len().saturating_sub(1);
+
+    let mut styled: Vec<Line<'static>> = Vec::with_capacity(plain.len());
+    // Header line
+    let hdr_st = if is_active_section {
+        theme::table_header_style(header_bg)
+    } else if theme::is_mono() {
+        theme::section_header_style()
+    } else {
+        theme::bold(header_fg, header_bg)
+    };
+    let mut h_spans = Vec::with_capacity(specs.len() * 2);
+    for (idx, ((title, align), col_w)) in specs.iter().zip(&widths).enumerate() {
+        if idx > 0 {
+            h_spans.push(Span::styled("  ", hdr_st));
+        }
+        let pad = " ".repeat(col_w.saturating_sub(width(title)));
+        let txt = match (*align, idx == last) {
+            (Align::Left, true) => (*title).to_string(),
+            (Align::Left, false) => format!("{title}{pad}"),
+            (Align::Right, _) => format!("{pad}{title}"),
+        };
+        h_spans.push(Span::styled(txt, hdr_st));
+    }
+    styled.push(Line::from(h_spans).style(hdr_st));
+
+    // Data rows
+    for (row_idx, row) in rows.iter().enumerate() {
+        let bg = if is_active_section {
+            theme::bg_running(row_idx)
+        } else {
+            theme::bg_row(row_idx)
+        };
+        let mut r_spans = Vec::with_capacity(specs.len() * 3);
+        for (idx, ((cell, (title, align)), col_w)) in
+            row.iter().zip(specs).zip(&widths).enumerate()
+        {
+            if idx > 0 {
+                r_spans.push(Span::styled("  ", theme::bg_fill(bg)));
+            }
+            let clean = printable(cell);
+            let pad = " ".repeat(col_w.saturating_sub(width(&clean)));
+            push_rentals_cell_spans(&mut r_spans, title, &clean, &pad, *align, idx == last, bg);
+        }
+        styled.push(Line::from(r_spans).style(theme::bg_fill(bg)));
+    }
+    (plain, styled)
+}
+
+fn rentals_cell_style(title: &str, cell: &str, bg: Color) -> Style {
+    let t = cell.trim();
+    if t.is_empty() || t == "-" {
+        return theme::dim(bg);
+    }
+    match title {
+        "MACHINE" | "GPU" | "MODEL" => theme::bold(theme::fg_bright(), bg),
+        "PROVIDER" | "ACCOUNT" | "RENTED" | "DUR" => theme::style(theme::fg_text(), bg),
+        "STATE" => theme::state_style(t, bg),
+        "RENTED AT" => theme::muted(bg),
+        "SPENT" => theme::bold(theme::fg_amber(), bg),
+        "JOBS (OK/FAIL)" | "JOBS" => {
+            if t.starts_with("0 ") {
+                theme::dim(bg)
+            } else {
+                theme::style(theme::fg_text(), bg)
+            }
+        }
+        "UTIL" | "UTIL %" => match theme::parse_first_f64(t) {
+            Some(pct) => theme::bold(theme::util_color(pct, true), bg),
+            None => theme::dim(bg),
+        },
+        "BRINGUP" | "JOB-PREP" | "TEARDOWN" | "IDLE" => {
+            if theme::is_zero_metric(t) {
+                theme::dim(bg)
+            } else if t.contains('h') || t.contains('d') || (t.contains('m') && !t.starts_with("0m")) {
+                theme::style(theme::fg_amber(), bg)
+            } else {
+                theme::muted(bg)
+            }
+        }
+        _ => theme::style(theme::fg_text(), bg),
+    }
+}
+
 /// Builds a structured [`RentalsFrame`] ready for `live.rs` rendering, 2D scrolling, and
 /// mouse-hover tooltips.
 ///
 /// Layout inside [`LiveFrame`]:
 /// - `panel`: compact 2-line summary banner + Section 1 label (pinned, never scrolls horizontally).
-/// - `header`: Section 1 (`Currently Available GPUs`) inverted header bar (scrolls horizontally).
+/// - `header`: Section 1 (`Currently Available GPUs`) header bar (scrolls horizontally).
 /// - `running_rows`: Section 1 GPU rows (pinned above `separator` when space allows, scrolls horizontally).
 /// - `body_rows`: Section 2 (`Past Rentals`) heading, header, and newest-first rows (2D scrollable).
 pub fn render_live_frame(snapshot: &RentalsSnapshot) -> RentalsFrame {
-    let mut panel = summary_banner(snapshot);
+    use Align::{Left, Right};
+
+    let banner = summary_banner(snapshot);
+    let mut panel = banner.clone();
     panel.push("Currently Available GPUs:".into());
+    let mut panel_styled: Vec<Line<'static>> = banner
+        .iter()
+        .map(|l| theme::styled_summary_banner_line(l))
+        .collect();
+    panel_styled.push(theme::section_title_line("Currently Available GPUs"));
     let panel_rows = vec![None; panel.len()];
 
-    let (mut avail_lines, mut avail_refs) = available_gpus_table(snapshot);
+    // Section 1: Currently Available GPUs (plain + styled from identical rows).
+    let avail_specs = [
+        ("MACHINE", Left),
+        ("GPU", Left),
+        ("PROVIDER", Left),
+        ("MODEL", Left),
+        ("STATE", Left),
+        ("RENTED", Right),
+        ("SPENT", Right),
+        ("JOBS (OK/FAIL)", Right),
+        ("UTIL", Right),
+        ("BRINGUP", Right),
+        ("JOB-PREP", Right),
+        ("TEARDOWN", Right),
+    ];
+    let mut avail_cells: Vec<Vec<String>> = Vec::new();
+    let mut avail_refs: Vec<Option<RentalRowRef>> = Vec::new();
+    for (idx, g) in snapshot.local_gpus.iter().enumerate() {
+        let rented = g
+            .uptime_secs
+            .map(format_duration)
+            .unwrap_or_else(|| "-".into());
+        let util = g
+            .gpu_util_pct
+            .map(|u| format!("{u}%"))
+            .unwrap_or_else(|| "-".into());
+        let jobs = if g.jobs_ran > 0 || g.active_jobs > 0 {
+            format_jobs_cell(g.jobs_ran, g.jobs_succeeded, g.jobs_failed)
+        } else {
+            "-".into()
+        };
+        avail_cells.push(vec![
+            printable(&g.machine_alias),
+            printable(&g.device_alias),
+            "local".into(),
+            short_gpu_model(&g.gpu_name, &g.gpu_class),
+            printable(&g.state),
+            rented,
+            "-".into(),
+            jobs,
+            util,
+            "-".into(),
+            "-".into(),
+            "-".into(),
+        ]);
+        avail_refs.push(Some(RentalRowRef::Local(idx)));
+    }
+    for r in &snapshot.active_rentals {
+        let wall = r.total_wall_secs(snapshot.generated_at);
+        let spent = r
+            .effective_spent(snapshot.generated_at)
+            .map(|(amt, est)| format_spend(amt, r.billing_unit.as_deref().unwrap_or("USD"), est))
+            .unwrap_or_else(|| "-".into());
+        let util = format_pct_opt(
+            r.overall_util_pct
+                .or_else(|| r.overall_util_pct(snapshot.generated_at))
+                .or_else(|| r.last_gpu_util_pct.map(f64::from)),
+        );
+        avail_cells.push(vec![
+            printable(&r.machine_alias),
+            printable(&r.device_alias),
+            display_provider(&r.provider),
+            short_gpu_model(&r.gpu_name, &r.gpu_class),
+            active_state_cell(r),
+            format_duration(wall),
+            spent,
+            format_jobs_cell(r.jobs_ran, r.jobs_succeeded, r.jobs_failed),
+            util,
+            format_duration(r.bringup_secs),
+            format_duration(r.job_prep_secs),
+            format_duration(r.teardown_secs),
+        ]);
+        avail_refs.push(Some(RentalRowRef::ActiveRental(r.rental_id.clone())));
+    }
+    let (mut avail_lines, mut avail_styled) = render_styled_rentals_table(
+        &avail_specs,
+        &avail_cells,
+        theme::bg_table_hdr(),
+        theme::fg_table_hdr(),
+        true,
+    );
     let header = if avail_lines.is_empty() {
         String::new()
     } else {
-        avail_refs.remove(0);
         avail_lines.remove(0)
     };
-    let (running_rows, running_row_refs) = if avail_lines.is_empty() {
-        (vec!["(no active GPUs)".into()], vec![None])
+    let header_styled = if avail_styled.is_empty() {
+        None
     } else {
-        (avail_lines, avail_refs)
+        Some(avail_styled.remove(0))
+    };
+    let (running_rows, running_styled, running_row_refs) = if avail_lines.is_empty() {
+        let bg = theme::bg_canvas();
+        (
+            vec!["(no active GPUs)".into()],
+            vec![Line::from(Span::styled("(no active GPUs)", theme::dim(bg)))
+                .style(theme::bg_fill(bg))],
+            vec![None],
+        )
+    } else {
+        (avail_lines, avail_styled, avail_refs)
     };
     let running_keys = vec![RowKey::Plugin; running_rows.len()];
 
+    // Section 2: Past Rentals (heading + styled column header + zebra rows).
     let mut body_rows = Vec::new();
+    let mut body_styled: Vec<Line<'static>> = Vec::new();
     let mut body_row_refs = Vec::new();
-    body_rows.push(format!("Past Rentals ({}):", snapshot.past_rentals.len()));
+    let past_title = format!("Past Rentals ({})", snapshot.past_rentals.len());
+    body_rows.push(format!("{past_title}:"));
+    body_styled.push(theme::section_title_line(&past_title));
     body_row_refs.push(None);
 
     if snapshot.past_rentals.is_empty() {
+        let bg = theme::bg_canvas();
         body_rows.push("  (no past rentals recorded yet)".into());
+        body_styled.push(
+            Line::from(Span::styled(
+                "  (no past rentals recorded yet)",
+                theme::dim(bg),
+            ))
+            .style(theme::bg_fill(bg)),
+        );
         body_row_refs.push(None);
     } else {
-        let (past_lines, past_refs) = past_rentals_table(snapshot);
+        let past_specs = [
+            ("RENTED AT", Left),
+            ("DUR", Right),
+            ("PROVIDER", Left),
+            ("GPU", Left),
+            ("ACCOUNT", Left),
+            ("SPENT", Right),
+            ("JOBS", Right),
+            ("UTIL %", Right),
+            ("BRINGUP", Right),
+            ("JOB-PREP", Right),
+            ("TEARDOWN", Right),
+            ("IDLE", Right),
+        ];
+        let mut past_cells: Vec<Vec<String>> = Vec::with_capacity(snapshot.past_rentals.len());
+        let mut past_refs: Vec<Option<RentalRowRef>> = vec![None];
+        for r in &snapshot.past_rentals {
+            let wall = r.total_wall_secs(snapshot.generated_at);
+            let model = short_gpu_model(&r.gpu_name, &r.gpu_class);
+            let gpu_label = if r.device_alias.trim().is_empty() {
+                model
+            } else {
+                format!("{} ({model})", printable(&r.device_alias))
+            };
+            let account = r
+                .account
+                .as_deref()
+                .filter(|a| !a.trim().is_empty())
+                .map(format_compact_account_cell)
+                .unwrap_or_else(|| "-".into());
+            let spent = r
+                .effective_spent(snapshot.generated_at)
+                .map(|(amt, est)| format_spend(amt, r.billing_unit.as_deref().unwrap_or("USD"), est))
+                .unwrap_or_else(|| "-".into());
+            let util = format_pct_opt(
+                r.overall_util_pct
+                    .or_else(|| r.overall_util_pct(snapshot.generated_at)),
+            );
+            past_cells.push(vec![
+                format_rented_at_short(r.rented_at),
+                format_duration(wall),
+                display_provider(&r.provider),
+                gpu_label,
+                account,
+                spent,
+                format_jobs_cell(r.jobs_ran, r.jobs_succeeded, r.jobs_failed),
+                util,
+                format_duration(r.bringup_secs),
+                format_duration(r.job_prep_secs),
+                format_duration(r.teardown_secs),
+                format_duration(r.idle_secs),
+            ]);
+            past_refs.push(Some(RentalRowRef::PastRental(r.rental_id.clone())));
+        }
+        let (past_lines, past_styled) = render_styled_rentals_table(
+            &past_specs,
+            &past_cells,
+            theme::bg_section_hdr(),
+            theme::fg_section_hdr(),
+            false,
+        );
         body_rows.extend(past_lines);
+        body_styled.extend(past_styled);
         body_row_refs.extend(past_refs);
     }
     let body_keys = vec![RowKey::Plugin; body_rows.len()];
@@ -531,12 +890,16 @@ pub fn render_live_frame(snapshot: &RentalsSnapshot) -> RentalsFrame {
     RentalsFrame {
         live: LiveFrame {
             panel,
+            panel_styled,
             header,
+            header_styled,
             column_spans: Vec::new(),
             running_rows,
+            running_styled,
             running_keys,
             separator,
             body_rows,
+            body_styled,
             body_keys,
             table_width,
         },
@@ -583,7 +946,7 @@ pub fn to_plugin_tab_view(snapshot: &RentalsSnapshot) -> PluginTabView {
                 .account
                 .as_deref()
                 .filter(|a| !a.trim().is_empty())
-                .map(|a| truncate_chars(a, 18))
+                .map(format_compact_account_cell)
                 .unwrap_or_else(|| "-".into());
             let spent = r
                 .effective_spent(snapshot.generated_at)

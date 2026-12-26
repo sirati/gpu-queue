@@ -9062,6 +9062,185 @@ mod tests {
             }
 
             #[test]
+            fn idle_external_gpu_wakes_immediately_despite_large_local_preparing_job() {
+                use crate::protocol::{
+                    ExecutionTarget, ExternalGpuRegistration, ExternalGpuState,
+                };
+                use tokio::sync::mpsc;
+
+                const GIB_KIB: u64 = 1024 * 1024;
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "preparation_places": 4,
+                    "preparation_max_jobs": 8,
+                    "preparation_memory_throttle": true,
+                }));
+                let t0 = Instant::now();
+                // 92 GiB host with 26 GiB available (16 GiB reserve).
+                *d.hooks.meminfo_kib.lock().unwrap() = Some((92 * GIB_KIB, 26 * GIB_KIB));
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        memory: Some((32 * GIB, 32 * GIB)),
+                        ..Default::default()
+                    },
+                    t0,
+                );
+
+                // Occupy local GPU (20 s remaining, within lead window), and enqueue a local
+                // preparing job declaring 12 GiB host RAM so
+                // `avail (26 GiB) - total_preparing_host_bytes (12 GiB) = 14 GiB < 16 GiB reserve`.
+                let (local_hold, _rl) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(20),
+                        ..spec(Some("local_hold"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.job(SIDE, local_hold).unwrap().state), JobState::Running);
+
+                let (local_prep, _rlp) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(300),
+                        host_memory_bytes: Some(12 * GIB),
+                        ..spec(Some("local_big_prep"))
+                    },
+                    true,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert!(d.with(|s| s.job(SIDE, local_prep).unwrap().place.as_ref().unwrap().told()));
+
+                // Register an IDLE paid external GPU (`active_jobs == 0`, `used == 0`).
+                let (prov_tx, _prov_rx) = mpsc::unbounded_channel();
+                let uid = match SIDE {
+                    Side::Host(u) => u,
+                    Side::Container => 1000,
+                };
+                d.with(|s| {
+                    crate::switch::external::register_gpu(
+                        &d,
+                        s,
+                        1,
+                        uid,
+                        prov_tx,
+                        ExternalGpuRegistration {
+                            gpu_id: "colab-idle:0".into(),
+                            provider: "colab".into(),
+                            instance_id: "inst-idle".into(),
+                            device_ordinal: 0,
+                            name: "NVIDIA RTX PRO 6000".into(),
+                            gpu_class: Some("rtx_pro_6000".into()),
+                            compute_cap: [12, 0],
+                            sm_count: Some(188),
+                            vram_total_bytes: 96 * GIB,
+                            pcie_bw_gbps: Some(64.0),
+                            billing: None,
+                            host_ram_total_bytes: Some(176 * GIB),
+                            host_ram_used_bytes: Some(4 * GIB),
+                            rented_since: None,
+                            machine_alias: None,
+                            provision_started_at: None,
+                            owner_agent_id: Some("T3-00000000-0000-4000-8000-000000000001".into()),
+                            max_runtime_secs: None,
+                            idle_timeout_secs: None,
+                            idle_warn_secs: None,
+                            observe_only: false,
+                            trusted: false,
+                            interruptible: true,
+                            prefer_busy: true,
+                            verify_on_release: true,
+                            authorized_sides: vec!["self".into()],
+                            allowed_runners: vec!["opsec".into()],
+                            allowed_categories: None,
+                            state: ExternalGpuState::Ready,
+                            note: None,
+                            endpoint: serde_json::json!({"host": "10.0.0.99", "port": 22099}),
+                        },
+                    )
+                    .unwrap();
+                });
+
+                // Submit 3 external-only jobs: job #1 (`used == 0`) and handover job #2 (`used == 1`,
+                // `avail >= 4 GiB`) MUST wake immediately so the rented GPU never sits idle; job #3
+                // (`used >= 2`) must pause under the 16 GiB local reserve guard with Blocker::HostMemory.
+                let ext_target = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    allowed_gpu_classes: vec!["rtx_pro_6000".into()],
+                    opsec: Some(true),
+                    ..Default::default()
+                };
+                let (e1, _re1) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(30),
+                        host_memory_bytes: Some(256 << 20),
+                        execution_target: Some(ext_target.clone()),
+                        ..spec(Some("ext_1"))
+                    },
+                    true,
+                    None,
+                );
+                let (e2, _re2) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(30),
+                        host_memory_bytes: Some(256 << 20),
+                        execution_target: Some(ext_target.clone()),
+                        ..spec(Some("ext_2"))
+                    },
+                    true,
+                    None,
+                );
+                let (e3, _re3) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(30),
+                        host_memory_bytes: Some(256 << 20),
+                        execution_target: Some(ext_target),
+                        ..spec(Some("ext_3"))
+                    },
+                    true,
+                    None,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert!(
+                    d.with(|s| s.job(SIDE, e1).unwrap().place.as_ref().unwrap().told()),
+                    "head external job for idle rented GPU must wake immediately despite large local preparing job"
+                );
+                assert!(
+                    d.with(|s| s.job(SIDE, e2).unwrap().place.as_ref().unwrap().told()),
+                    "second handover external job must wake while host MemAvailable >= 4 GiB"
+                );
+                assert!(
+                    !d.with(|s| s.job(SIDE, e3).unwrap().place.as_ref().unwrap().told()),
+                    "deep speculative lookahead (#3+) still honors local 16 GiB reserve guard"
+                );
+            }
+
+            #[test]
             fn local_hardware_incompatible_allow_local_jobs_behave_like_external_only() {
                 use crate::protocol::{
                     Card, ExecutionTarget, ExternalGpuRegistration, ExternalGpuState, ReadyFigures,

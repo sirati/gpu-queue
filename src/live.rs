@@ -33,6 +33,7 @@ use crate::protocol::{PluginTabView, Status};
 use crate::rentals_view::{self, RentalsFrame, GPUS_TAB_ID, GPUS_TAB_TITLE};
 use crate::status_view::{self, LiveFrame, Tooltip};
 use crate::switch::rentals::{RentalsSnapshot, RentalsSummary};
+use crate::theme;
 
 pub const GPU_TAB_ID: &str = "gpu-queue";
 
@@ -64,6 +65,7 @@ pub fn tab_bar_spans(
     tabs: &[TabEntry],
     active_idx: usize,
 ) -> (Line<'static>, Vec<(usize, usize, usize)>) {
+    let bar_bg = theme::bg_tab_bar();
     let mut spans = Vec::with_capacity(tabs.len() * 2 + 2);
     let mut hit_spans = Vec::with_capacity(tabs.len());
     let mut col = 0usize;
@@ -71,7 +73,7 @@ pub fn tab_bar_spans(
         if idx > 0 {
             let sep = " │ ";
             col += cells::width(sep);
-            spans.push(Span::raw(sep));
+            spans.push(Span::styled(sep, theme::style(theme::fg_rule(), bar_bg)));
         }
         let label = if idx < 9 {
             format!(" {}: {} ", idx + 1, cells::printable(&tab.title))
@@ -82,16 +84,24 @@ pub fn tab_bar_spans(
         hit_spans.push((idx, col, col + w));
         col += w;
         if idx == active_idx {
+            let st = if theme::color_mode() == theme::ColorMode::Mono {
+                Style::new().reversed().add_modifier(Modifier::BOLD)
+            } else {
+                theme::bold(theme::fg_bright(), theme::bg_tab_active())
+            };
+            spans.push(Span::styled(label, st));
+        } else {
             spans.push(Span::styled(
                 label,
-                Style::new().reversed().add_modifier(Modifier::BOLD),
+                theme::style(theme::rgb(178, 190, 210), bar_bg),
             ));
-        } else {
-            spans.push(Span::raw(label));
         }
     }
-    spans.push(Span::raw("   (Tab / Shift+Tab / 1-9 / click)"));
-    (Line::from(spans), hit_spans)
+    spans.push(Span::styled(
+        "   (Tab / Shift+Tab / 1-9 / click)",
+        theme::style(theme::fg_dim(), bar_bg),
+    ));
+    (Line::from(spans).style(Style::new().bg(bar_bg)), hit_spans)
 }
 
 /// Columns one horizontal arrow press moves.
@@ -153,6 +163,7 @@ pub enum Key {
     OpenConfig,
     ToggleAllShort,
     ToggleShort,
+    ToggleColors,
     TabNext,
     TabPrev,
     TabSelect(usize),
@@ -269,6 +280,7 @@ fn token(bytes: &[u8]) -> Token {
                 [b'c' | b'C', ..] => Token::Read(Some(Key::OpenConfig), 1),
                 [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
                 [b't' | b'T', ..] => Token::Read(Some(Key::ToggleShort), 1),
+                [b'v' | b'V', ..] => Token::Read(Some(Key::ToggleColors), 1),
                 [b'\t', ..] => Token::Read(Some(Key::TabNext), 1),
                 [b @ b'1'..=b'9', ..] => Token::Read(Some(Key::TabSelect((b - b'1') as usize)), 1),
                 [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
@@ -1711,6 +1723,18 @@ impl LiveState {
                 let _ = self.persist_user_edit();
                 (false, true, true)
             }
+            Key::ToggleColors => {
+                self.prefs.toggle_colors();
+                theme::set_colors_enabled(self.prefs.colors);
+                let _ = self.persist_user_edit();
+                let label = if self.prefs.colors {
+                    "Colors enabled"
+                } else {
+                    "Colors disabled (monochrome)"
+                };
+                self.set_toast(label);
+                (false, true, true)
+            }
             Key::MoveUp | Key::Left => {
                 if self.dialog_cursor > 0 {
                     let from = self.dialog_cursor;
@@ -1792,6 +1816,18 @@ impl LiveState {
                         self.close_dialog();
                         return (false, false, true);
                     }
+                } else if inner_y == 1 && (24..=44).contains(&inner_x) {
+                    // Header line 1: " Reorder: [/] or ←/→  │  Colors: [x] On (V)  │  Save As: a  │  Load: o"
+                    self.prefs.toggle_colors();
+                    theme::set_colors_enabled(self.prefs.colors);
+                    let _ = self.persist_user_edit();
+                    let label = if self.prefs.colors {
+                        "Colors enabled"
+                    } else {
+                        "Colors disabled (monochrome)"
+                    };
+                    self.set_toast(label);
+                    return (false, true, true);
                 } else if usize::from(inner_y) >= Self::DIALOG_HEADER_LINES
                     && usize::from(inner_y) < Self::DIALOG_HEADER_LINES + list_height
                 {
@@ -2126,26 +2162,29 @@ impl Screen {
         }
     }
 
-    fn draw_live(&mut self, frame: &LiveFrame, state: &LiveState, status_bar: &str) -> Result<(), String> {
-        let status_text = cells::printable_cow(status_bar);
+    fn draw_live(&mut self, frame: &LiveFrame, state: &LiveState, status_bar: &Line<'static>) -> Result<(), String> {
         let (top, left) = state.window.offset();
         let tab_rows = state.tab_bar_rows();
         let drawn = self.terminal.draw(|f| {
             let area = f.area();
             let rows = usize::from(area.height);
             let cols = usize::from(area.width);
+            let canvas_bg = theme::bg_canvas();
+            f.render_widget(Block::default().style(Style::new().bg(canvas_bg)), area);
+
             let layout = LiveLayout::compute_with_tabs(frame, rows, tab_rows);
             let full_w = frame.table_width().max(cols + usize::from(left));
 
-            let mut header_line = cells::printable(&frame.header);
-            let hw = cells::width(&header_line);
-            if hw < full_w {
-                header_line.push_str(&" ".repeat(full_w - hw));
-            }
             let sep_line = if frame.separator.is_empty() {
-                String::new()
+                None
             } else {
-                "-".repeat(full_w)
+                Some(
+                    Line::from(Span::styled(
+                        "─".repeat(full_w),
+                        theme::style(theme::fg_rule(), canvas_bg),
+                    ))
+                    .style(Style::new().bg(canvas_bg)),
+                )
             };
 
             let constraints = [
@@ -2162,170 +2201,399 @@ impl Screen {
             // 0. Optional top tab bar when plugin / compile-queue tabs are present.
             if layout.tab_bar_rows > 0 {
                 let (line, _) = tab_bar_spans(&state.tabs, state.active_tab_index());
-                f.render_widget(Paragraph::new(line), tab_area);
+                let padded = theme::pad_line(line, cols, theme::bg_tab_bar());
+                f.render_widget(Paragraph::new(padded), tab_area);
             }
+
             // 1. GPU/device panel: NEVER scrolls horizontally!
             if layout.panel_rows > 0 {
                 let panel_h = usize::from(panel_area.height).min(frame.panel.len());
-                let panel_text = Text::from_iter(
+                let use_styled = frame.panel_styled.len() == frame.panel.len();
+                let panel_lines: Vec<Line<'static>> = if use_styled {
+                    frame.panel_styled[..panel_h]
+                        .iter()
+                        .map(|line| {
+                            let bg = line.style.bg.unwrap_or(canvas_bg);
+                            theme::pad_line(line.clone(), cols, bg)
+                        })
+                        .collect()
+                } else {
                     frame.panel[..panel_h]
                         .iter()
-                        .map(|line| Line::raw(cells::printable_cow(line))),
-                );
-                f.render_widget(Paragraph::new(panel_text).scroll((0, 0)), panel_area);
+                        .map(|line| {
+                            theme::pad_line(
+                                Line::from(Span::styled(
+                                    cells::printable(line),
+                                    theme::style(theme::fg_text(), canvas_bg),
+                                )),
+                                cols,
+                                canvas_bg,
+                            )
+                        })
+                        .collect()
+                };
+                f.render_widget(Paragraph::new(Text::from(panel_lines)).scroll((0, 0)), panel_area);
             }
-            // 2. Column titles: visually separated with inverted foreground/background colors!
+
+            // 2. Column titles: sleek slate-blue header bar (highlights active column while dragging).
             if layout.header_rows > 0 {
-                let mut hdr_style = Style::new().reversed();
-                if state.drag_col.is_some() {
-                    hdr_style = hdr_style.add_modifier(Modifier::BOLD);
-                }
-                f.render_widget(
-                    Paragraph::new(Line::raw(header_line))
-                        .style(hdr_style)
-                        .scroll((0, left)),
-                    header_area,
-                );
+                let hdr_bg = if state.drag_col.is_some() {
+                    theme::bg_table_hdr_drag()
+                } else {
+                    theme::bg_table_hdr()
+                };
+                let hdr_line = if state.drag_col.is_some() {
+                    let plain = cells::printable(&frame.header);
+                    let mut spans = Vec::new();
+                    if let Some(drag_id) = state.drag_col {
+                        if let Some(&(_, ds, de)) =
+                            frame.column_spans.iter().find(|(id, _, _)| *id == drag_id)
+                        {
+                            let chars: Vec<char> = plain.chars().collect();
+                            let mut col = 0usize;
+                            let mut before = String::new();
+                            let mut mid = String::new();
+                            let mut after = String::new();
+                            for ch in chars {
+                                let cw = cells::width(&ch.to_string()).max(1);
+                                if col < ds {
+                                    before.push(ch);
+                                } else if col < de {
+                                    mid.push(ch);
+                                } else {
+                                    after.push(ch);
+                                }
+                                col += cw;
+                            }
+                            let base_st = theme::table_header_style(theme::bg_table_hdr());
+                            let drag_st = if theme::is_mono() {
+                                Style::new().reversed().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                            } else {
+                                theme::bold(theme::fg_bright(), theme::bg_tab_active())
+                            };
+                            if !before.is_empty() {
+                                spans.push(Span::styled(before, base_st));
+                            }
+                            if !mid.is_empty() {
+                                spans.push(Span::styled(mid, drag_st));
+                            }
+                            if !after.is_empty() {
+                                spans.push(Span::styled(after, base_st));
+                            }
+                        }
+                    }
+                    if spans.is_empty() {
+                        spans.push(Span::styled(plain, theme::table_header_style(hdr_bg)));
+                    }
+                    theme::pad_line(
+                        Line::from(spans).style(theme::table_header_style(theme::bg_table_hdr())),
+                        full_w,
+                        theme::bg_table_hdr(),
+                    )
+                } else if let Some(styled) = &frame.header_styled {
+                    let bg = styled.style.bg.unwrap_or(hdr_bg);
+                    theme::pad_line(styled.clone(), full_w, bg)
+                } else {
+                    let st = theme::table_header_style(hdr_bg);
+                    theme::pad_line(
+                        Line::from(Span::styled(cells::printable(&frame.header), st)).style(st),
+                        full_w,
+                        hdr_bg,
+                    )
+                };
+                f.render_widget(Paragraph::new(hdr_line).scroll((0, left)), header_area);
             }
-            // 3 & 4. Running rows + dashed separator + viewport-sliced body rows.
+
+            // 3 & 4. Running rows + separator + viewport-sliced body rows.
             let body_h = usize::from(body_area.height);
             let top_idx = usize::from(top);
+            let use_run_styled = frame.running_styled.len() == frame.running_rows.len();
+            let use_body_styled = frame.body_styled.len() == frame.body_rows.len();
+
+            let build_run_line = |idx: usize| -> Line<'static> {
+                if use_run_styled {
+                    let line = &frame.running_styled[idx];
+                    let bg = line.style.bg.unwrap_or_else(|| theme::bg_running(idx));
+                    theme::pad_line(line.clone(), full_w, bg)
+                } else {
+                    let bg = theme::bg_running(idx);
+                    theme::pad_line(
+                        Line::from(Span::styled(
+                            cells::printable(&frame.running_rows[idx]),
+                            theme::style(theme::fg_bright(), bg),
+                        )),
+                        full_w,
+                        bg,
+                    )
+                }
+            };
+            let build_body_line = |idx: usize| -> Line<'static> {
+                if use_body_styled {
+                    let line = &frame.body_styled[idx];
+                    let bg = line.style.bg.unwrap_or_else(|| theme::bg_row(idx));
+                    theme::pad_line(line.clone(), full_w, bg)
+                } else {
+                    let bg = theme::bg_row(idx);
+                    theme::pad_line(
+                        Line::from(Span::styled(
+                            cells::printable(&frame.body_rows[idx]),
+                            theme::style(theme::fg_text(), bg),
+                        )),
+                        full_w,
+                        bg,
+                    )
+                }
+            };
+
             if layout.pin_running {
-                let mut pinned: Vec<Line<'_>> = frame
-                    .running_rows
-                    .iter()
-                    .map(|l| Line::raw(cells::printable_cow(l)))
+                let mut pinned: Vec<Line<'static>> = (0..frame.running_rows.len())
+                    .map(build_run_line)
                     .collect();
-                pinned.push(Line::raw(sep_line.as_str()));
+                if let Some(sep) = sep_line {
+                    pinned.push(sep);
+                }
                 f.render_widget(Paragraph::new(Text::from(pinned)).scroll((0, left)), pinned_area);
                 let end = top_idx.saturating_add(body_h).min(frame.body_rows.len());
-                let visible = if top_idx < end {
-                    &frame.body_rows[top_idx..end]
+                let visible: Vec<Line<'static>> = if top_idx < end {
+                    (top_idx..end).map(build_body_line).collect()
                 } else {
-                    &[]
+                    Vec::new()
                 };
-                let body_text =
-                    Text::from_iter(visible.iter().map(|l| Line::raw(cells::printable_cow(l))));
-                f.render_widget(Paragraph::new(body_text).scroll((0, left)), body_area);
+                f.render_widget(Paragraph::new(Text::from(visible)).scroll((0, left)), body_area);
             } else {
                 let run_len = frame.running_rows.len();
-                let has_sep = !sep_line.is_empty();
+                let has_sep = sep_line.is_some();
                 let sep_len = usize::from(has_sep);
                 let total = run_len + sep_len + frame.body_rows.len();
                 let end = top_idx.saturating_add(body_h).min(total);
-                let mut visible: Vec<Line<'_>> = Vec::with_capacity(end.saturating_sub(top_idx));
+                let mut visible: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(top_idx));
                 for idx in top_idx..end {
                     if idx < run_len {
-                        visible.push(Line::raw(cells::printable_cow(&frame.running_rows[idx])));
+                        visible.push(build_run_line(idx));
                     } else if has_sep && idx == run_len {
-                        visible.push(Line::raw(sep_line.as_str()));
+                        if let Some(sep) = &sep_line {
+                            visible.push(sep.clone());
+                        }
                     } else {
-                        visible.push(Line::raw(cells::printable_cow(
-                            &frame.body_rows[idx - run_len - sep_len],
-                        )));
+                        visible.push(build_body_line(idx - run_len - sep_len));
                     }
                 }
                 f.render_widget(Paragraph::new(Text::from(visible)).scroll((0, left)), body_area);
             }
 
             // 5. Status bar
-            f.render_widget(
-                Paragraph::new(Line::raw(status_text.as_ref())).style(Style::new().reversed()),
-                bar_area,
-            );
+            let bar_bg = status_bar.style.bg.unwrap_or_else(theme::bg_status_bar);
+            let padded_bar = theme::pad_line(status_bar.clone(), cols, bar_bg);
+            f.render_widget(Paragraph::new(padded_bar), bar_area);
 
             // 6. Optional Column Configuration / Load Layout modal dialog
             if state.dialog_open() {
                 let rect = LiveState::dialog_rect(rows, cols);
+                let pop_bg = theme::bg_popup();
+                let sel_bg = theme::bg_select();
                 f.render_widget(Clear, rect);
                 let title = match state.dialog_mode {
                     DialogMode::LoadLayout => " Load Layout (saved + session unnamed saves) ",
                     DialogMode::SaveAs => " Save Layout By Name ",
-                    _ => " Column Configuration ",
+                    _ => " Layout & Column Configuration ",
                 };
-                let block = Block::default().borders(Borders::ALL).title(title);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(theme::style(theme::fg_blue(), pop_bg))
+                    .title(Span::styled(title, theme::bold(theme::fg_cyan(), pop_bg)))
+                    .style(theme::bg_fill(pop_bg));
                 let inner = block.inner(rect);
                 f.render_widget(block, rect);
 
+                let inner_w = usize::from(inner.width);
                 let list_h = LiveState::dialog_list_height(rect);
                 let mut lines: Vec<Line<'static>> = Vec::with_capacity(list_h + 5);
+                let rule_line = Line::from(Span::styled(
+                    "─".repeat(inner_w),
+                    theme::style(theme::fg_rule(), pop_bg),
+                ))
+                .style(theme::bg_fill(pop_bg));
+                let btn_st = if theme::is_mono() {
+                    Style::new().reversed()
+                } else {
+                    theme::bold(theme::fg_bright(), theme::bg_table_hdr())
+                };
 
                 if state.dialog_mode == DialogMode::LoadLayout {
-                    lines.push(Line::raw(
-                        " Up/Down select  |  Enter or double-click load  |  Del/Backspace delete [saved]",
+                    lines.push(Line::styled(
+                        " Up/Down select  │  Enter or double-click load  │  Del/Backspace delete [saved]",
+                        theme::muted(pop_bg),
                     ));
-                    lines.push(Line::raw(
+                    lines.push(Line::styled(
                         " [session] entries auto-save each time you close the Columns menu after edits",
+                        theme::dim(pop_bg),
                     ));
-                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    lines.push(rule_line.clone());
                     let choices = state.layout_choices();
                     let end = (state.load_scroll + list_h).min(choices.len());
                     for idx in state.load_scroll..end {
-                        let style = if idx == state.load_cursor {
-                            Style::new().reversed()
+                        let bg = if idx == state.load_cursor { sel_bg } else { pop_bg };
+                        let st = if idx == state.load_cursor {
+                            if theme::is_mono() {
+                                Style::new().reversed().add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::bold(theme::fg_bright(), bg)
+                            }
                         } else {
-                            Style::default()
+                            theme::style(theme::fg_text(), bg)
                         };
-                        lines.push(Line::styled(choices[idx].display_row(), style));
+                        lines.push(theme::pad_line(
+                            Line::from(Span::styled(choices[idx].display_row(), st)).style(st),
+                            inner_w,
+                            bg,
+                        ));
                     }
                     while lines.len() < LiveState::DIALOG_HEADER_LINES + list_h {
-                        lines.push(Line::raw(""));
+                        lines.push(Line::default().style(theme::bg_fill(pop_bg)));
                     }
-                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    lines.push(rule_line);
                     lines.push(Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled("[ Load (Enter) ]", Style::new().reversed()),
-                        Span::raw("  "),
-                        Span::styled("[ Delete Saved (Del) ]", Style::new().reversed()),
-                        Span::raw("  "),
-                        Span::styled("[ Back (Esc) ]", Style::new().reversed()),
+                        Span::styled(" ", theme::bg_fill(pop_bg)),
+                        Span::styled("[ Load (Enter) ]", btn_st),
+                        Span::styled("  ", theme::bg_fill(pop_bg)),
+                        Span::styled("[ Delete Saved (Del) ]", btn_st),
+                        Span::styled("  ", theme::bg_fill(pop_bg)),
+                        Span::styled("[ Back (Esc) ]", btn_st),
                     ]));
                 } else {
-                    lines.push(Line::raw(
-                        " Show/Hide: click [x] or Space  |  This col short/full: click [full]/[short] or t / Enter",
+                    lines.push(Line::styled(
+                        " Show/Hide: click [x] or Space  │  Short/Full: click [full]/[short] or t / Enter",
+                        theme::muted(pop_bg),
                     ));
-                    lines.push(Line::raw(
-                        " Reorder: Left/Right or [/]  |  Save As: a  |  Load: o  |  All short: m  |  Close: Esc",
-                    ));
-                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    let (clr_box, clr_txt, clr_st) = if state.prefs.colors {
+                        ("[x]", "On ", theme::bold(theme::fg_green(), pop_bg))
+                    } else {
+                        ("[ ]", "Off", theme::muted(pop_bg))
+                    };
+                    lines.push(
+                        Line::from(vec![
+                            Span::styled(" Reorder: [/] or ←/→  │  ", theme::dim(pop_bg)),
+                            Span::styled("Colors: ", theme::muted(pop_bg)),
+                            Span::styled(format!("{clr_box} {clr_txt} (V)"), clr_st),
+                            Span::styled("  │  Save As: a  │  Load: o", theme::dim(pop_bg)),
+                        ])
+                        .style(theme::bg_fill(pop_bg)),
+                    );
+                    lines.push(rule_line.clone());
                     let end = (state.dialog_scroll + list_h).min(state.prefs.columns.len());
                     for idx in state.dialog_scroll..end {
                         let col = &state.prefs.columns[idx];
-                        let check = if col.enabled { "[x]" } else { "[ ]" };
-                        let mode = if col.short { "[short]" } else { "[full] " };
-                        let label = format!(
-                            " {check}  {mode}  {:<18}  (short: {})",
-                            col.id.display_label(),
-                            col.id.short_title()
-                        );
-                        let style = if idx == state.dialog_cursor {
+                        let selected = idx == state.dialog_cursor;
+                        let bg = if selected { sel_bg } else { pop_bg };
+                        let row_base = if selected && theme::is_mono() {
                             Style::new().reversed()
                         } else {
-                            Style::default()
+                            theme::bg_fill(bg)
                         };
-                        lines.push(Line::styled(label, style));
+                        let check_sp = if col.enabled {
+                            Span::styled(
+                                "[x]",
+                                if theme::is_mono() {
+                                    row_base.add_modifier(Modifier::BOLD)
+                                } else {
+                                    theme::bold(theme::fg_green(), bg)
+                                },
+                            )
+                        } else {
+                            Span::styled("[ ]", if selected && theme::is_mono() { row_base } else { theme::dim(bg) })
+                        };
+                        let mode_sp = if col.short {
+                            Span::styled(
+                                "[short]",
+                                if theme::is_mono() {
+                                    row_base
+                                } else {
+                                    theme::style(theme::fg_cyan(), bg)
+                                },
+                            )
+                        } else {
+                            Span::styled(
+                                "[full] ",
+                                if selected && theme::is_mono() {
+                                    row_base
+                                } else {
+                                    theme::muted(bg)
+                                },
+                            )
+                        };
+                        let name_st = if selected {
+                            if theme::is_mono() {
+                                row_base.add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::bold(theme::fg_bright(), bg)
+                            }
+                        } else if col.enabled {
+                            theme::style(theme::fg_text(), bg)
+                        } else {
+                            theme::dim(bg)
+                        };
+                        let row_line = Line::from(vec![
+                            Span::styled(" ", row_base),
+                            check_sp,
+                            Span::styled("  ", row_base),
+                            mode_sp,
+                            Span::styled(
+                                format!("  {:<18}  ", col.id.display_label()),
+                                name_st,
+                            ),
+                            Span::styled(
+                                format!("(short: {})", col.id.short_title()),
+                                if selected && theme::is_mono() {
+                                    row_base
+                                } else {
+                                    theme::muted(bg)
+                                },
+                            ),
+                        ])
+                        .style(row_base);
+                        lines.push(theme::pad_line(row_line, inner_w, bg));
                     }
                     while lines.len() < LiveState::DIALOG_HEADER_LINES + list_h {
-                        lines.push(Line::raw(""));
+                        lines.push(Line::default().style(theme::bg_fill(pop_bg)));
                     }
-                    lines.push(Line::raw("-".repeat(usize::from(inner.width))));
+                    lines.push(rule_line);
                     match state.dialog_mode {
                         DialogMode::ConfirmReset => {
                             lines.push(Line::from(vec![
-                                Span::raw(" Reset ALL column settings?  "),
-                                Span::styled("[ Confirm Reset (Y) ]", Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled("[ Cancel (N) ]", Style::new().reversed()),
+                                Span::styled(
+                                    " Reset ALL column settings?  ",
+                                    theme::bold(theme::fg_amber(), pop_bg),
+                                ),
+                                Span::styled(
+                                    "[ Confirm Reset (Y) ]",
+                                    if theme::is_mono() {
+                                        Style::new().reversed().add_modifier(Modifier::BOLD)
+                                    } else {
+                                        theme::bold(theme::fg_bright(), theme::bg_err_badge())
+                                    },
+                                ),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Cancel (N) ]", btn_st),
                             ]));
                         }
                         DialogMode::SaveAs => {
                             lines.push(Line::from(vec![
-                                Span::raw(" Save layout as: "),
+                                Span::styled(
+                                    " Save layout as: ",
+                                    theme::style(theme::fg_text(), pop_bg),
+                                ),
                                 Span::styled(
                                     format!("{}_", state.save_as_input),
-                                    Style::new().reversed(),
+                                    if theme::is_mono() {
+                                        Style::new().reversed()
+                                    } else {
+                                        theme::bold(theme::fg_bright(), sel_bg)
+                                    },
                                 ),
-                                Span::raw("   (Enter save, Esc cancel)"),
+                                Span::styled(
+                                    "   (Enter save, Esc cancel)",
+                                    theme::muted(pop_bg),
+                                ),
                             ]));
                         }
                         _ => {
@@ -2334,19 +2602,29 @@ impl Screen {
                             } else {
                                 "[ All Short (M) ]"
                             };
+                            let primary_btn = if theme::is_mono() {
+                                Style::new().reversed().add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::bold(theme::fg_bright(), theme::bg_tab_active())
+                            };
+                            let warn_btn = if theme::is_mono() {
+                                Style::new().reversed()
+                            } else {
+                                theme::bold(theme::fg_amber(), theme::bg_table_hdr())
+                            };
                             lines.push(Line::from(vec![
-                                Span::raw(" "),
-                                Span::styled("[ Save (S) ]", Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled("[ Save As (A) ]", Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled("[ Load (O) ]", Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled(all_lbl, Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled("[ Reset (R) ]", Style::new().reversed()),
-                                Span::raw("  "),
-                                Span::styled("[ Esc ]", Style::new().reversed()),
+                                Span::styled(" ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Save (S) ]", primary_btn),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Save As (A) ]", btn_st),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Load (O) ]", btn_st),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled(all_lbl, btn_st),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Reset (R) ]", warn_btn),
+                                Span::styled("  ", theme::bg_fill(pop_bg)),
+                                Span::styled("[ Esc ]", btn_st),
                             ]));
                         }
                     }
@@ -2358,18 +2636,28 @@ impl Screen {
                     if let Some((rect, wrapped)) =
                         prepare_tooltip_box(tip, *mx, *my, rows, cols)
                     {
+                        let pop_bg = theme::bg_popup();
                         f.render_widget(Clear, rect);
-                        let mut block = Block::default().borders(Borders::ALL);
+                        let mut block = Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(theme::style(theme::fg_blue(), pop_bg))
+                            .style(Style::new().bg(pop_bg));
                         if let Some(title) = &tip.title {
-                            block = block.title(format!(" {title} "));
+                            block = block.title(Span::styled(
+                                format!(" {title} "),
+                                theme::bold(theme::fg_cyan(), pop_bg),
+                            ));
                         }
                         let inner = block.inner(rect);
                         f.render_widget(block, rect);
-                        let body = Text::from_iter(
-                            wrapped
-                                .into_iter()
-                                .map(|l| Line::raw(cells::printable(&l))),
-                        );
+                        let inner_w = usize::from(inner.width);
+                        let body = Text::from_iter(wrapped.into_iter().map(|l| {
+                            theme::pad_line(
+                                theme::styled_tooltip_line(&cells::printable(&l)),
+                                inner_w,
+                                pop_bg,
+                            )
+                        }));
                         f.render_widget(Paragraph::new(body), inner);
                     }
                 }
@@ -2676,6 +2964,7 @@ fn render_active_view(
     show_command: bool,
     prefs: &LivePrefs,
 ) -> (LiveFrame, Option<(RentalsSnapshot, RentalsFrame)>) {
+    theme::set_colors_enabled(prefs.colors);
     if active_tab == GPUS_TAB_ID {
         let snap = rentals_snapshot_from_update(update);
         let rframe = rentals_view::render_live_frame(&snap);
@@ -2715,6 +3004,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
         },
         None => LiveState::new_with_path(LivePrefs::default(), None),
     };
+    theme::set_colors_enabled(state.prefs.colors);
     let result = drive_loop(&mut screen, &mut state, refresh, show_command, &updates);
     state.persist_current_columns_if_changed();
     result
@@ -2814,9 +3104,11 @@ fn drive_loop(
             dirty = true;
         }
         if dirty {
-            let status_bar = if let Some(msg) = state.active_toast() {
-                format!(" {msg}")
-            } else {
+            theme::set_colors_enabled(state.prefs.colors);
+            let status_bar: Line<'static> = if let Some(msg) = state.active_toast() {
+                let clean = cells::printable(msg);
+                theme::warn_banner("INFO", &clean)
+            } else if theme::is_mono() {
                 let tabs_hint = if state.tabs.len() > 1 {
                     "  Tab/1-9 tabs"
                 } else {
@@ -2828,7 +3120,7 @@ fn drive_loop(
                     state.window.top + 1
                 };
                 let row_hi = (state.window.top + layout.scroll_height).min(layout.scroll_total);
-                if state.is_gpu_tab() {
+                let text = if state.is_gpu_tab() {
                     let drag_hint = match state.drag_col {
                         Some(c) => format!("  [dragging {}]", c.display_label()),
                         None => String::new(),
@@ -2839,17 +3131,88 @@ fn drive_loop(
                         "short"
                     };
                     format!(
-                        " q quit{tabs_hint}  c cols  o load  m {short_hint}  s save  drag hdr  rows {row_lo}-{row_hi} of {}, col {}{drag_hint}",
+                        " q quit{tabs_hint}  c cols  o load  m {short_hint}  s save  drag hdr  │  rows {row_lo}-{row_hi}/{}  col {}{drag_hint}",
                         layout.scroll_total,
                         state.window.left + 1,
                     )
                 } else {
                     format!(
-                        " q quit{tabs_hint}  arrows/wheel scroll  rows {row_lo}-{row_hi} of {}, col {}",
+                        " q quit{tabs_hint}  arrows/wheel scroll  │  rows {row_lo}-{row_hi}/{}  col {}",
                         layout.scroll_total,
                         state.window.left + 1,
                     )
+                };
+                Line::from(Span::styled(text, Style::new().reversed())).style(Style::new().reversed())
+            } else {
+                let bg = theme::bg_status_bar();
+                let key_st = theme::bold(theme::fg_cyan(), bg);
+                let lbl_st = theme::style(theme::fg_muted(), bg);
+                let sep_st = theme::style(theme::fg_rule(), bg);
+                let val_st = theme::style(theme::fg_text(), bg);
+                let row_lo = if layout.scroll_total == 0 {
+                    0
+                } else {
+                    state.window.top + 1
+                };
+                let row_hi = (state.window.top + layout.scroll_height).min(layout.scroll_total);
+                let mut spans = vec![
+                    Span::styled(" ", Style::new().bg(bg)),
+                    Span::styled("q", key_st),
+                    Span::styled(" quit", lbl_st),
+                ];
+                if state.tabs.len() > 1 {
+                    spans.push(Span::styled("  ", Style::new().bg(bg)));
+                    spans.push(Span::styled("Tab/1-9", key_st));
+                    spans.push(Span::styled(" tabs", lbl_st));
                 }
+                if state.is_gpu_tab() {
+                    let short_hint = if state.prefs.all_short() {
+                        "full"
+                    } else {
+                        "short"
+                    };
+                    spans.extend([
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("c", key_st),
+                        Span::styled(" cols", lbl_st),
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("o", key_st),
+                        Span::styled(" load", lbl_st),
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("m", key_st),
+                        Span::styled(format!(" {short_hint}"), lbl_st),
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("s", key_st),
+                        Span::styled(" save", lbl_st),
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("drag hdr", key_st),
+                        Span::styled(" │ ", sep_st),
+                        Span::styled(
+                            format!("rows {row_lo}-{row_hi}/{}", layout.scroll_total),
+                            val_st,
+                        ),
+                        Span::styled(format!("  col {}", state.window.left + 1), lbl_st),
+                    ]);
+                    if let Some(c) = state.drag_col {
+                        spans.push(Span::styled(
+                            format!("  [dragging {}]", c.display_label()),
+                            theme::bold(theme::fg_amber(), bg),
+                        ));
+                    }
+                } else {
+                    spans.extend([
+                        Span::styled("  ", Style::new().bg(bg)),
+                        Span::styled("arrows/wheel", key_st),
+                        Span::styled(" scroll", lbl_st),
+                        Span::styled(" │ ", sep_st),
+                        Span::styled(
+                            format!("rows {row_lo}-{row_hi}/{}", layout.scroll_total),
+                            val_st,
+                        ),
+                        Span::styled(format!("  col {}", state.window.left + 1), lbl_st),
+                    ]);
+                }
+                Line::from(spans).style(Style::new().bg(bg))
             };
             screen.draw_live(&frame, state, &status_bar)?;
             dirty = false;
@@ -4107,5 +4470,53 @@ mod tests {
         live_st.handle_key(Key::TabSelect(0), &frame, 24, 120);
         assert_eq!(live_st.active_tab, GPU_TAB_ID);
         assert_eq!(live_st.prefs, saved_prefs);
+    }
+
+    #[test]
+    fn dialog_toggle_colors_key_and_click_persist_to_disk() {
+        crate::theme::with_colors_enabled(true, || {
+            let dir = std::env::temp_dir().join(format!(
+                "gpu-queue-live-dialog-colors-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("live.json");
+
+            let frame = LiveFrame::default();
+            let mut state = LiveState::new_with_path(LivePrefs::default(), Some(path.clone()));
+            assert!(state.prefs.colors);
+
+            // Pressing `v` outside the layout modal does not toggle colors.
+            let (_, rerender_outside, _) = state.handle_key(Key::ToggleColors, &frame, 24, 100);
+            assert!(!rerender_outside);
+            assert!(state.prefs.colors);
+
+            // Open the `c` Layout & Column Configuration modal and press `v` to disable colors.
+            state.handle_key(Key::OpenConfig, &frame, 24, 100);
+            assert_eq!(state.dialog_mode, DialogMode::Columns);
+            let (_, rerender_key, dirty_key) = state.handle_key(Key::ToggleColors, &frame, 24, 100);
+            assert!(rerender_key && dirty_key);
+            assert!(!state.prefs.colors);
+            assert!(!crate::theme::colors_enabled());
+            assert!(!LivePrefs::load_from(&path).unwrap().colors);
+
+            // Clicking `Colors: [ ] Off (V)` on header line 1 re-enables colors and persists.
+            let rect = LiveState::dialog_rect(24, 100);
+            let (_, rerender_click, dirty_click) = state.handle_key(
+                Key::MouseDown {
+                    col: rect.x + 1 + 32,
+                    row: rect.y + 1 + 1,
+                },
+                &frame,
+                24,
+                100,
+            );
+            assert!(rerender_click && dirty_click);
+            assert!(state.prefs.colors);
+            assert!(crate::theme::colors_enabled());
+            assert!(LivePrefs::load_from(&path).unwrap().colors);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

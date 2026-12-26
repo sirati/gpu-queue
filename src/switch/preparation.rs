@@ -1981,12 +1981,39 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             };
             let gpu_id = gpu.gpu_id.clone();
             let host_key = (gpu.provider.clone(), gpu.instance_id.clone());
+            let used_on_gpu = ext_used.get(&gpu_id).copied().unwrap_or(0);
             let cap = ext_capacity.get(&gpu_id).copied().unwrap_or(0);
             let is_free_now = gpu.state.admits_new() && gpu.room_fits(s, job);
             let next_local_bytes = external_job_local_bytes(job);
-            if !host_budget
-                .allows_external_reserve_only(next_local_bytes, *total_preparing_host_bytes)
+            // Anti-starvation guarantee mirroring local Wave 1 (`eff_counted == 0`):
+            // - Always wake the first job (`used_on_gpu == 0`) for an external GPU so an unrelated
+            //   large local preparing job (e.g. 10-24 GiB) can never leave a rented GPU idle.
+            // - Also allow pre-staging a second handover job (`used_on_gpu == 1`) as long as live
+            //   host `MemAvailable` stays above a 4 GiB acute-OOM floor.
+            // - Beyond 2 prepared/preparing jobs on that GPU, strictly enforce `external_reserve_bytes`
+            //   so deep speculative lookahead (#3..#32) pauses when local host RAM is tight.
+            let allow_host_ram = if used_on_gpu == 0 {
+                true
+            } else if used_on_gpu == 1
+                && host_budget
+                    .avail_bytes
+                    .is_none_or(|avail| avail >= (4 * GIB).saturating_add(next_local_bytes))
             {
+                true
+            } else {
+                host_budget
+                    .allows_external_reserve_only(next_local_bytes, *total_preparing_host_bytes)
+            };
+            if !allow_host_ram {
+                if !can_run_local {
+                    untold.insert(
+                        (side, id),
+                        Blocker {
+                            kind: BlockerKind::PreparingAhead,
+                            shares: Vec::new(),
+                        },
+                    );
+                }
                 continue;
             }
             let target = gpu.assignment();

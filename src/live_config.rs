@@ -294,6 +294,9 @@ pub struct LivePrefs {
     /// User-saved named column layouts persisted in `live.json`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub layouts: BTreeMap<String, Vec<ColumnPref>>,
+    /// Whether foreground/background colors are enabled in `status --live` (toggleable in `c` menu).
+    #[serde(default = "default_true")]
+    pub colors: bool,
 }
 
 impl Default for LivePrefs {
@@ -301,6 +304,7 @@ impl Default for LivePrefs {
         Self {
             columns: default_columns(),
             layouts: BTreeMap::new(),
+            colors: true,
         }
     }
 }
@@ -432,7 +436,12 @@ impl LivePrefs {
         } else {
             default_columns()
         };
-        let mut prefs = Self { columns, layouts };
+        let colors = obj.get("colors").and_then(|v| v.as_bool()).unwrap_or(true);
+        let mut prefs = Self {
+            columns,
+            layouts,
+            colors,
+        };
         prefs.reconcile();
         let loaded = LoadedLivePrefs {
             prefs,
@@ -502,6 +511,7 @@ impl LivePrefs {
                 serde_json::to_value(&self.layouts).map_err(|e| e.to_string())?,
             );
         }
+        obj.insert("colors".into(), serde_json::Value::Bool(self.colors));
         Ok(obj)
     }
 
@@ -543,6 +553,7 @@ impl LivePrefs {
         reconcile_columns(&mut cols);
         let merged_cols = merge_columns_json(raw_obj.get("columns"), &cols)?;
         raw_obj.insert("columns".into(), merged_cols);
+        raw_obj.insert("colors".into(), serde_json::Value::Bool(self.colors));
         match active_layout.map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => {
                 raw_obj.insert("active_layout".into(), serde_json::Value::String(name.into()));
@@ -602,6 +613,7 @@ impl LivePrefs {
         reconcile_columns(&mut cols);
         let merged_cols = merge_columns_json(raw_obj.get("columns"), &cols)?;
         raw_obj.insert("columns".into(), merged_cols);
+        raw_obj.insert("colors".into(), serde_json::Value::Bool(self.colors));
         let existing_named = raw_obj
             .get("layouts")
             .and_then(|v| v.as_object())
@@ -708,6 +720,10 @@ impl LivePrefs {
         for cols in self.layouts.values_mut() {
             reconcile_columns(cols);
         }
+    }
+
+    pub fn toggle_colors(&mut self) {
+        self.colors = !self.colors;
     }
 
     /// Saves the current column configuration under `name` (in memory, caller may persist with `save()`).
@@ -847,6 +863,7 @@ mod tests {
                 short: true,
             }],
             layouts: BTreeMap::new(),
+            colors: true,
         };
         prefs.reconcile();
         assert_eq!(prefs.columns.len(), ColId::ALL.len());
@@ -1152,6 +1169,43 @@ mod tests {
         assert_eq!(recovered.prefs.columns[0].id, ColId::State);
         assert!(recovered.prefs.all_short());
         assert_eq!(recovered.meta.active_layout.as_deref(), Some("std"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colors_preference_persists_and_defaults_to_true_for_legacy_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-queue-live-colors-pref-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.json");
+
+        // Legacy live.json without `"colors"` key defaults to `colors == true`.
+        std::fs::write(&path, r#"{"columns":[{"id":"state","enabled":true,"short":true}]}"#)
+            .unwrap();
+        let legacy = LivePrefs::load_with_meta(&path).unwrap();
+        assert!(legacy.prefs.colors);
+
+        // Disabling colors persists cleanly through flock merge-on-write and reloads as false.
+        let mut prefs = legacy.prefs;
+        prefs.toggle_colors();
+        assert!(!prefs.colors);
+        prefs.persist_columns_with_meta(&path, None, None).unwrap();
+
+        let reloaded = LivePrefs::load_with_meta(&path).unwrap();
+        assert!(!reloaded.prefs.colors);
+
+        // Re-enabling colors and saving a named layout preserves `colors == true`.
+        let mut reenabled = reloaded.prefs;
+        reenabled.toggle_colors();
+        reenabled
+            .persist_named_layout_with_meta(&path, "mono-test")
+            .unwrap();
+        let reloaded_on = LivePrefs::load_with_meta(&path).unwrap();
+        assert!(reloaded_on.prefs.colors);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

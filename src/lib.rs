@@ -40,3 +40,4 @@ pub mod runner;
 pub mod saved_file;
 pub mod status_view;
 pub mod switch;
+pub mod theme;
