@@ -1,33 +1,34 @@
 {
   "version": 2,
   "roots": [
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue/crates/gpu-switch-provider#0.1.0",
-    "path+file:///home/sirati/devel/rust/gpu-queue/crates/nvml-mock#0.1.0"
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/gpu-switch-provider#0.1.0",
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/nvml-mock#0.1.0"
   ],
   "workspaceMembers": {
-    "gpu-arbiter": "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
-    "gpu-switch-provider": "path+file:///home/sirati/devel/rust/gpu-queue/crates/gpu-switch-provider#0.1.0",
-    "nvml-mock": "path+file:///home/sirati/devel/rust/gpu-queue/crates/nvml-mock#0.1.0"
+    "gpu-arbiter": "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0",
+    "gpu-switch-provider": "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/gpu-switch-provider#0.1.0",
+    "nvml-mock": "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/nvml-mock#0.1.0"
   },
   "cargoLockHash": "3a2fbf29887f247b63cc95b599ea267ad12333572c2a2c6b2be8a208ec8c1e1c",
-  "inputsHash": "d3e1a5ffb5c9b79ccb2f646cbbb1ada423754a40375f0b25e8a8da46558f0d81",
+  "inputsHash": "47331131c7d9401a0f9c44848b061766d349c80a8046ff703e8752007314b25a",
   "manifestHashes": {
-    "Cargo.toml": "dd0dbf507a9584a7a5e6542efdf4c0972a11a184fd187141cc19d66bc4561770",
+    "Cargo.toml": "e5b5afca9171699e7cbdd680309f9bc7eb2b24898533879375efa581d2bfd177",
     "crates/gpu-switch-provider/Cargo.toml": "7117f06a4e77138dbbf0a60498d107cf4ce5d304f902ed638017bfa4a74ff763",
     "crates/nvml-mock/Cargo.toml": "b575b245569366171106a02b03320b2b4fc47799f5db17695addcf375d669635"
   },
   "crates": {
-    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0": {
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue#gpu-arbiter@0.1.0": {
       "crateName": "gpu-arbiter",
       "version": "0.1.0",
       "edition": "2021",
@@ -39,7 +40,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/devel/rust/gpu-queue/crates/gpu-switch-provider#0.1.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/gpu-switch-provider#0.1.0",
           "externCrateName": "gpu_switch_provider"
         },
         {
@@ -133,6 +134,10 @@
         {
           "name": "ninfer-relay",
           "path": "src/bin/ninfer-relay.rs"
+        },
+        {
+          "name": "nix-build-tracker",
+          "path": "src/bin/nix-build-tracker.rs"
         }
       ],
       "devDependencies": [
@@ -150,7 +155,7 @@
       ],
       "links": null
     },
-    "path+file:///home/sirati/devel/rust/gpu-queue/crates/gpu-switch-provider#0.1.0": {
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/gpu-switch-provider#0.1.0": {
       "crateName": "gpu-switch-provider",
       "version": "0.1.0",
       "edition": "2021",
@@ -186,7 +191,7 @@
       "links": null,
       "description": "Unified external GPU provider protocol, async client session, and multi-backend hub for gpu-switch"
     },
-    "path+file:///home/sirati/devel/rust/gpu-queue/crates/nvml-mock#0.1.0": {
+    "path+file:///home/sirati/.t3/worktrees/gpu-queue/wt-nix-compile-queue/crates/nvml-mock#0.1.0": {
       "crateName": "nvml-mock",
       "version": "0.1.0",
       "edition": "2021",

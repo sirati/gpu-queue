@@ -21,6 +21,7 @@ pub mod live;
 pub mod live_config;
 pub mod local_time;
 pub mod mcp;
+pub mod nix_builds;
 pub mod notices;
 pub mod outage;
 pub mod posix_clock;

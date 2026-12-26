@@ -1072,6 +1072,62 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     }
 }
 
+/// Resolves a terminal mouse position `(col, row)` over a rendered plugin tab into its
+/// row-level hover [`Tooltip`], matching `rentals_view::hover_tooltip` geometry via
+/// `LiveLayout::compute_with_tabs`.
+#[allow(clippy::too_many_arguments)]
+pub fn plugin_tab_hover_tooltip(
+    tab: &PluginTabView,
+    frame: &LiveFrame,
+    window: crate::live::Window,
+    rows: usize,
+    tab_bar_rows: usize,
+    _col: u16,
+    row: u16,
+) -> Option<Tooltip> {
+    let layout = crate::live::LiveLayout::compute_with_tabs(frame, rows, tab_bar_rows);
+    let y = usize::from(row);
+    let usable_end = rows.saturating_sub(1);
+    if y >= usable_end || y < tab_bar_rows {
+        return None;
+    }
+    let table_start = layout.header_y + layout.header_rows;
+    if y < table_start {
+        return None;
+    }
+    let tip = if layout.pin_running {
+        let run_end = table_start + frame.running_rows.len();
+        if y < run_end {
+            tab.running_tooltips.get(y - table_start)?.as_ref()?
+        } else {
+            let body_start = table_start + layout.pinned_rows;
+            if y < body_start {
+                return None; // dashed separator
+            }
+            tab.body_tooltips.get(window.top + (y - body_start))?.as_ref()?
+        }
+    } else {
+        let combined_idx = window.top + (y - table_start);
+        let run_len = frame.running_rows.len();
+        let sep_len = usize::from(!frame.separator.is_empty());
+        if combined_idx < run_len {
+            tab.running_tooltips.get(combined_idx)?.as_ref()?
+        } else if sep_len > 0 && combined_idx == run_len {
+            return None; // dashed separator
+        } else {
+            tab.body_tooltips.get(combined_idx - run_len - sep_len)?.as_ref()?
+        }
+    };
+    if tip.lines.is_empty() && tip.title.is_none() {
+        return None;
+    }
+    Some(Tooltip {
+        title: tip.title.as_deref().map(printable),
+        lines: tip.lines.iter().map(|l| printable(l)).collect(),
+        wrap: tip.wrap,
+    })
+}
+
 pub fn panel(s: &Status) -> Vec<String> {
     let ctx = GpuDisplayContext::from_status(s, s.local_machine_alias.as_deref());
     let mut lines = ctx.render_panel(s);
@@ -3123,5 +3179,115 @@ mod tests {
             "{:?}",
             short_tip.lines
         );
+    }
+
+    #[test]
+    fn plugin_tab_hover_tooltip_resolves_pinned_running_separator_and_scrolled_body() {
+        use crate::live::{LiveLayout, Window};
+        use crate::protocol::{PluginTableColumn, PluginTooltip};
+
+        let tab = PluginTabView {
+            tab_id: "compile-queue".into(),
+            plugin: "compile-queue".into(),
+            title: "Compile Queue".into(),
+            panel: vec!["summary line".into()],
+            columns: vec![
+                PluginTableColumn { title: "ID".into(), align: PluginAlign::Left },
+                PluginTableColumn { title: "LABEL".into(), align: PluginAlign::Left },
+            ],
+            running_rows: vec![
+                vec!["nix-1".into(), "rust_gpu-arbiter-0.1.0".into()],
+                vec!["nix-2".into(), "serde-1.0".into()],
+            ],
+            body_rows: vec![
+                vec!["nix-q-1".into(), "queued-a".into()],
+                vec!["nix-q-2".into(), "queued-b".into()],
+                vec!["nix-q-3".into(), "queued-c".into()],
+            ],
+            running_tooltips: vec![
+                Some(PluginTooltip {
+                    title: Some("rust_gpu-arbiter-0.1.0".into()),
+                    lines: vec![
+                        "Derivation: /nix/store/p9ca193bmnrag1rn6n0y5lkcb7xf4r99-rust_gpu-arbiter-0.1.0.drv".into(),
+                        "Hash: p9ca193bmnrag1rn6n0y5lkcb7xf4r99".into(),
+                    ],
+                    wrap: false,
+                }),
+                None,
+            ],
+            body_tooltips: vec![
+                Some(PluginTooltip {
+                    title: Some("queued-a".into()),
+                    lines: vec!["State: queued".into()],
+                    wrap: false,
+                }),
+                Some(PluginTooltip {
+                    title: Some("queued-b".into()),
+                    lines: vec!["State: queued (b)".into()],
+                    wrap: false,
+                }),
+                Some(PluginTooltip {
+                    title: Some("queued-c".into()),
+                    lines: vec!["State: queued (c)".into()],
+                    wrap: false,
+                }),
+            ],
+            warnings: vec!["warning line".into()],
+            updated_at: 100.0,
+        };
+
+        let frame = plugin_tab_frame(&tab);
+        let tab_bar_rows = 1;
+
+        // Tall screen: running rows are pinned above separator.
+        let tall_rows = 24;
+        let tall_layout = LiveLayout::compute_with_tabs(&frame, tall_rows, tab_bar_rows);
+        assert!(tall_layout.pin_running);
+        let table_start = tall_layout.header_y + tall_layout.header_rows;
+
+        // Header and panel return None.
+        assert!(plugin_tab_hover_tooltip(&tab, &frame, Window::default(), tall_rows, tab_bar_rows, 5, 0).is_none());
+        assert!(plugin_tab_hover_tooltip(&tab, &frame, Window::default(), tall_rows, tab_bar_rows, 5, tall_layout.header_y as u16).is_none());
+
+        // Pinned running row 0 -> full derivation + hash tooltip.
+        let run0 = plugin_tab_hover_tooltip(&tab, &frame, Window::default(), tall_rows, tab_bar_rows, 5, table_start as u16)
+            .expect("pinned running row 0 tooltip");
+        assert_eq!(run0.title.as_deref(), Some("rust_gpu-arbiter-0.1.0"));
+        assert!(run0.lines.join("\n").contains("p9ca193bmnrag1rn6n0y5lkcb7xf4r99"));
+
+        // Pinned running row 1 has None tooltip.
+        assert!(plugin_tab_hover_tooltip(&tab, &frame, Window::default(), tall_rows, tab_bar_rows, 5, (table_start + 1) as u16).is_none());
+
+        // Dashed separator returns None.
+        assert!(plugin_tab_hover_tooltip(&tab, &frame, Window::default(), tall_rows, tab_bar_rows, 5, (table_start + 2) as u16).is_none());
+
+        // Scrolled body row (window.top = 1 -> body_rows[1] = queued-b).
+        let body_start = table_start + tall_layout.pinned_rows;
+        let scrolled_win = Window { top: 1, left: 0 };
+        let body1 = plugin_tab_hover_tooltip(&tab, &frame, scrolled_win, tall_rows, tab_bar_rows, 5, body_start as u16)
+            .expect("scrolled body row 1 tooltip");
+        assert_eq!(body1.title.as_deref(), Some("queued-b"));
+
+        // Warning row appended after body_rows has no tooltip.
+        let warn_y = body_start + 2; // with top=1, index 1+2 = 3 = warning row
+        assert!(plugin_tab_hover_tooltip(&tab, &frame, scrolled_win, tall_rows, tab_bar_rows, 5, warn_y as u16).is_none());
+
+        // Short screen: running rows scroll together with body (pin_running == false).
+        let short_rows = 10;
+        let short_layout = LiveLayout::compute_with_tabs(&frame, short_rows, tab_bar_rows);
+        assert!(!short_layout.pin_running);
+        let short_start = short_layout.header_y + short_layout.header_rows;
+        // top=3 skips 2 running + 1 separator -> body_rows[0] (queued-a)
+        let unpinned_body0 = plugin_tab_hover_tooltip(
+            &tab,
+            &frame,
+            Window { top: 3, left: 0 },
+            short_rows,
+            tab_bar_rows,
+            5,
+            short_start as u16,
+        )
+        .expect("unpinned scrolled body row 0 tooltip");
+        assert_eq!(unpinned_body0.title.as_deref(), Some("queued-a"));
     }
 }

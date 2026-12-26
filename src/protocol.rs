@@ -11,7 +11,7 @@ pub use gpu_switch_provider::protocol::{
     ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
     ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
     GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
-    PluginTableColumn, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
+    PluginTableColumn, PluginTooltip, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
     COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV,
     OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };

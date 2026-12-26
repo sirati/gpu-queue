@@ -1258,6 +1258,10 @@ pub struct ExternalPluginTabUpdate {
     pub running_rows: Vec<Vec<String>>,
     #[serde(default)]
     pub body_rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_tooltips: Vec<Option<PluginTooltip>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_tooltips: Vec<Option<PluginTooltip>>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -1318,6 +1322,17 @@ pub struct PluginTableColumn {
     pub align: PluginAlign,
 }
 
+/// Hover tooltip attached to a row in a [`PluginTabView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTooltip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub wrap: bool,
+}
+
 /// Authorized-viewer representation of a plugin-owned UI tab in `Status` / `status --live`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginTabView {
@@ -1332,6 +1347,10 @@ pub struct PluginTabView {
     pub running_rows: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_tooltips: Vec<Option<PluginTooltip>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_tooltips: Vec<Option<PluginTooltip>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub updated_at: f64,
@@ -1859,5 +1878,49 @@ mod tests {
             .unwrap()
             .get("instance_id")
             .is_none());
+    }
+
+    #[test]
+    fn plugin_tab_tooltips_round_trip_and_default_when_omitted() {
+        let tip = PluginTooltip {
+            title: Some("rust_gpu-arbiter-0.1.0".into()),
+            lines: vec![
+                "Derivation: /nix/store/p9ca193bmnrag1rn6n0y5lkcb7xf4r99-rust_gpu-arbiter-0.1.0.drv"
+                    .into(),
+                "Hash: p9ca193bmnrag1rn6n0y5lkcb7xf4r99".into(),
+            ],
+            wrap: false,
+        };
+        let upd = ExternalPluginTabUpdate {
+            tab_id: "compile-queue".into(),
+            title: "Compile Queue".into(),
+            authorized_sides: vec!["self".into()],
+            panel: vec!["summary".into()],
+            columns: vec![PluginTableColumn {
+                title: "LABEL".into(),
+                align: PluginAlign::Left,
+            }],
+            running_rows: vec![vec!["rust_gpu-arbiter-0.1.0".into()]],
+            body_rows: Vec::new(),
+            running_tooltips: vec![Some(tip.clone())],
+            body_tooltips: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&upd).unwrap();
+        assert!(encoded.get("running_tooltips").is_some());
+        assert!(encoded.get("body_tooltips").is_none());
+        let decoded: ExternalPluginTabUpdate = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, upd);
+
+        // Legacy JSON without tooltip fields decodes cleanly with empty tooltip vectors.
+        let legacy: PluginTabView = serde_json::from_value(serde_json::json!({
+            "tab_id": "legacy",
+            "plugin": "test",
+            "title": "Legacy",
+            "updated_at": 42.0
+        }))
+        .unwrap();
+        assert!(legacy.running_tooltips.is_empty());
+        assert!(legacy.body_tooltips.is_empty());
     }
 }

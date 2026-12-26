@@ -156,6 +156,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p $out/bin
     cp -a ${gpuArbiter}/bin/* $out/bin/
+    ln -s nix-build-tracker $out/bin/nix-pre-build-hook
     # The mock NVML library the Python package's tests hand their daemons.
     install -Dm755 "${nvmlMock.lib}/lib/libnvml_mock.so" $out/libexec/gpu-queue/libnvml_mock.so
     mkdir -p $out/share/systemd/user

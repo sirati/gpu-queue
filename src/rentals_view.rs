@@ -618,6 +618,8 @@ pub fn to_plugin_tab_view(snapshot: &RentalsSnapshot) -> PluginTabView {
         columns,
         running_rows: Vec::new(),
         body_rows,
+        running_tooltips: Vec::new(),
+        body_tooltips: Vec::new(),
         warnings: Vec::new(),
         updated_at: snapshot.generated_at,
     }

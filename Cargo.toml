@@ -22,6 +22,10 @@ path = "src/bin/gpu-run.rs"
 name = "ninfer-mock"
 path = "src/bin/ninfer-mock.rs"
 
+[[bin]]
+name = "nix-build-tracker"
+path = "src/bin/nix-build-tracker.rs"
+
 [dependencies]
 bytes = "1"
 gpu-switch-provider = { path = "crates/gpu-switch-provider" }

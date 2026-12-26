@@ -14,7 +14,8 @@ use crate::protocol::{
     ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
     ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
     ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
-    JobAlert, JobState, MachineBilling, Mode, PluginTabView, PluginTableColumn, ProviderEvent, Sig,
+    JobAlert, JobState, MachineBilling, Mode, PluginTabView, PluginTableColumn, PluginTooltip,
+    ProviderEvent, Sig,
     QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use crate::switch::daemon::Daemon;
@@ -76,6 +77,8 @@ pub struct ExternalPluginTab {
     pub columns: Vec<PluginTableColumn>,
     pub running_rows: Vec<Vec<String>>,
     pub body_rows: Vec<Vec<String>>,
+    pub running_tooltips: Vec<Option<PluginTooltip>>,
+    pub body_tooltips: Vec<Option<PluginTooltip>>,
     pub warnings: Vec<String>,
     pub updated_at: f64,
 }
@@ -90,6 +93,8 @@ impl ExternalPluginTab {
             columns: self.columns.clone(),
             running_rows: self.running_rows.clone(),
             body_rows: self.body_rows.clone(),
+            running_tooltips: self.running_tooltips.clone(),
+            body_tooltips: self.body_tooltips.clone(),
             warnings: self.warnings.clone(),
             updated_at: self.updated_at,
         }
@@ -2074,6 +2079,8 @@ pub fn update_plugin_tab(
         || upd.columns.len() > 32
         || upd.running_rows.len() > 256
         || upd.body_rows.len() > 2000
+        || upd.running_tooltips.len() > 256
+        || upd.body_tooltips.len() > 2000
         || upd.warnings.len() > 64
     {
         return Err("plugin tab exceeds bounded display limits".into());
@@ -2091,6 +2098,8 @@ pub fn update_plugin_tab(
             columns: upd.columns,
             running_rows: upd.running_rows,
             body_rows: upd.body_rows,
+            running_tooltips: upd.running_tooltips,
+            body_tooltips: upd.body_tooltips,
             warnings: upd.warnings,
             updated_at: now_unix(),
         },

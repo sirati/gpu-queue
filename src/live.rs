@@ -2653,6 +2653,22 @@ fn rentals_snapshot_from_update(update: Option<&LiveUpdate>) -> RentalsSnapshot 
     }
 }
 
+fn active_plugin_tab<'a>(
+    active_tab: &str,
+    update: Option<&'a LiveUpdate>,
+    local_tab: Option<&'a PluginTabView>,
+) -> Option<&'a PluginTabView> {
+    if active_tab == GPU_TAB_ID || active_tab == GPUS_TAB_ID {
+        return None;
+    }
+    if let Some(LiveUpdate::Status(s)) = update {
+        if let Some(tab) = s.plugin_tabs.iter().find(|t| t.tab_id == active_tab) {
+            return Some(tab);
+        }
+    }
+    local_tab.filter(|tab| tab.tab_id == active_tab)
+}
+
 fn render_active_view(
     active_tab: &str,
     update: Option<&LiveUpdate>,
@@ -2666,17 +2682,8 @@ fn render_active_view(
         let live = rframe.live.clone();
         return (live, Some((snap, rframe)));
     }
-    if active_tab != GPU_TAB_ID {
-        if let Some(LiveUpdate::Status(s)) = update {
-            if let Some(tab) = s.plugin_tabs.iter().find(|t| t.tab_id == active_tab) {
-                return (status_view::plugin_tab_frame(tab), None);
-            }
-        }
-        if let Some(tab) = local_tab {
-            if tab.tab_id == active_tab {
-                return (status_view::plugin_tab_frame(tab), None);
-            }
-        }
+    if let Some(tab) = active_plugin_tab(active_tab, update, local_tab) {
+        return (status_view::plugin_tab_frame(tab), None);
     }
     let frame = match update {
         Some(LiveUpdate::Status(s)) => status_view::live_frame(s, show_command, prefs),
@@ -2781,7 +2788,23 @@ fn drive_loop(
                     .map(|tip| (mx, my, tip))
                 })
             } else {
-                None
+                state.hover.and_then(|(mx, my)| {
+                    let tab = active_plugin_tab(
+                        &state.active_tab,
+                        last_update.as_ref(),
+                        local_tab.as_ref(),
+                    )?;
+                    status_view::plugin_tab_hover_tooltip(
+                        tab,
+                        &frame,
+                        state.window,
+                        rows,
+                        tab_rows,
+                        mx,
+                        my,
+                    )
+                    .map(|tip| (mx, my, tip))
+                })
             }
         } else {
             None
@@ -3963,9 +3986,31 @@ mod tests {
             plugin: "compile".into(),
             title: "Compile Queue".into(),
             panel: vec!["compile".into()],
-            columns: Vec::new(),
-            running_rows: Vec::new(),
-            body_rows: Vec::new(),
+            columns: vec![
+                crate::protocol::PluginTableColumn {
+                    title: "ID".into(),
+                    align: crate::protocol::PluginAlign::Left,
+                },
+                crate::protocol::PluginTableColumn {
+                    title: "LABEL".into(),
+                    align: crate::protocol::PluginAlign::Left,
+                },
+            ],
+            running_rows: vec![vec!["nix-r-1".into(), "rust_gpu-arbiter-0.1.0".into()]],
+            body_rows: vec![vec!["nix-q-1".into(), "queued-crate".into()]],
+            running_tooltips: vec![Some(crate::protocol::PluginTooltip {
+                title: Some("rust_gpu-arbiter-0.1.0".into()),
+                lines: vec![
+                    "Derivation: /nix/store/p9ca193bmnrag1rn6n0y5lkcb7xf4r99-rust_gpu-arbiter-0.1.0.drv".into(),
+                    "Hash: p9ca193bmnrag1rn6n0y5lkcb7xf4r99".into(),
+                ],
+                wrap: false,
+            })],
+            body_tooltips: vec![Some(crate::protocol::PluginTooltip {
+                title: Some("queued-crate".into()),
+                lines: vec!["Hash: 0123456789abcdfghijklmnpqrsvwxyz".into()],
+                wrap: false,
+            })],
             warnings: Vec::new(),
             updated_at: 1360.0,
         };
@@ -4019,9 +4064,44 @@ mod tests {
         .expect("hover on colab-1:0 row");
         assert!(tip.lines.join("\n").contains(raw_uid));
 
-        // Tab -> Compile Queue, Shift+Tab -> GPUs, `1` -> GPU Queue.
+        // Tab -> Compile Queue, hover resolves plugin tab tooltips, Shift+Tab -> GPUs, `1` -> GPU Queue.
         live_st.handle_key(Key::TabNext, &frame, 24, 120);
         assert_eq!(live_st.active_tab, COMPILE_TAB_ID);
+        let (compile_frame, _) = render_active_view(
+            &live_st.active_tab,
+            Some(&update),
+            Some(&compile_tab),
+            false,
+            &live_st.prefs,
+        );
+        let resolved_tab = active_plugin_tab(&live_st.active_tab, Some(&update), Some(&compile_tab))
+            .expect("active compile plugin tab");
+        let compile_layout =
+            LiveLayout::compute_with_tabs(&compile_frame, 24, live_st.tab_bar_rows());
+        let compile_table_start = compile_layout.header_y + compile_layout.header_rows;
+        let compile_run_tip = status_view::plugin_tab_hover_tooltip(
+            resolved_tab,
+            &compile_frame,
+            live_st.window,
+            24,
+            live_st.tab_bar_rows(),
+            4,
+            compile_table_start as u16,
+        )
+        .expect("hover on pinned Compile Queue running row");
+        assert!(compile_run_tip.lines.join("\n").contains("p9ca193bmnrag1rn6n0y5lkcb7xf4r99"));
+        let compile_body_tip = status_view::plugin_tab_hover_tooltip(
+            resolved_tab,
+            &compile_frame,
+            live_st.window,
+            24,
+            live_st.tab_bar_rows(),
+            4,
+            (compile_table_start + compile_layout.pinned_rows) as u16,
+        )
+        .expect("hover on Compile Queue body row");
+        assert!(compile_body_tip.lines.join("\n").contains("0123456789abcdfghijklmnpqrsvwxyz"));
+
         live_st.handle_key(Key::TabPrev, &frame, 24, 120);
         assert_eq!(live_st.active_tab, GPUS_TAB_ID);
         live_st.handle_key(Key::TabSelect(0), &frame, 24, 120);
