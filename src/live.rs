@@ -28,7 +28,7 @@ use ratatui::Terminal;
 
 use crate::cells;
 use crate::compile_tab::COMPILE_TAB_ID;
-use crate::live_config::{default_columns, ColId, ColumnPref, LivePrefs};
+use crate::live_config::{default_columns, ColId, ColumnPref, DiskMeta, LivePrefs, LoadedLivePrefs};
 use crate::protocol::{PluginTabView, Status};
 use crate::status_view::{self, LiveFrame, Tooltip};
 
@@ -98,11 +98,18 @@ const SCROLL_COLUMNS: usize = 4;
 /// if fewer than this fit, running tasks and separator scroll vertically with the rest of the table.
 pub const MIN_SCROLLED_ROWS_FOR_PIN: usize = 8;
 
-/// Bytes an escape sequence may take before it counts as garbled.
-const SEQUENCE_MAX: usize = 32;
+/// Bytes a CSI escape sequence may take before it counts as garbled.
+const SEQUENCE_MAX: usize = 128;
 
-/// How long an escape waits for the rest of its sequence before it counts as the Esc key.
+/// Bytes a string-terminated escape sequence (OSC/DCS/APC/SOS/PM) may take before it counts as garbled.
+const STRING_SEQUENCE_MAX: usize = 4096;
+
+/// How long a lone `0x1b` waits for the rest of its sequence before it counts as the Esc key.
 const ESCAPE_WAIT: Duration = Duration::from_millis(50);
+
+/// How long an already-started multi-byte escape sequence (`ESC [ ...`, `ESC O ...`, `ESC ] ...`)
+/// waits for remaining bytes across SSH / `oxssh` jitter before being discarded as garbled.
+const SEQUENCE_WAIT: Duration = Duration::from_secs(2);
 
 /// The signals the view handles: SIGTERM, SIGHUP and SIGINT end it as q does, so the terminal is restored;
 /// a resize only cuts the wait short, so the view follows the terminal at once.
@@ -163,6 +170,66 @@ enum Token {
     Rest,
 }
 
+/// Matches an orphaned SGR 1006 mouse tail whose `ESC [` prefix was lost (e.g. `<35;120;45M`,
+/// `35;120;45m`, `;120;45M`, `;45m`) so a dropped prefix never triggers `TabSelect` or `ToggleAllShort`.
+fn orphaned_sgr_mouse_len(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let max = bytes.len().min(32);
+    if i < max && bytes[i] == b'<' {
+        i += 1;
+    }
+    while i < max && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut semicolons = 0usize;
+    while i < max && bytes[i] == b';' {
+        i += 1;
+        let digit_start = i;
+        while i < max && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start {
+            return None;
+        }
+        semicolons += 1;
+    }
+    if semicolons >= 1 && i < max && matches!(bytes[i], b'M' | b'm') {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+/// Consumes an OSC (`ESC ] ... BEL/ST`), DCS (`ESC P ... ST`), APC (`ESC _ ... ST`),
+/// SOS (`ESC X ... ST`), or PM (`ESC ^ ... ST`) string sequence so its payload never
+/// fires `Quit` or leaks as single-letter hotkeys (`m`/`M`/`r`/`c`/`o`).
+fn string_sequence(rest: &[u8], allow_bel: bool) -> Token {
+    let limit = rest.len().min(STRING_SEQUENCE_MAX);
+    let mut i = 0usize;
+    while i < limit {
+        let b = rest[i];
+        if allow_bel && b == 0x07 {
+            return Token::Read(None, i + 3);
+        }
+        if b == 0x1b {
+            if i + 1 >= rest.len() {
+                return Token::Rest;
+            }
+            if rest[i + 1] == b'\\' {
+                return Token::Read(None, i + 4);
+            }
+            // Another escape sequence started before ST; discard up to it so the new one parses cleanly.
+            return Token::Read(None, i + 2);
+        }
+        i += 1;
+    }
+    if rest.len() < STRING_SEQUENCE_MAX {
+        Token::Rest
+    } else {
+        Token::Read(None, rest.len() + 2)
+    }
+}
+
 fn token(bytes: &[u8]) -> Token {
     match bytes {
         [] | [0x1b] | [0x1b, b'O'] | [0x1b, 0x1b] | [0x1b, 0x1b, b'O'] => Token::Rest,
@@ -170,34 +237,45 @@ fn token(bytes: &[u8]) -> Token {
         [0x1b, 0x1b, b'O', last, ..] => Token::Read(modified_cursor(*last), 4),
         [0x1b, b'[', rest @ ..] => control(rest),
         [0x1b, b'O', last, ..] => Token::Read(ss3_key(*last), 3),
+        [0x1b, b']', rest @ ..] => string_sequence(rest, true),
+        [0x1b, b'P' | b'_' | b'X' | b'^', rest @ ..] => string_sequence(rest, false),
+        [0x1b, b'\\', ..] => Token::Read(None, 2),
         // macOS Terminal / iTerm2 Option+Left / Option+Right defaults.
         [0x1b, b'b', ..] => Token::Read(Some(Key::Home), 2),
         [0x1b, b'f', ..] => Token::Read(Some(Key::End), 2),
         [0x1b, ..] | [b'q' | b'Q' | 0x03, ..] => Token::Read(Some(Key::Quit), 1),
-        [b'k', ..] => Token::Read(Some(Key::Up), 1),
-        [b'j', ..] => Token::Read(Some(Key::Down), 1),
-        [b'h', ..] => Token::Read(Some(Key::Left), 1),
-        [b'l', ..] => Token::Read(Some(Key::Right), 1),
-        [b'K' | 0x15 | 0x02, ..] => Token::Read(Some(Key::PageUp), 1),
-        [b'J' | b' ' | 0x04 | 0x06, ..] => Token::Read(Some(Key::PageDown), 1),
-        [b'g' | b'H', ..] => Token::Read(Some(Key::Home), 1),
-        [b'G' | b'L', ..] => Token::Read(Some(Key::End), 1),
-        [b'c' | b'C', ..] => Token::Read(Some(Key::OpenConfig), 1),
-        [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
-        [b't' | b'T', ..] => Token::Read(Some(Key::ToggleShort), 1),
-        [b'\t', ..] => Token::Read(Some(Key::TabNext), 1),
-        [b @ b'1'..=b'9', ..] => Token::Read(Some(Key::TabSelect((b - b'1') as usize)), 1),
-        [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
-        [b'a' | b'A', ..] => Token::Read(Some(Key::SaveAs), 1),
-        [b'o' | b'O', ..] => Token::Read(Some(Key::LoadLayout), 1),
-        [b'r' | b'R', ..] => Token::Read(Some(Key::ResetConfig), 1),
-        [0x7f | 0x08, ..] => Token::Read(Some(Key::DeleteItem), 1),
-        [b'[' | b'u' | b'<', ..] => Token::Read(Some(Key::MoveUp), 1),
-        [b']' | b'd' | b'>', ..] => Token::Read(Some(Key::MoveDown), 1),
-        [b'\r' | b'\n', ..] => Token::Read(Some(Key::Enter), 1),
-        [b'y' | b'Y', ..] => Token::Read(Some(Key::ConfirmYes), 1),
-        [b'n' | b'N', ..] => Token::Read(Some(Key::ConfirmNo), 1),
-        [_, ..] => Token::Read(None, 1),
+        _ => {
+            if let Some(len) = orphaned_sgr_mouse_len(bytes) {
+                return Token::Read(None, len);
+            }
+            match bytes {
+                [b'k', ..] => Token::Read(Some(Key::Up), 1),
+                [b'j', ..] => Token::Read(Some(Key::Down), 1),
+                [b'h', ..] => Token::Read(Some(Key::Left), 1),
+                [b'l', ..] => Token::Read(Some(Key::Right), 1),
+                [b'K' | 0x15 | 0x02, ..] => Token::Read(Some(Key::PageUp), 1),
+                [b'J' | b' ' | 0x04 | 0x06, ..] => Token::Read(Some(Key::PageDown), 1),
+                [b'g' | b'H', ..] => Token::Read(Some(Key::Home), 1),
+                [b'G' | b'L', ..] => Token::Read(Some(Key::End), 1),
+                [b'c' | b'C', ..] => Token::Read(Some(Key::OpenConfig), 1),
+                [b'm' | b'M', ..] => Token::Read(Some(Key::ToggleAllShort), 1),
+                [b't' | b'T', ..] => Token::Read(Some(Key::ToggleShort), 1),
+                [b'\t', ..] => Token::Read(Some(Key::TabNext), 1),
+                [b @ b'1'..=b'9', ..] => Token::Read(Some(Key::TabSelect((b - b'1') as usize)), 1),
+                [b's' | b'S', ..] => Token::Read(Some(Key::SaveConfig), 1),
+                [b'a' | b'A', ..] => Token::Read(Some(Key::SaveAs), 1),
+                [b'o' | b'O', ..] => Token::Read(Some(Key::LoadLayout), 1),
+                [b'r' | b'R', ..] => Token::Read(Some(Key::ResetConfig), 1),
+                [0x7f | 0x08, ..] => Token::Read(Some(Key::DeleteItem), 1),
+                [b'[' | b'u' | b'<', ..] => Token::Read(Some(Key::MoveUp), 1),
+                [b']' | b'd' | b'>', ..] => Token::Read(Some(Key::MoveDown), 1),
+                [b'\r' | b'\n', ..] => Token::Read(Some(Key::Enter), 1),
+                [b'y' | b'Y', ..] => Token::Read(Some(Key::ConfirmYes), 1),
+                [b'n' | b'N', ..] => Token::Read(Some(Key::ConfirmNo), 1),
+                [_, ..] => Token::Read(None, 1),
+                [] => Token::Rest,
+            }
+        }
     }
 }
 
@@ -211,7 +289,8 @@ fn meta_control(rest: &[u8]) -> Token {
             };
             Token::Read(key, at + 4)
         }
-        Some(_) => Token::Read(None, 3),
+        Some(at) if rest[at] == 0x1b => Token::Read(None, at + 3),
+        Some(at) => Token::Read(None, at + 4),
         None if rest.len() < SEQUENCE_MAX => Token::Rest,
         None => Token::Read(None, rest.len() + 3),
     }
@@ -231,7 +310,8 @@ fn control(rest: &[u8]) -> Token {
         Some(at) if (0x40..=0x7e).contains(&rest[at]) => {
             Token::Read(control_key(&rest[..at], rest[at]), at + 3)
         }
-        Some(_) => Token::Read(None, 2),
+        Some(at) if rest[at] == 0x1b => Token::Read(None, at + 2),
+        Some(at) => Token::Read(None, at + 3),
         None if rest.len() < SEQUENCE_MAX => Token::Rest,
         None => Token::Read(None, rest.len() + 2),
     }
@@ -609,6 +689,102 @@ fn now_hhmmss() -> String {
         .unwrap_or_else(|| "session".into())
 }
 
+/// Stateful terminal byte buffer that distinguishes a lone `Esc` (`ESCAPE_WAIT`) from a
+/// multi-byte escape sequence split across SSH / `oxssh` reads (`SEQUENCE_WAIT`), and strips
+/// complete escape sequences (such as SGR mouse motion) during modal text input (`SaveAs`).
+#[derive(Debug, Default)]
+struct EscapeBuffer {
+    pending: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl EscapeBuffer {
+    fn timeout(&self) -> Duration {
+        if self.pending == [0x1b] || self.pending == [0x1b, 0x1b] {
+            ESCAPE_WAIT
+        } else {
+            SEQUENCE_WAIT
+        }
+    }
+
+    fn poll_wait(&self, refresh: Duration, now: Instant) -> Duration {
+        if self.pending.is_empty() {
+            refresh
+        } else {
+            let deadline = self.since.unwrap_or(now) + self.timeout();
+            refresh.min(deadline.saturating_duration_since(now))
+        }
+    }
+
+    fn push_keys(&mut self, bytes: &[u8], now: Instant) -> Vec<Key> {
+        self.pending.extend_from_slice(bytes);
+        let (pressed, rest) = keys(&self.pending);
+        let rest = rest.to_vec();
+        if rest.is_empty() {
+            self.pending.clear();
+            self.since = None;
+        } else {
+            self.pending = rest;
+            self.since = Some(now);
+        }
+        pressed
+    }
+
+    /// Consumes complete escape sequences (e.g. SGR mouse hover/scroll) while in `SaveAs` text
+    /// input, buffering incomplete sequences and forwarding literal text bytes (and a lone
+    /// non-sequence `0x1b`) to `handle_save_as_bytes`.
+    fn push_text_bytes(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset < self.pending.len() {
+            let slice = &self.pending[offset..];
+            if slice[0] == 0x1b {
+                match token(slice) {
+                    Token::Rest => break,
+                    Token::Read(_, used) if used >= 2 => {
+                        // Complete multi-byte escape sequence (mouse hover, arrows, OSC, etc.): ignore.
+                        offset += used;
+                    }
+                    Token::Read(_, _) => {
+                        out.push(0x1b);
+                        offset += 1;
+                    }
+                }
+            } else {
+                out.push(slice[0]);
+                offset += 1;
+            }
+        }
+        if offset >= self.pending.len() {
+            self.pending.clear();
+            self.since = None;
+        } else {
+            self.pending.drain(..offset);
+            self.since = Some(now);
+        }
+        out
+    }
+
+    fn flush_expired(&mut self, now: Instant) -> Vec<Key> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let since = self.since.unwrap_or(now);
+        if now.saturating_duration_since(since) < self.timeout() {
+            return Vec::new();
+        }
+        let is_esc = self.pending == [0x1b];
+        self.pending.clear();
+        self.since = None;
+        if is_esc {
+            vec![Key::Quit]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Interactive state for the live TUI (column prefs, drag-reorder state, modal column dialog,
 /// named layouts, unnamed session snapshots auto-saved on menu close, and toast message).
 #[derive(Debug, Clone)]
@@ -618,6 +794,12 @@ pub struct LiveState {
     config_path: Option<PathBuf>,
     /// Last `prefs.columns` persisted to `config_path` (for change-only auto-save).
     last_persisted_columns: Vec<ColumnPref>,
+    /// Currently active saved named layout, cleared once the user diverges from it.
+    pub active_layout: Option<String>,
+    /// Last observed on-disk revision/stamp of `config_path`, used to avoid stale-terminal clobbering.
+    disk_meta: DiskMeta,
+    /// True when this terminal has local column edits not yet written to `config_path`.
+    has_unsaved_edit: bool,
     pub window: Window,
     pub active_tab: String,
     pub tabs: Vec<TabEntry>,
@@ -625,6 +807,8 @@ pub struct LiveState {
     pub drag_col: Option<ColId>,
     drag_changed: bool,
     pub dialog_mode: DialogMode,
+    load_return_mode: DialogMode,
+    save_as_return_mode: DialogMode,
     pub dialog_cursor: usize,
     pub dialog_scroll: usize,
     pub load_cursor: usize,
@@ -651,12 +835,15 @@ impl LiveState {
         Self::new_with_path(prefs, None)
     }
 
-    pub fn new_with_path(prefs: LivePrefs, config_path: Option<PathBuf>) -> Self {
-        let initial = prefs.columns.clone();
+    pub fn new_with_loaded(loaded: LoadedLivePrefs, config_path: Option<PathBuf>) -> Self {
+        let initial = loaded.prefs.columns.clone();
         Self {
-            prefs,
+            prefs: loaded.prefs,
             config_path,
             last_persisted_columns: initial.clone(),
+            active_layout: loaded.meta.active_layout.clone(),
+            disk_meta: loaded.meta,
+            has_unsaved_edit: false,
             window: Window::default(),
             active_tab: GPU_TAB_ID.into(),
             tabs: vec![TabEntry::gpu()],
@@ -664,6 +851,8 @@ impl LiveState {
             drag_col: None,
             drag_changed: false,
             dialog_mode: DialogMode::Closed,
+            load_return_mode: DialogMode::Closed,
+            save_as_return_mode: DialogMode::Columns,
             dialog_cursor: 0,
             dialog_scroll: 0,
             load_cursor: 0,
@@ -678,17 +867,95 @@ impl LiveState {
         }
     }
 
-    /// Persists the active column layout to `config_path` if it changed since the last write,
-    /// merging with the latest named layouts on disk so concurrent terminals never clobber each other.
+    pub fn new_with_path(prefs: LivePrefs, config_path: Option<PathBuf>) -> Self {
+        let (disk_meta, active_layout) = match config_path
+            .as_deref()
+            .and_then(|p| LivePrefs::load_with_meta(p).ok())
+        {
+            Some(loaded) => {
+                let active = if loaded.prefs.columns == prefs.columns {
+                    loaded.meta.active_layout.clone()
+                } else {
+                    None
+                };
+                (loaded.meta, active)
+            }
+            None => (DiskMeta::default(), None),
+        };
+        let initial = prefs.columns.clone();
+        Self {
+            prefs,
+            config_path,
+            last_persisted_columns: initial.clone(),
+            active_layout,
+            disk_meta,
+            has_unsaved_edit: false,
+            window: Window::default(),
+            active_tab: GPU_TAB_ID.into(),
+            tabs: vec![TabEntry::gpu()],
+            tab_windows: HashMap::new(),
+            drag_col: None,
+            drag_changed: false,
+            dialog_mode: DialogMode::Closed,
+            load_return_mode: DialogMode::Closed,
+            save_as_return_mode: DialogMode::Columns,
+            dialog_cursor: 0,
+            dialog_scroll: 0,
+            load_cursor: 0,
+            load_scroll: 0,
+            save_as_input: String::new(),
+            menu_open_columns: None,
+            session_snapshots: vec![("Startup".into(), initial)],
+            next_unnamed_id: 1,
+            hover: None,
+            active_tooltip: None,
+            toast: None,
+        }
+    }
+
+    /// Immediately persists an explicit user column change or layout load to `config_path`,
+    /// merging with the latest named layouts and unknown future columns on disk.
+    fn persist_user_edit(&mut self) -> Result<(), String> {
+        self.has_unsaved_edit = true;
+        let Some(path) = self.config_path.clone() else {
+            self.last_persisted_columns = self.prefs.columns.clone();
+            self.has_unsaved_edit = false;
+            return Ok(());
+        };
+        let active = self.active_layout.clone();
+        match self
+            .prefs
+            .persist_columns_with_meta(&path, active.as_deref(), None)
+        {
+            Ok(Some(meta)) => {
+                self.disk_meta = meta;
+                self.last_persisted_columns = self.prefs.columns.clone();
+                self.has_unsaved_edit = false;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Flushes any unsaved local column layout on dialog close or exit without clobbering a
+    /// newer layout written concurrently by another terminal.
     pub fn persist_current_columns_if_changed(&mut self) {
-        if self.prefs.columns == self.last_persisted_columns {
+        if !self.has_unsaved_edit && self.prefs.columns == self.last_persisted_columns {
             return;
         }
-        let Some(path) = self.config_path.as_deref() else {
+        let Some(path) = self.config_path.clone() else {
             return;
         };
-        if self.prefs.persist_columns_to(path).is_ok() {
+        let active = self.active_layout.clone();
+        let expected = self.disk_meta.clone();
+        if let Ok(Some(meta)) =
+            self.prefs
+                .persist_columns_with_meta(&path, active.as_deref(), Some(&expected))
+        {
+            self.disk_meta = meta;
             self.last_persisted_columns = self.prefs.columns.clone();
+            self.has_unsaved_edit = false;
         }
     }
 
@@ -698,11 +965,8 @@ impl LiveState {
             self.set_toast("Saved in memory (no config path)".to_string());
             return;
         };
-        match self.prefs.persist_columns_to(&path) {
-            Ok(()) => {
-                self.last_persisted_columns = self.prefs.columns.clone();
-                self.set_toast(format!("Saved {}", path.display()));
-            }
+        match self.persist_user_edit() {
+            Ok(()) => self.set_toast(format!("Saved {}", path.display())),
             Err(e) => self.set_toast(format!("Save failed: {e}")),
         }
     }
@@ -766,6 +1030,9 @@ impl LiveState {
             return false;
         }
         let next_id = target.id.clone();
+        if std::mem::take(&mut self.drag_changed) {
+            let _ = self.persist_user_edit();
+        }
         self.tab_windows.insert(self.active_tab.clone(), self.window);
         self.active_tab = next_id;
         self.window = self
@@ -774,7 +1041,6 @@ impl LiveState {
             .copied()
             .unwrap_or_default();
         self.drag_col = None;
-        self.drag_changed = false;
         self.active_tooltip = None;
         true
     }
@@ -799,7 +1065,11 @@ impl LiveState {
 
     pub fn open_dialog(&mut self, mode: DialogMode) {
         self.reload_layouts();
-        if self.dialog_mode == DialogMode::Closed {
+        if std::mem::take(&mut self.drag_changed) {
+            let _ = self.persist_user_edit();
+        }
+        let prev_mode = self.dialog_mode;
+        if prev_mode == DialogMode::Closed {
             // Preserve any outside-menu tweaks (e.g. header mouse drag or `m`) before editing.
             if self
                 .session_snapshots
@@ -811,12 +1081,21 @@ impl LiveState {
             self.menu_open_columns = Some(self.prefs.columns.clone());
         }
         self.drag_col = None;
-        self.drag_changed = false;
         self.dialog_mode = mode;
         if mode == DialogMode::LoadLayout {
+            self.load_return_mode = if prev_mode == DialogMode::Closed {
+                DialogMode::Closed
+            } else {
+                DialogMode::Columns
+            };
             self.load_cursor = 0;
             self.load_scroll = 0;
         } else if mode == DialogMode::SaveAs {
+            self.save_as_return_mode = if prev_mode == DialogMode::Closed {
+                DialogMode::Closed
+            } else {
+                DialogMode::Columns
+            };
             self.save_as_input.clear();
         }
     }
@@ -884,6 +1163,7 @@ impl LiveState {
     }
 
     /// Handles raw terminal bytes while typing a layout name in `DialogMode::SaveAs`.
+    /// Complete escape sequences (e.g. SGR mouse hover) are ignored; lone Escape or Ctrl-C cancels.
     /// Returns `(prefs_changed, dirty)`.
     pub fn handle_save_as_bytes(&mut self, bytes: &[u8]) -> (bool, bool) {
         let mut dirty = false;
@@ -892,49 +1172,82 @@ impl LiveState {
             let b = bytes[i];
             match b {
                 0x1b => {
-                    // Escape or escape sequence cancels SaveAs and returns to Columns menu.
-                    self.dialog_mode = DialogMode::Columns;
-                    self.save_as_input.clear();
+                    if let Token::Read(_, used) = token(&bytes[i..]) {
+                        if used >= 2 {
+                            i += used;
+                            continue;
+                        }
+                    }
+                    // Lone Escape cancels SaveAs and returns to previous dialog/view.
+                    let ret = self.save_as_return_mode;
+                    if ret == DialogMode::Closed {
+                        self.close_dialog();
+                    } else {
+                        self.dialog_mode = ret;
+                        self.save_as_input.clear();
+                    }
                     return (false, true);
                 }
                 0x03 => {
-                    self.dialog_mode = DialogMode::Columns;
-                    self.save_as_input.clear();
+                    let ret = self.save_as_return_mode;
+                    if ret == DialogMode::Closed {
+                        self.close_dialog();
+                    } else {
+                        self.dialog_mode = ret;
+                        self.save_as_input.clear();
+                    }
                     return (false, true);
                 }
                 b'\r' | b'\n' => {
                     let name = self.save_as_input.trim().to_string();
                     let result = if let Some(path) = self.config_path.clone() {
-                        match self.prefs.persist_named_layout_to(&path, &name) {
-                            Ok(saved_name) => {
+                        match self.prefs.persist_named_layout_with_meta(&path, &name) {
+                            Ok((saved_name, meta)) => {
+                                self.disk_meta = meta;
+                                self.active_layout = Some(saved_name.clone());
                                 self.last_persisted_columns = self.prefs.columns.clone();
+                                self.has_unsaved_edit = false;
                                 Ok((saved_name, None))
                             }
                             Err(e) => {
                                 // Still keep it in memory if validation passed and only disk failed.
                                 match self.prefs.save_named_layout(&name) {
-                                    Ok(saved_name) => Ok((saved_name, Some(e))),
+                                    Ok(saved_name) => {
+                                        self.active_layout = Some(saved_name.clone());
+                                        Ok((saved_name, Some(e)))
+                                    }
                                     Err(val_err) => Err(val_err),
                                 }
                             }
                         }
                     } else {
-                        self.prefs
-                            .save_named_layout(&name)
-                            .map(|saved_name| (saved_name, None))
+                        self.prefs.save_named_layout(&name).map(|saved_name| {
+                            self.active_layout = Some(saved_name.clone());
+                            (saved_name, None)
+                        })
                     };
                     match result {
                         Ok((saved_name, None)) => {
                             self.set_toast(format!("Saved layout '{saved_name}'"));
-                            self.dialog_mode = DialogMode::Columns;
-                            self.save_as_input.clear();
+                            let ret = self.save_as_return_mode;
+                            if ret == DialogMode::Closed {
+                                self.close_dialog();
+                            } else {
+                                self.dialog_mode = ret;
+                                self.save_as_input.clear();
+                            }
                         }
                         Ok((saved_name, Some(err))) => {
                             self.set_toast(format!(
                                 "Saved layout '{saved_name}' in memory (disk write failed: {err})"
                             ));
-                            self.dialog_mode = DialogMode::Columns;
-                            self.save_as_input.clear();
+                            let ret = self.save_as_return_mode;
+                            if ret == DialogMode::Closed {
+                                self.close_dialog();
+                            } else {
+                                self.dialog_mode = ret;
+                                self.save_as_input.clear();
+                            }
                         }
                         Err(e) => {
                             self.set_toast(e);
@@ -1034,12 +1347,17 @@ impl LiveState {
                     return (false, false, true);
                 }
                 self.prefs.toggle_all_short();
-                self.persist_current_columns_if_changed();
-                self.set_toast(if self.prefs.all_short() {
+                self.active_layout = None;
+                let save_err = self.persist_user_edit().err();
+                let base = if self.prefs.all_short() {
                     "All columns: short mode"
                 } else {
                     "All columns: full mode"
-                });
+                };
+                match save_err {
+                    Some(e) => self.set_toast(format!("{base} (save failed: {e})")),
+                    None => self.set_toast(base),
+                }
                 return (false, true, true);
             }
             Key::SaveConfig => {
@@ -1082,6 +1400,8 @@ impl LiveState {
                     if let Some(target) = frame.column_at(x) {
                         if self.prefs.move_col_to(dragged, target) {
                             self.drag_changed = true;
+                            self.has_unsaved_edit = true;
+                            self.active_layout = None;
                             return (false, true, true);
                         }
                     }
@@ -1096,7 +1416,7 @@ impl LiveState {
                 self.hover = Some((col, row));
                 let was = self.drag_col.take().is_some();
                 if std::mem::take(&mut self.drag_changed) {
-                    self.persist_current_columns_if_changed();
+                    let _ = self.persist_user_edit();
                 }
                 return (false, false, was);
             }
@@ -1128,6 +1448,8 @@ impl LiveState {
                     Key::ConfirmYes => {
                         self.dialog_mode = DialogMode::Columns;
                         self.prefs.columns = default_columns();
+                        self.active_layout = None;
+                        let _ = self.persist_user_edit();
                         self.set_toast("Reset columns to defaults (previous layout still in Load)");
                         return (false, true, true);
                     }
@@ -1143,6 +1465,8 @@ impl LiveState {
                             if inner_y == button_y && (29..=49).contains(&inner_x) {
                                 self.dialog_mode = DialogMode::Columns;
                                 self.prefs.columns = default_columns();
+                                self.active_layout = None;
+                                let _ = self.persist_user_edit();
                                 self.set_toast(
                                     "Reset columns to defaults (previous layout still in Load)",
                                 );
@@ -1159,11 +1483,16 @@ impl LiveState {
                 }
             }
             DialogMode::SaveAs => {
-                // Fallback if keys arrive via handle_key (e.g. Esc/Enter in tests).
+                // Fallback if keys arrive via handle_key (e.g. Esc/Enter in tests or EscapeBuffer timeout).
                 return match key {
                     Key::Quit => {
-                        self.dialog_mode = DialogMode::Columns;
-                        self.save_as_input.clear();
+                        let ret = self.save_as_return_mode;
+                        if ret == DialogMode::Closed {
+                            self.close_dialog();
+                        } else {
+                            self.dialog_mode = ret;
+                            self.save_as_input.clear();
+                        }
                         (false, false, true)
                     }
                     Key::Enter => {
@@ -1181,7 +1510,12 @@ impl LiveState {
                 }
                 match key {
                     Key::Quit | Key::OpenConfig | Key::LoadLayout => {
-                        self.dialog_mode = DialogMode::Columns;
+                        let ret = self.load_return_mode;
+                        if ret == DialogMode::Closed {
+                            self.close_dialog();
+                        } else {
+                            self.dialog_mode = ret;
+                        }
                         return (false, false, true);
                     }
                     Key::Up | Key::ScrollUp => {
@@ -1212,20 +1546,31 @@ impl LiveState {
                     }
                     Key::Enter => {
                         if let Some(choice) = choices.get(self.load_cursor) {
-                            match choice {
+                            let msg = match choice {
                                 LayoutChoice::Named { name, columns } => {
                                     self.prefs.columns = columns.clone();
                                     self.prefs.reconcile();
-                                    self.set_toast(format!("Loaded layout '{name}'"));
+                                    self.active_layout = Some(name.clone());
+                                    format!("Loaded layout '{name}'")
                                 }
                                 LayoutChoice::Session { label, columns } => {
                                     self.prefs.columns = columns.clone();
                                     self.prefs.reconcile();
-                                    self.set_toast(format!("Restored '{label}'"));
+                                    self.active_layout = None;
+                                    format!("Restored '{label}'")
                                 }
+                            };
+                            let save_err = self.persist_user_edit().err();
+                            let ret = self.load_return_mode;
+                            if ret == DialogMode::Closed {
+                                self.close_dialog();
+                            } else {
+                                self.dialog_mode = ret;
                             }
-                            self.persist_current_columns_if_changed();
-                            self.dialog_mode = DialogMode::Columns;
+                            match save_err {
+                                Some(e) => self.set_toast(format!("{msg} (save failed: {e})")),
+                                None => self.set_toast(msg),
+                            }
                             return (false, true, true);
                         }
                         return (false, false, false);
@@ -1234,13 +1579,20 @@ impl LiveState {
                         if let Some(LayoutChoice::Named { name, .. }) = choices.get(self.load_cursor)
                         {
                             let removed = if let Some(path) = self.config_path.clone() {
-                                self.prefs
-                                    .delete_named_layout_on_disk(&path, name)
-                                    .unwrap_or_else(|_| self.prefs.delete_named_layout(name))
+                                match self.prefs.delete_named_layout_with_meta(&path, name) {
+                                    Ok((removed, meta)) => {
+                                        self.disk_meta = meta;
+                                        removed
+                                    }
+                                    Err(_) => self.prefs.delete_named_layout(name),
+                                }
                             } else {
                                 self.prefs.delete_named_layout(name)
                             };
                             if removed {
+                                if self.active_layout.as_deref() == Some(name.as_str()) {
+                                    self.active_layout = None;
+                                }
                                 self.set_toast(format!("Deleted saved layout '{name}'"));
                                 return (false, false, true);
                             }
@@ -1265,7 +1617,12 @@ impl LiveState {
                             } else if (19..=40).contains(&inner_x) {
                                 return self.handle_dialog_key(Key::DeleteItem, rows, cols);
                             } else if (43..=56).contains(&inner_x) {
-                                self.dialog_mode = DialogMode::Columns;
+                                let ret = self.load_return_mode;
+                                if ret == DialogMode::Closed {
+                                    self.close_dialog();
+                                } else {
+                                    self.dialog_mode = ret;
+                                }
                                 return (false, false, true);
                             }
                         } else if usize::from(inner_y) >= Self::DIALOG_HEADER_LINES
@@ -1322,15 +1679,27 @@ impl LiveState {
                 (false, false, true)
             }
             Key::PageDown => {
+                let before = self.prefs.columns.clone();
                 self.prefs.toggle_enabled(self.dialog_cursor);
+                if self.prefs.columns != before {
+                    self.active_layout = None;
+                    let _ = self.persist_user_edit();
+                }
                 (false, true, true)
             }
             Key::ToggleShort | Key::TabNext | Key::Enter => {
+                let before = self.prefs.columns.clone();
                 self.prefs.toggle_short(self.dialog_cursor);
+                if self.prefs.columns != before {
+                    self.active_layout = None;
+                    let _ = self.persist_user_edit();
+                }
                 (false, true, true)
             }
             Key::ToggleAllShort => {
                 self.prefs.toggle_all_short();
+                self.active_layout = None;
+                let _ = self.persist_user_edit();
                 (false, true, true)
             }
             Key::MoveUp | Key::Left => {
@@ -1341,6 +1710,8 @@ impl LiveState {
                     if self.dialog_cursor < self.dialog_scroll {
                         self.dialog_scroll = self.dialog_cursor;
                     }
+                    self.active_layout = None;
+                    let _ = self.persist_user_edit();
                     (false, true, true)
                 } else {
                     (false, false, false)
@@ -1354,6 +1725,8 @@ impl LiveState {
                     if self.dialog_cursor >= self.dialog_scroll + list_height {
                         self.dialog_scroll = self.dialog_cursor + 1 - list_height;
                     }
+                    self.active_layout = None;
+                    let _ = self.persist_user_edit();
                     (false, true, true)
                 } else {
                     (false, false, false)
@@ -1364,15 +1737,11 @@ impl LiveState {
                 (false, false, true)
             }
             Key::SaveAs => {
-                self.dialog_mode = DialogMode::SaveAs;
-                self.save_as_input.clear();
+                self.open_dialog(DialogMode::SaveAs);
                 (false, false, true)
             }
             Key::LoadLayout => {
-                self.reload_layouts();
-                self.dialog_mode = DialogMode::LoadLayout;
-                self.load_cursor = 0;
-                self.load_scroll = 0;
+                self.open_dialog(DialogMode::LoadLayout);
                 (false, false, true)
             }
             Key::SaveConfig => {
@@ -1397,17 +1766,15 @@ impl LiveState {
                         self.save_current_explicit();
                         return (false, false, true);
                     } else if (15..=29).contains(&inner_x) {
-                        self.dialog_mode = DialogMode::SaveAs;
-                        self.save_as_input.clear();
+                        self.open_dialog(DialogMode::SaveAs);
                         return (false, false, true);
                     } else if (32..=43).contains(&inner_x) {
-                        self.reload_layouts();
-                        self.dialog_mode = DialogMode::LoadLayout;
-                        self.load_cursor = 0;
-                        self.load_scroll = 0;
+                        self.open_dialog(DialogMode::LoadLayout);
                         return (false, false, true);
                     } else if (46..=62).contains(&inner_x) {
                         self.prefs.toggle_all_short();
+                        self.active_layout = None;
+                        let _ = self.persist_user_edit();
                         return (false, true, true);
                     } else if (65..=77).contains(&inner_x) {
                         self.dialog_mode = DialogMode::ConfirmReset;
@@ -1424,10 +1791,20 @@ impl LiveState {
                         let already_selected = self.dialog_cursor == idx;
                         self.dialog_cursor = idx;
                         if inner_x <= 4 {
+                            let before = self.prefs.columns.clone();
                             self.prefs.toggle_enabled(idx);
+                            if self.prefs.columns != before {
+                                self.active_layout = None;
+                                let _ = self.persist_user_edit();
+                            }
                             return (false, true, true);
                         } else if (5..=14).contains(&inner_x) || already_selected {
+                            let before = self.prefs.columns.clone();
                             self.prefs.toggle_short(idx);
+                            if self.prefs.columns != before {
+                                self.active_layout = None;
+                                let _ = self.persist_user_edit();
+                            }
                             return (false, true, true);
                         }
                         return (false, false, true);
@@ -2277,15 +2654,38 @@ fn render_active_tab(
 fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), String> {
     let mut screen = Screen::enter()?;
     let config_path = LivePrefs::default_path();
-    let prefs = config_path
-        .as_deref()
-        .and_then(|p| LivePrefs::load_from(p).ok())
-        .unwrap_or_default();
-    let mut state = LiveState::new_with_path(prefs, config_path);
+    let mut state = match config_path.as_deref() {
+        Some(path) => match LivePrefs::load_with_meta(path) {
+            Ok(loaded) => LiveState::new_with_loaded(loaded, config_path),
+            Err(err) => {
+                let warning = path
+                    .exists()
+                    .then(|| format!("Could not read {}: {err}", path.display()));
+                let mut st = LiveState::new_with_path(LivePrefs::default(), config_path);
+                if let Some(msg) = warning {
+                    st.set_toast(msg);
+                }
+                st
+            }
+        },
+        None => LiveState::new_with_path(LivePrefs::default(), None),
+    };
+    let result = drive_loop(&mut screen, &mut state, refresh, show_command, &updates);
+    state.persist_current_columns_if_changed();
+    result
+}
+
+fn drive_loop(
+    screen: &mut Screen,
+    state: &mut LiveState,
+    refresh: Duration,
+    show_command: bool,
+    updates: &Updates,
+) -> Result<(), String> {
     let mut last_update: Option<LiveUpdate> = None;
     let mut local_tab: Option<PluginTabView> = None;
     let mut frame = LiveFrame::default();
-    let mut pending: Vec<u8> = Vec::new();
+    let mut esc_buf = EscapeBuffer::default();
     let mut last_size = (0, 0);
     let mut dirty = true;
     while !STOP.load(Ordering::Relaxed) {
@@ -2371,39 +2771,36 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                     )
                 }
             };
-            screen.draw_live(&frame, &state, &status_bar)?;
+            screen.draw_live(&frame, state, &status_bar)?;
             dirty = false;
         }
-        let wait = match pending.is_empty() {
-            true => refresh,
-            false => ESCAPE_WAIT,
-        };
-        let pressed = match (screen.read(wait, &updates.woken)?, pending.is_empty()) {
-            (Input::Bytes(bytes), _) => {
+        let wait = esc_buf.poll_wait(refresh, Instant::now());
+        let mut pressed = match screen.read(wait, &updates.woken)? {
+            Input::Bytes(bytes) => {
+                let now = Instant::now();
                 if state.is_text_input() {
-                    pending.clear();
-                    let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&bytes);
-                    if prefs_changed {
-                        frame = render_active_tab(
-                            &state.active_tab,
-                            last_update.as_ref(),
-                            local_tab.as_ref(),
-                            show_command,
-                            &state.prefs,
-                        );
-                        dirty = true;
-                    } else if text_dirty {
-                        dirty = true;
+                    let filtered = esc_buf.push_text_bytes(&bytes, now);
+                    if !filtered.is_empty() {
+                        let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&filtered);
+                        if prefs_changed {
+                            frame = render_active_tab(
+                                &state.active_tab,
+                                last_update.as_ref(),
+                                local_tab.as_ref(),
+                                show_command,
+                                &state.prefs,
+                            );
+                            dirty = true;
+                        } else if text_dirty {
+                            dirty = true;
+                        }
                     }
                     Vec::new()
                 } else {
-                    pending.extend(bytes);
-                    let (pressed, rest) = keys(&pending);
-                    pending = rest.to_vec();
-                    pressed
+                    esc_buf.push_keys(&bytes, now)
                 }
             }
-            (Input::Refreshed, _) => {
+            Input::Refreshed => {
                 let (next_status, next_local_tab) = updates.drain_latest()?;
                 let mut status_updated = false;
                 let mut local_tab_updated = false;
@@ -2439,16 +2836,7 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                 }
                 Vec::new()
             }
-            (Input::Quiet, false) => {
-                let is_esc = pending == [0x1b];
-                pending.clear();
-                if is_esc {
-                    vec![Key::Quit]
-                } else {
-                    Vec::new()
-                }
-            }
-            (Input::Quiet, true) => {
+            Input::Quiet => {
                 if state
                     .toast
                     .as_ref()
@@ -2459,15 +2847,15 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
                 }
                 Vec::new()
             }
-            (Input::Interrupted, _) => {
+            Input::Interrupted => {
                 dirty = true;
                 Vec::new()
             }
         };
+        pressed.extend(esc_buf.flush_expired(Instant::now()));
         for key in pressed {
             let (quit, rerender, key_dirty) = state.handle_key(key, &frame, rows, columns);
             if quit {
-                state.persist_current_columns_if_changed();
                 return Ok(());
             }
             if rerender {
@@ -2484,7 +2872,6 @@ fn drive(refresh: Duration, show_command: bool, updates: Updates) -> Result<(), 
             }
         }
     }
-    state.persist_current_columns_if_changed();
     Ok(())
 }
 
@@ -3203,5 +3590,266 @@ mod tests {
         assert_eq!(st.active_tab, GPU_TAB_ID);
         assert_eq!(st.tab_bar_rows(), 0);
         assert_eq!(st.window.top, 5);
+    }
+
+    #[test]
+    fn split_sgr_mouse_osc_and_save_as_mouse_events_never_trigger_toggle_all_short_or_quit() {
+        let t0 = Instant::now();
+        let mut buf = EscapeBuffer::default();
+
+        // SGR 1006 mouse move split across SSH/oxssh reads by 150ms (> 50ms ESCAPE_WAIT):
+        // must NOT time out and must NOT leak trailing `M` as Key::ToggleAllShort.
+        assert!(buf.push_keys(b"\x1b[<35;12", t0).is_empty());
+        assert!(buf
+            .flush_expired(t0 + Duration::from_millis(150))
+            .is_empty());
+        let evs = buf.push_keys(b"0;45M", t0 + Duration::from_millis(150));
+        assert_eq!(evs, vec![Key::MouseMove { col: 119, row: 44 }]);
+
+        // Same for mouse release ending in lowercase `m`.
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(buf.push_keys(b"\x1b[<0;12", t1).is_empty());
+        assert!(buf
+            .flush_expired(t1 + Duration::from_millis(250))
+            .is_empty());
+        let evs = buf.push_keys(b"0;45m", t1 + Duration::from_millis(250));
+        assert_eq!(evs, vec![Key::MouseUp { col: 119, row: 44 }]);
+
+        // Lone Esc still triggers Quit promptly after ESCAPE_WAIT (50ms).
+        let t2 = t0 + Duration::from_secs(1);
+        assert!(buf.push_keys(b"\x1b", t2).is_empty());
+        assert!(buf.flush_expired(t2 + Duration::from_millis(20)).is_empty());
+        assert_eq!(
+            buf.flush_expired(t2 + ESCAPE_WAIT),
+            vec![Key::Quit]
+        );
+
+        // Orphaned SGR mouse tails whose ESC[ prefix was dropped on the wire must be ignored
+        // rather than triggering TabSelect or ToggleAllShort, while plain `m`/`M` still works.
+        assert_eq!(keys(b"<35;120;45M").0, Vec::<Key>::new());
+        assert_eq!(keys(b"35;120;45m").0, Vec::<Key>::new());
+        assert_eq!(keys(b";120;45M").0, Vec::<Key>::new());
+        assert_eq!(keys(b";45m").0, Vec::<Key>::new());
+        assert_eq!(keys(b"12;45M").0, Vec::<Key>::new());
+        assert_eq!(
+            keys(b"mM").0,
+            vec![Key::ToggleAllShort, Key::ToggleAllShort]
+        );
+
+        // OSC, DCS, APC, and interrupted CSI sequences never trigger Quit or ToggleAllShort.
+        assert_eq!(
+            keys(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b]52;c;abcM\x1b\\\x1bP1$r0m\x1b\\\x1b_Gm=1\x1b\\").0,
+            Vec::<Key>::new()
+        );
+        assert_eq!(
+            keys(b"\x1b[<35;10\x00;20M").0,
+            Vec::<Key>::new()
+        );
+        assert_eq!(
+            keys(b"\x1b[<35;10\x1b[<35;11;20M").0,
+            vec![Key::MouseMove { col: 10, row: 19 }]
+        );
+
+        // Mouse motion (even split across reads) during SaveAs does not cancel SaveAs or corrupt input.
+        let mut st = LiveState::default();
+        st.open_dialog(DialogMode::SaveAs);
+        let mut text_buf = EscapeBuffer::default();
+        let f1 = text_buf.push_text_bytes(b"my\x1b[<35;10", t2);
+        st.handle_save_as_bytes(&f1);
+        assert_eq!(st.dialog_mode, DialogMode::SaveAs);
+        let f2 = text_buf.push_text_bytes(b";20M-std\n", t2 + Duration::from_millis(80));
+        st.handle_save_as_bytes(&f2);
+        assert!(st.prefs.layouts.contains_key("my-std"));
+        assert_eq!(st.dialog_mode, DialogMode::Closed);
+    }
+
+    #[test]
+    fn load_layout_persists_via_enter_button_and_double_click_even_when_cached_locally() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-queue-live-load-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("live.json");
+        let frame = LiveFrame {
+            panel: vec!["GPU".into()],
+            header: "STATE  ID  QUEUED".into(),
+            column_spans: vec![
+                (ColId::State, 0, 5),
+                (ColId::Id, 7, 9),
+                (ColId::Queued, 11, 17),
+            ],
+            ..LiveFrame::default()
+        };
+
+        // Create saved layout "std": State first, all short, kind + git_commit disabled.
+        let mut init = LivePrefs::default();
+        init.move_col_to(ColId::State, ColId::Id);
+        for c in &mut init.columns {
+            if matches!(c.id, ColId::Kind | ColId::GitCommit) {
+                c.enabled = false;
+            }
+            c.short = true;
+        }
+        init.persist_named_layout_with_meta(&path, "std").unwrap();
+        let std_cols = init.columns.clone();
+
+        // Terminal A starts with "std" (so A.last_persisted_columns == std_cols).
+        let loaded_a = LivePrefs::load_with_meta(&path).unwrap();
+        let mut term_a = LiveState::new_with_loaded(loaded_a, Some(path.clone()));
+
+        // Terminal B overwrites disk with full mode (short=false).
+        let overwrite_full = || {
+            let mut b = LivePrefs::load_from(&path).unwrap();
+            if b.all_short() {
+                b.toggle_all_short();
+            }
+            b.persist_columns_with_meta(&path, None, None).unwrap();
+            assert!(!LivePrefs::load_from(&path).unwrap().all_short());
+        };
+
+        // 1. LoadLayout via keyboard Enter must force-persist "std" back to disk even though
+        //    term_a.last_persisted_columns already equalled std_cols, and close the dialog cleanly.
+        overwrite_full();
+        term_a.handle_key(Key::LoadLayout, &frame, 24, 90);
+        assert_eq!(term_a.dialog_mode, DialogMode::LoadLayout);
+        term_a.handle_key(Key::Enter, &frame, 24, 90);
+        assert_eq!(term_a.dialog_mode, DialogMode::Closed);
+        let disk1 = LivePrefs::load_with_meta(&path).unwrap();
+        assert_eq!(disk1.prefs.columns, std_cols);
+        assert_eq!(disk1.meta.active_layout.as_deref(), Some("std"));
+
+        // 2. LoadLayout via mouse click on `[ Load (Enter) ]` button persists "std".
+        overwrite_full();
+        term_a.handle_key(Key::LoadLayout, &frame, 24, 90);
+        let rect = LiveState::dialog_rect(24, 90);
+        let button_row = rect.y + 1 + rect.height.saturating_sub(3);
+        term_a.handle_key(
+            Key::MouseDown {
+                col: rect.x + 1 + 4,
+                row: button_row,
+            },
+            &frame,
+            24,
+            90,
+        );
+        assert_eq!(term_a.dialog_mode, DialogMode::Closed);
+        let disk2 = LivePrefs::load_with_meta(&path).unwrap();
+        assert_eq!(disk2.prefs.columns, std_cols);
+        assert_eq!(disk2.meta.active_layout.as_deref(), Some("std"));
+
+        // 3. LoadLayout via mouse double-click on row 0 ("std") persists "std".
+        overwrite_full();
+        term_a.handle_key(Key::LoadLayout, &frame, 24, 90);
+        // Move cursor away first so we exercise first-click select + second-click load.
+        term_a.handle_key(Key::Down, &frame, 24, 90);
+        assert_eq!(term_a.load_cursor, 1);
+        let row0_y = rect.y + 1 + LiveState::DIALOG_HEADER_LINES as u16;
+        term_a.handle_key(
+            Key::MouseDown {
+                col: rect.x + 1 + 5,
+                row: row0_y,
+            },
+            &frame,
+            24,
+            90,
+        );
+        assert_eq!(term_a.load_cursor, 0);
+        assert_eq!(term_a.dialog_mode, DialogMode::LoadLayout);
+        term_a.handle_key(
+            Key::MouseDown {
+                col: rect.x + 1 + 5,
+                row: row0_y,
+            },
+            &frame,
+            24,
+            90,
+        );
+        assert_eq!(term_a.dialog_mode, DialogMode::Closed);
+        let disk3 = LivePrefs::load_with_meta(&path).unwrap();
+        assert_eq!(disk3.prefs.columns, std_cols);
+        assert_eq!(disk3.meta.active_layout.as_deref(), Some("std"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialog_edits_and_drag_persist_immediately_and_stale_exit_never_clobbers() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-queue-live-immediate-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("live.json");
+        let frame = LiveFrame {
+            panel: vec!["GPU".into()],
+            header: "ID  QUEUED  STATE".into(),
+            column_spans: vec![
+                (ColId::Id, 0, 2),
+                (ColId::Queued, 4, 10),
+                (ColId::State, 12, 17),
+            ],
+            ..LiveFrame::default()
+        };
+
+        let mut st = LiveState::new_with_path(LivePrefs::default(), Some(path.clone()));
+        st.sync_tabs(vec![
+            TabEntry::gpu(),
+            TabEntry {
+                id: COMPILE_TAB_ID.into(),
+                title: "Compile Queue".into(),
+            },
+        ]);
+
+        // Inside DialogMode::Columns, edits persist immediately BEFORE closing the dialog
+        // (so a hangup/disconnect while the dialog is open never loses edits).
+        st.handle_key(Key::OpenConfig, &frame, 24, 90);
+        st.handle_key(Key::PageDown, &frame, 24, 90); // toggle enabled on row 0 (Id)
+        assert!(!LivePrefs::load_from(&path).unwrap().columns[0].enabled);
+
+        st.handle_key(Key::ToggleShort, &frame, 24, 90); // toggle short on row 0
+        assert!(LivePrefs::load_from(&path).unwrap().columns[0].short);
+
+        st.handle_key(Key::MoveDown, &frame, 24, 90); // reorder row 0 -> 1
+        assert_eq!(LivePrefs::load_from(&path).unwrap().columns[1].id, ColId::Id);
+
+        // ConfirmReset persists defaults immediately.
+        st.handle_key(Key::ResetConfig, &frame, 24, 90);
+        st.handle_key(Key::ConfirmYes, &frame, 24, 90);
+        assert_eq!(LivePrefs::load_from(&path).unwrap().columns, default_columns());
+        st.handle_key(Key::Quit, &frame, 24, 90); // close dialog
+
+        // Dragging a header and switching tabs without MouseUp still persists the drag.
+        st.handle_key(Key::MouseDown { col: 13, row: 2 }, &frame, 24, 90);
+        st.handle_key(Key::MouseDrag { col: 1, row: 2 }, &frame, 24, 90);
+        st.handle_key(Key::TabNext, &frame, 24, 90);
+        assert_eq!(LivePrefs::load_from(&path).unwrap().columns[0].id, ColId::State);
+
+        // Stale Terminal A starts now; then Terminal B saves "std" (all short) to disk.
+        let mut stale_a =
+            LiveState::new_with_loaded(LivePrefs::load_with_meta(&path).unwrap(), Some(path.clone()));
+        let mut term_b =
+            LiveState::new_with_loaded(LivePrefs::load_with_meta(&path).unwrap(), Some(path.clone()));
+        term_b.handle_key(Key::ToggleAllShort, &frame, 24, 90);
+        term_b.open_dialog(DialogMode::SaveAs);
+        term_b.handle_save_as_bytes(b"std\n");
+        assert!(LivePrefs::load_from(&path).unwrap().all_short());
+
+        // Suppose stale_a had an unpersisted local drag (without MouseUp) and now exits on signal/q:
+        // its exit flush MUST NOT clobber term_b's newer "std" layout!
+        stale_a.prefs.move_col_to(ColId::Vram, ColId::State);
+        stale_a.has_unsaved_edit = true;
+        stale_a.persist_current_columns_if_changed();
+
+        // Close + reopen round-trip sees term_b's "std" intact!
+        let reopened = LivePrefs::load_with_meta(&path).unwrap();
+        assert!(reopened.prefs.all_short());
+        assert_eq!(reopened.prefs.columns[0].id, ColId::State);
+        assert_eq!(reopened.meta.active_layout.as_deref(), Some("std"));
+        let reopened_state = LiveState::new_with_loaded(reopened, Some(path.clone()));
+        assert_eq!(reopened_state.active_layout.as_deref(), Some("std"));
+        assert!(reopened_state.prefs.all_short());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
