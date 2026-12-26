@@ -16,15 +16,16 @@ use crate::switch::daemon::Daemon;
 use crate::switch::state::Job;
 
 fn awaiting_allocation(job: &Job) -> bool {
-    job.state == JobState::Stopping
-        || (job.state == JobState::Running
-            && job.retention.is_none()
-            && (!job.gate_waiting() || job.shutdown.is_some())
-            && (job.kill.is_none() || job.shutdown.is_some()))
+    !job.is_external()
+        && (job.state == JobState::Stopping
+            || (job.state == JobState::Running
+                && job.retention.is_none()
+                && (!job.gate_waiting() || job.shutdown.is_some())
+                && (job.kill.is_none() || job.shutdown.is_some())))
 }
 
 fn observed(job: &Job) -> bool {
-    matches!(job.state, JobState::Running | JobState::Stopping)
+    !job.is_external() && matches!(job.state, JobState::Running | JobState::Stopping)
 }
 
 /// Fast polling interval while any grant is awaiting initial VRAM allocation, missing VRAM, or shutting down.
@@ -36,11 +37,12 @@ fn steady_interval(d: &Daemon) -> Duration {
 }
 
 fn needs_fast_cadence(job: &Job) -> bool {
-    job.state == JobState::Stopping
-        || (awaiting_allocation(job)
-            && (!job.police.allocated
-                || job.police.startup_since.is_some()
-                || job.shutdown.is_some()))
+    !job.is_external()
+        && (job.state == JobState::Stopping
+            || (awaiting_allocation(job)
+                && (!job.police.allocated
+                    || job.police.startup_since.is_some()
+                    || job.shutdown.is_some())))
 }
 
 pub async fn run(d: Arc<Daemon>) {
@@ -296,5 +298,71 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_jobs_are_ignored_by_local_startup_observer() {
+        let local_pid = 1u32;
+        let local_birth = procs::started(local_pid).unwrap();
+        let ext_pid = std::process::id();
+        let ext_birth = procs::started(ext_pid).unwrap();
+
+        // Only the local job's PID appears on local NVML; the external job's local client PID has 0 local VRAM.
+        let script = Script::new();
+        script.answers(vec![(local_pid, Some(128 << 20))], Some((24 << 30, 20 << 30)));
+        let (d, _dir) = reading(
+            serde_json::json!({"startup_idle_secs": 0.1}),
+            Some(script.driver()),
+            incarnation(1),
+        );
+        let initial = d.card.sample().await;
+        d.observe(|s| card::observe(&d, s, initial));
+
+        let side = Side::Host(1000);
+        let ext_id = register(&d, side, JobSpec { mode: Mode::Exclusive, ..spec(None) });
+        let t0 = super::super::state::monotonic_ns().saturating_sub(5_000_000_000);
+        d.update(|s| {
+            let ext = s.job_mut(side, ext_id).unwrap();
+            ext.state = JobState::Running;
+            ext.assigned_gpu = Some("colab-g4:0".into());
+            ext.pid_host = Some(ext_pid);
+            ext.process_started = Some(ext_birth);
+            ext.admitted_at = Some(Instant::now() - Duration::from_secs(5));
+            ext.timing.get_or_insert_with(Default::default).begin(t0);
+            assert!(!observed(ext));
+            assert!(!awaiting_allocation(ext));
+            assert!(!needs_fast_cadence(ext));
+            assert!(!ext.starting());
+        });
+
+        // Also register a local job so startup::run actively polls local NVML over multiple ticks.
+        let local_id = register(&d, side, JobSpec { mode: Mode::Exclusive, ..spec(None) });
+        d.update(|s| {
+            let local = s.job_mut(side, local_id).unwrap();
+            local.state = JobState::Running;
+            local.pid_host = Some(local_pid);
+            local.process_started = Some(local_birth);
+            local.admitted_at = Some(Instant::now() - Duration::from_secs(1));
+        });
+
+        let task = tokio::spawn(run(d.clone()));
+        // Wait until the local job is observed allocated and let several more ticks elapse past startup_idle_secs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !d.with(|s| s.job(side, local_id).unwrap().police.allocated) {
+            assert!(tokio::time::Instant::now() < deadline, "local job was never observed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        task.abort();
+
+        d.with(|s| {
+            let ext = s.job(side, ext_id).unwrap();
+            let snap = ext.timing.as_ref().unwrap().snapshot(super::super::state::monotonic_ns());
+            assert_eq!(snap.no_vram_seconds, 0.0, "local startup observer must never accrue no_vram on external jobs");
+            assert!(ext.police.startup_since.is_none(), "local startup observer must never arm startup_since on external jobs");
+            assert!(!ext.police.startup_fired, "local startup observer must never trip startup_fired on external jobs");
+            assert!(ext.violations.is_empty(), "local startup observer must never record violations on external jobs");
+            assert_eq!(ext.state, JobState::Running);
+        });
     }
 }

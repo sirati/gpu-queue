@@ -1301,6 +1301,16 @@ pub fn update_telemetry(
     conn_id: u64,
     upd: ExternalGpuTelemetryUpdate,
 ) -> Result<bool, String> {
+    update_telemetry_at(d, s, conn_id, upd, super::state::monotonic_ns())
+}
+
+pub(crate) fn update_telemetry_at(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    upd: ExternalGpuTelemetryUpdate,
+    at: u64,
+) -> Result<bool, String> {
     if let Some(p) = upd.power_watts {
         if !p.is_finite() || p < 0.0 {
             return Err("power_watts must be a non-negative finite number".into());
@@ -1472,7 +1482,7 @@ pub fn update_telemetry(
         throttle: upd.throttle_reasons.map(crate::gpu::throttle_reasons_from_bits),
         energy: upd.energy_mj,
     };
-    let at = super::state::monotonic_ns();
+    let mut job_persist = false;
     for (side, id, handle, _) in active_jobs {
         let matched_procs: Vec<&ExternalGpuProcess> = current_procs
             .iter()
@@ -1546,8 +1556,74 @@ pub fn update_telemetry(
                     job.telemetry
                         .observe(window, at, &reading, EXTERNAL_TELEM_MAX_GAP_NS);
                 }
+                if !job.gate_waiting() {
+                    let has_positive_proc_vram = matched_procs
+                        .iter()
+                        .any(|p| p.vram_bytes.is_some_and(|b| b > 0));
+                    let has_unknown_proc_vram =
+                        matched_procs.iter().any(|p| p.vram_bytes.is_none());
+                    let has_vram: Option<bool> = if !matched_procs.is_empty() {
+                        if has_positive_proc_vram {
+                            Some(true)
+                        } else if has_unknown_proc_vram {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    } else if updated_processes.is_some()
+                        || !current_procs.is_empty()
+                        || upd.process_count == Some(0)
+                    {
+                        if !sole_exclusive && current_procs.iter().any(|p| p.job_handle.is_none()) {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    } else if !shared {
+                        upd.vram_used_bytes.map(|b| b > 0)
+                    } else if upd.vram_used_bytes == Some(0) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let has_compute: Option<bool> = match (proc_sm, upd.gpu_util_pct) {
+                        // Card-wide 0% utilization overrides any stale per-process sample (matches Reading::used).
+                        (_, Some(0)) => Some(false),
+                        (Some(sm), _) if shared => Some(sm > 0),
+                        (Some(sm), Some(card_u)) => Some(sm > 0 || card_u > 0),
+                        (Some(sm), None) => Some(sm > 0),
+                        (None, Some(card_u)) if !shared => Some(card_u > 0),
+                        (None, Some(_)) | (None, None) => None,
+                    };
+                    if let Some(timing) = &mut job.timing {
+                        timing.memory_with_gap(at, has_vram, EXTERNAL_TELEM_MAX_GAP_NS);
+                        timing.compute_with_contention(
+                            at,
+                            has_compute,
+                            false,
+                            EXTERNAL_TELEM_MAX_GAP_NS,
+                        );
+                    }
+                    if has_vram == Some(true) || has_unknown_proc_vram {
+                        if !job.police.allocated
+                            || job.police.startup_since.is_some()
+                            || job.police.startup_fired
+                        {
+                            job_persist = true;
+                        }
+                        job.police.allocated = true;
+                        job.police.startup_since = None;
+                        job.police.startup_fired = false;
+                    }
+                    if has_compute == Some(true) {
+                        job.police.used_compute = true;
+                    }
+                }
             }
         }
+    }
+    if job_persist {
+        d.keep();
     }
     Ok(lookahead_grew)
 }
@@ -2662,5 +2738,287 @@ mod tests {
             d_empty, d_local_busy,
             "local-only backlog changes must not push spurious demand events when eligible_queued == 0"
         );
+    }
+
+    #[test]
+    fn update_telemetry_drives_external_timing_police_and_view_across_remote_intervals() {
+        use crate::protocol::{JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::preparation::Place;
+
+        const S: u64 = 1_000_000_000;
+        let side = Side::Host(1000);
+        let conn_id = 77u64;
+        let gpu_id = "colab-g4:0";
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "colab",
+            "g4-vm",
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"transport": "ssh"}),
+        );
+        d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
+
+        let (id, _job_rx) = enter(
+            &d,
+            side,
+            JobSpec {
+                mode: Mode::Exclusive,
+                ..spec(Some("uid-1000"))
+            },
+            false,
+            None,
+        );
+        let t0 = 1_000 * S;
+        let handle = d.with(|s| {
+            let job = s.job_mut(side, id).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t0);
+            job.place = Some(Place {
+                told_at: Some(1_000.0),
+                ready_at: Some(1_380.0),
+                ..Place::default()
+            });
+            // Simulate a job restored from a pre-fix state where local startup.rs tripped startup_fired.
+            job.police.startup_since = Some(Instant::now());
+            job.police.startup_fired = true;
+            job.handle.clone()
+        });
+
+        let (mut kept, _) = d.unsaved();
+        kept.borrow_and_update();
+
+        // Phase 1: 3s remote telemetry cadence with genuine 0 VRAM and 0% util during initial remote startup.
+        for offset in [2, 5] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(0)
+                .with_utilization(Some(0), Some(0))
+                .with_power(Some(50.0), Some(600.0))
+                .with_processes(vec![]);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            let snap = job.timing.as_ref().unwrap().snapshot(t0 + 5 * S);
+            assert!((snap.no_vram_seconds - 3.0).abs() < 1e-6);
+            assert!((snap.no_utilisation_seconds - 3.0).abs() < 1e-6);
+            assert!((snap.preparation_seconds - 5.0).abs() < 1e-6);
+            assert!(!job.police.allocated);
+        });
+
+        // Phase 2: Remote worker allocates 25.8 GiB VRAM and computes at 100% SM util across 3s updates.
+        let active_proc = || {
+            vec![ExternalGpuProcess {
+                pid: 27241,
+                vram_bytes: Some(27_700_000_000),
+                ram_bytes: Some(12 << 30),
+                cpu_cores: Some(4.0),
+                sm_util_pct: Some(100),
+                mem_util_pct: Some(65),
+                job_handle: Some(handle.clone()),
+                name: Some("train".into()),
+            }]
+        };
+        let first_active = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+            .with_vram_used(27_700_000_000)
+            .with_utilization(Some(100), Some(65))
+            .with_power(Some(604.0), Some(600.0))
+            .with_processes(active_proc());
+        d.with(|s| update_telemetry_at(&d, s, conn_id, first_active, t0 + 8 * S).unwrap());
+        assert!(
+            kept.has_changed().unwrap(),
+            "first remote VRAM allocation transition must trigger durable persist"
+        );
+        kept.borrow_and_update();
+
+        for offset in [11, 14, 17] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(27_700_000_000)
+                .with_utilization(Some(100), Some(65))
+                .with_power(Some(604.0), Some(600.0))
+                .with_processes(active_proc());
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        assert!(
+            !kept.has_changed().unwrap(),
+            "steady active remote ticks must not spam durable persist"
+        );
+
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            assert!(job.police.allocated);
+            assert!(job.police.startup_since.is_none());
+            assert!(!job.police.startup_fired);
+            assert!(job.police.used_compute);
+            assert!(!job.starting());
+            // Much later snapshot: preparation_seconds remains bounded at 8.0s (not gpu_seconds = 100.0s).
+            let snap = job.timing.as_ref().unwrap().snapshot(t0 + 100 * S);
+            assert!((snap.preparation_seconds - 8.0).abs() < 1e-6);
+            assert!((snap.gpu_seconds - 100.0).abs() < 1e-6);
+            assert!((snap.no_vram_seconds - 3.0).abs() < 1e-6);
+            assert!((snap.no_utilisation_seconds - 3.0).abs() < 1e-6);
+
+            // Status view reports running (not starting/prep) and bounded host_prep + gpu_init.
+            let mut own = crate::switch::view::own_job_of(s, side, job);
+            own.timing = Some(snap);
+            assert_eq!(crate::status_view::display_state(&own), "running");
+            assert!(own.gpu_phase.is_none());
+            assert!(
+                (crate::status_view::prep_seconds(&own).unwrap() - 388.0).abs() < 1e-6,
+                "prep_seconds must freeze at host_prep (380s) + gpu_init (8s)"
+            );
+        });
+
+        // Phase 3: Remote VRAM stays allocated, but SM util genuinely drops to 0% over 3s intervals.
+        let idle_proc = || {
+            vec![ExternalGpuProcess {
+                pid: 27241,
+                vram_bytes: Some(27_700_000_000),
+                ram_bytes: Some(12 << 30),
+                cpu_cores: Some(1.0),
+                sm_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                job_handle: Some(handle.clone()),
+                name: Some("train".into()),
+            }]
+        };
+        for offset in [20, 23, 26] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(27_700_000_000)
+                .with_utilization(Some(0), Some(0))
+                .with_power(Some(70.0), Some(600.0))
+                .with_processes(idle_proc());
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        d.with(|s| {
+            let snap = s
+                .job(side, id)
+                .unwrap()
+                .timing
+                .as_ref()
+                .unwrap()
+                .snapshot(t0 + 26 * S);
+            assert!((snap.no_vram_seconds - 3.0).abs() < 1e-6);
+            assert!((snap.no_utilisation_seconds - 9.0).abs() < 1e-6);
+        });
+
+        // Phase 4: Remote process frees VRAM over 3s intervals -> no_vram_seconds resumes accruing.
+        for offset in [29, 32] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(0)
+                .with_utilization(Some(0), Some(0))
+                .with_power(Some(50.0), Some(600.0))
+                .with_processes(vec![]);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        d.with(|s| {
+            let snap = s
+                .job(side, id)
+                .unwrap()
+                .timing
+                .as_ref()
+                .unwrap()
+                .snapshot(t0 + 32 * S);
+            assert!((snap.no_vram_seconds - 6.0).abs() < 1e-6);
+            assert!((snap.no_utilisation_seconds - 15.0).abs() < 1e-6);
+            assert!((snap.preparation_seconds - 8.0).abs() < 1e-6);
+        });
+    }
+
+    #[test]
+    fn update_telemetry_handles_sole_exclusive_fallback_and_unknown_metrics() {
+        use crate::protocol::{JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const S: u64 = 1_000_000_000;
+        let side = Side::Host(1000);
+        let conn_id = 88u64;
+        let gpu_id = "vast-9:0";
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "vast",
+            "9",
+            0,
+            "NVIDIA H100 80GB HBM3",
+            [9, 0],
+            80u64 << 30,
+            serde_json::json!({"transport": "ssh"}),
+        );
+        d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
+
+        let (id, _job_rx) = enter(
+            &d,
+            side,
+            JobSpec {
+                mode: Mode::Exclusive,
+                ..spec(Some("uid-1000"))
+            },
+            false,
+            None,
+        );
+        let t0 = 500 * S;
+        let handle = d.with(|s| {
+            let job = s.job_mut(side, id).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t0);
+            job.handle.clone()
+        });
+
+        // 1. Sole exclusive fallback when provider omits `processes` (`None`): vram_used_bytes > 0 clears prep
+        //    and sets allocated=true; missing gpu_util_pct leaves compute unknown (never accrues no_util).
+        for offset in [4, 7] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(20u64 << 30)
+                .with_power(Some(350.0), Some(700.0));
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            let snap = job.timing.as_ref().unwrap().snapshot(t0 + 50 * S);
+            assert!(job.police.allocated);
+            assert!((snap.preparation_seconds - 4.0).abs() < 1e-6);
+            assert_eq!(snap.no_vram_seconds, 0.0);
+            assert_eq!(snap.no_utilisation_seconds, 0.0);
+        });
+
+        // 2. Matched process with unknown per-process vram_bytes: None never falsely accrues no_vram_seconds.
+        for offset in [10, 13] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(0)
+                .with_utilization(Some(85), Some(40))
+                .with_processes(vec![ExternalGpuProcess {
+                    pid: 999,
+                    vram_bytes: None,
+                    ram_bytes: None,
+                    cpu_cores: None,
+                    sm_util_pct: Some(85),
+                    mem_util_pct: Some(40),
+                    job_handle: Some(handle.clone()),
+                    name: Some("worker".into()),
+                }]);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            let snap = job.timing.as_ref().unwrap().snapshot(t0 + 13 * S);
+            assert_eq!(snap.no_vram_seconds, 0.0);
+            assert_eq!(snap.no_utilisation_seconds, 0.0);
+            assert!(job.police.used_compute);
+        });
     }
 }

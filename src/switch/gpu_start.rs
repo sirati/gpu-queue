@@ -70,6 +70,7 @@ impl Job {
     pub(super) fn starting(&self) -> bool {
         self.state == JobState::Running
             && self.retention.is_none()
+            && !self.is_external()
             && self.gpu_start.is_some_and(|p| p.stage != Stage::Running)
     }
     pub(super) fn gate_waiting(&self) -> bool {

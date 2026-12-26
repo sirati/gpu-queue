@@ -80,11 +80,17 @@ impl Timing {
     }
 
     pub fn memory(&mut self, at: u64, used: Option<bool>) {
+        self.memory_with_gap(at, used, 2_000_000_000);
+    }
+
+    pub fn memory_with_gap(&mut self, at: u64, used: Option<bool>, max_gap: u64) {
         if !self.running_since.is_some_and(|start| at >= start) {
             return;
         }
-        if self.gate_since.is_some() { return; }
-        self.memory.observe(at, used, 2_000_000_000);
+        if self.gate_since.is_some() {
+            return;
+        }
+        self.memory.observe(at, used, max_gap);
         if used == Some(true) {
             if let Some(start) = self.preparation_since.take() {
                 self.preparation_seconds += seconds(at.saturating_sub(start));
@@ -386,5 +392,41 @@ mod tests {
         let legacy_done: Timing = serde_json::from_value(legacy_done).unwrap();
         assert_eq!(legacy_done.last_run_gpu_seconds(2), None);
         assert!((legacy_done.last_run_gpu_seconds(1).unwrap() - 1189.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn memory_with_gap_tracks_external_telemetry_cadence_and_freezes_preparation() {
+        let mut ext = Timing::default();
+        ext.begin(100 * S);
+        // 3s remote telemetry cadence (> 2s local cap) still accumulates genuine 0-VRAM startup wait.
+        ext.memory_with_gap(102 * S, Some(false), 30 * S);
+        ext.memory_with_gap(105 * S, Some(false), 30 * S);
+        assert!((ext.snapshot(105 * S).no_vram_seconds - 3.0).abs() < 1e-6);
+        assert!((ext.snapshot(105 * S).preparation_seconds - 5.0).abs() < 1e-6);
+
+        // First positive remote VRAM clears preparation_since and freezes preparation_seconds at 8.0s.
+        ext.memory_with_gap(108 * S, Some(true), 30 * S);
+        ext.memory_with_gap(111 * S, Some(true), 30 * S);
+        let mid = ext.snapshot(200 * S);
+        assert!((mid.preparation_seconds - 8.0).abs() < 1e-6);
+        assert!((mid.gpu_seconds - 100.0).abs() < 1e-6);
+        assert!((mid.no_vram_seconds - 3.0).abs() < 1e-6);
+
+        // Genuine later 0-VRAM stretch across 3s intervals accumulates; >30s gap is dropped.
+        ext.memory_with_gap(200 * S, Some(false), 30 * S);
+        ext.memory_with_gap(203 * S, Some(false), 30 * S);
+        ext.memory_with_gap(240 * S, Some(false), 30 * S);
+        ext.stop(250 * S);
+        let done = ext.snapshot(400 * S);
+        assert!((done.preparation_seconds - 8.0).abs() < 1e-6);
+        assert!((done.gpu_seconds - 150.0).abs() < 1e-6);
+        assert!((done.no_vram_seconds - 6.0).abs() < 1e-6);
+
+        // Local memory() still enforces the 2s gap cap.
+        let mut local = Timing::default();
+        local.begin(10 * S);
+        local.memory(10 * S, Some(false));
+        local.memory(13 * S, Some(false));
+        assert_eq!(local.snapshot(13 * S).no_vram_seconds, 0.0);
     }
 }
