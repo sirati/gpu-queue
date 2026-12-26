@@ -459,6 +459,16 @@ pub(crate) fn save(d: &Daemon) {
     if let (Some(state_dir), Some(prefs)) = (d.state_dir().filter(|_| split), prefs_to_save) {
         save_prefs_if_changed(d, state_dir, prefs);
     }
+    let stopping = d.lifecycle.life() == super::lifecycle::Life::Stopping;
+    d.with(|s| {
+        if s.rentals_dirty
+            && (stopping
+                || s.rentals_last_saved
+                    .is_none_or(|t| t.elapsed() >= RENTALS_TELEMETRY_SAVE_INTERVAL))
+        {
+            save_rentals(d, s);
+        }
+    });
 }
 
 /// Restore what an earlier gpu-switch of this boot saved (or reboot-persistent preferences after a reboot).
@@ -602,16 +612,51 @@ pub(crate) fn save_rentals_throttled(d: &Daemon, s: &mut State) {
     }
 }
 
-/// Restores `state_dir/rentals.json` on startup and closes any orphaned active rental records
-/// whose GPU did not survive a reboot or crash.
+/// Flushes `s.rentals` to `state_dir/rentals.json` immediately if any throttled changes are pending.
+pub(crate) fn flush_rentals(d: &Daemon) {
+    d.with(|s| {
+        if s.rentals_dirty {
+            save_rentals(d, s);
+        }
+    });
+}
+
+fn next_rentals_due(d: &Daemon) -> Option<tokio::time::Instant> {
+    d.with(|s| {
+        if !s.rentals_dirty {
+            return None;
+        }
+        let wait = s
+            .rentals_last_saved
+            .map(|t| RENTALS_TELEMETRY_SAVE_INTERVAL.saturating_sub(t.elapsed()))
+            .unwrap_or(Duration::ZERO);
+        Some(tokio::time::Instant::now() + wait)
+    })
+}
+
+/// Restores `state_dir/rentals.json` on startup, closes any orphaned active rental records
+/// whose GPU did not survive a reboot or crash, and seeds persistent local GPU counters once
+/// from on-disk job history.
 fn restore_rentals(d: &Daemon, same_boot: bool) -> Result<(), String> {
+    if d.state_dir().is_none() {
+        if let Some(rt) = d.runtime_dir() {
+            eprintln!(
+                "gpu-switch: WARNING: state_dir is not configured; falling back to runtime_dir {} for {} (rental history will NOT survive reboots)",
+                rt.display(),
+                super::rentals::RENTALS_FILE,
+            );
+        }
+    }
     let Some(dir) = rentals_dir(d) else {
         return Ok(());
     };
     let file = super::rentals::RentalLedger::path(dir);
+    let primary_missing = !file.exists();
+    let recovered_from_backup =
+        primary_missing && super::rentals::RentalLedger::backup_path(&file).exists();
     let mut ledger = super::rentals::RentalLedger::load_from(&file)?;
     let now_ts = crate::protocol::now_unix();
-    let mut closed_any = false;
+    let mut need_save = recovered_from_backup;
     d.with(|s| {
         let orphaned: Vec<(String, f64)> = ledger
             .active_rentals()
@@ -630,8 +675,23 @@ fn restore_rentals(d: &Daemon, same_boot: bool) -> Result<(), String> {
                 .on_gpu_unregistered_with_details(&wire_id, None, None, Some(reason), end_ts)
                 .is_some()
             {
-                closed_any = true;
+                need_save = true;
             }
+        }
+        // Seed lifetime local GPU job counters once from persistent on-disk history (and any
+        // unarchived in-memory local jobs) so local totals survive reboots and `finished_kept`.
+        if !ledger.local_counters().seeded_from_history {
+            let seeded = d.history.seed_local_gpu_counters(&s.sides);
+            let entry = ledger
+                .local_totals
+                .entry(super::rentals::LOCAL_GPU_COUNTER_KEY.to_string())
+                .or_default();
+            if entry.jobs_ran == 0 {
+                *entry = seeded;
+            } else {
+                entry.seeded_from_history = true;
+            }
+            need_save = true;
         }
         // Keep `machine_aliases` synchronized with any live restored rentals so aliases stay stable.
         for r in ledger.active_rentals() {
@@ -645,7 +705,7 @@ fn restore_rentals(d: &Daemon, same_boot: bool) -> Result<(), String> {
         }
         s.rentals = ledger;
         s.rentals_dirty = false;
-        if closed_any {
+        if need_save {
             save_rentals(d, s);
         }
     });
@@ -914,11 +974,7 @@ impl Saver {
         let _ = stop.send(());
         let _ = task.await;
         save_covering(d);
-        d.with(|s| {
-            if s.rentals_dirty {
-                save_rentals(d, s);
-            }
-        });
+        flush_rentals(d);
     }
 }
 
@@ -935,15 +991,27 @@ fn save_covering(d: &Daemon) {
 /// Routine poller observations (`d.observe`) stay in memory and do not trigger periodic background disk writes.
 pub(crate) async fn run(d: Arc<Daemon>, mut stopped: oneshot::Receiver<()>) {
     let ((mut kept, _any), mut asked) = (d.unsaved(), d.saves.unanswered.clone());
+    let mut rentals_due: Option<tokio::time::Instant> = None;
     loop {
         let first = tokio::select! {
             biased;
             _ = &mut stopped => return,
-            changed = asked.changed() => changed.map(|()| Duration::ZERO),
-            changed = kept.changed() => changed.map(|()| DEBOUNCE),
+            changed = asked.changed() => changed.map(|()| Some(Duration::ZERO)),
+            changed = kept.changed() => changed.map(|()| Some(DEBOUNCE)),
+            () = async {
+                match rentals_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Ok(None),
         };
         let Ok(wait) = first else {
             return;
+        };
+        let Some(wait) = wait else {
+            flush_rentals(&d);
+            rentals_due = None;
+            continue;
         };
         let mut due = tokio::time::Instant::now() + wait;
         // A durable request while debouncing brings the save to now.
@@ -961,6 +1029,7 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stopped: oneshot::Receiver<()>) {
         asked.borrow_and_update();
         kept.borrow_and_update();
         save_covering(&d);
+        rentals_due = next_rentals_due(&d);
     }
 }
 
@@ -1346,5 +1415,233 @@ mod tests {
         );
         rt.block_on(saver.finish(&d));
         assert!(path(dir.path()).exists(), "graceful shutdown finish() writes the final snapshot");
+    }
+
+    #[test]
+    fn split_persistence_reboot_clears_tasks_but_keeps_all_rentals_backfills_and_local_totals() {
+        use crate::fixtures::own;
+        use crate::process_identity::Instance;
+        use crate::protocol::ExternalGpuState;
+        use crate::switch::control::tests::reading;
+        use crate::switch::rentals::{RentalLedger, RentalRecord, RentalRegistration};
+
+        let (_base, root) = daemon(json!({}));
+        let state_dir = root.path().join("state");
+        let runtime_boot1 = root.path().join("runtime-boot1");
+        let runtime_boot2 = root.path().join("runtime-boot2");
+        let runtime_boot3 = root.path().join("runtime-boot3");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_boot1).unwrap();
+        std::fs::create_dir_all(&runtime_boot2).unwrap();
+        std::fs::create_dir_all(&runtime_boot3).unwrap();
+
+        let boot = |id: &str| Instance {
+            boot_id: id.into(),
+            pid: std::process::id(),
+            start_ticks: 1,
+        };
+
+        // Pre-populate persistent on-disk job history before boot 1 (2 local jobs + 1 external job).
+        {
+            let hist = crate::switch::history::History::open(&state_dir).unwrap();
+            let mut h1 = own(1, JobState::Done);
+            h1.submitted_at = 1_790_000_000.0;
+            h1.started_at = Some(1_790_000_005.0);
+            h1.finished_at = Some(1_790_000_105.0);
+            h1.runs = 1;
+            let mut h2 = own(2, JobState::Failed);
+            h2.submitted_at = 1_790_000_200.0;
+            h2.started_at = Some(1_790_000_210.0);
+            h2.finished_at = Some(1_790_000_260.0);
+            h2.runs = 1;
+            let mut ext = own(3, JobState::Done);
+            ext.submitted_at = 1_790_000_300.0;
+            ext.finished_at = Some(1_790_000_400.0);
+            ext.runs = 1;
+            ext.assigned_gpu = Some("colab-1:0".into());
+            hist.append(vec![
+                (Side::Host(1000), h1),
+                (Side::Host(1000), h2),
+                (Side::Host(1000), ext),
+            ])
+            .unwrap();
+        }
+
+        // Boot 1: restore seeds local_totals from history, then we add live tasks, a closed rental,
+        // a historical backfill, an active rental (that will be orphaned on reboot), and 2 new local jobs.
+        let (d1, _u1) = reading(
+            json!({
+                "state_dir": &state_dir,
+                "runtime_dir": &runtime_boot1,
+            }),
+            None,
+            boot("boot-uuid-1"),
+        );
+        assert_eq!(restore(&d1), Ok(()));
+        d1.with(|s| {
+            let c = s.rentals.local_counters();
+            assert!(c.seeded_from_history);
+            assert_eq!((c.jobs_ran, c.jobs_succeeded, c.jobs_failed), (2, 1, 1));
+        });
+
+        let t0 = 1_800_000_000.0;
+        let active_job_id = register(&d1, Side::Host(1000), spec(None));
+        let done_local_id = register(&d1, Side::Host(1000), spec(None));
+        let fail_local_id = register(&d1, Side::Host(1000), spec(None));
+        d1.update(|s| {
+            for (id, exit) in [(done_local_id, Some(0)), (fail_local_id, Some(1))] {
+                let j = s.job_mut(Side::Host(1000), id).unwrap();
+                j.state = JobState::Running;
+                j.runs = 1;
+                j.started_at = Some(t0);
+                crate::switch::daemon::finish_run(&d1, s, Side::Host(1000), id, exit, None);
+            }
+            // Calling end_job on an already-terminal job must NOT double-count local totals.
+            crate::switch::daemon::end_job(
+                &d1,
+                s,
+                Side::Host(1000),
+                done_local_id,
+                JobState::Killed,
+                "duplicate end".into(),
+            );
+
+            // Closed past rental.
+            let reg_past = RentalRegistration {
+                wire_gpu_id: "vast-past-1:0".into(),
+                provider: "vast".into(),
+                raw_instance_id: "past-1".into(),
+                device_ordinal: 0,
+                gpu_name: "NVIDIA RTX 4090".into(),
+                vram_total_bytes: 24u64 << 30,
+                state: ExternalGpuState::Ready,
+                ..Default::default()
+            };
+            s.rentals.on_gpu_registered(reg_past, t0);
+            s.rentals.on_gpu_unregistered("vast-past-1:0", Some(1.25), t0 + 100.0);
+
+            // Historical backfill rental.
+            s.rentals
+                .record_historical(
+                    RentalRecord {
+                        provider: "nebius".into(),
+                        raw_instance_id: "backfill-99".into(),
+                        gpu_name: "NVIDIA H100 80GB HBM3".into(),
+                        rented_at: t0 - 7200.0,
+                        ended_at: Some(t0 - 3600.0),
+                        total_spent: Some(2.95),
+                        owner_agent_id: Some("T3-hist-agent".into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+
+            // Active rental left open when host reboots.
+            let reg_orphan = RentalRegistration {
+                wire_gpu_id: "colab-orphan-1:0".into(),
+                provider: "colab".into(),
+                raw_instance_id: "orphan-1".into(),
+                device_ordinal: 0,
+                gpu_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+                vram_total_bytes: 96u64 << 30,
+                state: ExternalGpuState::Ready,
+                owner_agent_id: Some("T3-orphan-owner".into()),
+                ..Default::default()
+            };
+            s.rentals.on_gpu_registered(reg_orphan, t0 + 200.0);
+            s.rentals_dirty = true;
+        });
+
+        // Simulate daemon shutdown flush (Saver::finish flushes dirty rentals + state.json).
+        let rt = runtime();
+        let saver = {
+            let _entered = rt.enter();
+            Saver::spawn(d1.clone())
+        };
+        rt.block_on(saver.finish(&d1));
+        assert!(RentalLedger::path(&state_dir).exists());
+        assert!(!RentalLedger::path(&runtime_boot1).exists());
+        assert_eq!(jobs(&d1).len(), 3);
+        assert!(d1.with(|s| s.job(Side::Host(1000), active_job_id).is_some()));
+
+        // Boot 2: wiped tmpfs runtime_dir + brand-new boot_id!
+        let (d2, _u2) = reading(
+            json!({
+                "state_dir": &state_dir,
+                "runtime_dir": &runtime_boot2,
+            }),
+            None,
+            boot("boot-uuid-2"),
+        );
+        assert_eq!(restore(&d2), Ok(()));
+
+        // 1. Ephemeral task list cleared completely on reboot.
+        assert_eq!(jobs(&d2), Vec::new());
+
+        // 2. Permanent rentals ledger retains past rental + historical backfill + orphaned active
+        //    rental (automatically closed with "host rebooted") + exact persistent local totals.
+        d2.with(|s| {
+            assert!(s.rentals.active_rentals().is_empty());
+            assert_eq!(s.rentals.past_rentals().len(), 3);
+
+            let orphan = s
+                .rentals
+                .past_rentals()
+                .iter()
+                .find(|r| r.raw_instance_id == "orphan-1")
+                .expect("orphaned active rental moved to past_rentals");
+            assert_eq!(orphan.state, "released");
+            assert_eq!(orphan.note.as_deref(), Some("host rebooted"));
+            assert_eq!(orphan.owner_agent_id.as_deref(), Some("T3-orphan-owner"));
+
+            let backfill = s
+                .rentals
+                .past_rentals()
+                .iter()
+                .find(|r| r.raw_instance_id == "backfill-99")
+                .expect("historical backfill survived reboot");
+            assert_eq!(backfill.total_spent, Some(2.95));
+            assert_eq!(backfill.owner_agent_id.as_deref(), Some("T3-hist-agent"));
+
+            let past = s
+                .rentals
+                .past_rentals()
+                .iter()
+                .find(|r| r.raw_instance_id == "past-1")
+                .expect("past rental survived reboot");
+            assert_eq!(past.total_spent, Some(1.25));
+
+            let c = s.rentals.local_counters();
+            assert!(c.seeded_from_history);
+            // 2 from history + 2 from boot 1 = 4 total (2 ok, 2 fail).
+            assert_eq!(c.jobs_ran, 4);
+            assert_eq!(c.jobs_succeeded, 2);
+            assert_eq!(c.jobs_failed, 2);
+
+            // View builds LocalGpuSummary directly from persistent local_totals (not empty s.sides).
+            let snap = crate::switch::view::status(&d2, s, Side::Host(1000), None, Instant::now());
+            let local_gpu = &snap.rentals.unwrap().local_gpus[0];
+            assert_eq!(local_gpu.active_jobs, 0);
+            assert_eq!(local_gpu.jobs_ran, 4);
+            assert_eq!(local_gpu.jobs_succeeded, 2);
+            assert_eq!(local_gpu.jobs_failed, 2);
+        });
+
+        // Boot 3: second reboot does NOT double-count seeded history and preserves everything.
+        let (d3, _u3) = reading(
+            json!({
+                "state_dir": &state_dir,
+                "runtime_dir": &runtime_boot3,
+            }),
+            None,
+            boot("boot-uuid-3"),
+        );
+        assert_eq!(restore(&d3), Ok(()));
+        d3.with(|s| {
+            assert_eq!(s.rentals.past_rentals().len(), 3);
+            let c = s.rentals.local_counters();
+            assert_eq!((c.jobs_ran, c.jobs_succeeded, c.jobs_failed), (4, 2, 2));
+        });
     }
 }

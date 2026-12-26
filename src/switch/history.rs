@@ -2,7 +2,8 @@
 //! once, as its owner's status shows it (its outcome, timing and telemetry figures, no per-sample data), to its side's
 //! file of the day it finished, `history/<side>/<YYYY-MM-DD>.jsonl` beside the state; memory then keeps only the
 //! `finished_kept` jobs that finished last (200). A query for a job memory no longer holds reads it back from here.
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::config::secs;
 use super::daemon::Daemon;
-use super::state::{Side, State};
+use super::rentals::{LocalGpuCounters, RentalJobOutcome};
+use super::state::{Side, SideJobs, State};
 use super::view;
 use crate::protocol::OwnJob;
 
@@ -123,6 +125,173 @@ impl History {
     /// The last `limit` jobs of `side` the history holds, the last written first.
     pub fn recent(&self, side: Side, limit: usize) -> Vec<OwnJob> {
         self.read(side, |_| true, |found| found >= limit)
+    }
+
+    /// Scans persistent on-disk host history files (`history/host-*/*.jsonl`) once and merges any
+    /// finished host-side local jobs currently in memory (`sides`) to seed lifetime
+    /// [`LocalGpuCounters`] on first boot after upgrading `rentals.json`.
+    ///
+    /// Deduplicates by `(side, id, submitted_at_ms)` keeping the highest `(runs, finished_at)` so
+    /// multi-turn cooperative receipts and archived in-memory jobs are counted once while distinct
+    /// jobs sharing the same numeric `id` across reboots are all counted.
+    pub fn seed_local_gpu_counters(&self, sides: &BTreeMap<Side, SideJobs>) -> LocalGpuCounters {
+        type Key = (Side, u64, i64);
+        let mut seen: HashMap<Key, (u32, f64, RentalJobOutcome, f64)> = HashMap::new();
+        let mut record_entry = |side: Side,
+                                id: u64,
+                                submitted_at: f64,
+                                runs: u32,
+                                finished_at: f64,
+                                outcome: RentalJobOutcome,
+                                gpu_secs: f64| {
+            let submitted_ms = if submitted_at.is_finite() {
+                (submitted_at * 1000.0).round() as i64
+            } else {
+                0
+            };
+            let key = (side, id, submitted_ms);
+            let fin = if finished_at.is_finite() {
+                finished_at
+            } else {
+                0.0
+            };
+            let secs = if gpu_secs.is_finite() && gpu_secs > 0.0 {
+                gpu_secs
+            } else {
+                0.0
+            };
+            match seen.get_mut(&key) {
+                Some(prev) => {
+                    if (runs, fin) >= (prev.0, prev.1) {
+                        *prev = (runs, fin, outcome, secs);
+                    }
+                }
+                None => {
+                    seen.insert(key, (runs, fin, outcome, secs));
+                }
+            }
+        };
+
+        if let Ok(entries) = std::fs::read_dir(&self.directory) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.starts_with("host-") {
+                    continue;
+                }
+                let dir_path = entry.path();
+                if !dir_path.is_dir() {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(&dir_path) else {
+                    continue;
+                };
+                for file_entry in files.flatten() {
+                    let path = file_entry.path();
+                    if !path.extension().is_some_and(|ext| ext == "jsonl") {
+                        continue;
+                    }
+                    let Ok(file) = std::fs::File::open(&path) else {
+                        continue;
+                    };
+                    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(parsed) = serde_json::from_str::<Line>(trimmed) else {
+                            continue;
+                        };
+                        if !matches!(parsed.side, Side::Host(_)) {
+                            continue;
+                        }
+                        let job = parsed.job;
+                        if job.runs == 0 {
+                            continue;
+                        }
+                        if !job.assigned_gpu.as_deref().is_none_or(|g| g == "local") {
+                            continue;
+                        }
+                        let Some(outcome) = RentalJobOutcome::from_job_state(job.state) else {
+                            continue;
+                        };
+                        let gpu_secs = job
+                            .timing
+                            .as_ref()
+                            .map(|t| t.gpu_seconds)
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or_else(|| match (job.started_at, job.finished_at) {
+                                (Some(st), Some(fin)) if st.is_finite() && fin.is_finite() => {
+                                    (fin - st).max(0.0)
+                                }
+                                _ => 0.0,
+                            });
+                        record_entry(
+                            parsed.side,
+                            job.id,
+                            job.submitted_at,
+                            job.runs,
+                            job.finished_at.unwrap_or(0.0),
+                            outcome,
+                            gpu_secs,
+                        );
+                    }
+                }
+            }
+        }
+
+        let now_ns = super::state::monotonic_ns();
+        for (&side, sj) in sides {
+            if !matches!(side, Side::Host(_)) {
+                continue;
+            }
+            for job in sj.jobs.values() {
+                if job.runs == 0 {
+                    continue;
+                }
+                if !job
+                    .assigned_gpu_label()
+                    .as_deref()
+                    .is_none_or(|g| g == "local")
+                {
+                    continue;
+                }
+                let Some(outcome) = RentalJobOutcome::from_job_state(job.state) else {
+                    continue;
+                };
+                let gpu_secs = job
+                    .timing
+                    .as_ref()
+                    .map(|t| t.snapshot(now_ns).gpu_seconds)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or_else(|| match (job.started_at, job.finished_at) {
+                        (Some(st), Some(fin)) if st.is_finite() && fin.is_finite() => {
+                            (fin - st).max(0.0)
+                        }
+                        _ => 0.0,
+                    });
+                record_entry(
+                    side,
+                    job.id,
+                    job.submitted_at,
+                    job.runs,
+                    job.finished_at.unwrap_or(0.0),
+                    outcome,
+                    gpu_secs,
+                );
+            }
+        }
+
+        let mut counters = LocalGpuCounters {
+            seeded_from_history: true,
+            ..Default::default()
+        };
+        for (_, _, outcome, gpu_secs) in seen.into_values() {
+            counters.record(outcome, gpu_secs);
+        }
+        counters
     }
 }
 
@@ -441,6 +610,73 @@ mod tests {
             first5.len() == 5
         }));
         assert_eq!(first5, expected[..5]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn seed_local_gpu_counters_deduplicates_turns_and_keeps_distinct_boots() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-switch-seed-local-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let history = History::open(&dir).unwrap();
+
+        // Boot 1, job #1: yielded turn 1 then done turn 2 (same submitted_at -> count once as Done).
+        let mut turn1 = finished(1, 1_800_000_100.0);
+        turn1.state = JobState::Yielded;
+        turn1.submitted_at = 1_800_000_000.0;
+        turn1.started_at = Some(1_800_000_010.0);
+        turn1.runs = 1;
+        let mut turn2 = finished(1, 1_800_000_300.0);
+        turn2.state = JobState::Done;
+        turn2.submitted_at = 1_800_000_000.0;
+        turn2.started_at = Some(1_800_000_010.0);
+        turn2.runs = 2;
+
+        // Boot 2, job #1 (same numeric id after reboot, different submitted_at -> Failed).
+        let mut boot2_fail = finished(1, 1_800_100_050.0);
+        boot2_fail.state = JobState::Failed;
+        boot2_fail.submitted_at = 1_800_100_000.0;
+        boot2_fail.started_at = Some(1_800_100_010.0);
+        boot2_fail.runs = 1;
+
+        // External GPU job (must be excluded from local counters).
+        let mut ext_job = finished(2, 1_800_100_200.0);
+        ext_job.submitted_at = 1_800_100_100.0;
+        ext_job.runs = 1;
+        ext_job.assigned_gpu = Some("colab-1:0".into());
+
+        // Cancelled before ever running (runs == 0 -> excluded).
+        let mut never_ran = finished(3, 1_800_100_250.0);
+        never_ran.state = JobState::Cancelled;
+        never_ran.submitted_at = 1_800_100_200.0;
+        never_ran.runs = 0;
+
+        // Container job (excluded from host-side local seeding).
+        let mut cont_job = finished(1, 1_800_100_300.0);
+        cont_job.submitted_at = 1_800_100_260.0;
+        cont_job.runs = 1;
+
+        history
+            .append(vec![
+                (Side::Host(1000), turn1),
+                (Side::Host(1000), turn2),
+                (Side::Host(1000), boot2_fail),
+                (Side::Host(1000), ext_job),
+                (Side::Host(1000), never_ran),
+                (Side::Container, cont_job),
+            ])
+            .unwrap();
+
+        let counters = history.seed_local_gpu_counters(&BTreeMap::new());
+        assert!(counters.seeded_from_history);
+        assert_eq!(counters.jobs_ran, 2);
+        assert_eq!(counters.jobs_succeeded, 1);
+        assert_eq!(counters.jobs_failed, 1);
+        assert_eq!(counters.jobs_cancelled, 0);
+        assert!(counters.active_job_secs >= 329.0);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

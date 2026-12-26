@@ -805,6 +805,9 @@ fn rental_record_tooltip(r: &RentalRecord, now_ts: f64) -> Tooltip {
     if let Some(acct) = r.account.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("account:       {}", printable(acct)));
     }
+    if let Some(owner) = r.owner_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("owner:         {}", printable(owner)));
+    }
     if r.cost_per_hour.is_some() || r.effective_spent(now_ts).is_some() {
         let rate_part = r
             .cost_per_hour
@@ -941,6 +944,7 @@ mod tests {
             }),
             provision_started_at: Some(t0),
             state: ExternalGpuState::Provisioning,
+            owner_agent_id: Some("T3-past-owner-uuid".into()),
             ..Default::default()
         };
         let past_wire = reg_past.wire_gpu_id.clone();
@@ -979,6 +983,7 @@ mod tests {
                 spent: Some(12.40),
             }),
             state: ExternalGpuState::Provisioning,
+            owner_agent_id: Some("T3-active-owner-uuid".into()),
             ..Default::default()
         };
         let active_wire = reg_active.wire_gpu_id.clone();
@@ -1090,6 +1095,7 @@ mod tests {
         assert!(active_text.contains(&active_uid), "{active_text}");
         assert!(active_text.contains("NVIDIA H100 80GB HBM3"), "{active_text}");
         assert!(active_text.contains("$2.80/hr"), "{active_text}");
+        assert!(active_text.contains("owner:         T3-active-owner-uuid"), "{active_text}");
         assert!(active_text.contains("bringup waste:"), "{active_text}");
 
         // Hover past Colab rental row: body_rows[0] = "Past Rentals (1):", body_rows[1] = header, body_rows[2] = row
@@ -1111,6 +1117,7 @@ mod tests {
             "{past_text}"
         );
         assert!(past_text.contains("10.00 CU/hr"), "{past_text}");
+        assert!(past_text.contains("owner:         T3-past-owner-uuid"), "{past_text}");
         assert!(past_text.contains("1 preempted"), "{past_text}");
         assert!(past_text.contains("0 cancelled"), "{past_text}");
         assert!(past_text.contains("bringup waste: 35.0s"), "{past_text}");

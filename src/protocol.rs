@@ -654,6 +654,13 @@ pub enum Request {
     /// Active lease session: report that this process saved a restart checkpoint to disk so
     /// `gpu-switch` records it in durable `pending_work.json` for post-restart resume.
     ReportCheckpoint(CheckpointReport),
+    /// Host socket only: backfill or update a historical (already-ended) GPU rental record in
+    /// the permanent `state_dir/rentals.json` ledger.
+    RecordHistoricalRental {
+        record: Box<crate::switch::rentals::RentalRecord>,
+        #[serde(default)]
+        overwrite: bool,
+    },
 }
 
 /// Runner -> daemon, after a successful submit.

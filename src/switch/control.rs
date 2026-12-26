@@ -441,6 +441,23 @@ async fn connection(
                     }
                 })
             }
+            Request::RecordHistoricalRental { record, overwrite } => match side {
+                Side::Host(_) => {
+                    d.update(|s| match s.rentals.record_historical(*record, overwrite) {
+                        Ok(saved) => {
+                            super::persist::save_rentals(&d, s);
+                            Reply::message(format!(
+                                "recorded historical rental {} ({} / {})",
+                                saved.rental_id, saved.device_alias, saved.provider
+                            ))
+                        }
+                        Err(e) => Reply::error(e),
+                    })
+                }
+                Side::Container => {
+                    Reply::error("record_historical_rental is only allowed on the host socket")
+                }
+            },
         };
         if write_line(&mut w, &reply).await.is_err() {
             return;

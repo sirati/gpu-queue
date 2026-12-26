@@ -15,7 +15,7 @@ use crate::protocol::{
     RestartDrainView, ServeStatus, Status, Telemetry,
 };
 use crate::switch::daemon::Daemon;
-use crate::switch::rentals::{LocalGpuSummary, RentalsSnapshot};
+use crate::switch::rentals::{LocalGpuCounters, LocalGpuSummary, RentalsSnapshot};
 use crate::switch::state::{Conn, Entry, Job, NPhase, Side, SideJobs, State, TerminalJsonCache};
 use crate::switch::t3_notify::ThreadTitleInfo;
 
@@ -361,6 +361,7 @@ fn build_local_gpu_summary(
     card: &Telemetry,
     owner: &str,
     sj: Option<&SideJobs>,
+    counters: &LocalGpuCounters,
     machine_alias: &str,
 ) -> LocalGpuSummary {
     let alias = if machine_alias.trim().is_empty() {
@@ -368,28 +369,23 @@ fn build_local_gpu_summary(
     } else {
         crate::cells::printable(machine_alias.trim())
     };
-    let mut active_jobs = 0usize;
-    let mut jobs_ran = 0u64;
-    let mut jobs_succeeded = 0u64;
-    let mut jobs_failed = 0u64;
-    if let Some(side_jobs) = sj {
-        for j in side_jobs
-            .jobs
-            .values()
-            .filter(|j| j.assigned_gpu_label().as_deref().is_none_or(|g| g == "local"))
-        {
-            if matches!(j.state, JobState::Running | JobState::Stopping) {
-                active_jobs += 1;
-            } else if j.state.is_terminal() && j.runs > 0 {
-                jobs_ran += 1;
-                match j.state {
-                    JobState::Done | JobState::Yielded => jobs_succeeded += 1,
-                    JobState::Failed | JobState::Killed | JobState::Preempted => jobs_failed += 1,
-                    _ => {}
-                }
-            }
-        }
-    }
+    let active_jobs = sj
+        .map(|side_jobs| {
+            side_jobs
+                .jobs
+                .values()
+                .filter(|j| {
+                    j.assigned_gpu_label()
+                        .as_deref()
+                        .is_none_or(|g| g == "local")
+                        && matches!(j.state, JobState::Running | JobState::Stopping)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let jobs_ran = counters.jobs_ran;
+    let jobs_succeeded = counters.jobs_succeeded;
+    let jobs_failed = counters.jobs_failed;
     match card {
         Telemetry::Read(c) => {
             let gpu_class = c
@@ -453,7 +449,8 @@ fn build_rentals_snapshot(
     if !matches!(viewer, Side::Host(_)) {
         return None;
     }
-    let local = build_local_gpu_summary(card, owner, s.sides.get(&viewer), local_alias);
+    let counters = s.rentals.local_counters();
+    let local = build_local_gpu_summary(card, owner, s.sides.get(&viewer), &counters, local_alias);
     Some(s.rentals.snapshot_with_local(now_ts, vec![local]))
 }
 

@@ -3290,5 +3290,83 @@ fn rental_ledger_and_unified_display_end_to_end() {
     let rentals_disk = std::fs::read_to_string(&rentals_path).unwrap();
     assert!(rentals_disk.contains("\"colab-1\""), "{rentals_disk}");
 
+    // 4. Verify `gpu-run gpus record-historical` (--json, --json-file array, duplicate guard, --overwrite, and container rejection).
+    let single_json = serde_json::json!({
+        "provider": "nebius",
+        "raw_instance_id": "hist-cli-1",
+        "gpu_name": "NVIDIA H100 80GB HBM3",
+        "rented_at": 1766000000.0,
+        "ended_at": 1766003600.0,
+        "billing_unit": "USD",
+        "total_spent": 2.80,
+        "owner_agent_id": "T3-cli-backfill-1",
+    })
+    .to_string();
+    let rec_out = h.run_ok(Who::Host, &["gpus", "record-historical", "--json", &single_json]);
+    assert!(rec_out.contains("recorded historical rental"), "{rec_out}");
+
+    // Duplicate without --overwrite must fail.
+    let dup_out = h.run(Who::Host, &["gpus", "record-historical", "--json", &single_json]);
+    assert!(!dup_out.status.success(), "duplicate without --overwrite should fail");
+    let dup_err = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(dup_err.contains("--overwrite"), "{dup_err}");
+
+    // Container socket must reject record-historical.
+    let cont_out = h.run(Who::Cont, &["gpus", "record-historical", "--json", &single_json]);
+    assert!(!cont_out.status.success(), "container must not record historical rentals");
+
+    // Batch --json-file with --overwrite updates existing record and inserts a second record.
+    let batch_path = h.dir.join("historical-batch.json");
+    let batch_json = serde_json::json!([
+        {
+            "provider": "nebius",
+            "raw_instance_id": "hist-cli-1",
+            "gpu_name": "NVIDIA H100 80GB HBM3",
+            "rented_at": 1766000000.0,
+            "ended_at": 1766003600.0,
+            "billing_unit": "USD",
+            "total_spent": 3.15,
+            "owner_agent_id": "T3-cli-backfill-1",
+            "note": "updated via batch",
+        },
+        {
+            "provider": "vast",
+            "raw_instance_id": "hist-cli-2",
+            "gpu_name": "NVIDIA RTX 4090",
+            "rented_at": 1766010000.0,
+            "ended_at": 1766011800.0,
+            "billing_unit": "USD",
+            "total_spent": 0.65,
+        }
+    ]);
+    std::fs::write(&batch_path, serde_json::to_vec_pretty(&batch_json).unwrap()).unwrap();
+    let batch_out = h.run_ok(
+        Who::Host,
+        &[
+            "gpus",
+            "record-historical",
+            "--json-file",
+            batch_path.to_str().unwrap(),
+            "--overwrite",
+        ],
+    );
+    assert_eq!(batch_out.lines().count(), 2, "{batch_out}");
+
+    let after_snap: RentalsSnapshot =
+        serde_json::from_str(&h.run_ok(Who::Host, &["gpus", "--json"])).unwrap();
+    assert_eq!(after_snap.past_rentals.len(), 3);
+    let updated = after_snap
+        .past_rentals
+        .iter()
+        .find(|r| r.raw_instance_id == "hist-cli-1")
+        .expect("backfilled nebius record");
+    assert_eq!(updated.total_spent, Some(3.15));
+    assert_eq!(updated.note.as_deref(), Some("updated via batch"));
+    assert_eq!(updated.owner_agent_id.as_deref(), Some("T3-cli-backfill-1"));
+    assert!(
+        h.dir.join("switch-state/rentals.json.bak").is_file(),
+        "sibling rentals.json.bak must be maintained after updates"
+    );
+
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
 }

@@ -22,11 +22,19 @@ use crate::saved_file::{self, Optional};
 /// Filename inside the `gpu-switch` state directory storing the durable rental ledger.
 pub const RENTALS_FILE: &str = "rentals.json";
 
+/// Sibling crash-recovery backup filename maintained alongside [`RENTALS_FILE`].
+pub const RENTALS_BACKUP_FILE: &str = "rentals.json.bak";
+
 /// Persisted JSON schema version for [`RentalLedger`].
 pub const RENTALS_SCHEMA_VERSION: u32 = 1;
 
-/// Default maximum number of closed historical rentals retained on disk.
+/// Legacy default historical retention cap from v1 files before unbounded retention.
+/// Kept so existing `rentals.json` files containing `"max_history": 500` upgrade cleanly to
+/// unbounded (`None`) on load.
 pub const DEFAULT_MAX_HISTORY: usize = 500;
+
+/// Canonical key in [`RentalLedger::local_totals`] for the primary local GPU.
+pub const LOCAL_GPU_COUNTER_KEY: &str = "local:0";
 
 /// Maximum gap (seconds) across which the last observed active-job NVML utilisation sample
 /// is carried forward when a non-telemetry event (such as job completion or live snapshot)
@@ -88,6 +96,8 @@ pub struct RentalRegistration {
     pub registered_at: Option<f64>,
     pub state: ExternalGpuState,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
 }
 
 impl RentalRegistration {
@@ -115,7 +125,40 @@ impl RentalRegistration {
             registered_at: Some(registered_at),
             state: reg.state,
             note: reg.note.clone(),
+            owner_agent_id: None,
         }
+    }
+}
+
+/// Persistent lifetime job counters for an owned local GPU (persisted in `state_dir/rentals.json`
+/// so totals survive reboots and in-memory `finished_kept` eviction).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalGpuCounters {
+    pub jobs_ran: u64,
+    pub jobs_succeeded: u64,
+    pub jobs_failed: u64,
+    pub jobs_cancelled: u64,
+    pub active_job_secs: f64,
+    pub seeded_from_history: bool,
+}
+
+impl LocalGpuCounters {
+    /// Records one completed local GPU job outcome and GPU duration.
+    pub fn record(&mut self, outcome: RentalJobOutcome, gpu_secs: f64) {
+        self.jobs_ran = self.jobs_ran.saturating_add(1);
+        match outcome {
+            RentalJobOutcome::Done | RentalJobOutcome::Yielded => {
+                self.jobs_succeeded = self.jobs_succeeded.saturating_add(1);
+            }
+            RentalJobOutcome::Failed | RentalJobOutcome::Killed | RentalJobOutcome::Preempted => {
+                self.jobs_failed = self.jobs_failed.saturating_add(1);
+            }
+            RentalJobOutcome::Cancelled => {
+                self.jobs_cancelled = self.jobs_cancelled.saturating_add(1);
+            }
+        }
+        self.active_job_secs += sanitize_nonneg(gpu_secs);
     }
 }
 
@@ -223,6 +266,8 @@ pub struct RentalRecord {
     pub duty_pct: Option<f64>,
 
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
 
     // Internal live-tick bookkeeping (serialized so smooth daemon restarts resume seamlessly)
     pub(crate) last_tick_at: f64,
@@ -460,12 +505,33 @@ pub struct RentalsSnapshot {
 #[serde(default)]
 pub struct RentalLedger {
     pub version: u32,
-    pub max_history: usize,
+    /// Optional retention cap for closed historical rentals. `None` (default) means permanent,
+    /// unbounded retention (older rentals are never dropped).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_max_history",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_history: Option<usize>,
     pub next_rental_seq: u64,
     /// Per-provider sequential machine alias counters (`"colab" -> 1`, `"nebius" -> 2`, ...).
     pub provider_alias_counters: BTreeMap<String, u64>,
+    /// Persistent lifetime job counters for owned local GPUs (canonical key `"local:0"`).
+    #[serde(default)]
+    pub local_totals: BTreeMap<String, LocalGpuCounters>,
     pub active: Vec<RentalRecord>,
     pub history: Vec<RentalRecord>,
+}
+
+fn deserialize_max_history<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<usize>::deserialize(deserializer)?;
+    Ok(match raw {
+        None | Some(0) | Some(DEFAULT_MAX_HISTORY) => None,
+        Some(cap) => Some(cap),
+    })
 }
 
 impl Default for RentalLedger {
@@ -475,18 +541,19 @@ impl Default for RentalLedger {
 }
 
 impl RentalLedger {
-    /// Creates an empty ledger with [`DEFAULT_MAX_HISTORY`] retention.
+    /// Creates an empty permanent ledger with unbounded historical retention (`max_history: None`).
     pub fn new() -> Self {
-        Self::with_max_history(DEFAULT_MAX_HISTORY)
+        Self::with_max_history(None)
     }
 
-    /// Creates an empty ledger with an explicit historical retention bound.
-    pub fn with_max_history(max_history: usize) -> Self {
+    /// Creates an empty ledger with an optional historical retention bound (`None` = unbounded).
+    pub fn with_max_history(max_history: Option<usize>) -> Self {
         Self {
             version: RENTALS_SCHEMA_VERSION,
-            max_history: max_history.max(1),
+            max_history: max_history.map(|n| n.max(1)),
             next_rental_seq: 0,
             provider_alias_counters: BTreeMap::new(),
+            local_totals: BTreeMap::new(),
             active: Vec::new(),
             history: Vec::new(),
         }
@@ -497,22 +564,44 @@ impl RentalLedger {
         state_dir.join(RENTALS_FILE)
     }
 
-    /// Loads a ledger from `path`. Returns an empty ledger when the file does not exist yet
-    /// (`ENOENT`); returns `Err` on unreadable or malformed files or unsupported schema versions.
+    /// Sibling crash-recovery backup path (`<path>.bak`, e.g. `state_dir/rentals.json.bak`).
+    pub fn backup_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".bak");
+        PathBuf::from(os)
+    }
+
+    /// Loads a ledger from `path`.
+    /// - If `path` is absent (`ENOENT`) and its sibling `.bak` exists, recovers automatically from
+    ///   the backup (logging to stderr).
+    /// - If neither exists, returns an empty unbounded ledger.
+    /// - If `path` (or the fallback `.bak`) exists and is unreadable, corrupt, or unsupported,
+    ///   returns `Err` so permanent rental history is never silently wiped.
     pub fn load_from(path: &Path) -> Result<Self, String> {
         match saved_file::read(path).decode(path, decode_ledger) {
-            Optional::Present(mut ledger) => {
-                if ledger.max_history == 0 {
-                    ledger.max_history = DEFAULT_MAX_HISTORY;
+            Optional::Present(ledger) => Ok(ledger),
+            Optional::Absent => {
+                let bak = Self::backup_path(path);
+                match saved_file::read(&bak).decode(&bak, decode_ledger) {
+                    Optional::Present(ledger) => {
+                        eprintln!(
+                            "gpu-switch: {} missing; recovered permanent rental ledger from {}",
+                            path.display(),
+                            bak.display()
+                        );
+                        Ok(ledger)
+                    }
+                    Optional::Absent => Ok(Self::new()),
+                    Optional::Failed(err) => Err(err),
                 }
-                Ok(ledger)
             }
-            Optional::Absent => Ok(Self::new()),
             Optional::Failed(err) => Err(err),
         }
     }
 
     /// Atomically persists this ledger to `path` via write + `fsync` + rename.
+    /// Before replacing an existing `path`, atomically refreshes the sibling backup
+    /// (`rentals.json.bak`) with the prior on-disk file so a crash never loses history.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let dir = path
             .parent()
@@ -537,6 +626,46 @@ impl RentalLedger {
             return Err(format!("writing {}: {e}", tmp.display()));
         }
         drop(file);
+
+        // Refresh sibling backup atomically if `path` already exists on disk.
+        match std::fs::read(path) {
+            Ok(prev_bytes) => {
+                let bak_path = Self::backup_path(path);
+                let bak_seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let bak_tmp = dir.join(format!(
+                    ".{RENTALS_BACKUP_FILE}.{}.{bak_seq}.tmp",
+                    std::process::id()
+                ));
+                let bak_res = (|| -> std::io::Result<()> {
+                    let mut bak_file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&bak_tmp)?;
+                    bak_file.write_all(&prev_bytes)?;
+                    bak_file.sync_all()?;
+                    drop(bak_file);
+                    std::fs::rename(&bak_tmp, &bak_path)?;
+                    Ok(())
+                })();
+                if let Err(e) = bak_res {
+                    let _ = std::fs::remove_file(&bak_tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!(
+                        "updating rental ledger backup {}: {e}",
+                        bak_path.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "reading existing {} before backup: {e}",
+                    path.display()
+                ));
+            }
+        }
+
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!(
@@ -549,6 +678,22 @@ impl RentalLedger {
             let _ = dir_fd.sync_all();
         }
         Ok(())
+    }
+
+    /// Increments the persistent lifetime counters for the primary local GPU (`"local:0"`).
+    pub fn on_local_job_finished(&mut self, outcome: RentalJobOutcome, gpu_secs: f64) {
+        self.local_totals
+            .entry(LOCAL_GPU_COUNTER_KEY.to_string())
+            .or_default()
+            .record(outcome, gpu_secs);
+    }
+
+    /// Returns the persistent lifetime job counters for the primary local GPU (`"local:0"`).
+    pub fn local_counters(&self) -> LocalGpuCounters {
+        self.local_totals
+            .get(LOCAL_GPU_COUNTER_KEY)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn active_rentals(&self) -> &[RentalRecord] {
@@ -623,6 +768,9 @@ impl RentalLedger {
             }
             if let Some(note) = reg.note {
                 rec.note = (!note.trim().is_empty()).then_some(note);
+            }
+            if let Some(owner) = reg.owner_agent_id.filter(|s| !s.trim().is_empty()) {
+                rec.owner_agent_id = Some(owner.trim().to_string());
             }
             apply_state_transition(rec, reg.state, now_ts);
             rec.refresh_derived(now_ts);
@@ -700,6 +848,12 @@ impl RentalLedger {
             state: reg.state.as_str().to_string(),
             bringup_secs: pre_reg_bringup,
             note: reg.note.filter(|n| !n.trim().is_empty()),
+            owner_agent_id: reg
+                .owner_agent_id
+                .and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }),
             last_tick_at: now_ts,
             ..Default::default()
         };
@@ -983,6 +1137,213 @@ impl RentalLedger {
         true
     }
 
+    /// Records a historical (already-ended) GPU rental directly into permanent history.
+    ///
+    /// Validates required identity and timestamp fields, normalizes `gpu_class` and default
+    /// aliases/`rental_id`, forces closed terminal state fields, refreshes derived metrics, and
+    /// deduplicates by `rental_id` without ever pruning history.
+    pub fn record_historical(
+        &mut self,
+        mut rec: RentalRecord,
+        overwrite: bool,
+    ) -> Result<RentalRecord, String> {
+        rec.provider = rec.provider.trim().to_string();
+        rec.raw_instance_id = rec.raw_instance_id.trim().to_string();
+        rec.gpu_name = rec.gpu_name.trim().to_string();
+        rec.rental_id = rec.rental_id.trim().to_string();
+        rec.machine_alias = rec.machine_alias.trim().to_string();
+        rec.device_alias = rec.device_alias.trim().to_string();
+        rec.wire_gpu_id = rec.wire_gpu_id.trim().to_string();
+        rec.account = rec.account.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        rec.owner_agent_id = rec.owner_agent_id.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        rec.note = rec.note.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+
+        if rec.provider.is_empty() {
+            return Err("historical rental requires a non-empty provider".into());
+        }
+        if rec.raw_instance_id.is_empty() {
+            return Err("historical rental requires a non-empty raw_instance_id".into());
+        }
+        if rec.gpu_name.is_empty() {
+            return Err("historical rental requires a non-empty gpu_name".into());
+        }
+        if !rec.rented_at.is_finite() || rec.rented_at <= 0.0 {
+            return Err("historical rental requires finite rented_at > 0".into());
+        }
+        let end_ts = rec
+            .ended_at
+            .ok_or_else(|| "historical rental requires ended_at".to_string())?;
+        if !end_ts.is_finite() || end_ts < rec.rented_at {
+            return Err(format!(
+                "historical rental ended_at ({end_ts}) must be finite and >= rented_at ({})",
+                rec.rented_at
+            ));
+        }
+
+        if rec.rental_id.is_empty() {
+            let sec = rec.rented_at.max(0.0).floor() as u64;
+            rec.rental_id = format!(
+                "{}:{}:{}@{sec}",
+                provider_alias_slug(&rec.provider),
+                sanitize_id_segment(&rec.raw_instance_id),
+                rec.device_ordinal
+            );
+        }
+
+        if self.active.iter().any(|r| r.rental_id == rec.rental_id) {
+            return Err(format!(
+                "rental {:?} is currently active and cannot be recorded as historical",
+                rec.rental_id
+            ));
+        }
+
+        let existing_idx = self
+            .history
+            .iter()
+            .position(|r| r.rental_id == rec.rental_id);
+        if existing_idx.is_some() && !overwrite {
+            return Err(format!(
+                "historical rental {:?} already exists; pass --overwrite to replace it",
+                rec.rental_id
+            ));
+        }
+
+        let normalized_class = normalize_gpu_class(&rec.gpu_class);
+        rec.gpu_class = if !normalized_class.is_empty() && normalized_class != "unknown" {
+            normalized_class
+        } else {
+            infer_gpu_class(&rec.gpu_name).unwrap_or_else(|| "unknown".into())
+        };
+
+        if rec.machine_alias.is_empty() {
+            let reused = existing_idx
+                .and_then(|idx| {
+                    let existing = self.history[idx].machine_alias.trim();
+                    (!existing.is_empty()).then(|| existing.to_string())
+                })
+                .or_else(|| {
+                    self.active
+                        .iter()
+                        .chain(self.history.iter())
+                        .find(|r| {
+                            r.provider == rec.provider
+                                && r.raw_instance_id == rec.raw_instance_id
+                                && !r.machine_alias.trim().is_empty()
+                        })
+                        .map(|r| r.machine_alias.clone())
+                });
+            rec.machine_alias = match reused {
+                Some(alias) => alias,
+                None => self.resolve_machine_alias(&rec.provider, &rec.raw_instance_id, None),
+            };
+        }
+        if rec.device_alias.is_empty() {
+            rec.device_alias = format!("{}:{}", rec.machine_alias, rec.device_ordinal);
+        }
+        if let Some(unit) = rec.billing_unit.take() {
+            let trimmed = unit.trim();
+            if !trimmed.is_empty() {
+                rec.billing_unit = Some(normalize_billing_unit(Some(trimmed)));
+            }
+        }
+
+        // Preserve summary-level fields supplied by callers that omit internal sub-buckets.
+        rec.bringup_secs = sanitize_nonneg(rec.bringup_secs);
+        rec.teardown_secs = sanitize_nonneg(rec.teardown_secs);
+        rec.cleaning_secs = sanitize_nonneg(rec.cleaning_secs);
+        rec.draining_secs = sanitize_nonneg(rec.draining_secs);
+        rec.provider_teardown_secs = sanitize_nonneg(rec.provider_teardown_secs);
+        rec.job_prep_secs = sanitize_nonneg(rec.job_prep_secs);
+        rec.in_lease_job_prep_secs = sanitize_nonneg(rec.in_lease_job_prep_secs);
+        rec.ready_waiting_prep_secs = sanitize_nonneg(rec.ready_waiting_prep_secs);
+        rec.active_job_secs = sanitize_nonneg(rec.active_job_secs);
+        rec.effective_compute_secs = sanitize_nonneg(rec.effective_compute_secs);
+        rec.idle_secs = sanitize_nonneg(rec.idle_secs);
+        rec.unhealthy_secs = sanitize_nonneg(rec.unhealthy_secs);
+
+        if rec.job_prep_secs > 0.0
+            && rec.in_lease_job_prep_secs == 0.0
+            && rec.ready_waiting_prep_secs == 0.0
+        {
+            rec.in_lease_job_prep_secs = rec.job_prep_secs;
+        }
+        if rec.teardown_secs > 0.0
+            && rec.cleaning_secs == 0.0
+            && rec.draining_secs == 0.0
+            && rec.provider_teardown_secs == 0.0
+        {
+            rec.provider_teardown_secs = rec.teardown_secs;
+        }
+        if rec.effective_compute_secs == 0.0 && rec.active_job_secs > 0.0 {
+            rec.effective_compute_secs = (rec.active_job_secs - rec.in_lease_job_prep_secs).max(0.0);
+        }
+        if rec.jobs_ran == 0
+            && (rec.jobs_succeeded > 0 || rec.jobs_failed > 0 || rec.jobs_cancelled > 0)
+        {
+            rec.jobs_ran = rec
+                .jobs_succeeded
+                .saturating_add(rec.jobs_failed)
+                .saturating_add(rec.jobs_cancelled);
+        }
+        let wall = rec.total_wall_secs(end_ts);
+        if rec.util_sampled_secs <= 0.0 {
+            if let Some(u) = rec.overall_util_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                if wall > 0.0 {
+                    rec.util_sampled_secs = wall;
+                    rec.util_weighted_sum = u.clamp(0.0, 100.0) * wall;
+                }
+            }
+        }
+        if rec.busy_util_sampled_secs <= 0.0 {
+            if let Some(bu) = rec.busy_util_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                let busy_secs = if rec.active_job_secs > 0.0 {
+                    rec.active_job_secs
+                } else {
+                    wall
+                };
+                if busy_secs > 0.0 {
+                    rec.busy_util_sampled_secs = busy_secs;
+                    rec.busy_util_weighted_sum = bu.clamp(0.0, 100.0) * busy_secs;
+                }
+            }
+        }
+        if rec.power_sampled_secs <= 0.0 && rec.last_power_watts.is_none() {
+            if let Some(w) = rec.mean_power_watts.filter(|v| v.is_finite() && *v >= 0.0) {
+                rec.last_power_watts = Some(w);
+            }
+        }
+
+        rec.state = "released".into();
+        rec.active_jobs = 0;
+        rec.current_busy_since = None;
+        rec.has_preparing_waiter = false;
+        rec.ended_at = Some(end_ts);
+        rec.last_tick_at = end_ts;
+        if rec.total_spent.is_none() {
+            if let Some((est, is_est)) = rec.effective_spent(end_ts) {
+                rec.total_spent = Some(est);
+                rec.spend_estimated = is_est;
+            }
+        }
+        rec.refresh_derived(end_ts);
+
+        if let Some(idx) = existing_idx {
+            self.history[idx] = rec.clone();
+        } else {
+            self.history.push(rec.clone());
+        }
+        Ok(rec)
+    }
+
     /// Produces a wire/UI snapshot with live-ticked active rentals, newest-first past rentals,
     /// per-unit spend totals, and aggregate waste/utilisation summary.
     pub fn snapshot(&self, now_ts: f64) -> RentalsSnapshot {
@@ -1102,7 +1463,9 @@ impl RentalLedger {
     }
 
     fn prune_history(&mut self) {
-        let cap = self.max_history.max(1);
+        let Some(cap) = self.max_history.filter(|&n| n > 0) else {
+            return;
+        };
         if self.history.len() <= cap {
             return;
         }
@@ -1378,6 +1741,7 @@ mod tests {
             registered_at: None,
             state,
             note: None,
+            owner_agent_id: None,
         }
     }
 
@@ -1689,7 +2053,7 @@ mod tests {
 
     #[test]
     fn history_pruning_retains_newest_records_at_cap() {
-        let mut ledger = RentalLedger::with_max_history(3);
+        let mut ledger = RentalLedger::with_max_history(Some(3));
         let t0 = 1_700_030_000.0;
         for i in 0..5u64 {
             let reg = sample_reg(
@@ -1713,6 +2077,275 @@ mod tests {
             .collect();
         // Newest first: inst-4, inst-3, inst-2.
         assert_eq!(ids, vec!["inst-4", "inst-3", "inst-2"]);
+    }
+
+    #[test]
+    fn default_ledger_is_unbounded_and_retains_over_600_past_rentals() {
+        let scratch = ScratchDir::new("unbounded");
+        let path = RentalLedger::path(&scratch.0);
+        let mut ledger = RentalLedger::new();
+        assert_eq!(ledger.max_history, None);
+
+        let t0 = 1_700_050_000.0;
+        for i in 0..625u64 {
+            let reg = sample_reg(
+                "vast",
+                &format!("perm-{i}"),
+                0,
+                ExternalGpuState::Ready,
+                None,
+            );
+            let wire_id = reg.wire_gpu_id.clone();
+            let start = t0 + (i as f64) * 10.0;
+            ledger.on_gpu_registered(reg, start);
+            ledger.on_gpu_unregistered(&wire_id, Some(0.25), start + 5.0);
+        }
+        assert_eq!(ledger.past_rentals().len(), 625);
+        ledger.save_to(&path).unwrap();
+        let reloaded = RentalLedger::load_from(&path).unwrap();
+        assert_eq!(reloaded.max_history, None);
+        assert_eq!(reloaded.past_rentals().len(), 625);
+        assert_eq!(reloaded.past_rentals()[0].raw_instance_id, "perm-0");
+        assert_eq!(reloaded.past_rentals()[624].raw_instance_id, "perm-624");
+    }
+
+    #[test]
+    fn legacy_max_history_500_upgrades_to_unbounded_on_load() {
+        let scratch = ScratchDir::new("legacy-max-history");
+        let path = RentalLedger::path(&scratch.0);
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "max_history": 500,
+            "next_rental_seq": 1,
+            "provider_alias_counters": {},
+            "active": [],
+            "history": []
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let mut loaded = RentalLedger::load_from(&path).unwrap();
+        assert_eq!(loaded.max_history, None);
+
+        // Also check 0 and null upgrade to None while explicit non-default cap (e.g. 7) stays Some(7).
+        let zero_ledger: RentalLedger =
+            serde_json::from_str(r#"{"version":1,"max_history":0}"#).unwrap();
+        assert_eq!(zero_ledger.max_history, None);
+        let null_ledger: RentalLedger =
+            serde_json::from_str(r#"{"version":1,"max_history":null}"#).unwrap();
+        assert_eq!(null_ledger.max_history, None);
+        let capped_ledger: RentalLedger =
+            serde_json::from_str(r#"{"version":1,"max_history":7}"#).unwrap();
+        assert_eq!(capped_ledger.max_history, Some(7));
+
+        let t0 = 1_700_060_000.0;
+        for i in 0..550u64 {
+            let reg = sample_reg(
+                "colab",
+                &format!("legacy-{i}"),
+                0,
+                ExternalGpuState::Ready,
+                None,
+            );
+            let wire_id = reg.wire_gpu_id.clone();
+            let start = t0 + (i as f64) * 10.0;
+            loaded.on_gpu_registered(reg, start);
+            loaded.on_gpu_unregistered(&wire_id, Some(1.0), start + 5.0);
+        }
+        assert_eq!(loaded.past_rentals().len(), 550);
+    }
+
+    #[test]
+    fn owner_agent_id_is_populated_and_preserved_across_reconnects() {
+        let t0 = 1_700_065_000.0;
+        let mut ledger = RentalLedger::new();
+        let mut reg = sample_reg("nebius", "owner-inst-1", 0, ExternalGpuState::Ready, None);
+        reg.owner_agent_id = Some("T3-owner-thread-123".into());
+        ledger.on_gpu_registered(reg.clone(), t0);
+        assert_eq!(
+            ledger.active_rentals()[0].owner_agent_id.as_deref(),
+            Some("T3-owner-thread-123")
+        );
+
+        // Reconnect without owner_agent_id preserves the existing owner.
+        let mut reconnect = reg.clone();
+        reconnect.owner_agent_id = None;
+        ledger.on_gpu_registered(reconnect, t0 + 10.0);
+        assert_eq!(
+            ledger.active_rentals()[0].owner_agent_id.as_deref(),
+            Some("T3-owner-thread-123")
+        );
+
+        // Reconnect with a new owner_agent_id updates it cleanly.
+        let mut transfer = reg;
+        transfer.owner_agent_id = Some("T3-new-owner-456".into());
+        ledger.on_gpu_registered(transfer, t0 + 20.0);
+        assert_eq!(
+            ledger.active_rentals()[0].owner_agent_id.as_deref(),
+            Some("T3-new-owner-456")
+        );
+    }
+
+    #[test]
+    fn backup_created_on_save_recovered_when_primary_missing_and_corrupt_primary_errors() {
+        let scratch = ScratchDir::new("backup-recovery");
+        let path = RentalLedger::path(&scratch.0);
+        let bak_path = RentalLedger::backup_path(&path);
+
+        let t0 = 1_700_070_000.0;
+        let mut ledger = RentalLedger::new();
+        let reg1 = sample_reg("vast", "bak-inst-1", 0, ExternalGpuState::Ready, None);
+        let wire1 = reg1.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg1, t0);
+        ledger.on_gpu_unregistered(&wire1, Some(1.5), t0 + 30.0);
+        ledger.save_to(&path).unwrap();
+        assert!(path.exists());
+        assert!(!bak_path.exists(), "no prior file existed on very first save");
+
+        let v1_snapshot = ledger.clone();
+
+        // Second save creates/refreshes `.bak` with v1 before updating primary to v2.
+        let reg2 = sample_reg("colab", "bak-inst-2", 0, ExternalGpuState::Ready, None);
+        let wire2 = reg2.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg2, t0 + 100.0);
+        ledger.on_gpu_unregistered(&wire2, Some(2.5), t0 + 160.0);
+        ledger.save_to(&path).unwrap();
+        assert!(bak_path.exists(), "second save must write sibling .bak");
+
+        // Primary has v2 (2 past rentals); backup has v1 (1 past rental).
+        let loaded_primary = RentalLedger::load_from(&path).unwrap();
+        assert_eq!(loaded_primary.past_rentals().len(), 2);
+        let loaded_bak = RentalLedger::load_from(&bak_path).unwrap();
+        assert_eq!(loaded_bak, v1_snapshot);
+
+        // If primary is removed (ENOENT), load_from recovers automatically from `.bak`.
+        std::fs::remove_file(&path).unwrap();
+        let recovered = RentalLedger::load_from(&path).unwrap();
+        assert_eq!(recovered, v1_snapshot);
+
+        // If primary exists and is corrupt, load_from MUST return Err (never silently wipe).
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let err = RentalLedger::load_from(&path).unwrap_err();
+        assert!(err.contains("rentals.json"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn local_totals_increment_and_persist_across_round_trip() {
+        let scratch = ScratchDir::new("local-totals");
+        let path = RentalLedger::path(&scratch.0);
+        let mut ledger = RentalLedger::new();
+        assert_eq!(ledger.local_counters(), LocalGpuCounters::default());
+
+        ledger.on_local_job_finished(RentalJobOutcome::Done, 120.5);
+        ledger.on_local_job_finished(RentalJobOutcome::Yielded, 30.0);
+        ledger.on_local_job_finished(RentalJobOutcome::Failed, 15.0);
+        ledger.on_local_job_finished(RentalJobOutcome::Killed, 5.0);
+        ledger.on_local_job_finished(RentalJobOutcome::Preempted, 10.0);
+        ledger.on_local_job_finished(RentalJobOutcome::Cancelled, 2.5);
+        ledger
+            .local_totals
+            .get_mut(LOCAL_GPU_COUNTER_KEY)
+            .unwrap()
+            .seeded_from_history = true;
+
+        let c = ledger.local_counters();
+        assert_eq!(c.jobs_ran, 6);
+        assert_eq!(c.jobs_succeeded, 2);
+        assert_eq!(c.jobs_failed, 3);
+        assert_eq!(c.jobs_cancelled, 1);
+        approx(c.active_job_secs, 183.0, 1e-9);
+        assert!(c.seeded_from_history);
+
+        ledger.save_to(&path).unwrap();
+        let reloaded = RentalLedger::load_from(&path).unwrap();
+        assert_eq!(reloaded.local_counters(), c);
+    }
+
+    #[test]
+    fn record_historical_validates_deduplicates_and_overwrites_without_pruning() {
+        let mut ledger = RentalLedger::with_max_history(Some(1));
+        let t0 = 1_700_080_000.0;
+
+        // Invalid records fail cleanly.
+        assert!(ledger
+            .record_historical(RentalRecord::default(), false)
+            .is_err());
+        assert!(ledger
+            .record_historical(
+                RentalRecord {
+                    provider: "vast".into(),
+                    raw_instance_id: "h-1".into(),
+                    gpu_name: "NVIDIA RTX 4090".into(),
+                    rented_at: t0,
+                    ended_at: Some(t0 - 1.0),
+                    ..Default::default()
+                },
+                false
+            )
+            .is_err());
+
+        // Valid minimal record fills defaults, forces released state, and derives metrics.
+        let rec1 = RentalRecord {
+            provider: "colab".into(),
+            raw_instance_id: "hist-uid-1".into(),
+            gpu_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            rented_at: t0,
+            ended_at: Some(t0 + 3600.0),
+            state: "ready".into(),
+            active_jobs: 2,
+            billing_unit: Some("CU".into()),
+            cost_per_hour: Some(10.0),
+            total_spent: Some(10.0),
+            jobs_succeeded: 3,
+            jobs_failed: 1,
+            bringup_secs: 40.0,
+            job_prep_secs: 20.0,
+            teardown_secs: 15.0,
+            active_job_secs: 3000.0,
+            overall_util_pct: Some(80.0),
+            owner_agent_id: Some("T3-backfill-owner".into()),
+            ..Default::default()
+        };
+        let saved1 = ledger.record_historical(rec1.clone(), false).unwrap();
+        assert_eq!(saved1.state, "released");
+        assert_eq!(saved1.active_jobs, 0);
+        assert_eq!(saved1.gpu_class, "rtx_pro_6000");
+        assert_eq!(saved1.machine_alias, "colab-1");
+        assert_eq!(saved1.device_alias, "colab-1:0");
+        assert!(!saved1.rental_id.is_empty());
+        assert_eq!(saved1.jobs_ran, 4);
+        approx(saved1.job_prep_secs, 20.0, 1e-9);
+        approx(saved1.teardown_secs, 15.0, 1e-9);
+        approx(saved1.overall_util_pct.unwrap(), 80.0, 1e-9);
+        assert_eq!(saved1.owner_agent_id.as_deref(), Some("T3-backfill-owner"));
+
+        // Duplicate without overwrite fails and explains --overwrite.
+        let dup_err = ledger.record_historical(rec1.clone(), false).unwrap_err();
+        assert!(dup_err.contains("--overwrite"), "err: {dup_err}");
+
+        // Overwrite replaces in place cleanly.
+        let mut updated = rec1;
+        updated.total_spent = Some(12.5);
+        updated.note = Some("corrected invoice".into());
+        let saved_updated = ledger.record_historical(updated, true).unwrap();
+        assert_eq!(saved_updated.rental_id, saved1.rental_id);
+        assert_eq!(saved_updated.machine_alias, "colab-1");
+        assert_eq!(saved_updated.total_spent, Some(12.5));
+        assert_eq!(saved_updated.note.as_deref(), Some("corrected invoice"));
+        assert_eq!(ledger.past_rentals().len(), 1);
+
+        // Second historical rental is never pruned even though max_history = Some(1).
+        let rec2 = RentalRecord {
+            provider: "nebius".into(),
+            raw_instance_id: "hist-uid-2".into(),
+            gpu_name: "NVIDIA H100 80GB HBM3".into(),
+            rented_at: t0 + 7200.0,
+            ended_at: Some(t0 + 10800.0),
+            total_spent: Some(2.80),
+            ..Default::default()
+        };
+        let saved2 = ledger.record_historical(rec2, false).unwrap();
+        assert_eq!(saved2.gpu_class, "h100");
+        assert_eq!(ledger.past_rentals().len(), 2);
     }
 
     #[test]

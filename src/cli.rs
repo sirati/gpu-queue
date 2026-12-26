@@ -221,6 +221,9 @@ pub const VALUED: &[&str] = &[
 
 pub const APPLY_NOW: &str = "--apply-now";
 pub const JSON: &str = "--json";
+pub const JSON_FILE: &str = "--json-file";
+pub const OVERWRITE: &str = "--overwrite";
+pub const RECORD_HISTORICAL: &str = "record-historical";
 pub const LIVE: &str = "--live";
 pub const FOLLOW: &str = "-f";
 
@@ -445,7 +448,23 @@ pub fn complete(
             );
             v
         }
-        GPUS if before.is_empty() => vec![JSON.into()],
+        GPUS if before.is_empty() => vec![JSON.into(), RECORD_HISTORICAL.into()],
+        GPUS if before.first().map(String::as_str) == Some(RECORD_HISTORICAL) => {
+            if matches!(prev, JSON_FILE | JSON) {
+                Vec::new()
+            } else {
+                let has_source = before.iter().any(|w| w == JSON_FILE || w == JSON);
+                let mut v = Vec::new();
+                if !has_source {
+                    v.push(JSON_FILE.into());
+                    v.push(JSON.into());
+                }
+                if !before.iter().any(|w| w == OVERWRITE) {
+                    v.push(OVERWRITE.into());
+                }
+                v
+            }
+        }
         CHANGE_PRIORITY if before.is_empty() => status()
             .map(|s| s.jobs.iter()
                 .filter(|j| j.state == crate::protocol::JobState::Queued)

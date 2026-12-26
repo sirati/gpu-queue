@@ -2400,6 +2400,8 @@ pub fn finish_run(
     let Some(job) = s.job_mut(side, id) else {
         return;
     };
+    let was_terminal = job.state.is_terminal();
+    let job_runs = job.runs;
     run_ended(d, job);
     if let Some(place) = &mut job.place {
         place.clear_prepared_target();
@@ -2563,6 +2565,11 @@ pub fn finish_run(
             rental_prep_secs,
             finished_ts,
         );
+    } else if !was_terminal && job_runs > 0 {
+        if let Some(outcome) = super::rentals::RentalJobOutcome::from_job_state(state) {
+            s.rentals.on_local_job_finished(outcome, rental_gpu_secs);
+            super::persist::save_rentals_throttled(d, s);
+        }
     }
     super::durable::on_job_finished(d, s, side, id);
 }
@@ -2605,7 +2612,19 @@ fn run_ended(d: &Daemon, job: &mut Job) {
 
 /// End a job that never runs again (cancelled, connection gone).
 pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, error: String) {
-    let (was_running, external, handle, pid_host, process_started, gpu_pids, rental_gpu_secs, rental_prep_secs, finished_ts) = {
+    let (
+        was_running,
+        was_local,
+        job_runs,
+        external,
+        handle,
+        pid_host,
+        process_started,
+        gpu_pids,
+        rental_gpu_secs,
+        rental_prep_secs,
+        finished_ts,
+    ) = {
         let Some(job) = s.job_mut(side, id) else {
             return;
         };
@@ -2617,17 +2636,26 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             place.clear_prepared_target();
         }
         let was_running = matches!(job.state, JobState::Running | JobState::Stopping);
+        let job_runs = job.runs;
         let external = job.assigned_gpu.clone();
+        let was_local = external.is_none()
+            && (was_running
+                || job
+                    .turn_receipts
+                    .last()
+                    .and_then(|r| r.assigned_gpu.as_deref())
+                    .is_none_or(|g| g == "local"));
         let handle = job.handle.clone();
         let pid_host = job.pid_host;
         let process_started = job.process_started;
         let gpu_pids: Vec<(u32, u64)> = job.gpu_processes.iter().map(|p| (p.pid, p.birth)).collect();
         let finished_ts = now_unix();
-        let (rental_gpu_secs, rental_prep_secs) = if was_running && external.is_some() {
-            external_run_rental_durations(job, finished_ts)
-        } else {
-            (0.0, 0.0)
-        };
+        let (rental_gpu_secs, rental_prep_secs) =
+            if was_running || (was_local && job_runs > 0) {
+                external_run_rental_durations(job, finished_ts)
+            } else {
+                (0.0, 0.0)
+            };
         job.state = state;
         job.error = Some(error);
         job.finished_at = Some(finished_ts);
@@ -2650,7 +2678,19 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
             eprintln!("gpu-queue: {error}");
         }
         d.t3.finish_job(job, finished_ts);
-        (was_running, external, handle, pid_host, process_started, gpu_pids, rental_gpu_secs, rental_prep_secs, finished_ts)
+        (
+            was_running,
+            was_local,
+            job_runs,
+            external,
+            handle,
+            pid_host,
+            process_started,
+            gpu_pids,
+            rental_gpu_secs,
+            rental_prep_secs,
+            finished_ts,
+        )
     };
     if was_running {
         if let Some(gpu_id) = external {
@@ -2676,6 +2716,12 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
                 &gpu_pids,
                 now,
             );
+        }
+    }
+    if was_local && job_runs > 0 {
+        if let Some(outcome) = super::rentals::RentalJobOutcome::from_job_state(state) {
+            s.rentals.on_local_job_finished(outcome, rental_gpu_secs);
+            super::persist::save_rentals_throttled(d, s);
         }
     }
     super::durable::on_job_finished(d, s, side, id);
