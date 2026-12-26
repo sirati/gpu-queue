@@ -551,7 +551,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                                     .or_else(|| crate::procs::started(pid))
                                     .map(|birth| (pid, birth))
                             });
-                            record_departing_vram(d, s, "NInfer".into(), root, &[], now);
+                            record_departing_vram(d, s, "NInfer".into(), None, root, &[], now);
                             d.keep();
                             eprintln!("gpu-switch: NInfer off the GPU, it belongs to the line");
                         }
@@ -631,12 +631,17 @@ pub(crate) fn foreign_busy(
         .count()
 }
 
-/// Card-wide VRAM in bytes reported as used by `nvmlDeviceGetMemoryInfo_v2` that is not
-/// accounted for by any process in `sample.compute` or `sample.graphics`.
-/// Returns `None` when memory telemetry is absent or any listed process reports unavailable memory.
+/// Card-wide VRAM in bytes reported as used by `nvmlDeviceGetMemoryInfo_v2` (`memory.used`,
+/// excluding NVIDIA's `memory.reserved`) that is not accounted for by any process in
+/// `sample.compute` or `sample.graphics`.
+/// Falls back to `total - free` only when `memory_used` and `first_memory` are absent
+/// (e.g. unit-test mocks). Returns `None` when memory telemetry is absent or any listed process
+/// reports unavailable memory.
 pub(crate) fn unattributed_vram_bytes(sample: &crate::gpu::Sample) -> Option<u64> {
-    let (total, free) = sample.memory?;
-    let used = total.saturating_sub(free);
+    let used = sample
+        .memory_used
+        .or_else(|| sample.first_memory.map(|(_, _, used)| used))
+        .or_else(|| sample.memory.map(|(total, free)| total.saturating_sub(free)))?;
     let mut attributed = 0u64;
     for (_, mem) in sample.processes() {
         let bytes = mem?;
@@ -646,9 +651,10 @@ pub(crate) fn unattributed_vram_bytes(sample: &crate::gpu::Sample) -> Option<u64
 }
 
 /// Updates the steady-state ambient unattributed VRAM baseline when no post-departure drain is active.
-/// On an idle card, tracks the current unattributed overhead directly; while jobs run normally
-/// (not tearing down), only initializes or lowers the floor so a pre-release `cuDevicePrimaryCtxReset_v2`
-/// VMM spike cannot raise the baseline before `finish_run`.
+/// Only updates when the card is genuinely idle (no local running or stopping jobs, NInfer does not
+/// own the card, and no compute processes are listed). Never lowers the baseline while jobs run,
+/// because NVML per-process `usedGpuMemory` counts shared CUDA context/RM memory per process and
+/// can drive `memory.used - sum(process_vram)` down toward 0 MiB during active compute.
 fn update_ambient_unattributed_vram(s: &mut State, sample: &crate::gpu::Sample) {
     if s.departing_vram.is_some() {
         return;
@@ -665,17 +671,41 @@ fn update_ambient_unattributed_vram(s: &mut State, sample: &crate::gpu::Sample) 
         && sample.compute.is_empty()
     {
         s.ambient_unattributed_vram = Some(unattr);
-    } else if !s.ninfer_owns()
-        && !has_stopping
-        && s.running().next().is_some()
-        && s.running()
-            .all(|j| j.retention.is_none() && !j.gpu_processes.is_empty())
-    {
-        s.ambient_unattributed_vram = Some(
-            s.ambient_unattributed_vram
-                .map_or(unattr, |prev| prev.min(unattr)),
-        );
     }
+}
+
+/// Host `(pid, birth)` identities currently owning an active `Queued` or `Running` job
+/// (optionally excluding the job currently departing). Reusable worker processes (such as
+/// `pytest` / `kernel_testing` multi-lease workers) that re-enter the queue are not exiting
+/// and must not keep the post-departure drain gate open for the live-PID timeout.
+fn active_job_identities(s: &State, exclude: Option<(Side, u64)>) -> HashSet<(u32, u64)> {
+    let mut active = HashSet::new();
+    for j in s.jobs() {
+        if exclude == Some((j.side, j.id)) {
+            continue;
+        }
+        let owns_live_pid = match j.state {
+            JobState::Running => true,
+            // For `gpu-run` jobs (`!j.is_lease()`), `pid_host` on a re-queued yielded/preempted
+            // job is the previous turn's exiting child rather than a persistent queued worker.
+            JobState::Queued => j.is_lease() || j.runs == 0,
+            _ => false,
+        };
+        if !owns_live_pid {
+            continue;
+        }
+        if let Some((pid, birth)) = j.pid_host.zip(j.process_started) {
+            active.insert((pid, birth));
+            if s.view.births.get(&pid) == Some(&birth) {
+                for desc in crate::procs::job_tree(pid, &s.view.parents) {
+                    if let Some(&desc_birth) = s.view.births.get(&desc) {
+                        active.insert((desc, desc_birth));
+                    }
+                }
+            }
+        }
+    }
+    active
 }
 
 /// Starts or updates the post-departure unattributed-VRAM drain watch when a local GPU holder leaves.
@@ -683,11 +713,16 @@ fn record_departing_vram(
     d: &Daemon,
     s: &mut State,
     handle: String,
+    departing: Option<(Side, u64)>,
     root: Option<(u32, u64)>,
     gpu_pids: &[(u32, u64)],
     now: Instant,
 ) {
-    if !d.card.configured() || d.config.departing_vram_drain_timeout_secs <= 0.0 {
+    if !d.card.configured() {
+        return;
+    }
+    d.want_sample();
+    if d.config.departing_vram_drain_timeout_secs <= 0.0 {
         return;
     }
     let mut candidates: HashMap<u32, u64> = HashMap::new();
@@ -702,18 +737,20 @@ fn record_departing_vram(
     for &(pid, birth) in gpu_pids {
         candidates.insert(pid, birth);
     }
+    let active = active_job_identities(s, departing);
     let has_walk = !s.view.births.is_empty();
     let identities: HashMap<u32, u64> = candidates
         .into_iter()
         .filter(|&(pid, birth)| {
-            if has_walk {
-                match s.view.births.get(&pid) {
-                    Some(&seen) => seen == birth,
-                    None => crate::procs::started(pid) == Some(birth),
+            !active.contains(&(pid, birth))
+                && if has_walk {
+                    match s.view.births.get(&pid) {
+                        Some(&seen) => seen == birth,
+                        None => crate::procs::started(pid) == Some(birth),
+                    }
+                } else {
+                    crate::procs::started(pid) == Some(birth)
                 }
-            } else {
-                crate::procs::started(pid) == Some(birth)
-            }
         })
         .collect();
     let baseline_bytes = s.ambient_unattributed_vram.unwrap_or(0);
@@ -722,7 +759,12 @@ fn record_departing_vram(
             existing.handle = handle;
             existing.departed_at = now;
             existing.identities.extend(identities);
-            if !existing.identities.is_empty() {
+            existing
+                .identities
+                .retain(|pid, birth| !active.contains(&(*pid, *birth)));
+            if existing.identities.is_empty() {
+                existing.all_exited_at.get_or_insert(now);
+            } else {
                 existing.all_exited_at = None;
             }
             existing.baseline_bytes = existing.baseline_bytes.min(baseline_bytes);
@@ -744,15 +786,27 @@ fn record_departing_vram(
 /// process walk. Only clears on a sample begun after `departed_at` (or on cardless/lost hosts or
 /// once bounded drain timeouts expire).
 pub(crate) fn reconcile_departing_vram(d: &Daemon, s: &mut State, now: Instant) {
-    let Some(dep) = s.departing_vram.as_ref() else {
+    if s.departing_vram.is_none() {
         return;
-    };
+    }
     if d.config.departing_vram_drain_timeout_secs <= 0.0 {
         s.departing_vram = None;
         return;
     }
-    let departed_at = dep.departed_at;
-    let baseline_bytes = dep.baseline_bytes;
+    let active = active_job_identities(s, None);
+    if !active.is_empty() {
+        if let Some(dep) = s.departing_vram.as_mut() {
+            dep.identities
+                .retain(|pid, birth| !active.contains(&(*pid, *birth)));
+            if dep.identities.is_empty() {
+                dep.all_exited_at.get_or_insert(now);
+            }
+        }
+    }
+    let (departed_at, baseline_bytes) = {
+        let dep = s.departing_vram.as_ref().expect("checked");
+        (dep.departed_at, dep.baseline_bytes)
+    };
     let sample = match super::card::usable(d, s) {
         super::card::Usable::Card(None) | super::card::Usable::Lost(_) => {
             s.departing_vram = None;
@@ -780,11 +834,12 @@ pub(crate) fn reconcile_departing_vram(d: &Daemon, s: &mut State, now: Instant) 
     let births = &s.view.births;
     let dep = s.departing_vram.as_mut().expect("checked");
     dep.identities.retain(|pid, birth| {
-        if has_walk {
-            births.get(pid) == Some(birth)
-        } else {
-            crate::procs::started(*pid) == Some(*birth)
-        }
+        !active.contains(&(*pid, *birth))
+            && if has_walk {
+                births.get(pid) == Some(birth)
+            } else {
+                crate::procs::started(*pid) == Some(*birth)
+            }
     });
     if dep.identities.is_empty() {
         let exited_at = *dep.all_exited_at.get_or_insert(now);
@@ -828,7 +883,7 @@ pub(crate) fn observe_unattributed_vram(
     now: Instant,
 ) {
     reconcile_departing_vram(d, s, now);
-    if s.departing_vram.is_none() {
+    if s.departing_vram.is_none() && s.view.card.fresh_after(s.left_gpu_at) {
         update_ambient_unattributed_vram(s, sample);
     }
 }
@@ -2331,6 +2386,7 @@ pub fn finish_run(
             d,
             s,
             handle.clone(),
+            Some((side, id)),
             pid_host.zip(process_started),
             &gpu_pids,
             now,
@@ -2537,7 +2593,15 @@ pub fn end_job(d: &Daemon, s: &mut State, side: Side, id: u64, state: JobState, 
         } else {
             let now = Instant::now();
             s.left_gpu_at = Some(now);
-            record_departing_vram(d, s, handle, pid_host.zip(process_started), &gpu_pids, now);
+            record_departing_vram(
+                d,
+                s,
+                handle,
+                Some((side, id)),
+                pid_host.zip(process_started),
+                &gpu_pids,
+                now,
+            );
         }
     }
     super::durable::on_job_finished(d, s, side, id);
@@ -8188,6 +8252,438 @@ mod tests {
                 );
                 d.with(|s| schedule_at(&d, s, t1));
                 assert_eq!(d.with(|s| s.job(SIDE, b).unwrap().state), JobState::Queued);
+            }
+
+            #[test]
+            fn memory_reserved_is_excluded_from_unattributed_vram_and_clears_with_zero_stall() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({ "nvml": mock }));
+                assert_eq!(d.config.departing_vram_slack_bytes, 512 * MIB);
+                let t0 = Instant::now();
+                let total = 32_607 * MIB;
+                let reserved = 499 * MIB;
+
+                // Exact live RTX 5090 snapshot: total=32607 MiB, free=23498 MiB, used=8611 MiB,
+                // reserved=499 MiB, compute_procs=4246 + 4246 = 8492 MiB.
+                // Unattributed VRAM must be 8611 - 8492 = 119 MiB (NOT 32607 - 23498 - 8492 = 617 MiB).
+                let live_sample = crate::gpu::Sample {
+                    compute: vec![(1001, Some(4_246 * MIB)), (1002, Some(4_246 * MIB))],
+                    memory: Some((total, 23_498 * MIB)),
+                    memory_used: Some(8_611 * MIB),
+                    first_memory: Some((total, 23_498 * MIB, 8_611 * MIB)),
+                    ..Default::default()
+                };
+                assert_eq!(unattributed_vram_bytes(&live_sample), Some(119 * MIB));
+
+                // Even on a freshly started daemon with no prior idle baseline (ambient == None),
+                // a clean departure leaving 119 MiB overhead + 499 MiB memory.reserved clears immediately.
+                let (job_a, _ra) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("a"))
+                    },
+                    false,
+                    None,
+                );
+                let (job_b, _rb) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("b"))
+                    },
+                    false,
+                    None,
+                );
+                observe_at(&d, live_sample, t0);
+                d.with(|s| {
+                    let a = s.job_mut(SIDE, job_a).unwrap();
+                    a.state = JobState::Running;
+                    a.pid_host = Some(2_099_911);
+                    a.process_started = Some(4242);
+                    s.view.births.insert(2_099_911, 4242);
+                    assert_eq!(s.ambient_unattributed_vram, None);
+                    finish_run(&d, s, SIDE, job_a, Some(0), None);
+                });
+                let departed = d.with(|s| s.left_gpu_at.unwrap());
+
+                // First fresh sample after departure: 119 MiB driver overhead + 499 MiB memory.reserved.
+                let t1 = departed + Duration::from_millis(50);
+                let clean_after = crate::gpu::Sample {
+                    compute: Vec::new(),
+                    memory: Some((total, total - reserved - 119 * MIB)),
+                    memory_used: Some(119 * MIB),
+                    first_memory: Some((total, total - reserved - 119 * MIB, 119 * MIB)),
+                    ..Default::default()
+                };
+                observe_at(&d, clean_after, t1);
+                d.with(|s| schedule_at(&d, s, t1));
+                d.with(|s| {
+                    assert!(s.departing_vram.is_none());
+                    assert_eq!(s.ambient_unattributed_vram, Some(119 * MIB));
+                    assert_eq!(s.job(SIDE, job_b).unwrap().state, JobState::Running);
+                });
+            }
+
+            #[test]
+            fn running_jobs_with_overlapping_nvml_vram_never_lower_ambient_baseline() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({ "nvml": mock }));
+                let t0 = Instant::now();
+                let total = 32_607 * MIB;
+                let reserved = 499 * MIB;
+                let idle_overhead = 266 * MIB;
+
+                // Idle card establishes 266 MiB ambient baseline.
+                let idle_sample = crate::gpu::Sample {
+                    compute: Vec::new(),
+                    memory: Some((total, total - reserved - idle_overhead)),
+                    memory_used: Some(idle_overhead),
+                    first_memory: Some((total, total - reserved - idle_overhead, idle_overhead)),
+                    ..Default::default()
+                };
+                observe_at(&d, idle_sample.clone(), t0);
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.ambient_unattributed_vram), Some(idle_overhead));
+
+                let (job_a, _ra) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("a"))
+                    },
+                    false,
+                    None,
+                );
+                let (job_b, _rb) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("b"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    schedule_at(&d, s, t0);
+                    let a = s.job_mut(SIDE, job_a).unwrap();
+                    assert_eq!(a.state, JobState::Running);
+                    a.pid_host = Some(300_001);
+                    a.process_started = Some(1111);
+                    a.gpu_processes = vec![JobGpuProcess {
+                        pid: 300_001,
+                        birth: 1111,
+                        bytes: Some(8_700 * MIB),
+                        ram_bytes: None,
+                        cpu_cores: None,
+                    }];
+                    s.view.births.insert(300_001, 1111);
+                });
+
+                // While running, shared CUDA context/RM memory makes per-process NVML sum (8700 MiB)
+                // exceed card memory.used (8611 MiB), producing unattr = 0 MiB.
+                // Baseline MUST remain 266 MiB (never lowered toward 0 MiB).
+                let t_run = t0 + Duration::from_millis(100);
+                let overlapping_running = crate::gpu::Sample {
+                    compute: vec![(300_001, Some(4_350 * MIB)), (300_002, Some(4_350 * MIB))],
+                    memory: Some((total, 23_498 * MIB)),
+                    memory_used: Some(8_611 * MIB),
+                    first_memory: Some((total, 23_498 * MIB, 8_611 * MIB)),
+                    ..Default::default()
+                };
+                assert_eq!(unattributed_vram_bytes(&overlapping_running), Some(0));
+                observe_at(&d, overlapping_running.clone(), t_run);
+                d.with(|s| {
+                    observe_unattributed_vram(&d, s, &overlapping_running, t_run);
+                    schedule_at(&d, s, t_run);
+                    assert_eq!(
+                        s.ambient_unattributed_vram,
+                        Some(idle_overhead),
+                        "active jobs must never shrink ambient_unattributed_vram below idle baseline"
+                    );
+                });
+
+                // Departure returns to normal idle overhead + slight desktop jitter (+150 MiB):
+                // excess is 150 MiB <= 512 MiB slack, so job_b admits immediately with 0 stall.
+                d.with(|s| finish_run(&d, s, SIDE, job_a, Some(0), None));
+                let departed = d.with(|s| s.left_gpu_at.unwrap());
+                let t1 = departed + Duration::from_millis(50);
+                let jittered_idle = crate::gpu::Sample {
+                    compute: Vec::new(),
+                    memory: Some((total, total - reserved - (idle_overhead + 150 * MIB))),
+                    memory_used: Some(idle_overhead + 150 * MIB),
+                    first_memory: Some((
+                        total,
+                        total - reserved - (idle_overhead + 150 * MIB),
+                        idle_overhead + 150 * MIB,
+                    )),
+                    ..Default::default()
+                };
+                observe_at(&d, jittered_idle, t1);
+                d.with(|s| schedule_at(&d, s, t1));
+                d.with(|s| {
+                    assert!(s.departing_vram.is_none());
+                    assert_eq!(s.job(SIDE, job_b).unwrap().state, JobState::Running);
+                });
+            }
+
+            #[test]
+            fn persistent_worker_requeuing_next_lease_is_pruned_and_never_stalls_15s() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "departing_vram_drain_timeout_secs": 15.0,
+                    "departing_vram_post_exit_timeout_secs": 2.0
+                }));
+                let t0 = Instant::now();
+                let total = 32_607 * MIB;
+                let reserved = 499 * MIB;
+                let baseline = 119 * MIB;
+
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        memory: Some((total, total - reserved - baseline)),
+                        memory_used: Some(baseline),
+                        ..Default::default()
+                    },
+                    t0,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.ambient_unattributed_vram), Some(baseline));
+
+                // Persistent worker PID 2099911 (with live helper child 2099912) runs lease s1.
+                let (lease_1, _r1) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("worker"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    schedule_at(&d, s, t0);
+                    let j1 = s.job_mut(SIDE, lease_1).unwrap();
+                    assert_eq!(j1.state, JobState::Running);
+                    j1.pid_host = Some(2_099_911);
+                    j1.process_started = Some(4242);
+                    s.view.parents.insert(2_099_912, 2_099_911);
+                    s.view.births.insert(2_099_911, 4242);
+                    s.view.births.insert(2_099_912, 4243);
+                    finish_run(&d, s, SIDE, lease_1, Some(0), None);
+                    let dep = s.departing_vram.as_ref().expect("departing watch active");
+                    assert!(dep.identities.contains_key(&2_099_911));
+                    assert!(dep.identities.contains_key(&2_099_912));
+                });
+                let departed = d.with(|s| s.left_gpu_at.unwrap());
+
+                // 31 ms later, the SAME persistent worker PID 2099911 re-queues with lease s2.
+                let (lease_2, _r2) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("worker"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    let j2 = s.job_mut(SIDE, lease_2).unwrap();
+                    j2.pid_host = Some(2_099_911);
+                    j2.process_started = Some(4242);
+                });
+
+                // Even if an unexpected >512 MiB static unattributed excess (e.g. +900 MiB) is present,
+                // reconciling prunes PID 2099911 (and its live child 2099912) from dep.identities so
+                // admission does NOT stall for 15.0s and releases once post_exit_timeout (2.0s) passes.
+                let t1 = departed + Duration::from_millis(50);
+                let high_static = crate::gpu::Sample {
+                    compute: Vec::new(),
+                    memory: Some((total, total - reserved - (baseline + 900 * MIB))),
+                    memory_used: Some(baseline + 900 * MIB),
+                    ..Default::default()
+                };
+                observe_at(&d, high_static.clone(), t1);
+                d.with(|s| schedule_at(&d, s, t1));
+                d.with(|s| {
+                    let dep = s.departing_vram.as_ref().expect("waiting for post_exit_timeout");
+                    assert!(
+                        dep.identities.is_empty(),
+                        "re-queued persistent worker PID must be pruned from dep.identities: {:?}",
+                        dep.identities
+                    );
+                    assert_eq!(s.job(SIDE, lease_2).unwrap().state, JobState::Queued);
+                });
+
+                let t2 = t1 + Duration::from_millis(2_050);
+                observe_at(&d, high_static, t2);
+                d.with(|s| schedule_at(&d, s, t2));
+                d.with(|s| {
+                    assert!(s.departing_vram.is_none());
+                    assert_eq!(
+                        s.job(SIDE, lease_2).unwrap().state,
+                        JobState::Running,
+                        "persistent worker must admit without waiting for the 15s live-PID timeout"
+                    );
+                });
+
+                // Also verify that if a second lease from the same worker is ALREADY queued when the
+                // current lease finishes, record_departing_vram excludes that worker PID immediately.
+                let (lease_3, _r3) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(60),
+                        ..spec(Some("worker"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    let j3 = s.job_mut(SIDE, lease_3).unwrap();
+                    j3.pid_host = Some(2_099_911);
+                    j3.process_started = Some(4242);
+                    finish_run(&d, s, SIDE, lease_2, Some(0), None);
+                    let dep = s.departing_vram.as_ref().expect("departing watch active");
+                    assert!(
+                        dep.identities.is_empty(),
+                        "already-queued persistent worker PID must be excluded at record time: {:?}",
+                        dep.identities
+                    );
+                });
+            }
+
+            #[test]
+            fn genuine_multi_gib_vmm_leak_from_exiting_process_still_blocks_exclusive_admission() {
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({ "nvml": mock }));
+                let t0 = Instant::now();
+                let total = 32_607 * MIB;
+                let reserved = 499 * MIB;
+                let baseline = 119 * MIB;
+
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        compute: Vec::new(),
+                        memory: Some((total, total - reserved - baseline)),
+                        memory_used: Some(baseline),
+                        first_memory: Some((total, total - reserved - baseline, baseline)),
+                        ..Default::default()
+                    },
+                    t0,
+                );
+                d.with(|s| schedule_at(&d, s, t0));
+                assert_eq!(d.with(|s| s.ambient_unattributed_vram), Some(baseline));
+
+                let (leaker, _rl) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(600),
+                        ..spec(Some("leaker"))
+                    },
+                    false,
+                    None,
+                );
+                let (geist_suite, _rg) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        vram: 0,
+                        expected_runtime_secs: Some(300),
+                        ..spec(Some("geist_suite"))
+                    },
+                    false,
+                    None,
+                );
+                d.with(|s| {
+                    schedule_at(&d, s, t0);
+                    let j = s.job_mut(SIDE, leaker).unwrap();
+                    assert_eq!(j.state, JobState::Running);
+                    j.pid_host = Some(1_800_001);
+                    j.process_started = Some(9001);
+                    s.view.births.insert(1_800_001, 9001);
+                    finish_run(&d, s, SIDE, leaker, Some(0), None);
+                });
+                let departed = d.with(|s| s.left_gpu_at.unwrap());
+
+                // Actually exiting PID 1800001 leaves 4 GiB of real unattributed VMM VRAM
+                // (`memory.used - attributed = baseline + 4 GiB`).
+                let leaked_used = baseline + 4 * GIB;
+                let t1 = departed + Duration::from_secs(3);
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        compute: Vec::new(),
+                        memory: Some((total, total - reserved - leaked_used)),
+                        memory_used: Some(leaked_used),
+                        first_memory: Some((total, total - reserved - leaked_used, leaked_used)),
+                        ..Default::default()
+                    },
+                    t1,
+                );
+                d.with(|s| schedule_at(&d, s, t1));
+                d.with(|s| {
+                    let g = s.job(SIDE, geist_suite).unwrap();
+                    assert_eq!(
+                        g.state,
+                        JobState::Queued,
+                        "4 GiB real VMM leak from exiting process must block exclusive admission past 2s"
+                    );
+                    let reason = g.reason.as_deref().unwrap_or("");
+                    assert!(
+                        reason.contains("unattributed GPU VRAM to drain")
+                            && reason.contains("1800001"),
+                        "unexpected wait reason: {reason:?}"
+                    );
+                });
+
+                // Once PID 1800001 finishes exiting and RM reclaims the 4 GiB, geist_suite admits at once.
+                let t2 = departed + Duration::from_secs(4);
+                d.with(|s| {
+                    s.view.births.remove(&1_800_001);
+                });
+                observe_at(
+                    &d,
+                    crate::gpu::Sample {
+                        compute: Vec::new(),
+                        memory: Some((total, total - reserved - baseline)),
+                        memory_used: Some(baseline),
+                        first_memory: Some((total, total - reserved - baseline, baseline)),
+                        ..Default::default()
+                    },
+                    t2,
+                );
+                d.with(|s| schedule_at(&d, s, t2));
+                d.with(|s| {
+                    assert!(s.departing_vram.is_none());
+                    assert_eq!(s.job(SIDE, geist_suite).unwrap().state, JobState::Running);
+                });
             }
 
             #[test]

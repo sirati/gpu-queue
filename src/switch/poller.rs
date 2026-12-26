@@ -16,9 +16,13 @@ use crate::switch::daemon::Daemon;
 use crate::switch::state::{Conn, Job, JobGpuProcess, NPhase, State};
 use crate::switch::telemetry::Reading;
 
+/// Fast poll cadence while waiting for a post-departure sample or unattributed VRAM drain.
+const DEPARTING_DRAIN_INTERVAL: Duration = Duration::from_millis(50);
+
 /// True while the daemon needs its active sampling cadence: a live viewer or card watcher is connected, a job is
-/// active or waiting, NInfer is transitioning, or the card has not yet produced a readable sample.
-fn fast_polling(d: &Daemon) -> bool {
+/// active or waiting, NInfer is transitioning, post-departure drain or freshness is pending, or the card has not
+/// yet produced a readable sample.
+pub(crate) fn fast_polling(d: &Daemon) -> bool {
     d.has_live_watchers()
         || d.with(|s| {
             !s.queue_empty()
@@ -30,8 +34,35 @@ fn fast_polling(d: &Daemon) -> bool {
                 })
                 || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
                 || s.departing_vram.is_some()
+                || !s.view.card.fresh_after(s.left_gpu_at)
                 || !s.view.card.is_readable()
         })
+}
+
+/// Target cadence between consecutive card samples: `wanted` (default 50 ms) while a post-departure
+/// VRAM drain watch or freshness sample is pending, `active_interval` while `fast_polling`, else `idle_interval`.
+pub(crate) fn poll_interval(
+    d: &Daemon,
+    active_interval: Duration,
+    idle_interval: Duration,
+    wanted: Duration,
+) -> Duration {
+    let draining = d.with(|s| {
+        s.departing_vram.is_some() || !s.view.card.fresh_after(s.left_gpu_at)
+    });
+    if draining {
+        let fast = if wanted.is_zero() {
+            DEPARTING_DRAIN_INTERVAL
+        } else {
+            wanted
+        };
+        return fast.min(active_interval);
+    }
+    if fast_polling(d) {
+        active_interval
+    } else {
+        idle_interval
+    }
 }
 
 /// True when a job owns a live dedicated host process tree whose RAM and CPU usage should be sampled.
@@ -213,11 +244,11 @@ pub async fn run(d: Arc<Daemon>) {
         tokio::time::sleep(wanted).await;
         bump.borrow_and_update();
         if fast_polling(&d) {
-            let _ = tokio::time::timeout(
-                active_interval.saturating_sub(started.elapsed()),
-                d.sample_wanted(),
-            )
-            .await;
+            let wait = poll_interval(&d, active_interval, idle_interval, wanted)
+                .saturating_sub(started.elapsed());
+            if !wait.is_zero() {
+                let _ = tokio::time::timeout(wait, d.sample_wanted()).await;
+            }
             continue;
         }
         loop {
@@ -241,7 +272,8 @@ pub async fn run(d: Arc<Daemon>) {
                     }
                     bump.borrow_and_update();
                     if fast_polling(&d) {
-                        let wait = active_interval.saturating_sub(started.elapsed());
+                        let wait = poll_interval(&d, active_interval, idle_interval, wanted)
+                            .saturating_sub(started.elapsed());
                         if !wait.is_zero() {
                             let _ = tokio::time::timeout(wait, d.sample_wanted()).await;
                         }
@@ -1687,5 +1719,59 @@ mod tests {
                 log[1].2
             );
         }
+    }
+
+    #[test]
+    fn fast_polling_and_poll_interval_stay_fast_during_departing_vram_drain() {
+        use crate::switch::control::tests::daemon;
+        use crate::switch::state::DepartingVram;
+
+        let mock = crate::roles::nvml_mock();
+        let (d, _dir) = daemon(serde_json::json!({ "nvml": mock }));
+        let active = secs(d.config.gpu_poll_interval_secs.min(1.0));
+        let idle = secs(d.config.gpu_idle_poll_interval_secs).max(active);
+        let wanted = secs(d.config.gpu_wanted_poll_interval_secs);
+
+        // Install a readable card sample with an empty queue and no live watchers -> idle polling.
+        let t0 = Instant::now();
+        let obs = crate::switch::card::tests::sampled(
+            Sample {
+                memory: Some((32 << 30, 32 << 30)),
+                memory_used: Some(0),
+                ..Default::default()
+            },
+            t0,
+        );
+        d.observe(|s| crate::switch::card::observe(&d, s, obs));
+        assert!(!fast_polling(&d));
+        assert_eq!(poll_interval(&d, active, idle, wanted), idle);
+
+        // Activate a post-departure VRAM drain watch even with an empty queue -> fast polling at 50 ms.
+        d.with(|s| {
+            s.departing_vram = Some(DepartingVram {
+                handle: "s12775".into(),
+                departed_at: t0 + Duration::from_millis(10),
+                identities: HashMap::new(),
+                all_exited_at: Some(t0 + Duration::from_millis(10)),
+                baseline_bytes: 119 << 20,
+            });
+        });
+        assert!(fast_polling(&d));
+        assert_eq!(poll_interval(&d, active, idle, wanted), wanted);
+        assert_eq!(wanted, Duration::from_millis(50));
+
+        // Clearing departing_vram returns to idle polling once card is fresh.
+        d.with(|s| {
+            s.departing_vram = None;
+        });
+        assert!(!fast_polling(&d));
+        assert_eq!(poll_interval(&d, active, idle, wanted), idle);
+
+        // Even with departing_vram == None, a stale card after left_gpu_at polls at 50 ms until one fresh sample arrives.
+        d.with(|s| {
+            s.left_gpu_at = Some(t0 + Duration::from_millis(20));
+        });
+        assert!(fast_polling(&d));
+        assert_eq!(poll_interval(&d, active, idle, wanted), wanted);
     }
 }

@@ -249,6 +249,9 @@ pub struct Sample {
     pub utilisation: HashMap<u32, Use>,
     /// `(total, free)` bytes of the device with least free memory.
     pub memory: Option<(u64, u64)>,
+    /// Used bytes reported by `nvmlDeviceGetMemoryInfo_v2` (`memory.used`, excluding `memory.reserved`)
+    /// for the same device as `memory`.
+    pub memory_used: Option<u64>,
     /// First device's `(total, free, used)` bytes, read in the same sample.
     pub first_memory: Option<(u64, u64, u64)>,
     /// Device index of each process reported in `compute` or `graphics` (defaults to 0 when absent).
@@ -296,10 +299,9 @@ impl Reader for Handle {
         let first_memory = memories
             .first()
             .map(|memory| (memory.total, memory.free, memory.used));
-        let memory = memories
-            .iter()
-            .min_by_key(|memory| memory.free)
-            .map(|memory| (memory.total, memory.free));
+        let min_free = memories.iter().min_by_key(|memory| memory.free);
+        let memory = min_free.map(|memory| (memory.total, memory.free));
+        let memory_used = min_free.map(|memory| memory.used);
         let identity = Identity::of(
             devices
                 .0
@@ -328,6 +330,7 @@ impl Reader for Handle {
             computing,
             utilisation,
             memory,
+            memory_used,
             first_memory,
             device_of,
             identity,
@@ -742,8 +745,10 @@ mod tests {
             (Some(0), Some(210), Some(&[reason("gpu_idle", ThrottleCause::Idle)][..]))
         );
         assert!(healthy.figures.energy.is_some_and(|millijoules| millijoules > 0));
+        assert_eq!(healthy.memory_used, Some(0));
         control(&std::process::id().to_string(), "mem=64 sm=80 type=C");
         let busy = reader.sample().unwrap();
+        assert_eq!(busy.memory_used, Some(64 * MIB));
         assert_eq!(busy.utilisation.get(&std::process::id()), Some(&Use { sm: 80, memory: 40 }));
         assert!(busy.computing.contains(&std::process::id()));
         assert_eq!(

@@ -200,7 +200,7 @@ pub struct SwitchConfig {
     #[serde(default = "d_departing_vram_post_exit_timeout")]
     pub departing_vram_post_exit_timeout_secs: f64,
     /// Headroom (bytes) above the ambient unattributed VRAM baseline below which card VRAM is
-    /// considered drained after a local departure (default 256 MiB).
+    /// considered drained after a local departure (default 512 MiB).
     #[serde(default = "d_departing_vram_slack_bytes")]
     pub departing_vram_slack_bytes: u64,
     /// Interval (seconds) between full `/proc` scans for the Heuristic 5 `NI <= 0` off-GPU host CPU
@@ -351,7 +351,7 @@ fn d_departing_vram_post_exit_timeout() -> f64 {
     2.0
 }
 fn d_departing_vram_slack_bytes() -> u64 {
-    256 << 20
+    512 << 20
 }
 fn d_host_cpu_scan_interval() -> f64 {
     5.0
