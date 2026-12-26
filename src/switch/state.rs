@@ -147,6 +147,11 @@ pub struct Job {
     pub train_efficiency_checked: bool,
     /// Run number whose initial startup alert batch window has already flushed.
     pub alert_batch_flushed_run: u32,
+    /// Run number for which `no_util_budget_stage` was recorded.
+    pub no_util_budget_warned_run: u32,
+    /// Highest cumulative no-utilisation budget warning stage fired during
+    /// `no_util_budget_warned_run` (0 = none, 1 = 25%, 2 = 50%, 3 = 100%).
+    pub no_util_budget_stage: u8,
     /// Monotonic instant when the job entered its main `running` phase (after any `starting` phase).
     pub main_phase_started_at: Option<Instant>,
     /// Cumulative telemetry seconds recorded before the current run began (for per-run batch windows).

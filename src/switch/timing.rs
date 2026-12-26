@@ -11,23 +11,34 @@ struct ZeroTime {
 }
 
 impl ZeroTime {
-    fn observe(&mut self, at: u64, used: Option<bool>, max_gap: u64) {
+    fn observe(&mut self, at: u64, used: Option<bool>, max_gap: u64) -> Option<f64> {
+        let mut delta = 0.0;
         if let Some(previous) = self.at {
             if at < previous {
-                return;
+                return None;
             }
             if self.zero == Some(true) && used == Some(false) && at - previous <= max_gap {
-                self.seconds += seconds(at - previous);
+                delta = seconds(at - previous);
+                self.seconds += delta;
             }
         }
         self.at = Some(at);
         self.zero = used.map(|used| !used);
+        Some(delta)
     }
 
     fn reset(&mut self) {
         self.at = None;
         self.zero = None;
     }
+}
+
+/// Per-run split of uncontended `no_utilisation` seconds before and after the first compute sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunNoUtilBreakdown {
+    pub seen_compute: bool,
+    pub before_first_compute: f64,
+    pub after_first_compute: f64,
 }
 
 fn seconds(ns: u64) -> f64 {
@@ -63,6 +74,15 @@ pub struct Timing {
     /// Cumulative `compute.seconds` (no_utilisation) before the latest run began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_no_util_baseline: Option<f64>,
+    /// False until the first non-contended `used == Some(true)` observation in the current run.
+    #[serde(default)]
+    run_seen_compute: bool,
+    /// Uncontended `no_utilisation` deltas accumulated in the current run while `!run_seen_compute`.
+    #[serde(default)]
+    run_no_util_before_first_compute: f64,
+    /// Uncontended `no_utilisation` deltas accumulated in the current run while `run_seen_compute`.
+    #[serde(default)]
+    run_no_util_after_first_compute: f64,
 }
 
 impl Timing {
@@ -72,6 +92,9 @@ impl Timing {
         self.run_prep_baseline = Some(self.preparation_seconds);
         self.run_no_vram_baseline = Some(self.memory.seconds);
         self.run_no_util_baseline = Some(self.compute.seconds);
+        self.run_seen_compute = false;
+        self.run_no_util_before_first_compute = 0.0;
+        self.run_no_util_after_first_compute = 0.0;
         self.running_since = Some(at);
         self.preparation_since = Some(at);
         self.memory.reset();
@@ -90,7 +113,7 @@ impl Timing {
         if self.gate_since.is_some() {
             return;
         }
-        self.memory.observe(at, used, max_gap);
+        let _ = self.memory.observe(at, used, max_gap);
         if used == Some(true) {
             if let Some(start) = self.preparation_since.take() {
                 self.preparation_seconds += seconds(at.saturating_sub(start));
@@ -135,11 +158,49 @@ impl Timing {
         if contended {
             // Contended samples reflect waiting for a saturated co-resident job, not this
             // job's own GPU time or uncontended idleness.
-            self.compute.observe(at, None, max_gap);
-            self.contended.observe(at, Some(false), max_gap);
+            let _ = self.compute.observe(at, None, max_gap);
+            let _ = self.contended.observe(at, Some(false), max_gap);
         } else {
-            self.compute.observe(at, used, max_gap);
-            self.contended.observe(at, Some(true), max_gap);
+            if let Some(delta) = self.compute.observe(at, used, max_gap) {
+                if delta > 0.0 {
+                    if self.run_seen_compute {
+                        self.run_no_util_after_first_compute += delta;
+                    } else {
+                        self.run_no_util_before_first_compute += delta;
+                    }
+                }
+                if used == Some(true) {
+                    self.run_seen_compute = true;
+                }
+            }
+            let _ = self.contended.observe(at, Some(true), max_gap);
+        }
+    }
+
+    /// Current-run split of uncontended `no_utilisation` seconds before and after the first
+    /// non-contended compute observation.
+    pub fn run_no_util_breakdown(&self) -> RunNoUtilBreakdown {
+        RunNoUtilBreakdown {
+            seen_compute: self.run_seen_compute,
+            before_first_compute: self.run_no_util_before_first_compute,
+            after_first_compute: self.run_no_util_after_first_compute,
+        }
+    }
+
+    /// Monotonic timestamp (ns) of the latest compute observation in the active run, if any.
+    pub fn last_compute_at(&self) -> Option<u64> {
+        self.compute.at
+    }
+
+    /// Current-run uncontended `no_utilisation` seconds (`before + after` for runs started on
+    /// this build). Returns `0.0` when no run is active.
+    pub fn current_run_no_utilisation_seconds(&self) -> f64 {
+        if self.running_since.is_none() {
+            return 0.0;
+        }
+        match self.run_no_util_baseline {
+            Some(base) => (self.compute.seconds - base).max(0.0),
+            None => self.run_no_util_before_first_compute + self.run_no_util_after_first_compute,
         }
     }
 
@@ -428,5 +489,71 @@ mod tests {
         local.memory(10 * S, Some(false));
         local.memory(13 * S, Some(false));
         assert_eq!(local.snapshot(13 * S).no_vram_seconds, 0.0);
+    }
+
+    #[test]
+    fn no_util_breakdown_splits_before_and_after_first_compute_and_survives_roundtrip() {
+        let mut t = Timing::default();
+        t.begin(0);
+        // 5s idle before first compute.
+        for sec in 0..=5 {
+            t.compute_with_contention(sec * S, Some(false), false, 3 * S);
+        }
+        // 10s contended wait: must NOT add to before/after and must NOT set seen_compute.
+        for sec in 6..=16 {
+            t.compute_with_contention(sec * S, Some(false), true, 3 * S);
+        }
+        // 8s gate wait: must NOT add to before/after.
+        t.gate(17 * S, true);
+        t.compute_with_contention(20 * S, Some(false), false, 3 * S);
+        t.compute_with_contention(22 * S, Some(false), false, 3 * S);
+        t.gate(25 * S, false);
+        let mid = t.run_no_util_breakdown();
+        assert!(!mid.seen_compute);
+        assert!((mid.before_first_compute - 5.0).abs() < 1e-6);
+        assert_eq!(mid.after_first_compute, 0.0);
+
+        // First compute observation flips seen_compute.
+        t.compute_with_contention(26 * S, Some(true), false, 3 * S);
+        assert!(t.run_no_util_breakdown().seen_compute);
+
+        // 7s post-compute uncontended idle, plus 5s contended wait (excluded).
+        for sec in 27..=34 {
+            t.compute_with_contention(sec * S, Some(false), false, 3 * S);
+        }
+        for sec in 35..=40 {
+            t.compute_with_contention(sec * S, Some(false), true, 3 * S);
+        }
+        let b = t.run_no_util_breakdown();
+        assert!(b.seen_compute);
+        assert!((b.before_first_compute - 5.0).abs() < 1e-6);
+        assert!((b.after_first_compute - 7.0).abs() < 1e-6);
+        assert!(
+            ((b.before_first_compute + b.after_first_compute) - t.current_run_no_utilisation_seconds())
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(t.last_compute_at(), Some(40 * S));
+
+        // JSON round-trip preserves breakdown exactly.
+        let mut restored: Timing =
+            serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(restored.run_no_util_breakdown(), b);
+
+        // Legacy JSON missing the new fields deserializes cleanly with defaults.
+        let mut legacy = serde_json::to_value(&t).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("run_seen_compute");
+        obj.remove("run_no_util_before_first_compute");
+        obj.remove("run_no_util_after_first_compute");
+        let legacy_t: Timing = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy_t.run_no_util_breakdown(), RunNoUtilBreakdown::default());
+
+        // Starting a new cooperative turn resets breakdown cleanly while preserving cumulative compute.seconds.
+        restored.stop(45 * S);
+        restored.begin(100 * S);
+        assert_eq!(restored.run_no_util_breakdown(), RunNoUtilBreakdown::default());
+        assert_eq!(restored.current_run_no_utilisation_seconds(), 0.0);
+        assert!((restored.snapshot(100 * S).no_utilisation_seconds - 12.0).abs() < 1e-6);
     }
 }

@@ -23,6 +23,10 @@
 //!    `>= host_cpu_anytime_pct` (400%) for `>= host_cpu_anytime_secs` (30s) anytime, steering the
 //!    owning T3 thread with PIDs, CPU%, thread count, `NI`, cmdline, and concrete `renice`/`nice`
 //!    + `OMP_NUM_THREADS` / `pytest` scoping guidance (rate-limited per thread).
+//! 6. **Cumulative no-utilisation budget warnings**: tracks per-run uncontended `no_utilisation`
+//!    on both local and external running jobs that specify a positive `expected_runtime_secs` (`T`),
+//!    excluding an initial pre-first-compute grace capped at `T/8`, and sends immediate escalating
+//!    alerts and T3 steers at 25%, 50%, and 100% of `T`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -38,6 +42,7 @@ use crate::protocol::{now_unix, AlertKind, DeviceLoss, JobAlert, JobState, Mode}
 use super::config::secs;
 use super::daemon::Daemon;
 use super::state::{Job, Side, State};
+use super::timing::RunNoUtilBreakdown;
 
 const MIB: f64 = (1u64 << 20) as f64;
 const STUCK_SM_THRESHOLD: u32 = 5;
@@ -372,7 +377,168 @@ fn format_job_predrop(job: &Job, role: &str) -> String {
     )
 }
 
-/// Heuristics 2 & 3: stuck/orphaned leased jobs and infinite-spin GPU hangs.
+/// Evaluated cumulative no-utilisation budget state for one running job.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoUtilBudgetEval {
+    pub expected_secs: f64,
+    pub initial_cap: f64,
+    pub excluded_initial: f64,
+    pub excess_before: f64,
+    pub before_first_compute: f64,
+    pub after_first_compute: f64,
+    pub countable: f64,
+    pub seen_compute: bool,
+    /// 0 = below 25%, 1 = >= 25%, 2 = >= 50%, 3 = >= 100%.
+    pub crossed_stage: u8,
+}
+
+/// Computes countable no-utilisation against requested duration `expected_secs` (`T > 0`),
+/// excluding up to `T / 8` of pre-first-compute idle time.
+pub fn evaluate_no_util_budget(
+    breakdown: RunNoUtilBreakdown,
+    expected_secs: u64,
+) -> NoUtilBudgetEval {
+    let expected = expected_secs as f64;
+    let initial_cap = expected / 8.0;
+    let excluded_initial = breakdown.before_first_compute.min(initial_cap);
+    let excess_before = (breakdown.before_first_compute - initial_cap).max(0.0);
+    let countable = excess_before + breakdown.after_first_compute;
+    let crossed_stage = if countable >= expected {
+        3
+    } else if countable >= 0.50 * expected {
+        2
+    } else if countable >= 0.25 * expected {
+        1
+    } else {
+        0
+    };
+    NoUtilBudgetEval {
+        expected_secs: expected,
+        initial_cap,
+        excluded_initial,
+        excess_before,
+        before_first_compute: breakdown.before_first_compute,
+        after_first_compute: breakdown.after_first_compute,
+        countable,
+        seen_compute: breakdown.seen_compute,
+        crossed_stage,
+    }
+}
+
+/// Checks cumulative no-utilisation budget stages (25%, 50%, 100% of requested duration) for a
+/// single running job (local or external). Returns `true` when the job's warned stage advances
+/// and should be persisted.
+pub fn check_job_no_util_budget(d: &Daemon, job: &mut Job, now_ts: f64) -> bool {
+    check_job_no_util_budget_with_pids(d, job, now_ts, None)
+}
+
+fn check_job_no_util_budget_with_pids(
+    d: &Daemon,
+    job: &mut Job,
+    now_ts: f64,
+    extra_gpu_pids: Option<&BTreeMap<u32, Option<u64>>>,
+) -> bool {
+    if job.state != JobState::Running
+        || job.retention.is_some()
+        || job.kill.is_some()
+        || job.end_reason.is_some()
+        || job.gate_waiting()
+    {
+        return false;
+    }
+    let Some(expected_secs) = crate::estimate::seconds(job.spec.expected_runtime_secs) else {
+        return false;
+    };
+    if job.no_util_budget_warned_run != job.runs {
+        job.no_util_budget_warned_run = job.runs;
+        job.no_util_budget_stage = 0;
+    }
+    let Some(timing) = job.timing.as_ref() else {
+        return false;
+    };
+    let eval = evaluate_no_util_budget(timing.run_no_util_breakdown(), expected_secs);
+    if eval.crossed_stage <= job.no_util_budget_stage {
+        return false;
+    }
+
+    let (kind, pct, stage_label) = match eval.crossed_stage {
+        1 => (AlertKind::NoUtilBudget25, 25u8, "1/3 (25%)"),
+        2 => (AlertKind::NoUtilBudget50, 50u8, "2/3 (50%)"),
+        _ => (AlertKind::NoUtilBudget100, 100u8, "3/3 (100%)"),
+    };
+    let sample_at = timing
+        .last_compute_at()
+        .unwrap_or_else(super::state::monotonic_ns);
+    let run_gpu_secs = timing.current_run_gpu_seconds(sample_at);
+
+    let grace_detail = if eval.seen_compute {
+        if eval.excess_before > 0.0 {
+            format!(
+                "initial grace excluded {:.1}s (T/8 cap {:.1}s; {:.1}s idle before first compute left {:.1}s excess, plus {:.1}s idle after first compute; first GPU compute observed)",
+                eval.excluded_initial,
+                eval.initial_cap,
+                eval.before_first_compute,
+                eval.excess_before,
+                eval.after_first_compute,
+            )
+        } else {
+            format!(
+                "initial grace excluded {:.1}s (T/8 cap {:.1}s; {:.1}s idle after first compute; first GPU compute observed)",
+                eval.excluded_initial,
+                eval.initial_cap,
+                eval.after_first_compute,
+            )
+        }
+    } else {
+        format!(
+            "initial grace excluded {:.1}s (T/8 cap {:.1}s; {:.1}s total idle before first compute; no GPU compute observed yet)",
+            eval.excluded_initial,
+            eval.initial_cap,
+            eval.before_first_compute,
+        )
+    };
+    let device = job.assigned_gpu.as_deref().unwrap_or("local");
+    let pids_part = if !job.is_external() {
+        let mut live_pids: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+        for gp in &job.gpu_processes {
+            live_pids.insert(gp.pid, gp.bytes);
+        }
+        if let Some(extra) = extra_gpu_pids {
+            for (&pid, &bytes) in extra {
+                live_pids.entry(pid).or_insert(bytes);
+            }
+        }
+        format!(
+            "; live PID(s): [{}]",
+            format_live_pids(&live_pids, job.pid_host)
+        )
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "no-utilisation budget warning {stage_label}: countable no_utilisation reached {:.1}s / {expected_secs}s requested ({:.0}%); \
+         {grace_detail}; current run gpu_seconds={run_gpu_secs:.1}s; device={device}{pids_part}. \
+         Move off-GPU or CPU work outside the GPU lease, yield or release the GPU between GPU phases, or cancel with `gpu-run cancel {}`.",
+        eval.countable,
+        (eval.countable / eval.expected_secs) * 100.0,
+        job.handle,
+    );
+
+    job.no_util_budget_warned_run = job.runs;
+    job.no_util_budget_stage = eval.crossed_stage;
+    job.cached_terminal_json = None;
+    upsert_job_alert(job, kind, text.clone(), now_ts);
+    steer_job(
+        d,
+        job,
+        format!("gpu-switch:no-util-budget:{}:{}:{pct}", job.handle, job.runs),
+        text,
+    );
+    true
+}
+
+/// Heuristics 2, 3 & 6: cumulative no-utilisation budget warnings, stuck/orphaned leased jobs,
+/// and infinite-spin GPU hangs.
 fn check_running_jobs<P: ProcProbe>(
     d: &Daemon,
     s: &mut State,
@@ -387,6 +553,7 @@ fn check_running_jobs<P: ProcProbe>(
     let now_ts = now_unix();
 
     let mut active_keys: HashSet<(Side, u64)> = HashSet::new();
+    let mut persist_needed = false;
 
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
         if job.state != JobState::Running || job.is_external() {
@@ -420,6 +587,21 @@ fn check_running_jobs<P: ProcProbe>(
             watch.last_gpu_pids.insert((gp.pid, birth), gp.bytes);
         }
 
+        let mut live_gpu_pids: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+        for gp in &job.gpu_processes {
+            live_gpu_pids.insert(gp.pid, gp.bytes);
+        }
+        for (&(pid, _), &bytes) in &watch.last_gpu_pids {
+            live_gpu_pids
+                .entry(pid)
+                .or_insert_with(|| compute_map.get(&pid).copied().flatten().or(bytes));
+        }
+
+        // --- Heuristic 6: Cumulative no-utilisation budget warnings (25% / 50% / 100%) ---
+        if check_job_no_util_budget_with_pids(d, job, now_ts, Some(&live_gpu_pids)) {
+            persist_needed = true;
+        }
+
         if job.starting()
             || job.retention.is_some()
             || job.kill.is_some()
@@ -450,16 +632,6 @@ fn check_running_jobs<P: ProcProbe>(
             .map(|u| u.memory)
             .fold(0u32, u32::saturating_add);
         let contended = own_sm == 0 && super::poller::is_contended(sample, &owned);
-
-        let mut live_gpu_pids: BTreeMap<u32, Option<u64>> = BTreeMap::new();
-        for gp in &job.gpu_processes {
-            live_gpu_pids.insert(gp.pid, gp.bytes);
-        }
-        for (&(pid, _), &bytes) in &watch.last_gpu_pids {
-            live_gpu_pids
-                .entry(pid)
-                .or_insert_with(|| compute_map.get(&pid).copied().flatten().or(bytes));
-        }
 
         let idle30_broken = job
             .violations
@@ -646,6 +818,9 @@ fn check_running_jobs<P: ProcProbe>(
     }
 
     watchman.jobs.retain(|k, _| active_keys.contains(k));
+    if persist_needed {
+        d.keep();
+    }
 }
 
 /// Heuristic 1: unmanaged / foreign GPU compute process detection + T3 steering.
@@ -2048,5 +2223,449 @@ mod tests {
             "unexpected alerts: {:?}",
             d.t3.sent_log.lock().unwrap()
         );
+    }
+
+    fn feed_local_compute(
+        d: &Daemon,
+        id: u64,
+        at_ns: u64,
+        used: Option<bool>,
+        contended: bool,
+        max_gap_ns: u64,
+        now: Instant,
+        probe: &MockProbe,
+    ) {
+        let sample = Sample::default();
+        d.with(|s| {
+            let j = s.job_mut(SIDE, id).unwrap();
+            j.timing
+                .as_mut()
+                .unwrap()
+                .compute_with_contention(at_ns, used, contended, max_gap_ns);
+            observe_with(d, s, &sample, now, probe);
+        });
+    }
+
+    fn setup_budget_job(
+        d: &Daemon,
+        agent: &str,
+        cluster: Option<&str>,
+        root_pid: u32,
+        expected_secs: Option<i64>,
+        t0_ns: u64,
+    ) -> (u64, String) {
+        let id = running_job(d, agent, cluster, Mode::Exclusive, root_pid, expected_secs);
+        let handle = d.with(|s| {
+            s.view.parents.insert(root_pid, 100);
+            s.view.births.insert(root_pid, 100);
+            let j = s.job_mut(SIDE, id).unwrap();
+            j.timing.get_or_insert_with(Default::default).begin(t0_ns);
+            j.gpu_processes = vec![gpu_proc(root_pid, 100, Some(2 * GIB))];
+            j.handle.clone()
+        });
+        (id, handle)
+    }
+
+    #[test]
+    fn no_util_budget_worked_example_a_first_compute_within_grace_cap() {
+        // T = 120s, initial_cap = 15s. First utilization after 5s idle (5 <= 15 -> all 5s excluded),
+        // then intermittently busy and idle -> warnings at 30s, 60s, 120s of post-compute idle.
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 1_000 * S;
+        let (id, handle) = setup_budget_job(&d, "T3-case-a", None, 4100, Some(120), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+        let mut cursor = 0u64;
+
+        // 5s pre-compute idle: ticks 0..=5 -> before_first_compute = 5.0s.
+        for sec in 0..=5 {
+            cursor = sec;
+            feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+        }
+        // First compute at t=6..=10.
+        for sec in 6..=10 {
+            cursor = sec;
+            feed_local_compute(&d, id, t0_ns + cursor * S, Some(true), false, 3 * S, now, &probe);
+        }
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        // Helper to advance `idle_secs` of post-compute idle (first tick enters idle, next `idle_secs` accrue).
+        let run_idle = |cursor: &mut u64, idle_secs: u64| {
+            *cursor += 1;
+            feed_local_compute(&d, id, t0_ns + *cursor * S, Some(false), false, 3 * S, now, &probe);
+            for _ in 0..idle_secs {
+                *cursor += 1;
+                feed_local_compute(&d, id, t0_ns + *cursor * S, Some(false), false, 3 * S, now, &probe);
+            }
+        };
+        let run_busy = |cursor: &mut u64, busy_secs: u64| {
+            for _ in 0..busy_secs {
+                *cursor += 1;
+                feed_local_compute(&d, id, t0_ns + *cursor * S, Some(true), false, 3 * S, now, &probe);
+            }
+        };
+
+        // Intermittent idle: 15s idle, 10s busy, 14s idle -> total post-compute idle = 29s (< 30s).
+        run_idle(&mut cursor, 15);
+        run_busy(&mut cursor, 10);
+        run_idle(&mut cursor, 14);
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        // +1s idle -> total post-compute idle = 30s -> Stage 1 (25%) fires!
+        cursor += 1;
+        feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "case-a");
+            assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle}:1:25"));
+            assert!(log[0].2.contains("1/3 (25%)"));
+            assert!(log[0].2.contains("30.0s / 120s"));
+            assert!(log[0].2.contains("initial grace excluded 5.0s"));
+            assert!(log[0].2.contains("T/8 cap 15.0s"));
+            assert!(log[0].2.contains("first GPU compute observed"));
+            assert!(log[0].2.contains("current run gpu_seconds="));
+            assert!(log[0].2.contains("device=local"));
+            assert!(log[0].2.contains("4100"));
+            assert!(log[0].2.contains(&format!("gpu-run cancel {handle}")));
+        }
+
+        // Busy 5s, idle 29s -> total post-compute idle = 59s (< 60s), still 1 warning.
+        run_busy(&mut cursor, 5);
+        run_idle(&mut cursor, 29);
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 1);
+
+        // +1s idle -> total post-compute idle = 60s -> Stage 2 (50%) fires!
+        cursor += 1;
+        feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle}:1:50"));
+            assert!(log[1].2.contains("2/3 (50%)"));
+            assert!(log[1].2.contains("60.0s / 120s"));
+        }
+
+        // Busy 5s, idle 59s -> total post-compute idle = 119s (< 120s), still 2 warnings.
+        run_busy(&mut cursor, 5);
+        run_idle(&mut cursor, 59);
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 2);
+
+        // +1s idle -> total post-compute idle = 120s -> Stage 3 (100%) fires!
+        cursor += 1;
+        feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].1, format!("gpu-switch:no-util-budget:{handle}:1:100"));
+            assert!(log[2].2.contains("3/3 (100%)"));
+            assert!(log[2].2.contains("120.0s / 120s"));
+        }
+
+        // Extra idle past 100% does NOT spam further warnings.
+        run_idle(&mut cursor, 30);
+        assert_eq!(d.t3.sent_log.lock().unwrap().len(), 3);
+        d.with(|s| {
+            let kinds: Vec<AlertKind> = s.job(SIDE, id).unwrap().alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    AlertKind::NoUtilBudget25,
+                    AlertKind::NoUtilBudget50,
+                    AlertKind::NoUtilBudget100,
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn no_util_budget_worked_example_b_zero_compute_ever() {
+        // T = 120s, initial_cap = 15s, job never utilizes GPU -> fires at 45s, 75s, 135s.
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 2_000 * S;
+        let (id, handle) = setup_budget_job(&d, "T3-case-b", None, 4200, Some(120), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+
+        for sec in 0..=150u64 {
+            feed_local_compute(&d, id, t0_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+            let count = d.t3.sent_log.lock().unwrap().len();
+            let expected_count = if sec < 45 {
+                0
+            } else if sec < 75 {
+                1
+            } else if sec < 135 {
+                2
+            } else {
+                3
+            };
+            assert_eq!(count, expected_count, "unexpected alert count at sec={sec}");
+        }
+
+        let log = d.t3.sent_log.lock().unwrap();
+        assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle}:1:25"));
+        assert!(log[0].2.contains("30.0s / 120s"));
+        assert!(log[0].2.contains("initial grace excluded 15.0s"));
+        assert!(log[0].2.contains("no GPU compute observed yet"));
+        assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle}:1:50"));
+        assert!(log[1].2.contains("60.0s / 120s"));
+        assert_eq!(log[2].1, format!("gpu-switch:no-util-budget:{handle}:1:100"));
+        assert!(log[2].2.contains("120.0s / 120s"));
+    }
+
+    #[test]
+    fn no_util_budget_worked_example_c_excess_pre_compute_idle_plus_post_compute_idle() {
+        // T = 120s, initial_cap = 15s. Job stays idle 25s before first compute (15s excluded, 10s excess),
+        // then intermittently idle -> warnings at +20s (30), +50s (60), +110s (120) post-compute idle.
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 3_000 * S;
+        let (id, _handle) = setup_budget_job(&d, "T3-case-c", None, 4300, Some(120), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+
+        for sec in 0..=25u64 {
+            feed_local_compute(&d, id, t0_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+        }
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        let mut cursor = 26u64;
+        feed_local_compute(&d, id, t0_ns + cursor * S, Some(true), false, 3 * S, now, &probe);
+
+        let mut post_idle = 0u64;
+        // Alternate 10s idle + 2s busy blocks, checking exact trigger boundaries at +20, +50, +110.
+        while post_idle < 120 {
+            cursor += 1;
+            feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+            for _ in 0..10 {
+                cursor += 1;
+                post_idle += 1;
+                feed_local_compute(&d, id, t0_ns + cursor * S, Some(false), false, 3 * S, now, &probe);
+                let count = d.t3.sent_log.lock().unwrap().len();
+                let expected = if post_idle < 20 {
+                    0
+                } else if post_idle < 50 {
+                    1
+                } else if post_idle < 110 {
+                    2
+                } else {
+                    3
+                };
+                assert_eq!(count, expected, "unexpected alert count at post_idle={post_idle}");
+            }
+            for _ in 0..2 {
+                cursor += 1;
+                feed_local_compute(&d, id, t0_ns + cursor * S, Some(true), false, 3 * S, now, &probe);
+            }
+        }
+
+        let log = d.t3.sent_log.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log[0].2.contains("1/3 (25%)"));
+        assert!(log[0].2.contains("30.0s / 120s"));
+        assert!(log[0].2.contains("10.0s excess"));
+        assert!(log[1].2.contains("2/3 (50%)"));
+        assert!(log[1].2.contains("60.0s / 120s"));
+        assert!(log[2].2.contains("3/3 (100%)"));
+        assert!(log[2].2.contains("120.0s / 120s"));
+    }
+
+    #[test]
+    fn no_util_budget_multi_stage_jump_emits_only_highest_crossed_stage() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 4_000 * S;
+        // T = 4s -> initial_cap = 0.5s, 25% = 1.0s, 50% = 2.0s, 100% = 4.0s.
+        let (id1, handle1) = setup_budget_job(&d, "T3-jump-mid", None, 4400, Some(4), t0_ns);
+        let (id2, handle2) = setup_budget_job(&d, "T3-jump-all", None, 4401, Some(2), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+
+        // Establish initial idle sample at t=0, then a single 3s gap jumps id1 directly to 2.5s (>=50%)
+        // and id2 (T=2s, cap=0.25s) directly to 2.75s (>=100%).
+        feed_local_compute(&d, id1, t0_ns, Some(false), false, 10 * S, now, &probe);
+        feed_local_compute(&d, id2, t0_ns, Some(false), false, 10 * S, now, &probe);
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        feed_local_compute(&d, id1, t0_ns + 3 * S, Some(false), false, 10 * S, now, &probe);
+        feed_local_compute(&d, id2, t0_ns + 3 * S, Some(false), false, 10 * S, now, &probe);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle1}:1:50"));
+            assert!(log[0].2.contains("2/3 (50%)"));
+            assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle2}:1:100"));
+            assert!(log[1].2.contains("3/3 (100%)"));
+        }
+
+        // Next 3s jump moves id1 past 100% -> emits Stage 3 only; Stage 1 never back-fired.
+        feed_local_compute(&d, id1, t0_ns + 6 * S, Some(false), false, 10 * S, now, &probe);
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].1, format!("gpu-switch:no-util-budget:{handle1}:1:100"));
+        }
+        d.with(|s| {
+            let kinds1: Vec<AlertKind> = s.job(SIDE, id1).unwrap().alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds1, vec![AlertKind::NoUtilBudget50, AlertKind::NoUtilBudget100]);
+            let kinds2: Vec<AlertKind> = s.job(SIDE, id2).unwrap().alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds2, vec![AlertKind::NoUtilBudget100]);
+        });
+    }
+
+    #[test]
+    fn no_util_budget_excludes_contention_gate_wait_unestimated_and_ending_jobs() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 5_000 * S;
+        let (id_none, _) = setup_budget_job(&d, "T3-none", None, 4500, None, t0_ns);
+        let (id_optout, _) = setup_budget_job(&d, "T3-optout", None, 4501, Some(-1), t0_ns);
+        let (id_contended, _) = setup_budget_job(&d, "T3-contended", None, 4502, Some(20), t0_ns);
+        let (id_gated, _) = setup_budget_job(&d, "T3-gated", None, 4503, Some(20), t0_ns);
+        let (id_ending, _) = setup_budget_job(&d, "T3-ending", None, 4504, Some(20), t0_ns);
+        let (id_retention, _) = setup_budget_job(&d, "T3-retention", None, 4505, Some(20), t0_ns);
+        let (id_killing, _) = setup_budget_job(&d, "T3-killing", None, 4506, Some(20), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+
+        d.with(|s| {
+            s.job_mut(SIDE, id_gated)
+                .unwrap()
+                .timing
+                .as_mut()
+                .unwrap()
+                .gate(t0_ns, true);
+            s.job_mut(SIDE, id_ending).unwrap().end_reason =
+                Some((JobState::Cancelled, "cancelled".into()));
+            s.job_mut(SIDE, id_retention).unwrap().retention =
+                Some(crate::switch::retention::Retention::new(30.0, t0_ns, 1000.0).unwrap());
+            s.job_mut(SIDE, id_killing).unwrap().kill = Some(crate::switch::state::Kill {
+                steps: std::collections::VecDeque::new(),
+            });
+        });
+
+        for sec in 0..=60u64 {
+            let at = t0_ns + sec * S;
+            feed_local_compute(&d, id_none, at, Some(false), false, 3 * S, now, &probe);
+            feed_local_compute(&d, id_optout, at, Some(false), false, 3 * S, now, &probe);
+            feed_local_compute(&d, id_contended, at, Some(false), true, 3 * S, now, &probe);
+            feed_local_compute(&d, id_gated, at, Some(false), false, 3 * S, now, &probe);
+            feed_local_compute(&d, id_ending, at, Some(false), false, 3 * S, now, &probe);
+            feed_local_compute(&d, id_retention, at, Some(false), false, 3 * S, now, &probe);
+            feed_local_compute(&d, id_killing, at, Some(false), false, 3 * S, now, &probe);
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "none of these ineligible/contended/gated jobs may fire: {:?}",
+            d.t3.sent_log.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn no_util_budget_persists_across_restart_and_resets_on_cooperative_new_turn() {
+        let (_base, root) = daemon(serde_json::json!({}));
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let (d1, _u1) = daemon(serde_json::json!({ "state_dir": &state_dir }));
+        let t0_ns = 6_000 * S;
+        let (id, handle) = setup_budget_job(&d1, "T3-restart-coop", None, 4600, Some(120), t0_ns);
+        let probe = MockProbe::default();
+        let now = Instant::now();
+
+        // Run 1: 45s zero-compute idle -> fires Stage 1 (25%) at 45s.
+        for sec in 0..=45u64 {
+            feed_local_compute(&d1, id, t0_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+        }
+        assert_eq!(d1.t3.sent_log.lock().unwrap().len(), 1);
+        crate::switch::persist::save(&d1);
+
+        // Simulate daemon restart into fresh Daemon restoring state.json.
+        let (d2, _u2) = daemon(serde_json::json!({ "state_dir": &state_dir }));
+        assert_eq!(crate::switch::persist::restore(&d2), Ok(()));
+        d2.with(|s| {
+            let j = s.job(SIDE, id).unwrap();
+            assert_eq!(j.no_util_budget_warned_run, 1);
+            assert_eq!(j.no_util_budget_stage, 1);
+            let b = j.timing.as_ref().unwrap().run_no_util_breakdown();
+            assert!(!b.seen_compute);
+            assert!((b.before_first_compute - 45.0).abs() < 1e-6);
+        });
+
+        // Continuing Run 1 after restart: 46..=74 must NOT duplicate Stage 1; 75 fires Stage 2 once.
+        for sec in 46..=74u64 {
+            feed_local_compute(&d2, id, t0_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+        }
+        assert!(
+            d2.t3.sent_log.lock().unwrap().is_empty(),
+            "Stage 1 must not re-fire after restart"
+        );
+        feed_local_compute(&d2, id, t0_ns + 75 * S, Some(false), false, 3 * S, now, &probe);
+        {
+            let log = d2.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle}:1:50"));
+        }
+
+        // Cooperative Turn 2: runs increments + timing.begin resets breakdown & warned stage cleanly.
+        let t2_ns = 9_000 * S;
+        d2.with(|s| {
+            let j = s.job_mut(SIDE, id).unwrap();
+            j.timing.as_mut().unwrap().stop(t0_ns + 76 * S);
+            j.runs = 2;
+            j.timing.as_mut().unwrap().begin(t2_ns);
+        });
+        for sec in 0..=44u64 {
+            feed_local_compute(&d2, id, t2_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+        }
+        assert_eq!(d2.t3.sent_log.lock().unwrap().len(), 1);
+        feed_local_compute(&d2, id, t2_ns + 45 * S, Some(false), false, 3 * S, now, &probe);
+        {
+            let log = d2.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle}:2:25"));
+            assert!(log[1].2.contains("1/3 (25%)"));
+        }
+        d2.with(|s| {
+            let j = s.job(SIDE, id).unwrap();
+            let a25 = j.alerts.iter().find(|a| a.kind == AlertKind::NoUtilBudget25).unwrap();
+            assert_eq!(a25.count, 2);
+        });
+    }
+
+    #[test]
+    fn no_util_budget_bypasses_suite_sent_live_suppression() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let t0_ns = 7_000 * S;
+        let (id, handle) = setup_budget_job(
+            &d,
+            "T3-suite-thread",
+            Some("budget-suite"),
+            4700,
+            Some(120),
+            t0_ns,
+        );
+        // Trigger a prior cluster alert so `sent_live = true` on `budget-suite`.
+        d.with(|s| {
+            let j = s.job_mut(SIDE, id).unwrap();
+            d.t3.register_job(j);
+            d.t3.record_alert(
+                j,
+                AlertKind::MeanPowerLow,
+                "prior suite alert".into(),
+                d.config.cluster_alert_cooldown_secs,
+                now_unix(),
+            );
+        });
+        d.t3.sent_log.lock().unwrap().clear();
+
+        let probe = MockProbe::default();
+        let now = Instant::now();
+        for sec in 0..=135u64 {
+            feed_local_compute(&d, id, t0_ns + sec * S, Some(false), false, 3 * S, now, &probe);
+        }
+        let log = d.t3.sent_log.lock().unwrap();
+        assert_eq!(log.len(), 3, "all 3 stages must bypass suite sent_live suppression");
+        assert_eq!(log[0].0, "suite-thread");
+        assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle}:1:25"));
+        assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle}:1:50"));
+        assert_eq!(log[2].1, format!("gpu-switch:no-util-budget:{handle}:1:100"));
     }
 }

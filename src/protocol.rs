@@ -1911,6 +1911,12 @@ pub enum AlertKind {
     ForeignGpuProcess,
     GpuLost,
     RemoteAlert,
+    #[serde(rename = "no_util_budget_25")]
+    NoUtilBudget25,
+    #[serde(rename = "no_util_budget_50")]
+    NoUtilBudget50,
+    #[serde(rename = "no_util_budget_100")]
+    NoUtilBudget100,
     #[serde(other)]
     Unknown,
 }
@@ -1947,6 +1953,9 @@ impl AlertKind {
             AlertKind::ForeignGpuProcess => "foreign_gpu_process",
             AlertKind::GpuLost => "gpu_lost",
             AlertKind::RemoteAlert => "remote_alert",
+            AlertKind::NoUtilBudget25 => "no_util_budget_25",
+            AlertKind::NoUtilBudget50 => "no_util_budget_50",
+            AlertKind::NoUtilBudget100 => "no_util_budget_100",
             AlertKind::Unknown => "unknown",
         }
     }
@@ -2729,5 +2738,20 @@ mod device_loss_tests {
             Category::Benchmark,
         )
         .is_err());
+    }
+
+    #[test]
+    fn no_util_budget_alert_kinds_use_exact_snake_case_strings() {
+        for (kind, wire) in [
+            (AlertKind::NoUtilBudget25, "no_util_budget_25"),
+            (AlertKind::NoUtilBudget50, "no_util_budget_50"),
+            (AlertKind::NoUtilBudget100, "no_util_budget_100"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let roundtrip: AlertKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, kind);
+        }
     }
 }

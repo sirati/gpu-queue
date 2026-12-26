@@ -140,6 +140,10 @@ struct SavedJob {
     #[serde(default)]
     alert_batch_flushed_run: u32,
     #[serde(default)]
+    no_util_budget_warned_run: u32,
+    #[serde(default)]
+    no_util_budget_stage: u8,
+    #[serde(default)]
     main_phase_started_at: Option<u64>,
     #[serde(default)]
     run_telem_baseline_secs: f64,
@@ -298,6 +302,8 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         pending_alerts: j.pending_alerts.clone(),
                         train_efficiency_checked: j.train_efficiency_checked,
                         alert_batch_flushed_run: j.alert_batch_flushed_run,
+                        no_util_budget_warned_run: j.no_util_budget_warned_run,
+                        no_util_budget_stage: j.no_util_budget_stage,
                         main_phase_started_at: ns(j.main_phase_started_at),
                         run_telem_baseline_secs: j.run_telem_baseline_secs,
                         lineage: j.lineage.clone(),
@@ -637,6 +643,8 @@ fn apply(s: &mut State, saved: Saved, same_boot: bool, grace: Duration) {
                     pending_alerts: j.pending_alerts,
                     train_efficiency_checked: j.train_efficiency_checked,
                     alert_batch_flushed_run: j.alert_batch_flushed_run,
+                    no_util_budget_warned_run: j.no_util_budget_warned_run,
+                    no_util_budget_stage: j.no_util_budget_stage,
                     main_phase_started_at: at(j.main_phase_started_at),
                     run_telem_baseline_secs: j.run_telem_baseline_secs,
                     lineage: j.lineage,

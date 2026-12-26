@@ -1608,6 +1608,9 @@ pub(crate) fn update_telemetry_at(
                             EXTERNAL_TELEM_MAX_GAP_NS,
                         );
                     }
+                    if super::watchman::check_job_no_util_budget(d, job, now_unix()) {
+                        job_persist = true;
+                    }
                     if has_vram == Some(true) || has_unknown_proc_vram {
                         if !job.police.allocated
                             || job.police.startup_since.is_some()
@@ -2269,6 +2272,8 @@ mod tests {
             pending_alerts: Vec::new(),
             train_efficiency_checked: false,
             alert_batch_flushed_run: 0,
+            no_util_budget_warned_run: 0,
+            no_util_budget_stage: 0,
             main_phase_started_at: None,
             run_telem_baseline_secs: 0.0,
             lineage: Vec::new(),
@@ -2449,6 +2454,8 @@ mod tests {
             pending_alerts: Vec::new(),
             train_efficiency_checked: false,
             alert_batch_flushed_run: 0,
+            no_util_budget_warned_run: 0,
+            no_util_budget_stage: 0,
             main_phase_started_at: None,
             run_telem_baseline_secs: 0.0,
             lineage: Vec::new(),
@@ -3373,6 +3380,166 @@ mod tests {
                     .as_deref(),
                 Some("pair:1")
             );
+        });
+    }
+
+    #[test]
+    fn external_telemetry_triggers_all_three_no_util_budget_warnings_and_persists() {
+        use crate::protocol::{AlertKind, JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const S: u64 = 1_000_000_000;
+        let side = Side::Host(1000);
+        let conn_id = 91u64;
+        let gpu_id = "vast-budget:0";
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "vast",
+            "budget",
+            0,
+            "NVIDIA H100 80GB HBM3",
+            [9, 0],
+            80u64 << 30,
+            serde_json::json!({"transport": "ssh"}),
+        );
+        d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
+
+        let mut job_spec = JobSpec {
+            mode: Mode::Exclusive,
+            expected_runtime_secs: Some(120),
+            agent_id: Some("T3-ext-budget-thread".into()),
+            ..spec(Some("uid-1000"))
+        };
+        job_spec.cluster = Some("ext-budget-suite".into());
+        let (id, _job_rx) = enter(&d, side, job_spec, false, None);
+        let t0 = 1_000 * S;
+        let handle = d.with(|s| {
+            let job = s.job_mut(side, id).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t0);
+            job.handle.clone()
+        });
+
+        let active_proc = || {
+            vec![ExternalGpuProcess {
+                pid: 8801,
+                vram_bytes: Some(20u64 << 30),
+                ram_bytes: None,
+                cpu_cores: None,
+                sm_util_pct: Some(90),
+                mem_util_pct: Some(50),
+                job_handle: Some(handle.clone()),
+                name: Some("worker".into()),
+            }]
+        };
+        let idle_proc = || {
+            vec![ExternalGpuProcess {
+                pid: 8801,
+                vram_bytes: Some(20u64 << 30),
+                ram_bytes: None,
+                cpu_cores: None,
+                sm_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                job_handle: Some(handle.clone()),
+                name: Some("worker".into()),
+            }]
+        };
+
+        // 6s initial idle (within T/8 = 15s cap) then first compute at t=9s.
+        for offset in [0u64, 3, 6] {
+            let upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(20u64 << 30)
+                .with_utilization(Some(0), Some(0))
+                .with_processes(idle_proc());
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset * S).unwrap());
+        }
+        let first_compute = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+            .with_vram_used(20u64 << 30)
+            .with_utilization(Some(90), Some(50))
+            .with_processes(active_proc());
+        d.with(|s| update_telemetry_at(&d, s, conn_id, first_compute, t0 + 9 * S).unwrap());
+        assert!(d.t3.sent_log.lock().unwrap().is_empty());
+
+        let (mut kept, _) = d.unsaved();
+        kept.borrow_and_update();
+
+        // Enter post-compute idle at t=12s (0s accrued yet), then advance in 3s steps through 120s.
+        let mut t = 12u64;
+        let idle_upd = || {
+            ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(20u64 << 30)
+                .with_utilization(Some(0), Some(0))
+                .with_processes(idle_proc())
+        };
+        d.with(|s| update_telemetry_at(&d, s, conn_id, idle_upd(), t0 + t * S).unwrap());
+        assert!(!kept.has_changed().unwrap());
+
+        for post_idle in (3u64..=126).step_by(3) {
+            t += 3;
+            d.with(|s| update_telemetry_at(&d, s, conn_id, idle_upd(), t0 + t * S).unwrap());
+            let crossed_now = matches!(post_idle, 30 | 60 | 120);
+            assert_eq!(
+                kept.has_changed().unwrap(),
+                crossed_now,
+                "persist mismatch at post_idle={post_idle}"
+            );
+            if crossed_now {
+                kept.borrow_and_update();
+            }
+            let expected_count = if post_idle < 30 {
+                0
+            } else if post_idle < 60 {
+                1
+            } else if post_idle < 120 {
+                2
+            } else {
+                3
+            };
+            assert_eq!(
+                d.t3.sent_log.lock().unwrap().len(),
+                expected_count,
+                "external steer count mismatch at post_idle={post_idle}"
+            );
+        }
+
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[0].0, "ext-budget-thread");
+            assert_eq!(log[0].1, format!("gpu-switch:no-util-budget:{handle}:1:25"));
+            assert!(log[0].2.contains("1/3 (25%)"));
+            assert!(log[0].2.contains("30.0s / 120s"));
+            assert!(log[0].2.contains("initial grace excluded 6.0s"));
+            assert!(log[0].2.contains("device=vast-budget:0"));
+            assert!(!log[0].2.contains("live PID(s):"));
+            assert_eq!(log[1].1, format!("gpu-switch:no-util-budget:{handle}:1:50"));
+            assert!(log[1].2.contains("2/3 (50%)"));
+            assert_eq!(log[2].1, format!("gpu-switch:no-util-budget:{handle}:1:100"));
+            assert!(log[2].2.contains("3/3 (100%)"));
+        }
+
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            assert_eq!(job.no_util_budget_stage, 3);
+            assert_eq!(job.no_util_budget_warned_run, 1);
+            let kinds: Vec<AlertKind> = job.alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    AlertKind::NoUtilBudget25,
+                    AlertKind::NoUtilBudget50,
+                    AlertKind::NoUtilBudget100,
+                ]
+            );
+            let own = crate::switch::view::own_job_of(s, side, job);
+            let warnings = own.warnings(&handle);
+            assert_eq!(warnings.len(), 3);
         });
     }
 }

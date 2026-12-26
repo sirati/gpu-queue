@@ -1023,6 +1023,8 @@ fn new_job(
             pending_alerts: Vec::new(),
             train_efficiency_checked: false,
             alert_batch_flushed_run: 0,
+            no_util_budget_warned_run: 0,
+            no_util_budget_stage: 0,
             main_phase_started_at: None,
             run_telem_baseline_secs: 0.0,
             lineage: crate::agent_detect::capture_supervisor_lineage(peer_pid),
