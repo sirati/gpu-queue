@@ -1585,6 +1585,7 @@ print(json.dumps(claim.release()), flush=True)
                 'prefer_busy': True,
                 'authorized_sides': ['self'],
                 'allowed_runners': ['opsec'],
+                'owner_agent_id': 'T3-00000000-0000-4000-8000-000000000001',
                 'endpoint': {'host': '127.0.0.1', 'port': 22222},
             }
             prov.sendall((json.dumps(reg) + '\n').encode())
@@ -1654,6 +1655,7 @@ print(json.dumps(claim.release()), flush=True)
                 'prefer_busy': True,
                 'authorized_sides': ['self'],
                 'allowed_runners': ['opsec'],
+                'owner_agent_id': 'T3-00000000-0000-4000-8000-000000000001',
                 'endpoint': {'host': '10.0.0.77', 'port': 22777},
             }
             prov.sendall((json.dumps(reg) + '\n').encode())

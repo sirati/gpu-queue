@@ -11,9 +11,9 @@ pub use gpu_switch_provider::protocol::{
     ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
     ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
     GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
-    PluginTableColumn, ProviderCmd, ProviderEvent, QueueDemand, COLD_START_DEFAULT_SECS,
-    DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER,
-    QUEUED_JOB_HANDOVER_FLOOR_SECS,
+    PluginTableColumn, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
+    COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV,
+    OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -660,6 +660,40 @@ pub enum Request {
         record: Box<crate::switch::rentals::RentalRecord>,
         #[serde(default)]
         overwrite: bool,
+    },
+    /// Host socket only: stop or release an active external GPU rental machine.
+    RentalStop {
+        target: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        grace_secs: Option<u64>,
+    },
+    /// Host socket only: extend the max-runtime deadline of an active external GPU rental machine.
+    RentalExtendDeadline {
+        target: String,
+        #[serde(default)]
+        add_secs: Option<u64>,
+        #[serde(default)]
+        deadline_unix: Option<f64>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Host socket only: extend the idle timeout window of an active external GPU rental machine
+    /// (hard cap 600 seconds / 10 minutes).
+    RentalExtendIdle {
+        target: String,
+        secs: u64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Host socket only: emergency NInfer handover, escalating local running jobs via
+    /// SIGINT -> 60s -> SIGINT -> 30s -> SIGTERM -> 5s -> SIGKILL without touching external jobs.
+    EmergencyNinfer {
+        #[serde(default)]
+        reason: Option<String>,
     },
 }
 

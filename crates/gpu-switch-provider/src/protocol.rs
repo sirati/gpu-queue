@@ -4,6 +4,7 @@
 //! Shared directly between the `gpu-switch` daemon (`gpu-arbiter`) and external GPU provider
 //! clients so wire schemas never drift.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,10 @@ impl JobState {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Whether a job grant is assigned to the local GPU or a registered external GPU.
@@ -751,6 +756,23 @@ pub struct ExternalGpuRegistration {
     /// Optional Unix timestamp when VM/container provisioning started before registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_started_at: Option<f64>,
+    /// Responsible owning agent ID (e.g. `"T3-<thread-uuid>"`) for rental governance & alerts.
+    /// Required (`1..=128` trimmed bytes) whenever `!trusted || billing.is_some()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    /// Optional hard maximum runtime limit (seconds) anchored at machine launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_secs: Option<u64>,
+    /// Optional idle timeout override (seconds). Flexible rentals default to `600`s in
+    /// `gpu-switch`; `Some(0)` explicitly disables auto-idle timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// Optional idle warning lead threshold (seconds, strictly `< idle_timeout_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_secs: Option<u64>,
+    /// Indicates an externally owned runtime that `ReleaseRental` detaches instead of terminating.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_only: bool,
     /// False (default, fail-closed) for untrusted external hosts (rented clouds): only OpSec jobs may run.
     /// True for trusted external hosts owned/controlled by the user: admits both OpSec and non-OpSec jobs.
     #[serde(default)]
@@ -810,6 +832,11 @@ impl ExternalGpuRegistration {
             rented_since: None,
             machine_alias: None,
             provision_started_at: None,
+            owner_agent_id: None,
+            max_runtime_secs: None,
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            observe_only: false,
             trusted: false,
             interruptible: false,
             prefer_busy: true,
@@ -855,6 +882,11 @@ impl ExternalGpuRegistration {
             rented_since: None,
             machine_alias: None,
             provision_started_at: None,
+            owner_agent_id: None,
+            max_runtime_secs: None,
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            observe_only: false,
             trusted: true,
             interruptible: false,
             prefer_busy: true,
@@ -910,6 +942,31 @@ impl ExternalGpuRegistration {
         self
     }
 
+    pub fn with_owner_agent_id(mut self, owner_agent_id: impl Into<String>) -> Self {
+        self.owner_agent_id = Some(owner_agent_id.into());
+        self
+    }
+
+    pub fn with_max_runtime_secs(mut self, max_runtime_secs: Option<u64>) -> Self {
+        self.max_runtime_secs = max_runtime_secs;
+        self
+    }
+
+    pub fn with_idle_timeout_secs(mut self, idle_timeout_secs: Option<u64>) -> Self {
+        self.idle_timeout_secs = idle_timeout_secs;
+        self
+    }
+
+    pub fn with_idle_warn_secs(mut self, idle_warn_secs: Option<u64>) -> Self {
+        self.idle_warn_secs = idle_warn_secs;
+        self
+    }
+
+    pub fn with_observe_only(mut self, observe_only: bool) -> Self {
+        self.observe_only = observe_only;
+        self
+    }
+
     pub fn with_interruptible(mut self, interruptible: bool) -> Self {
         self.interruptible = interruptible;
         self
@@ -950,8 +1007,49 @@ impl ExternalGpuRegistration {
         self
     }
 
-    /// Fail-closed validation for untrusted cloud GPU registrations: rejects `trusted == true`
-    /// or wildcard `"*"` runner permissions.
+    /// Fail-closed rental governance validation enforced on both client SDK and daemon.
+    pub fn validate_governance(&self) -> Result<(), String> {
+        let requires_owner = !self.trusted || self.billing.is_some();
+        match self.owner_agent_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "owner_agent_id for GPU {} must be 1..=128 non-empty printable bytes",
+                        self.gpu_id
+                    ));
+                }
+            }
+            None if requires_owner => {
+                return Err(format!(
+                    "metered or untrusted GPU {} requires a non-empty owner_agent_id (1..=128 bytes)",
+                    self.gpu_id
+                ));
+            }
+            None => {}
+        }
+        if self.max_runtime_secs == Some(0) {
+            return Err(format!(
+                "max_runtime_secs for GPU {} must be >= 1 second (or omitted)",
+                self.gpu_id
+            ));
+        }
+        if let (Some(warn), Some(timeout)) = (self.idle_warn_secs, self.idle_timeout_secs) {
+            if timeout > 0 && warn >= timeout {
+                return Err(format!(
+                    "idle_warn_secs ({warn}) for GPU {} must be strictly less than idle_timeout_secs ({timeout})",
+                    self.gpu_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail-closed validation for untrusted cloud GPU registrations: rejects `trusted == true`,
+    /// wildcard `"*"` runner permissions, missing `owner_agent_id`, or invalid governance timers.
     pub fn validate_untrusted_opsec(&self) -> Result<(), String> {
         validate_gpu_id_token(&self.gpu_id, false)?;
         if self.trusted {
@@ -975,6 +1073,7 @@ impl ExternalGpuRegistration {
         if let Some(ref b) = self.billing {
             b.validate()?;
         }
+        self.validate_governance()?;
         Ok(())
     }
 }
@@ -1253,6 +1352,17 @@ pub struct ClassDemand {
     pub oldest_wait_secs: f64,
 }
 
+/// Reason category carried on [`ProviderEvent::ReleaseRental`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReason {
+    IdleTimeout,
+    MaxRuntime,
+    ManualStop,
+    ForceStop,
+    Emergency,
+}
+
 /// Aggregated external-GPU demand pushed by `gpu-switch` for the provider's side and `watch_runners`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueueDemand {
@@ -1277,6 +1387,13 @@ pub struct QueueDemand {
     pub raw_expected_queued_secs: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub demand_by_class: Vec<ClassDemand>,
+    /// Oldest / highest-priority eligible queued job's non-empty `agent_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_queued_agent_id: Option<String>,
+    /// Normalized `gpu_class` (or `"any"`) -> oldest / highest-priority eligible queued job's
+    /// non-empty `agent_id` for that class.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub demanding_agent_by_class: BTreeMap<String, String>,
 }
 
 impl QueueDemand {
@@ -1346,6 +1463,23 @@ pub enum ProviderEvent {
         raw_expected_queued_secs: f64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         demand_by_class: Vec<ClassDemand>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_queued_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        demanding_agent_by_class: BTreeMap<String, String>,
+    },
+    /// Machine-scoped rental governance / manual teardown instruction sent to the owning provider.
+    ReleaseRental {
+        gpu_id: String,
+        instance_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_ids: Vec<String>,
+        reason_kind: ReleaseReason,
+        reason: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_secs: Option<u64>,
     },
     /// Notifies `watch_ui: true` plugins whether any live viewer (`status --live`) is connected
     /// so plugins only refresh UI tabs while a human is watching (0% idle CPU otherwise).
@@ -1444,6 +1578,24 @@ pub struct ExternalGpuView {
     pub registered_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_telemetry_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_extended_until: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub extension_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_only: bool,
 }
 
 /// Authorized-viewer representation of an active external GPU plugin session in `Status`.
@@ -1497,6 +1649,41 @@ mod tests {
         assert_eq!(reg.gpu_class.as_deref(), Some("b200"));
         assert!(!reg.trusted);
         assert!(reg.verify_on_release);
+        // Fail-closed: missing owner_agent_id on untrusted GPU must be rejected.
+        assert!(reg.validate_untrusted_opsec().is_err());
+
+        // Blank/whitespace-only owner_agent_id must also be rejected.
+        reg.owner_agent_id = Some("   ".into());
+        assert!(reg.validate_untrusted_opsec().is_err());
+
+        // Overlong owner_agent_id (> 128 bytes) must be rejected.
+        reg.owner_agent_id = Some("a".repeat(129));
+        assert!(reg.validate_untrusted_opsec().is_err());
+
+        // Valid owner_agent_id passes.
+        reg = reg.with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+        assert!(reg.validate_untrusted_opsec().is_ok());
+
+        // max_runtime_secs == Some(0) is rejected.
+        reg = reg.with_max_runtime_secs(Some(0));
+        assert!(reg.validate_untrusted_opsec().is_err());
+        reg = reg.with_max_runtime_secs(Some(3600));
+        assert!(reg.validate_untrusted_opsec().is_ok());
+
+        // idle_warn_secs >= idle_timeout_secs is rejected when idle_timeout_secs > 0.
+        reg = reg
+            .with_idle_timeout_secs(Some(120))
+            .with_idle_warn_secs(Some(120));
+        assert!(reg.validate_untrusted_opsec().is_err());
+        reg = reg.with_idle_warn_secs(Some(150));
+        assert!(reg.validate_untrusted_opsec().is_err());
+        reg = reg.with_idle_warn_secs(Some(60));
+        assert!(reg.validate_untrusted_opsec().is_ok());
+
+        // Explicit idle_timeout_secs = Some(0) disables auto-idle timeout.
+        reg = reg
+            .with_idle_timeout_secs(Some(0))
+            .with_idle_warn_secs(Some(60));
         assert!(reg.validate_untrusted_opsec().is_ok());
 
         reg.trusted = true;
@@ -1505,6 +1692,29 @@ mod tests {
         reg.trusted = false;
         reg.allowed_runners = vec!["*".into()];
         assert!(reg.validate_untrusted_opsec().is_err());
+
+        // Trusted unmetered host may omit owner_agent_id, but metered trusted host requires it.
+        let mut trusted = ExternalGpuRegistration::trusted_host(
+            format_gpu_id("lan", "box-1", 0),
+            "lan",
+            "box-1",
+            0,
+            "NVIDIA GeForce RTX 5090",
+            [12, 0],
+            32u64 << 30,
+            serde_json::json!({"host": "10.0.0.5"}),
+        );
+        assert!(trusted.validate_governance().is_ok());
+        trusted.billing = Some(MachineBilling {
+            account: "acc".into(),
+            unit: "USD".into(),
+            cost_per_hour: 1.0,
+            remaining_budget: None,
+            spent: None,
+        });
+        assert!(trusted.validate_governance().is_err());
+        trusted = trusted.with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+        assert!(trusted.validate_governance().is_ok());
     }
 
     #[test]
@@ -1554,10 +1764,32 @@ mod tests {
                     oldest_wait_secs: 5.0,
                 },
             ],
+            top_queued_agent_id: Some("T3-agent-1".into()),
+            demanding_agent_by_class: BTreeMap::from([
+                ("b200".into(), "T3-agent-1".into()),
+                ("rtx_pro_6000".into(), "T3-agent-2".into()),
+            ]),
         };
         let encoded = serde_json::to_string(&demand_ev).unwrap();
         let decoded: ProviderEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, demand_ev);
+
+        // ReleaseRental wire round-trip.
+        let release_ev = ProviderEvent::ReleaseRental {
+            gpu_id: "nebius-b200-node:0".into(),
+            instance_id: "b200-node".into(),
+            gpu_ids: vec![
+                "nebius-b200-node:0".into(),
+                "nebius-b200-node:1".into(),
+            ],
+            reason_kind: ReleaseReason::IdleTimeout,
+            reason: "idle for 120s".into(),
+            force: true,
+            grace_secs: Some(0),
+        };
+        let rel_enc = serde_json::to_string(&release_ev).unwrap();
+        let rel_dec: ProviderEvent = serde_json::from_str(&rel_enc).unwrap();
+        assert_eq!(rel_dec, release_ev);
 
         // Legacy ProviderEvent::Demand wire JSON without calibrated backlog fields decodes cleanly.
         let legacy_json = r#"{"event":"demand","eligible_queued":1,"eligible_running_external":0,"max_vram_bytes":0}"#;
@@ -1577,6 +1809,8 @@ mod tests {
                 estimated_local_backlog_secs: 0.0,
                 raw_expected_queued_secs: 0.0,
                 demand_by_class: Vec::new(),
+                top_queued_agent_id: None,
+                demanding_agent_by_class: BTreeMap::new(),
             }
         );
     }

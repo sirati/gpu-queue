@@ -70,6 +70,9 @@ struct Saved {
     /// Registered external GPUs preserved across smooth daemon restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     external_gpus: Vec<super::external::SavedExternalGpu>,
+    /// Machine-scoped rental governance state preserved across smooth daemon restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rental_gov: Vec<super::rental_gov::MachineGovernance>,
     #[serde(default)]
     external_loss_seq: u64,
     #[serde(default)]
@@ -377,6 +380,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
         card: s.view.card.saved(),
         clusters,
         external_gpus: s.external_gpus.values().map(|g| g.save()).collect(),
+        rental_gov: s.rental_gov.values().cloned().collect(),
         external_loss_seq: s.external_loss_seq,
         machine_aliases: s.machine_aliases.clone(),
         restart_drain: s.restart_drain.clone(),
@@ -797,6 +801,11 @@ fn apply(
             .register_machine(&saved_gpu.provider, &saved_gpu.instance_id, None);
         s.external_gpus
             .insert(gpu_id, super::external::ExternalGpu::restore(saved_gpu, until));
+    }
+    s.rental_gov.clear();
+    for gov in saved.rental_gov {
+        s.rental_gov
+            .insert((gov.provider.clone(), gov.instance_id.clone()), gov);
     }
     for side in saved.sides {
         let jobs = side
@@ -1642,6 +1651,78 @@ mod tests {
             assert_eq!(s.rentals.past_rentals().len(), 3);
             let c = s.rentals.local_counters();
             assert_eq!((c.jobs_ran, c.jobs_succeeded, c.jobs_failed), (4, 2, 2));
+        });
+    }
+
+    #[test]
+    fn rental_gov_state_survives_smooth_daemon_restart() {
+        use crate::protocol::{ExternalGpuRegistration, ExternalGpuState};
+        use tokio::sync::mpsc;
+
+        let (d, dir) = daemon(json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            "nebius-pers:0",
+            "nebius",
+            "pers",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            json!({"host": "10.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-aaaa1111-2222-4333-8444-555555555555")
+        .with_max_runtime_secs(Some(1800))
+        .with_idle_timeout_secs(Some(120))
+        .with_idle_warn_secs(Some(60))
+        .with_provision_started_at(Some(t0))
+        .with_state(ExternalGpuState::Ready);
+
+        d.with(|s| {
+            crate::switch::external::register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            crate::switch::rental_gov::extend_idle(
+                &d,
+                s,
+                Side::Host(1000),
+                "nebius-1",
+                300,
+                Some("prep".into()),
+                t0 + 100.0,
+            )
+            .unwrap();
+            crate::switch::rental_gov::extend_deadline(
+                &d,
+                s,
+                Side::Host(1000),
+                "nebius-1",
+                Some(600),
+                None,
+                None,
+                t0 + 100.0,
+            )
+            .unwrap();
+        });
+        save(&d);
+
+        let (successor, _u) = daemon(json!({ "state_dir": dir.path() }));
+        assert_eq!(restore(&successor), Ok(()));
+        successor.with(|s| {
+            let gov = s
+                .rental_gov
+                .get(&("nebius".into(), "pers".into()))
+                .expect("rental_gov restored across restart");
+            assert_eq!(
+                gov.owner_agent_id.as_deref(),
+                Some("T3-aaaa1111-2222-4333-8444-555555555555")
+            );
+            assert_eq!(gov.launch_at, t0);
+            assert_eq!(gov.deadline_at, Some(t0 + 2400.0));
+            assert_eq!(gov.idle_timeout_secs, Some(120));
+            assert_eq!(gov.idle_warn_secs, Some(60));
+            assert_eq!(gov.idle_extended_until, Some(t0 + 400.0));
+            assert_eq!(gov.extension_count, 1);
+            assert!(gov.ready_observed);
         });
     }
 }

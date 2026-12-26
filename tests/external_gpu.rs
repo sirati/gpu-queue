@@ -99,6 +99,7 @@ fn reg_msg(gpu_id: &str, ordinal: u32, prefer_busy: bool) -> Value {
         "authorized_sides": ["self"],
         "allowed_runners": ["opsec"],
         "allowed_categories": ["test", "benchmark", "accuracy"],
+        "owner_agent_id": "T3-00000000-0000-4000-8000-000000000001",
         "endpoint": {"host": "10.0.0.42", "port": 22000 + ordinal, "cuda_visible_devices": ordinal.to_string()}
     })
 }
@@ -1933,10 +1934,26 @@ fn provider_sdk_session_and_query_demand_cover_v2_lifecycle() {
             [10, 0],
             180u64 << 30,
             json!({"transport": "outbound_phone_home"}),
-        );
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
         bad_wildcard.allowed_runners = vec!["*".into()];
         assert!(matches!(
             session.register_gpu(&bad_wildcard).await,
+            Err(ProviderError::InvalidRegistration(_))
+        ));
+
+        let bad_no_owner = ExternalGpuRegistration::untrusted_opsec(
+            format_gpu_id("gcp", "bad-no-owner", 0),
+            "gcp",
+            "bad-no-owner",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            json!({"transport": "outbound_phone_home"}),
+        );
+        assert!(matches!(
+            session.register_gpu(&bad_no_owner).await,
             Err(ProviderError::InvalidRegistration(_))
         ));
 
@@ -1997,6 +2014,7 @@ fn provider_sdk_session_and_query_demand_cover_v2_lifecycle() {
             180u64 << 30,
             json!({"transport": "outbound_phone_home", "zone": "us-central1-a"}),
         )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
         .with_billing(Some(MachineBilling {
             account: "gcp:us-central1-a".into(),
             unit: "USD".into(),
@@ -2149,6 +2167,7 @@ fn provider_hub_routes_multiple_backends_verifies_cleaning_and_resyncs_across_sw
         96u64 << 30,
         json!({"transport": "single_ssh"}),
     )
+    .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
     .with_verify_on_release(true);
 
     let gcp_gpu_1 = format_gpu_id("gcp", "a4-dyn", 0);
@@ -2162,6 +2181,7 @@ fn provider_hub_routes_multiple_backends_verifies_cleaning_and_resyncs_across_sw
         180u64 << 30,
         json!({"transport": "outbound_phone_home"}),
     )
+    .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
     .with_verify_on_release(false);
 
     let colab_backend = MockBackend::new("colab", Some(vec![colab_reg_1]), "1 G4 warm");
@@ -2330,7 +2350,8 @@ fn provider_hub_routes_multiple_backends_verifies_cleaning_and_resyncs_across_sw
             [12, 0],
             96u64 << 30,
             json!({"transport": "single_ssh"}),
-        );
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
         *colab_backend
             .authoritative_slots
             .as_ref()
@@ -2483,6 +2504,7 @@ fn provider_hub_serializes_per_gpu_callbacks_fifo_and_supports_instance_drain_un
                 180u64 << 30,
                 json!({"transport": "outbound_phone_home", "ordinal": ord}),
             )
+            .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
             .with_verify_on_release(true);
             handle.register_gpu(reg).await.unwrap();
         }
@@ -3369,4 +3391,294 @@ fn rental_ledger_and_unified_display_end_to_end() {
     );
 
     h.run_ok(Who::Host, &["cancel", &local_hold.to_string()]);
+}
+
+#[test]
+fn rental_governance_cli_provider_hub_release_demand_agents_and_emergency_ninfer() {
+    use gpu_arbiter::protocol::Status;
+    use gpu_switch_provider::{
+        format_gpu_id, query_demand, BoxFuture, ExternalGpuBackend, ExternalGpuRegistration,
+        ExternalGpuState, MachineBilling, ProviderHub, ProviderHubConfig, ProviderSessionConfig,
+        ReleaseReason, ReleaseRentalEvent,
+    };
+
+    struct ReleaseRecorder {
+        releases: Mutex<Vec<ReleaseRentalEvent>>,
+    }
+
+    impl ExternalGpuBackend for ReleaseRecorder {
+        fn provider_name(&self) -> &str {
+            "nebius"
+        }
+
+        fn on_release_rental(&self, event: ReleaseRentalEvent) -> BoxFuture<'_, ()> {
+            self.releases.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+    }
+
+    let h = Harness::start("ext-rental-gov", Opts::default());
+    let local_hold = h.submit(Who::Host, &["--exclusive"], &["sleep", "60"]);
+    h.wait_job_state(Who::Host, local_hold, "running");
+
+    // 1. Daemon-level fail-closed validation rejects untrusted registration missing owner_agent_id.
+    {
+        let (mut p, _) = ProviderSession::open(&h, Who::Host);
+        let mut missing_owner = reg_msg("vast-no-owner:0", 0, true);
+        missing_owner.as_object_mut().unwrap().remove("owner_agent_id");
+        let ack = p.cmd(&missing_owner);
+        assert_eq!(ack["ok"], false, "missing owner_agent_id must be rejected: {ack}");
+        assert!(
+            ack["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("owner_agent_id"),
+            "{ack}"
+        );
+    }
+
+    // 2. Submit two external-only queued jobs with distinct agent IDs -> push demand AND query_demand
+    //    both report identical `top_queued_agent_id` and `demanding_agent_by_class`.
+    let q_b200 = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "test",
+            "--gpu-class",
+            "b200",
+            "--priority",
+            "max5",
+            "--agent",
+            "T3-aaaa1111-0000-4000-8000-000000000001",
+            "--kernel-name",
+            "gemm",
+            "--measurement-cell",
+            "NONE",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    let q_any = h.submit(
+        Who::Host,
+        &[
+            "--exclusive",
+            "--category",
+            "eval",
+            "--agent",
+            "T3-bbbb2222-0000-4000-8000-000000000002",
+            "--kernel-name",
+            "eval_kern",
+            "--measurement-cell",
+            "NONE",
+            "--opsec",
+            "--external-only",
+        ],
+        &["sleep", "30"],
+    );
+    h.wait_job_state(Who::Host, q_b200, "queued");
+    h.wait_job_state(Who::Host, q_any, "queued");
+
+    let backend = Arc::new(ReleaseRecorder {
+        releases: Mutex::new(Vec::new()),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mut hub = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(h.sock(Who::Host), "opsec")
+                .watch_opsec()
+                .enforce_untrusted_registrations(true),
+        ));
+        hub.add_backend(Arc::clone(&backend) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle = hub.handle();
+        let shutdown = hub.shutdown_handle();
+        let mut connected_rx = handle.connected_watch();
+        let mut demand_rx = handle.demand_watch();
+        let hub_task = tokio::spawn(hub.run());
+
+        tokio::time::timeout(T, async {
+            while !*connected_rx.borrow() {
+                connected_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub connected");
+
+        tokio::time::timeout(T, async {
+            loop {
+                if let Some(d) = demand_rx.borrow().clone() {
+                    if d.eligible_queued == 2
+                        && d.top_queued_agent_id.as_deref()
+                            == Some("T3-aaaa1111-0000-4000-8000-000000000001")
+                    {
+                        assert_eq!(
+                            d.demanding_agent_by_class.get("b200").map(String::as_str),
+                            Some("T3-aaaa1111-0000-4000-8000-000000000001")
+                        );
+                        assert_eq!(
+                            d.demanding_agent_by_class.get("any").map(String::as_str),
+                            Some("T3-bbbb2222-0000-4000-8000-000000000002")
+                        );
+                        break;
+                    }
+                }
+                demand_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("demand push with agent attribution");
+
+        let one_shot = query_demand(h.sock(Who::Host), &["opsec".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            one_shot.top_queued_agent_id.as_deref(),
+            Some("T3-aaaa1111-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            one_shot.demanding_agent_by_class.get("b200").map(String::as_str),
+            Some("T3-aaaa1111-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            one_shot.demanding_agent_by_class.get("any").map(String::as_str),
+            Some("T3-bbbb2222-0000-4000-8000-000000000002")
+        );
+
+        // 3. Register a 2-GPU Nebius B200 rental with governance settings; q_b200 runs on :0, q_any on :1.
+        let g0 = format_gpu_id("nebius", "b200-gov", 0);
+        let g1 = format_gpu_id("nebius", "b200-gov", 1);
+        for (ord, gid) in [(0u32, &g0), (1u32, &g1)] {
+            let reg = ExternalGpuRegistration::untrusted_opsec(
+                gid.clone(),
+                "nebius",
+                "b200-gov",
+                ord,
+                "NVIDIA B200",
+                [10, 0],
+                180u64 << 30,
+                json!({"host": "10.0.1.9", "ordinal": ord}),
+            )
+            .with_owner_agent_id("T3-aaaa1111-0000-4000-8000-000000000001")
+            .with_max_runtime_secs(Some(3600))
+            .with_idle_timeout_secs(Some(120))
+            .with_idle_warn_secs(Some(60))
+            .with_billing(Some(MachineBilling {
+                account: "nebius-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 16.0,
+                remaining_budget: Some(200.0),
+                spent: Some(1.0),
+            }));
+            handle.register_gpu(reg).await.unwrap();
+        }
+        h.wait_job_state(Who::Host, q_b200, "running");
+        h.wait_job_state(Who::Host, q_any, "running");
+
+        // Verify ExternalGpuView exposes governance fields.
+        let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let view0 = st.external_gpus.iter().find(|g| g.gpu_id == g0).unwrap();
+        assert_eq!(
+            view0.owner_agent_id.as_deref(),
+            Some("T3-aaaa1111-0000-4000-8000-000000000001")
+        );
+        assert_eq!(view0.max_runtime_secs, Some(3600));
+        assert!(view0.deadline_at.is_some());
+        assert_eq!(view0.idle_timeout_secs, Some(120));
+        assert_eq!(view0.idle_warn_secs, Some(60));
+        let orig_deadline = view0.deadline_at.unwrap();
+
+        // 4. Exercise CLI `gpu-run rental extend-idle` (reject 601 & 0, accept 300) and `extend-deadline`.
+        let bad_ext = h.run(Who::Host, &["rental", "extend-idle", "nebius-1", "--secs", "601"]);
+        assert!(!bad_ext.status.success());
+        let bad_ext0 = h.run(Who::Host, &["rental", "extend-idle", "nebius-1", "--secs", "0"]);
+        assert!(!bad_ext0.status.success());
+        h.run_ok(
+            Who::Host,
+            &[
+                "rental",
+                "extend-idle",
+                "nebius-1",
+                "--secs",
+                "300",
+                "--reason",
+                "compiling kernel",
+            ],
+        );
+        h.run_ok(
+            Who::Host,
+            &[
+                "rental",
+                "extend-deadline",
+                "nebius-1",
+                "--secs",
+                "900",
+                "--reason",
+                "longer run",
+            ],
+        );
+
+        let st2: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let view0_after = st2.external_gpus.iter().find(|g| g.gpu_id == g0).unwrap();
+        assert_eq!(view0_after.extension_count, 1);
+        assert!(view0_after.idle_extended_until.is_some());
+        assert!(view0_after.deadline_at.unwrap() >= orig_deadline + 899.0);
+
+        // Container socket MUST be refused for rental governance and emergency-ninfer.
+        let cont_stop = h.run(Who::Cont, &["rental", "stop", "nebius-1"]);
+        assert!(!cont_stop.status.success());
+        let cont_emerg = h.run(Who::Cont, &["emergency-ninfer"]);
+        assert!(!cont_emerg.status.success());
+
+        // 5. `gpu-run emergency-ninfer` kills local_hold (via SIGINT at t=0) while leaving external jobs running!
+        let emerg_out = h.run_ok(
+            Who::Host,
+            &["emergency-ninfer", "--reason", "unacked emergency"],
+        );
+        assert!(emerg_out.contains("emergency NInfer handover"), "{emerg_out}");
+        h.wait_job_state(Who::Host, local_hold, "killed");
+        // External jobs on nebius-1 remain running!
+        assert_eq!(h.job(Who::Host, q_b200)["state"], "running");
+        assert_eq!(h.job(Who::Host, q_any)["state"], "running");
+
+        // 6. `gpu-run rental stop nebius-1 --force --reason "done"` marks BOTH sibling slots Draining
+        //    and routes ONE deduplicated ReleaseRental to ReleaseRecorder::on_release_rental!
+        h.run_ok(
+            Who::Host,
+            &["rental", "stop", "nebius-1", "--force", "--reason", "done"],
+        );
+        let deadline = Instant::now() + T;
+        loop {
+            if !backend.releases.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for on_release_rental");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rels = backend.releases.lock().unwrap().clone();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].gpu_id, g0);
+        assert_eq!(rels[0].instance_id, "b200-gov");
+        assert_eq!(rels[0].gpu_ids, vec![g0.clone(), g1.clone()]);
+        assert_eq!(rels[0].reason_kind, ReleaseReason::ForceStop);
+        assert!(rels[0].force);
+        assert_eq!(rels[0].grace_secs, Some(0));
+
+        let st3: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        for gid in [&g0, &g1] {
+            let g = st3.external_gpus.iter().find(|g| g.gpu_id == *gid).unwrap();
+            assert_eq!(g.state, ExternalGpuState::Draining);
+        }
+
+        h.run_ok(Who::Host, &["cancel", &q_b200.to_string()]);
+        h.run_ok(Who::Host, &["cancel", &q_any.to_string()]);
+        shutdown.shutdown();
+        hub_task.await.unwrap().unwrap();
+    });
 }

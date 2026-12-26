@@ -2679,6 +2679,15 @@ mod tests {
             note: Some("spot".into()),
             registered_at: rented_at,
             last_telemetry_at: Some(rented_at + 5.0),
+            owner_agent_id: None,
+            max_runtime_secs: None,
+            deadline_at: None,
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            idle_since: None,
+            idle_extended_until: None,
+            extension_count: 0,
+            observe_only: false,
         });
         // Owned unmetered trusted remote host (billing: None).
         s.external_gpus.push(ExternalGpuView {
@@ -2724,6 +2733,15 @@ mod tests {
             note: None,
             registered_at: rented_at,
             last_telemetry_at: Some(rented_at + 5.0),
+            owner_agent_id: None,
+            max_runtime_secs: None,
+            deadline_at: None,
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            idle_since: None,
+            idle_extended_until: None,
+            extension_count: 0,
+            observe_only: false,
         });
         s.external_plugins.push(ExternalPluginView {
             plugin: "opsec".into(),

@@ -97,6 +97,16 @@ usage: gpu-run [--socket PATH] COMMAND
                                  prints one job per line, as status ID --json does
   switch-gpu                     stop NInfer and hand the GPU to the queued work
   switch-ninfer                  hold the line, let resident jobs finish, start NInfer
+  emergency-ninfer [--reason TEXT] [--wait]
+                                 host side: emergency NInfer handover, escalating local running
+                                 jobs via SIGINT -> 60s -> SIGINT -> 30s -> SIGTERM -> 5s -> SIGKILL
+                                 without touching external GPU jobs (--wait blocks until SERVING)
+  rental stop TARGET [--force] [--grace SECS] [--reason TEXT]
+                                 host side: drain and release an active rented GPU machine
+  rental extend-deadline TARGET (--secs N | --until UNIX) [--reason TEXT]
+                                 host side: push back a rented GPU machine's max-runtime deadline
+  rental extend-idle TARGET --secs N [--reason TEXT]
+                                 host side: extend an idle rental window (hard cap 600s / 10 min)
   wait ID [--report]             block until job ID ends; exit with its exit code
                                  (--report: print how it went, with its log's end on failure)
   logs ID [-f]                   print (or follow) the job's combined stdout/stderr
@@ -190,6 +200,8 @@ fn main() -> ExitCode {
         cli::GPUS => gpus_cmd(&socket, &rest_str),
         cli::SWITCH_GPU if rest.is_empty() => simple(&socket, Request::SwitchGpu),
         cli::SWITCH_NINFER if rest.is_empty() => simple(&socket, Request::SwitchNinfer),
+        cli::EMERGENCY_NINFER => emergency_ninfer_cmd(&socket, &rest_str),
+        cli::RENTAL => rental_cmd(&socket, &rest_str),
         cli::WAIT => {
             let (id, report) = match rest_str.as_slice() {
                 [id] => (id, false),
@@ -280,6 +292,219 @@ fn simple(socket: &Path, req: Request) -> Result<ExitCode, String> {
         println!("{m}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn parse_rental_request(args: &[String]) -> Result<Request, String> {
+    let Some((action, rest)) = args.split_first() else {
+        return Err(
+            "usage: gpu-run rental (stop|extend-deadline|extend-idle) TARGET [OPTIONS]".into(),
+        );
+    };
+    match action.as_str() {
+        cli::RENTAL_STOP => {
+            let mut target: Option<String> = None;
+            let mut force = false;
+            let mut grace_secs: Option<u64> = None;
+            let mut reason: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                match a {
+                    cli::FORCE => force = true,
+                    cli::GRACE => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--grace needs a number of seconds")?;
+                        grace_secs = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("--grace needs whole seconds, not {v:?}"))?,
+                        );
+                    }
+                    cli::REASON => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--reason needs text")?;
+                        reason = Some(v.clone());
+                    }
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    pos => {
+                        if target.is_some() {
+                            return Err(format!("unexpected extra argument {pos:?}"));
+                        }
+                        target = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let target =
+                target.ok_or("usage: gpu-run rental stop TARGET [--force] [--grace SECS] [--reason TEXT]")?;
+            Ok(Request::RentalStop {
+                target,
+                reason,
+                force,
+                grace_secs,
+            })
+        }
+        cli::RENTAL_EXTEND_DEADLINE => {
+            let mut target: Option<String> = None;
+            let mut add_secs: Option<u64> = None;
+            let mut deadline_unix: Option<f64> = None;
+            let mut reason: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                match a {
+                    cli::SECS => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--secs needs positive whole seconds")?;
+                        add_secs = Some(seconds(v)?);
+                    }
+                    cli::UNTIL => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--until needs a Unix timestamp")?;
+                        let ts = v
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|u| u.is_finite() && *u > 0.0)
+                            .ok_or_else(|| format!("--until needs a positive Unix timestamp, not {v:?}"))?;
+                        deadline_unix = Some(ts);
+                    }
+                    cli::REASON => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--reason needs text")?;
+                        reason = Some(v.clone());
+                    }
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    pos => {
+                        if target.is_some() {
+                            return Err(format!("unexpected extra argument {pos:?}"));
+                        }
+                        target = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let target = target.ok_or(
+                "usage: gpu-run rental extend-deadline TARGET (--secs N | --until UNIX) [--reason TEXT]",
+            )?;
+            if add_secs.is_some() == deadline_unix.is_some() {
+                return Err("specify exactly one of --secs N or --until UNIX".into());
+            }
+            Ok(Request::RentalExtendDeadline {
+                target,
+                add_secs,
+                deadline_unix,
+                reason,
+            })
+        }
+        cli::RENTAL_EXTEND_IDLE => {
+            let mut target: Option<String> = None;
+            let mut secs_opt: Option<u64> = None;
+            let mut reason: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                match a {
+                    cli::SECS => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--secs needs a number of seconds (1..=600)")?;
+                        secs_opt = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("--secs needs whole seconds (1..=600), not {v:?}"))?,
+                        );
+                    }
+                    cli::REASON => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--reason needs text")?;
+                        reason = Some(v.clone());
+                    }
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    pos => {
+                        if target.is_some() {
+                            return Err(format!("unexpected extra argument {pos:?}"));
+                        }
+                        target = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let target = target.ok_or(
+                "usage: gpu-run rental extend-idle TARGET --secs N [--reason TEXT]",
+            )?;
+            let secs = secs_opt
+                .ok_or("usage: gpu-run rental extend-idle TARGET --secs N [--reason TEXT]")?;
+            Ok(Request::RentalExtendIdle {
+                target,
+                secs,
+                reason,
+            })
+        }
+        other => Err(format!(
+            "unknown rental subcommand {other:?}; expected stop, extend-deadline, or extend-idle"
+        )),
+    }
+}
+
+fn rental_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let req = parse_rental_request(args)?;
+    simple(socket, req)
+}
+
+fn parse_emergency_ninfer_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+    let mut reason: Option<String> = None;
+    let mut wait = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            cli::REASON => {
+                i += 1;
+                let v = args.get(i).ok_or("--reason needs text")?;
+                reason = Some(v.clone());
+            }
+            cli::WAIT_FLAG => wait = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 1;
+    }
+    Ok((reason, wait))
+}
+
+fn emergency_ninfer_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    let (reason, wait) = parse_emergency_ninfer_args(args)?;
+    let reply = checked(request(socket, &Request::EmergencyNinfer { reason })?)?;
+    if let Some(m) = reply.message {
+        println!("{m}");
+    }
+    let mut serve = reply.serve;
+    if !wait {
+        if let Some(s) = serve {
+            println!("{}", s.phase);
+            println!(
+                "{}",
+                profile_line(s.profile_current.as_deref(), s.profile_pending.as_deref())
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    loop {
+        if let Some(ref s) = serve {
+            match s.phase.as_str() {
+                "SERVING" => {
+                    println!("{}", s.phase);
+                    println!(
+                        "{}",
+                        profile_line(s.profile_current.as_deref(), s.profile_pending.as_deref())
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "FAILED" | "OFF" => {
+                    return Err(format!("emergency-ninfer ended in phase {}", s.phase));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let st = checked(request(socket, &Request::ServeStatus)?)?;
+        serve = st.serve;
+    }
 }
 
 /// For the host user: the daemon's message (phase words only), the phase,
@@ -1936,5 +2161,82 @@ mod tests {
         assert!(pct.allow_local);
         assert!(pct.allow_external);
         assert_eq!(pct.allowed_gpu_classes, vec!["rtx_pro_6000".to_string()]);
+    }
+
+    #[test]
+    fn rental_and_emergency_ninfer_cli_parsers_work() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+
+        let stop = parse_rental_request(&s(&[
+            "stop",
+            "colab-1",
+            "--force",
+            "--grace",
+            "0",
+            "--reason",
+            "done",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            stop,
+            Request::RentalStop {
+                ref target,
+                ref reason,
+                force: true,
+                grace_secs: Some(0),
+            } if target == "colab-1" && reason.as_deref() == Some("done")
+        ));
+
+        let dl = parse_rental_request(&s(&[
+            "extend-deadline",
+            "nebius-1",
+            "--secs",
+            "1800",
+            "--reason",
+            "more epochs",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            dl,
+            Request::RentalExtendDeadline {
+                ref target,
+                add_secs: Some(1800),
+                deadline_unix: None,
+                ref reason,
+            } if target == "nebius-1" && reason.as_deref() == Some("more epochs")
+        ));
+
+        assert!(parse_rental_request(&s(&[
+            "extend-deadline",
+            "nebius-1",
+            "--secs",
+            "600",
+            "--until",
+            "1900000000",
+        ]))
+        .is_err());
+
+        let idle = parse_rental_request(&s(&[
+            "extend-idle",
+            "colab-1",
+            "--secs",
+            "300",
+            "--reason",
+            "checkpointing",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            idle,
+            Request::RentalExtendIdle {
+                ref target,
+                secs: 300,
+                ref reason,
+            } if target == "colab-1" && reason.as_deref() == Some("checkpointing")
+        ));
+
+        let (why, wait) =
+            parse_emergency_ninfer_args(&s(&["--reason", "t3 escalation", "--wait"])).unwrap();
+        assert_eq!(why.as_deref(), Some("t3 escalation"));
+        assert!(wait);
     }
 }

@@ -16,7 +16,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::backend::{ExternalGpuBackend, JobAssignedEvent, JobReleasedEvent, JobSignalEvent};
+use crate::backend::{
+    ExternalGpuBackend, JobAssignedEvent, JobReleasedEvent, JobSignalEvent, ReleaseRentalEvent,
+};
 use crate::error::ProviderError;
 use crate::protocol::{
     ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalJobEvent,
@@ -541,6 +543,29 @@ impl ProviderHub {
         self.shared.backends.lock().unwrap().get(&owner).cloned()
     }
 
+    fn backend_for_release(&self, ev: &ReleaseRentalEvent) -> Option<Arc<dyn ExternalGpuBackend>> {
+        let owner = {
+            let guard = self.shared.inner.lock().unwrap();
+            guard
+                .gpu_owner
+                .get(&ev.gpu_id)
+                .cloned()
+                .or_else(|| {
+                    ev.gpu_ids
+                        .iter()
+                        .find_map(|id| guard.gpu_owner.get(id).cloned())
+                })
+                .or_else(|| {
+                    guard
+                        .tracked_slots
+                        .values()
+                        .find(|slot| slot.registration.instance_id == ev.instance_id)
+                        .map(|slot| slot.registration.provider.clone())
+                })
+        }?;
+        self.shared.backends.lock().unwrap().get(&owner).cloned()
+    }
+
     /// Runs the connect / resync / event-dispatch / reconnect loop until shutdown is signalled.
     pub async fn run(self) -> Result<(), ProviderError> {
         let mut shutdown_rx = self.shared.shutdown_rx.clone();
@@ -661,6 +686,19 @@ impl ProviderHub {
                                         gpu_id,
                                         backend,
                                         GpuSlotEvent::Signal(ev),
+                                        &mut gpu_queues,
+                                        &mut tasks,
+                                        &handle,
+                                    );
+                                }
+                            }
+                            Some(ProviderPushEvent::ReleaseRental(ev)) => {
+                                if let Some(backend) = self.backend_for_release(&ev) {
+                                    let gpu_id = ev.gpu_id.clone();
+                                    dispatch_gpu_slot_event(
+                                        gpu_id,
+                                        backend,
+                                        GpuSlotEvent::ReleaseRental(ev),
                                         &mut gpu_queues,
                                         &mut tasks,
                                         &handle,
@@ -920,6 +958,7 @@ enum GpuSlotEvent {
     Assigned(JobAssignedEvent),
     Released(JobReleasedEvent),
     Signal(JobSignalEvent),
+    ReleaseRental(ReleaseRentalEvent),
 }
 
 /// Enqueues a per-`gpu_id` event onto a dedicated FIFO worker task so `JobAssigned`, `JobSignal`,
@@ -955,6 +994,7 @@ fn dispatch_gpu_slot_event(
             match ev {
                 GpuSlotEvent::Assigned(ev) => backend.on_job_assigned(ev).await,
                 GpuSlotEvent::Signal(ev) => backend.on_job_signal(ev).await,
+                GpuSlotEvent::ReleaseRental(ev) => backend.on_release_rental(ev).await,
                 GpuSlotEvent::Released(ev) => {
                     let gpu_id = ev.gpu_id.clone();
                     if let Some(next_state) = backend.on_job_released(ev).await {
@@ -968,4 +1008,199 @@ fn dispatch_gpu_slot_event(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BoxFuture;
+    use crate::protocol::{ProviderCmd, ProviderEvent, ReleaseReason, EXTERNAL_GPU_PROTOCOL};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    struct RecordingBackend {
+        name: String,
+        releases: StdMutex<Vec<ReleaseRentalEvent>>,
+    }
+
+    impl ExternalGpuBackend for RecordingBackend {
+        fn provider_name(&self) -> &str {
+            &self.name
+        }
+
+        fn on_release_rental(&self, event: ReleaseRentalEvent) -> BoxFuture<'_, ()> {
+            self.releases.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_hub_routes_release_rental_by_gpu_id_gpu_ids_and_instance_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-switch-provider-hub-release-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("hub.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (server_ready_tx, mut server_ready_rx) = mpsc::unbounded_channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hs = serde_json::json!({
+                "ok": true,
+                "external_gpu_protocol": EXTERNAL_GPU_PROTOCOL,
+            });
+            w.write_all(format!("{hs}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            // Ack two register_gpu commands.
+            for _ in 0..2 {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                let cmd: ProviderCmd = serde_json::from_str(line.trim()).unwrap();
+                let gpu_id = match cmd {
+                    ProviderCmd::RegisterGpu(reg) => Some(reg.gpu_id),
+                    _ => None,
+                };
+                let ack = ProviderEvent::Ack {
+                    op: "register_gpu".into(),
+                    gpu_id,
+                    ok: true,
+                    error: None,
+                };
+                w.write_all(format!("{}\n", serde_json::to_string(&ack).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            w.flush().await.unwrap();
+            let _ = server_ready_tx.send(());
+
+            // 1. Direct gpu_id route to colab backend.
+            let ev1 = ProviderEvent::ReleaseRental {
+                gpu_id: "colab-g4:0".into(),
+                instance_id: "g4".into(),
+                gpu_ids: vec!["colab-g4:0".into()],
+                reason_kind: ReleaseReason::IdleTimeout,
+                reason: "idle 600s".into(),
+                force: true,
+                grace_secs: Some(0),
+            };
+            // 2. Fallback via gpu_ids to nebius backend.
+            let ev2 = ProviderEvent::ReleaseRental {
+                gpu_id: "nebius-b200:99".into(),
+                instance_id: "other".into(),
+                gpu_ids: vec!["nebius-b200:0".into()],
+                reason_kind: ReleaseReason::MaxRuntime,
+                reason: "max runtime reached".into(),
+                force: false,
+                grace_secs: Some(60),
+            };
+            // 3. Fallback via instance_id to nebius backend.
+            let ev3 = ProviderEvent::ReleaseRental {
+                gpu_id: "unknown:0".into(),
+                instance_id: "b200-inst".into(),
+                gpu_ids: Vec::new(),
+                reason_kind: ReleaseReason::ManualStop,
+                reason: "manual stop".into(),
+                force: false,
+                grace_secs: Some(30),
+            };
+            for ev in [ev1, ev2, ev3] {
+                w.write_all(format!("{}\n", serde_json::to_string(&ev).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let colab = Arc::new(RecordingBackend {
+            name: "colab".into(),
+            releases: StdMutex::new(Vec::new()),
+        });
+        let nebius = Arc::new(RecordingBackend {
+            name: "nebius".into(),
+            releases: StdMutex::new(Vec::new()),
+        });
+
+        let mut hub = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(&sock, "opsec").enforce_untrusted_registrations(true),
+        ));
+        hub.add_backend(Arc::clone(&colab) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        hub.add_backend(Arc::clone(&nebius) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle = hub.handle();
+        let shutdown = hub.shutdown_handle();
+        let mut conn_rx = handle.connected_watch();
+        let task = tokio::spawn(hub.run());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*conn_rx.borrow() {
+                conn_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let reg_colab = ExternalGpuRegistration::untrusted_opsec(
+            "colab-g4:0",
+            "colab",
+            "g4",
+            0,
+            "NVIDIA RTX PRO 6000",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": "10.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+        let reg_nebius = ExternalGpuRegistration::untrusted_opsec(
+            "nebius-b200:0",
+            "nebius",
+            "b200-inst",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            serde_json::json!({"host": "10.0.0.2"}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+        handle.register_gpu(reg_colab).await.unwrap();
+        handle.register_gpu(reg_nebius).await.unwrap();
+        let _ = server_ready_rx.recv().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let c_len = colab.releases.lock().unwrap().len();
+            let n_len = nebius.releases.lock().unwrap().len();
+            if c_len == 1 && n_len == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ReleaseRental routing: colab={c_len} nebius={n_len}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let c_evs = colab.releases.lock().unwrap().clone();
+        let n_evs = nebius.releases.lock().unwrap().clone();
+        assert_eq!(c_evs[0].reason_kind, ReleaseReason::IdleTimeout);
+        assert!(c_evs[0].force);
+        assert_eq!(n_evs[0].reason_kind, ReleaseReason::MaxRuntime);
+        assert_eq!(n_evs[0].grace_secs, Some(60));
+        assert_eq!(n_evs[1].reason_kind, ReleaseReason::ManualStop);
+        assert_eq!(n_evs[1].instance_id, "b200-inst");
+
+        shutdown.shutdown();
+        task.await.unwrap().unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
 }

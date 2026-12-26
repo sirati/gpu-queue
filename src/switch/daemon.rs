@@ -279,6 +279,12 @@ impl Drop for LiveWatch {
     }
 }
 
+/// Returns the shortest upcoming daemon timer deadline (currently from machine-scoped rental
+/// governance) so `daemon::run` wakes promptly without busy polling.
+fn next_deadline(s: &State, now_ts: f64) -> Option<Duration> {
+    super::rental_gov::next_deadline(s, now_ts)
+}
+
 pub async fn run(d: Arc<Daemon>) {
     let mut rx = d.subscribe();
     let fast_tick = Duration::from_millis(100);
@@ -299,7 +305,7 @@ pub async fn run(d: Arc<Daemon>) {
                         || j.state == JobState::Stopping
                         || j.detached().is_some()
                 });
-            if needs_fast {
+            let mut wait = if needs_fast {
                 fast_tick
             } else if s.queue_empty()
                 && s.all_running().next().is_none()
@@ -309,7 +315,11 @@ pub async fn run(d: Arc<Daemon>) {
                 idle_tick
             } else {
                 steady_tick
+            };
+            if let Some(deadline_wait) = next_deadline(s, now_unix()) {
+                wait = wait.min(deadline_wait.max(Duration::from_millis(25)));
             }
+            wait
         });
         let _ = tokio::time::timeout(wait, rx.changed()).await;
     }
@@ -575,6 +585,7 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     }
     schedule_at(d, s, now);
     super::durable::reconcile(d, s, now);
+    super::rental_gov::tick(d, s, now_unix());
 }
 
 fn start_ninfer(d: &Daemon, s: &mut State) {
@@ -8879,6 +8890,11 @@ mod tests {
                             rented_since: None,
                             machine_alias: None,
                             provision_started_at: None,
+                            owner_agent_id: Some("T3-00000000-0000-4000-8000-000000000001".into()),
+                            max_runtime_secs: None,
+                            idle_timeout_secs: None,
+                            idle_warn_secs: None,
+                            observe_only: false,
                             trusted: false,
                             interruptible: false,
                             prefer_busy: true,
@@ -9114,6 +9130,11 @@ mod tests {
                             rented_since: None,
                             machine_alias: None,
                             provision_started_at: None,
+                            owner_agent_id: Some("T3-00000000-0000-4000-8000-000000000001".into()),
+                            max_runtime_secs: None,
+                            idle_timeout_secs: None,
+                            idle_warn_secs: None,
+                            observe_only: false,
                             trusted: false,
                             interruptible: false,
                             prefer_busy: false,
@@ -9276,7 +9297,8 @@ mod tests {
                         [12, 0],
                         96 * GIB,
                         serde_json::json!({"host": format!("{inst}.internal"), "port": 22000 + ord}),
-                    );
+                    )
+                    .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
                     reg.verify_on_release = false;
                     reg
                 };

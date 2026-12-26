@@ -125,7 +125,7 @@ impl RentalRegistration {
             registered_at: Some(registered_at),
             state: reg.state,
             note: reg.note.clone(),
-            owner_agent_id: None,
+            owner_agent_id: reg.owner_agent_id.clone(),
         }
     }
 }

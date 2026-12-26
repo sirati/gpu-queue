@@ -9,6 +9,7 @@ use std::pin::Pin;
 
 use crate::protocol::{
     ExternalGpuRegistration, ExternalGpuState, ExternalJobSignal, JobState, Mode, QueueDemand,
+    ReleaseReason,
 };
 
 /// Object-safe boxed future alias used by [`ExternalGpuBackend`] (zero proc-macro dependencies).
@@ -41,6 +42,18 @@ pub struct JobSignalEvent {
     pub handle: String,
     pub signal: ExternalJobSignal,
     pub reason: String,
+}
+
+/// Delivered when `gpu-switch` instructs a provider to stop or release a rented machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseRentalEvent {
+    pub gpu_id: String,
+    pub instance_id: String,
+    pub gpu_ids: Vec<String>,
+    pub reason_kind: ReleaseReason,
+    pub reason: String,
+    pub force: bool,
+    pub grace_secs: Option<u64>,
 }
 
 /// Uniform API implemented by every external GPU provider backend.
@@ -84,6 +97,12 @@ pub trait ExternalGpuBackend: Send + Sync + 'static {
     /// Called when `gpu-switch` relays a control signal (`yield`, `cancel`, or `kill`) for a job
     /// running on one of this backend's registered GPUs.
     fn on_job_signal(&self, _event: JobSignalEvent) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Called when `gpu-switch` requests teardown or detachment of a rented machine
+    /// (idle timeout, max runtime deadline, manual/force stop, or emergency).
+    fn on_release_rental(&self, _event: ReleaseRentalEvent) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 

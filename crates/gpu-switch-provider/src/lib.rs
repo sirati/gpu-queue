@@ -20,6 +20,7 @@ pub mod session;
 
 pub use backend::{
     BoxFuture, ExternalGpuBackend, JobAssignedEvent, JobReleasedEvent, JobSignalEvent,
+    ReleaseRentalEvent,
 };
 pub use error::ProviderError;
 pub use hub::{ProviderHub, ProviderHubConfig, ProviderHubHandle, ProviderHubShutdown};
@@ -31,7 +32,7 @@ pub use protocol::{
     ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
     ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
     JobState, MachineBilling, Mode, PluginAlign, PluginTabView, PluginTableColumn, ProviderCmd,
-    ProviderEvent, QueueDemand, COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH,
+    ProviderEvent, QueueDemand, ReleaseReason, COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH,
     EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 pub use session::{

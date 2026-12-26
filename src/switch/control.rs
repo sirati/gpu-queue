@@ -458,6 +458,85 @@ async fn connection(
                     Reply::error("record_historical_rental is only allowed on the host socket")
                 }
             },
+            Request::RentalStop {
+                target,
+                reason,
+                force,
+                grace_secs,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::rental_gov::stop_machine(
+                        &d,
+                        s,
+                        side,
+                        &target,
+                        reason,
+                        force,
+                        grace_secs,
+                        now_unix(),
+                    ) {
+                        Ok(msg) => Reply::message(msg),
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("rental_stop is only allowed on the host socket")
+                }
+            },
+            Request::RentalExtendDeadline {
+                target,
+                add_secs,
+                deadline_unix,
+                reason,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::rental_gov::extend_deadline(
+                        &d,
+                        s,
+                        side,
+                        &target,
+                        add_secs,
+                        deadline_unix,
+                        reason,
+                        now_unix(),
+                    ) {
+                        Ok(msg) => Reply::message(msg),
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("rental_extend_deadline is only allowed on the host socket")
+                }
+            },
+            Request::RentalExtendIdle {
+                target,
+                secs,
+                reason,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::rental_gov::extend_idle(
+                        &d,
+                        s,
+                        side,
+                        &target,
+                        secs,
+                        reason,
+                        now_unix(),
+                    ) {
+                        Ok(msg) => Reply::message(msg),
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("rental_extend_idle is only allowed on the host socket")
+                }
+            },
+            Request::EmergencyNinfer { reason } => match side {
+                Side::Host(_) => d.update(|s| emergency_ninfer(&d, s, reason)),
+                Side::Container => {
+                    Reply::error("emergency_ninfer is only allowed on the host socket")
+                }
+            },
         };
         if write_line(&mut w, &reply).await.is_err() {
             return;
@@ -707,6 +786,54 @@ fn switch_ninfer(s: &mut State) -> Reply {
         "{on}switching to NInfer: it starts once the {resident} GPU-resident job(s) finish; \
          {queued} queued keep their order ({NINFER_FRONT_GUARANTEE})"
     ))
+}
+
+/// Host-only emergency NInfer handover: forces `serve_wanted = true`, `switch_to_ninfer = true`,
+/// moves queued NInfer to the front, and schedules 4-step signal escalation
+/// (`SIGINT -> 60s -> SIGINT -> 30s -> SIGTERM -> 5s -> SIGKILL`) on every active local job
+/// while leaving external GPU jobs untouched.
+fn emergency_ninfer(d: &Daemon, s: &mut State, reason: Option<String>) -> Reply {
+    let why = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("emergency NInfer handover");
+    let end_msg = format!("emergency-ninfer: {why}");
+    s.serve_wanted = true;
+    s.switch_to_ninfer = true;
+    s.switch_requested = false;
+    s.ninfer.retry_at = None;
+    if s.ninfer.phase == NPhase::Queued {
+        s.ninfer.key = Placement { class: 0, ns: 0 };
+    }
+    let steps = [
+        (Duration::ZERO, Sig::Int),
+        (Duration::from_secs(60), Sig::Int),
+        (Duration::from_secs(30), Sig::Term),
+        (Duration::from_secs(5), Sig::Kill),
+    ];
+    let mut signaled = 0usize;
+    for side in s.sides.values_mut() {
+        for job in side.jobs.values_mut() {
+            if !job.is_external() && matches!(job.state, JobState::Running | JobState::Stopping) {
+                job.end_reason = Some((JobState::Killed, end_msg.clone()));
+                schedule_kill(job, &steps);
+                signaled += 1;
+            }
+        }
+    }
+    let now = Instant::now();
+    let serve = view::serve_status(d, s, now);
+    let message = format!(
+        "emergency NInfer handover started (phase {}, {} local job(s) scheduled for SIGINT/SIGINT+60s/SIGTERM+30s/SIGKILL+5s): {why}",
+        serve.phase, signaled
+    );
+    eprintln!("gpu-switch: {message}");
+    Reply {
+        message: Some(message),
+        serve: Some(serve),
+        ..Reply::ok()
+    }
 }
 
 /// Common tail of set-host-cache and set-profile.
@@ -4213,5 +4340,125 @@ mod cooperative_continuation_tests {
                 "unlabeled distinct PIDs sharing a test parent must not collide"
             );
         });
+    }
+
+    #[test]
+    fn emergency_ninfer_escalates_only_local_active_jobs_with_exact_4_step_schedule() {
+        const SIDE: Side = Side::Host(1000);
+        let (d, _dir) = tests::daemon(serde_json::json!({}));
+
+        let (local_run, _) = tests::enter(
+            &d,
+            SIDE,
+            JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                ..tests::spec(Some("uid-1000"))
+            },
+            false,
+            None,
+        );
+        let (local_stop, _) = tests::enter(
+            &d,
+            SIDE,
+            JobSpec {
+                mode: Mode::Shared,
+                vram: 1 << 30,
+                ..tests::spec(Some("uid-1000"))
+            },
+            false,
+            None,
+        );
+        let (ext_run, _) = tests::enter(
+            &d,
+            SIDE,
+            JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                ..tests::spec(Some("uid-1000"))
+            },
+            false,
+            None,
+        );
+
+        let before = Instant::now();
+        let reply = d.with(|s| {
+            s.serve_wanted = false;
+            s.switch_to_ninfer = false;
+            s.ninfer.phase = NPhase::Queued;
+            s.ninfer.key = Placement { class: 1, ns: 999 };
+            s.ninfer.retry_at = Some(before + Duration::from_secs(300));
+
+            s.job_mut(SIDE, local_run).unwrap().state = JobState::Running;
+            s.job_mut(SIDE, local_stop).unwrap().state = JobState::Stopping;
+            {
+                let ext = s.job_mut(SIDE, ext_run).unwrap();
+                ext.state = JobState::Running;
+                ext.assigned_gpu = Some("nebius-b200:0".into());
+            }
+
+            let reply = emergency_ninfer(&d, s, Some("T3 unacked emergency".into()));
+            assert!(reply.ok);
+            assert!(s.serve_wanted);
+            assert!(s.switch_to_ninfer);
+            assert!(s.ninfer.retry_at.is_none());
+            assert_eq!(s.ninfer.key, Placement { class: 0, ns: 0 });
+
+            // Both local running and local stopping jobs receive exact [0s INT, 60s INT, 90s TERM, 95s KILL].
+            for id in [local_run, local_stop] {
+                let job = s.job(SIDE, id).unwrap();
+                assert_eq!(
+                    job.end_reason,
+                    Some((JobState::Killed, "emergency-ninfer: T3 unacked emergency".into()))
+                );
+                let steps: Vec<(Instant, Sig)> = job
+                    .kill
+                    .as_ref()
+                    .expect("kill scheduled")
+                    .steps
+                    .iter()
+                    .copied()
+                    .collect();
+                assert_eq!(steps.len(), 4);
+                assert_eq!(
+                    steps.iter().map(|(_, sig)| *sig).collect::<Vec<_>>(),
+                    vec![Sig::Int, Sig::Int, Sig::Term, Sig::Kill]
+                );
+                let t0 = steps[0].0;
+                assert!(t0 >= before && t0 <= before + Duration::from_secs(2));
+                assert_eq!(steps[1].0.duration_since(t0), Duration::from_secs(60));
+                assert_eq!(steps[2].0.duration_since(t0), Duration::from_secs(90));
+                assert_eq!(steps[3].0.duration_since(t0), Duration::from_secs(95));
+            }
+
+            // External GPU running job must remain completely untouched.
+            let ext = s.job(SIDE, ext_run).unwrap();
+            assert_eq!(ext.state, JobState::Running);
+            assert!(ext.kill.is_none());
+            assert!(ext.end_reason.is_none());
+
+            reply
+        });
+
+        assert!(reply.serve.is_some());
+        assert!(reply
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("2 local job(s)"));
+
+        // Wire JSON contract round-trip check.
+        let req_json = r#"{"op":"emergency_ninfer","reason":"escalation"}"#;
+        let parsed: Request = serde_json::from_str(req_json).unwrap();
+        assert!(matches!(
+            parsed,
+            Request::EmergencyNinfer {
+                reason: Some(ref r)
+            } if r == "escalation"
+        ));
+        let reply_val = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_val["ok"], true);
+        assert!(reply_val["message"].is_string());
+        assert!(reply_val["serve"]["phase"].is_string());
     }
 }

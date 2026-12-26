@@ -13,7 +13,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch, Mutex};
 
-use crate::backend::{JobAssignedEvent, JobReleasedEvent, JobSignalEvent};
+use crate::backend::{JobAssignedEvent, JobReleasedEvent, JobSignalEvent, ReleaseRentalEvent};
 use crate::error::ProviderError;
 use crate::protocol::{
     infer_gpu_class, normalize_gpu_class, Category, ClassDemand, ExecutionTarget,
@@ -81,6 +81,7 @@ pub enum ProviderPushEvent {
     JobAssigned(JobAssignedEvent),
     JobReleased(JobReleasedEvent),
     JobSignal(JobSignalEvent),
+    ReleaseRental(ReleaseRentalEvent),
     Demand(QueueDemand),
     UiWatchers { active: bool },
     Disconnected(String),
@@ -270,6 +271,8 @@ impl ProviderSession {
                                 estimated_local_backlog_secs,
                                 raw_expected_queued_secs,
                                 demand_by_class,
+                                top_queued_agent_id,
+                                demanding_agent_by_class,
                             } => {
                                 let demand = QueueDemand {
                                     eligible_queued,
@@ -284,9 +287,32 @@ impl ProviderSession {
                                     estimated_local_backlog_secs,
                                     raw_expected_queued_secs,
                                     demand_by_class,
+                                    top_queued_agent_id,
+                                    demanding_agent_by_class,
                                 };
                                 let _ = demand_tx.send(Some(demand.clone()));
                                 let _ = event_tx.send(ProviderPushEvent::Demand(demand));
+                            }
+                            ProviderEvent::ReleaseRental {
+                                gpu_id,
+                                instance_id,
+                                gpu_ids,
+                                reason_kind,
+                                reason,
+                                force,
+                                grace_secs,
+                            } => {
+                                let _ = event_tx.send(ProviderPushEvent::ReleaseRental(
+                                    ReleaseRentalEvent {
+                                        gpu_id,
+                                        instance_id,
+                                        gpu_ids,
+                                        reason_kind,
+                                        reason,
+                                        force,
+                                        grace_secs,
+                                    },
+                                ));
                             }
                             ProviderEvent::UiWatchers { active } => {
                                 let _ = ui_tx.send(active);
@@ -503,6 +529,9 @@ pub async fn query_demand(
     let mut caps = BTreeSet::<[u32; 2]>::new();
     let mut classes = BTreeSet::<String>::new();
     let mut by_class = BTreeMap::<String, ClassDemand>::new();
+    type AgentRank = (usize, bool, std::cmp::Reverse<i64>, std::cmp::Reverse<i8>, u64, u64);
+    let mut top_agent: Option<(AgentRank, String)> = None;
+    let mut agent_by_class = BTreeMap::<String, (AgentRank, String)>::new();
     let watches_any = watch_runners.is_empty() || watch_runners.iter().any(|w| w == "*");
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -688,7 +717,56 @@ pub async fn query_demand(
                 .filter(|&sub| sub > 0.0 && now_ts > sub)
                 .map(|sub| ((now_ts - sub) / 5.0).floor() * 5.0)
                 .unwrap_or(0.0);
+            let agent_opt = job
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let rank: AgentRank = {
+                let pos = job
+                    .get("position")
+                    .and_then(Value::as_u64)
+                    .map(|p| p as usize)
+                    .unwrap_or(usize::MAX);
+                let max_prio = job.get("max_priority").and_then(Value::as_i64);
+                let prio = job
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(i8::MIN as i64, i8::MAX as i64) as i8;
+                let sub_ns = job
+                    .get("submitted_at")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| (v * 1e6) as u64)
+                    .unwrap_or(u64::MAX);
+                let id = job.get("id").and_then(Value::as_u64).unwrap_or(u64::MAX);
+                (
+                    pos,
+                    max_prio.is_none(),
+                    std::cmp::Reverse(max_prio.unwrap_or(0)),
+                    std::cmp::Reverse(prio),
+                    sub_ns,
+                    id,
+                )
+            };
+            if let Some(ref aid) = agent_opt {
+                if top_agent.as_ref().is_none_or(|(best, _)| rank < *best) {
+                    top_agent = Some((rank, aid.clone()));
+                }
+            }
             for cls in job_classes {
+                if let Some(ref aid) = agent_opt {
+                    agent_by_class
+                        .entry(cls.clone())
+                        .and_modify(|cur| {
+                            if rank < cur.0 {
+                                *cur = (rank, aid.clone());
+                            }
+                        })
+                        .or_insert_with(|| (rank, aid.clone()));
+                }
                 let entry = by_class.entry(cls.clone()).or_insert_with(|| ClassDemand {
                     gpu_class: cls,
                     ..Default::default()
@@ -727,5 +805,110 @@ pub async fn query_demand(
             c
         })
         .collect();
+    demand.top_queued_agent_id = top_agent.map(|(_, aid)| aid);
+    demand.demanding_agent_by_class = agent_by_class
+        .into_iter()
+        .map(|(cls, (_, aid))| (cls, aid))
+        .collect();
     Ok(demand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn query_demand_populates_top_queued_agent_and_demanding_agent_by_class() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-switch-provider-demand-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("test.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut req = String::new();
+            reader.read_line(&mut req).await.unwrap();
+            let reply = json!({
+                "ok": true,
+                "status": {
+                    "card": { "name": "NVIDIA GeForce RTX 5090", "gpu_class": "rtx_5090" },
+                    "jobs": [
+                        {
+                            "id": 10,
+                            "state": "queued",
+                            "category": "train",
+                            "priority": 0,
+                            "position": 3,
+                            "submitted_at": 1000.0,
+                            "agent_id": "T3-older-low-prio",
+                            "execution_target": {
+                                "runner": "opsec",
+                                "allow_local": false,
+                                "allow_external": true,
+                                "opsec": true,
+                                "allowed_gpu_classes": ["b200"]
+                            }
+                        },
+                        {
+                            "id": 11,
+                            "state": "queued",
+                            "category": "train",
+                            "priority": 0,
+                            "max_priority": 10,
+                            "position": 1,
+                            "submitted_at": 1010.0,
+                            "agent_id": "T3-top-b200",
+                            "execution_target": {
+                                "runner": "opsec",
+                                "allow_local": false,
+                                "allow_external": true,
+                                "opsec": true,
+                                "allowed_gpu_classes": ["b200"]
+                            }
+                        },
+                        {
+                            "id": 12,
+                            "state": "queued",
+                            "category": "eval",
+                            "priority": 0,
+                            "position": 2,
+                            "submitted_at": 1005.0,
+                            "agent_id": "T3-any-agent",
+                            "execution_target": {
+                                "runner": "opsec",
+                                "allow_local": true,
+                                "allow_external": true,
+                                "opsec": true
+                            }
+                        }
+                    ]
+                }
+            });
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let demand = query_demand(&sock, &["opsec".into()]).await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        assert_eq!(demand.eligible_queued, 3);
+        assert_eq!(demand.top_queued_agent_id.as_deref(), Some("T3-top-b200"));
+        assert_eq!(
+            demand.demanding_agent_by_class,
+            BTreeMap::from([
+                ("any".into(), "T3-any-agent".into()),
+                ("b200".into(), "T3-top-b200".into()),
+            ])
+        );
+    }
 }

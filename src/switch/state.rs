@@ -763,6 +763,8 @@ pub struct State {
     pub machine_aliases: crate::gpu_display::MachineAliasRegistry,
     /// Durable GPU rental session ledger (`state_dir/rentals.json`).
     pub rentals: super::rentals::RentalLedger,
+    /// Machine-scoped rental governance state keyed by `(provider, instance_id)`.
+    pub rental_gov: BTreeMap<(String, String), super::rental_gov::MachineGovernance>,
     /// Monotonic timestamp of the last `rentals.json` flush (used to throttle telemetry-only writes).
     pub rentals_last_saved: Option<Instant>,
     /// True when `rentals` has unflushed telemetry changes pending the next throttled or shutdown save.
@@ -828,6 +830,7 @@ impl State {
             external_loss_seq: 0,
             machine_aliases: crate::gpu_display::MachineAliasRegistry::default(),
             rentals: super::rentals::RentalLedger::new(),
+            rental_gov: BTreeMap::new(),
             rentals_last_saved: None,
             rentals_dirty: false,
             durable: super::durable::DurableState::default(),

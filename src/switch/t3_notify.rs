@@ -202,6 +202,26 @@ pub enum NotifyTask {
         request_id: String,
         message: String,
     },
+    /// High-priority emergency worker alert (`POST /api/orchestration/threads/{threadId}/emergency`).
+    Emergency {
+        thread_id: String,
+        emergency_id: String,
+        reason: String,
+        message: String,
+        ack_timeout_secs: u64,
+        metadata: serde_json::Value,
+    },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct RecordedEmergency {
+    pub thread_id: String,
+    pub emergency_id: String,
+    pub reason: String,
+    pub message: String,
+    pub ack_timeout_secs: u64,
+    pub metadata: serde_json::Value,
 }
 
 /// Shared handle held by `Daemon` for non-blocking T3 title lookups, steering notifications,
@@ -215,6 +235,8 @@ pub struct T3Notifier {
     last_prune: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub sent_log: Arc<Mutex<Vec<(String, String, String)>>>,
+    #[cfg(test)]
+    pub emergency_log: Arc<Mutex<Vec<RecordedEmergency>>>,
 }
 
 fn insert_title_bounded(
@@ -259,6 +281,8 @@ impl T3Notifier {
             last_prune: Mutex::new(None),
             #[cfg(test)]
             sent_log: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            emergency_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -276,6 +300,8 @@ impl T3Notifier {
         let last_prune = Mutex::new(None);
         #[cfg(test)]
         let sent_log = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(test)]
+        let emergency_log = Arc::new(Mutex::new(Vec::new()));
 
         let Some(url) = base_url.filter(|u| !u.trim().is_empty()) else {
             return Self {
@@ -287,6 +313,8 @@ impl T3Notifier {
                 last_prune,
                 #[cfg(test)]
                 sent_log,
+                #[cfg(test)]
+                emergency_log,
             };
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<NotifyTask>();
@@ -348,6 +376,34 @@ impl T3Notifier {
                                 );
                             }
                         }
+                        NotifyTask::Emergency {
+                            thread_id,
+                            emergency_id,
+                            reason,
+                            message,
+                            ack_timeout_secs,
+                            metadata,
+                        } => {
+                            eprintln!(
+                                "gpu-switch: T3 emergency ({thread_id}, {emergency_id}, {reason}): {message}"
+                            );
+                            if let Err(err) = post_emergency(
+                                &url_bg,
+                                &token,
+                                &thread_id,
+                                &emergency_id,
+                                &reason,
+                                &message,
+                                ack_timeout_secs,
+                                &metadata,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "gpu-switch: T3 emergency for {thread_id} ({emergency_id}) failed: {err}"
+                                );
+                            }
+                        }
                     }
                 }
             });
@@ -361,6 +417,8 @@ impl T3Notifier {
             last_prune,
             #[cfg(test)]
             sent_log,
+            #[cfg(test)]
+            emergency_log,
         }
     }
 
@@ -715,6 +773,53 @@ impl T3Notifier {
                 thread_id: tid.to_string(),
                 request_id,
                 message,
+            });
+        }
+    }
+
+    /// Enqueues a high-priority T3 Emergency Worker alert to `agent_or_thread_id` (accepting
+    /// `"T3-<uuid>"` or raw `"<uuid>"`). Ignores empty IDs and `I_AM_NOT_AN_AGENT`.
+    pub fn send_emergency(
+        &self,
+        agent_or_thread_id: &str,
+        emergency_id: String,
+        reason: String,
+        message: String,
+        ack_timeout_secs: u64,
+        metadata: serde_json::Value,
+    ) {
+        let trimmed = agent_or_thread_id.trim();
+        if trimmed.is_empty() || trimmed == crate::agent_detect::NOT_AN_AGENT {
+            return;
+        }
+        let tid = t3_thread_id(trimmed).unwrap_or(trimmed).trim();
+        if tid.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.sent_log.lock().unwrap().push((
+                tid.to_string(),
+                emergency_id.clone(),
+                message.clone(),
+            ));
+            self.emergency_log.lock().unwrap().push(RecordedEmergency {
+                thread_id: tid.to_string(),
+                emergency_id: emergency_id.clone(),
+                reason: reason.clone(),
+                message: message.clone(),
+                ack_timeout_secs,
+                metadata: metadata.clone(),
+            });
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(NotifyTask::Emergency {
+                thread_id: tid.to_string(),
+                emergency_id,
+                reason,
+                message,
+                ack_timeout_secs,
+                metadata,
             });
         }
     }
@@ -1097,6 +1202,43 @@ async fn post_notification(
             String::from_utf8_lossy(&bytes)
         ))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_emergency(
+    base_url: &str,
+    token: &str,
+    thread_id: &str,
+    emergency_id: &str,
+    reason: &str,
+    message: &str,
+    ack_timeout_secs: u64,
+    metadata: &serde_json::Value,
+) -> Result<(), String> {
+    let path = format!(
+        "/api/orchestration/threads/{}/emergency",
+        percent_encode_segment(thread_id)
+    );
+    let body = serde_json::json!({
+        "emergencyId": emergency_id,
+        "source": "gpu-switch",
+        "reason": reason,
+        "message": message,
+        "ackTimeoutSecs": ack_timeout_secs,
+        "metadata": metadata,
+    })
+    .to_string();
+    let (status, bytes) = http_request(base_url, Method::POST, &path, token, Some(body)).await?;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let resp_text = String::from_utf8_lossy(&bytes);
+    // Fall back to /messages only on HTTP 404 when an older T3 server lacks the /emergency route
+    // (never when the thread itself was not found).
+    if status == 404 && !resp_text.contains("thread_not_found") {
+        return post_notification(base_url, token, thread_id, emergency_id, message).await;
+    }
+    Err(format!("HTTP {status}: {resp_text}"))
 }
 
 #[cfg(test)]
@@ -1658,5 +1800,168 @@ mod tests {
         }
         assert!(notifier.title_version() > v0);
         assert!(notifier.titles.lock().unwrap().len() <= TITLE_CACHE_MAX_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn post_emergency_sends_exact_payload_headers_and_handles_404_fallback() {
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use hyper::{Response, StatusCode};
+        use tokio::net::TcpListener;
+
+        #[derive(Debug, Clone)]
+        struct CapturedReq {
+            method: String,
+            path: String,
+            auth: Option<String>,
+            content_type: Option<String>,
+            body: serde_json::Value,
+        }
+
+        async fn start_mock(
+            emergency_status: StatusCode,
+            emergency_body: &'static str,
+        ) -> (String, Arc<Mutex<Vec<CapturedReq>>>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let cap_bg = Arc::clone(&captured);
+            let task = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok(Ok((stream, _))) =
+                        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                    else {
+                        break;
+                    };
+                    let cap_conn = Arc::clone(&cap_bg);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let cap_req = Arc::clone(&cap_conn);
+                            async move {
+                                let method = req.method().as_str().to_string();
+                                let path = req.uri().path().to_string();
+                                let auth = req
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
+                                let content_type = req
+                                    .headers()
+                                    .get("content-type")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
+                                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                                let body: serde_json::Value =
+                                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                                cap_req.lock().unwrap().push(CapturedReq {
+                                    method,
+                                    path: path.clone(),
+                                    auth,
+                                    content_type,
+                                    body,
+                                });
+                                let (status, resp_body) = if path.ends_with("/emergency") {
+                                    (emergency_status, emergency_body)
+                                } else {
+                                    (StatusCode::OK, r#"{"ok":true}"#)
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from_static(resp_body.as_bytes())))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), captured, task)
+        }
+
+        // 1. Primary path: /emergency returns 200 OK with exact JSON contract + Bearer header.
+        let (url, cap, srv) = start_mock(StatusCode::OK, r#"{"ok":true}"#).await;
+        let meta = serde_json::json!({
+            "machineAlias": "colab-1",
+            "gpuId": "colab-g4:0",
+            "provider": "colab",
+            "account": "acc_thesirati97"
+        });
+        post_emergency(
+            &url,
+            "secret-tok-123",
+            "thread-uuid-1",
+            "gpu-switch:rental-idle:colab-1:1",
+            "rental_idle",
+            "Call t3_emergency_ack immediately",
+            90,
+            &meta,
+        )
+        .await
+        .expect("emergency POST succeeds");
+        {
+            let reqs = cap.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].method, "POST");
+            assert_eq!(reqs[0].path, "/api/orchestration/threads/thread-uuid-1/emergency");
+            assert_eq!(reqs[0].auth.as_deref(), Some("Bearer secret-tok-123"));
+            assert_eq!(reqs[0].content_type.as_deref(), Some("application/json"));
+            assert_eq!(reqs[0].body["emergencyId"], "gpu-switch:rental-idle:colab-1:1");
+            assert_eq!(reqs[0].body["source"], "gpu-switch");
+            assert_eq!(reqs[0].body["reason"], "rental_idle");
+            assert_eq!(reqs[0].body["message"], "Call t3_emergency_ack immediately");
+            assert_eq!(reqs[0].body["ackTimeoutSecs"], 90);
+            assert_eq!(reqs[0].body["metadata"], meta);
+        }
+        srv.abort();
+
+        // 2. Older T3 server returning 404 without "thread_not_found" falls back to /messages.
+        let (url2, cap2, srv2) =
+            start_mock(StatusCode::NOT_FOUND, r#"{"error":"route not found"}"#).await;
+        post_emergency(
+            &url2,
+            "tok-fallback",
+            "thread-uuid-2",
+            "gpu-switch:rental-idle:colab-1:2",
+            "rental_idle",
+            "Fallback body",
+            90,
+            &meta,
+        )
+        .await
+        .expect("fallback POST to /messages succeeds");
+        {
+            let reqs = cap2.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].path, "/api/orchestration/threads/thread-uuid-2/emergency");
+            assert_eq!(reqs[1].path, "/api/orchestration/threads/thread-uuid-2/messages");
+            assert_eq!(reqs[1].auth.as_deref(), Some("Bearer tok-fallback"));
+            assert_eq!(
+                reqs[1].body["clientRequestId"],
+                "gpu-switch:rental-idle:colab-1:2"
+            );
+            assert_eq!(reqs[1].body["message"], "Fallback body");
+        }
+        srv2.abort();
+
+        // 3. HTTP 404 with "thread_not_found" must NOT fall back to /messages.
+        let (url3, cap3, srv3) =
+            start_mock(StatusCode::NOT_FOUND, r#"{"error":"thread_not_found"}"#).await;
+        let err = post_emergency(
+            &url3,
+            "tok-nf",
+            "missing-thread",
+            "gpu-switch:rental-idle:colab-1:3",
+            "rental_idle",
+            "Should not fallback",
+            90,
+            &meta,
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(cap3.lock().unwrap().len(), 1);
+        srv3.abort();
     }
 }

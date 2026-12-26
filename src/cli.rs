@@ -20,6 +20,12 @@ pub const STATUS: &str = "status";
 pub const GPUS: &str = "gpus";
 pub const SWITCH_GPU: &str = "switch-gpu";
 pub const SWITCH_NINFER: &str = "switch-ninfer";
+pub const EMERGENCY_NINFER: &str = "emergency-ninfer";
+pub const RENTAL: &str = "rental";
+pub const RENTAL_STOP: &str = "stop";
+pub const RENTAL_EXTEND_DEADLINE: &str = "extend-deadline";
+pub const RENTAL_EXTEND_IDLE: &str = "extend-idle";
+pub const RENTAL_ACTIONS: &[&str] = &[RENTAL_STOP, RENTAL_EXTEND_DEADLINE, RENTAL_EXTEND_IDLE];
 pub const WAIT: &str = "wait";
 pub const LOGS: &str = "logs";
 pub const HISTORY: &str = "history";
@@ -44,6 +50,8 @@ pub const SUBCOMMANDS: &[&str] = &[
     GPUS,
     SWITCH_GPU,
     SWITCH_NINFER,
+    EMERGENCY_NINFER,
+    RENTAL,
     WAIT,
     LOGS,
     HISTORY,
@@ -116,6 +124,9 @@ pub const CHECKPOINT: &str = "--checkpoint";
 pub const CHECKPOINT_DIR: &str = "--checkpoint-dir";
 pub const GRACE: &str = "--grace";
 pub const REASON: &str = "--reason";
+pub const FORCE: &str = "--force";
+pub const SECS: &str = "--secs";
+pub const UNTIL: &str = "--until";
 pub const WAIT_FLAG: &str = "--wait";
 pub const ALL: &str = "--all";
 pub const WATCH: &str = "--watch";
@@ -216,6 +227,8 @@ pub const VALUED: &[&str] = &[
     CHECKPOINT_DIR,
     GRACE,
     REASON,
+    SECS,
+    UNTIL,
     WORK_ID,
 ];
 
@@ -503,6 +516,75 @@ pub fn complete(
             vec![APPLY_NOW.into()]
         }
         SERVE if before.is_empty() => strs(SERVE_ACTIONS),
+        EMERGENCY_NINFER => {
+            if prev == REASON {
+                Vec::new()
+            } else {
+                [REASON, WAIT_FLAG]
+                    .into_iter()
+                    .filter(|f| !before.iter().any(|w| w == f))
+                    .map(str::to_string)
+                    .collect()
+            }
+        }
+        RENTAL => {
+            if before.is_empty() {
+                strs(RENTAL_ACTIONS)
+            } else {
+                let action = before[0].as_str();
+                if matches!(prev, GRACE | REASON | SECS | UNTIL) {
+                    Vec::new()
+                } else {
+                    let mut flags: Vec<String> = match action {
+                        RENTAL_STOP => [FORCE, GRACE, REASON]
+                            .into_iter()
+                            .filter(|f| !before.iter().any(|w| w == f))
+                            .map(str::to_string)
+                            .collect(),
+                        RENTAL_EXTEND_DEADLINE => [SECS, UNTIL, REASON]
+                            .into_iter()
+                            .filter(|f| !before.iter().any(|w| w == f))
+                            .map(str::to_string)
+                            .collect(),
+                        RENTAL_EXTEND_IDLE => [SECS, REASON]
+                            .into_iter()
+                            .filter(|f| !before.iter().any(|w| w == f))
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let has_target = before[1..]
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, w)| {
+                            !w.starts_with("--")
+                                && (idx == 0
+                                    || !matches!(
+                                        before[idx].as_str(),
+                                        GRACE | REASON | SECS | UNTIL
+                                    ))
+                        });
+                    if !has_target {
+                        let mut targets: Vec<String> = status()
+                            .map(|s| {
+                                let mut seen = std::collections::BTreeSet::new();
+                                for g in s.external_gpus {
+                                    if let Some(alias) = g.machine_alias {
+                                        seen.insert(alias);
+                                    } else {
+                                        seen.insert(g.gpu_id);
+                                    }
+                                }
+                                seen.into_iter().collect()
+                            })
+                            .unwrap_or_default();
+                        targets.extend(flags);
+                        flags = targets;
+                    }
+                    flags
+                }
+            }
+        }
         COMPLETIONS if before.is_empty() => strs(SHELLS),
         _ => Vec::new(),
     };

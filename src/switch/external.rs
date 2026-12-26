@@ -142,6 +142,12 @@ pub struct ExternalGpu {
     pub billing: Option<MachineBilling>,
     pub host_ram_total_bytes: Option<u64>,
     pub rented_since: Option<f64>,
+    pub provision_started_at: Option<f64>,
+    pub owner_agent_id: Option<String>,
+    pub max_runtime_secs: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    pub idle_warn_secs: Option<u64>,
+    pub observe_only: bool,
     pub trusted: bool,
     pub interruptible: bool,
     pub prefer_busy: bool,
@@ -177,6 +183,18 @@ pub struct SavedExternalGpu {
     pub host_ram_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rented_since: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_started_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_secs: Option<u64>,
+    #[serde(default)]
+    pub observe_only: bool,
     #[serde(default)]
     pub trusted: bool,
     pub interruptible: bool,
@@ -467,6 +485,12 @@ impl ExternalGpu {
             billing: self.billing.clone(),
             host_ram_total_bytes: self.host_ram_total_bytes,
             rented_since: self.rented_since,
+            provision_started_at: self.provision_started_at,
+            owner_agent_id: self.owner_agent_id.clone(),
+            max_runtime_secs: self.max_runtime_secs,
+            idle_timeout_secs: self.idle_timeout_secs,
+            idle_warn_secs: self.idle_warn_secs,
+            observe_only: self.observe_only,
             trusted: self.trusted,
             interruptible: self.interruptible,
             prefer_busy: self.prefer_busy,
@@ -503,6 +527,12 @@ impl ExternalGpu {
             billing: saved.billing,
             host_ram_total_bytes: saved.host_ram_total_bytes,
             rented_since: saved.rented_since,
+            provision_started_at: saved.provision_started_at,
+            owner_agent_id: saved.owner_agent_id,
+            max_runtime_secs: saved.max_runtime_secs,
+            idle_timeout_secs: saved.idle_timeout_secs,
+            idle_warn_secs: saved.idle_warn_secs,
+            observe_only: saved.observe_only,
             trusted: saved.trusted,
             interruptible: saved.interruptible,
             prefer_busy: saved.prefer_busy,
@@ -643,13 +673,15 @@ impl ExternalGpu {
             && self.fits_budget(s, job).is_ok()
     }
 
-    /// True if this slot's endpoint marks it as observe-only (monitoring an externally managed
-    /// machine that will not accept queued work directly).
+    /// True if this slot marks itself as observe-only (monitoring an externally managed
+    /// machine that will not accept queued work directly and detaches on release).
     pub fn is_observe_only(&self) -> bool {
-        self.endpoint
-            .get("observe_only")
-            .and_then(|v| v.as_bool())
-            == Some(true)
+        self.observe_only
+            || self
+                .endpoint
+                .get("observe_only")
+                .and_then(|v| v.as_bool())
+                == Some(true)
     }
 
     /// True when a `Provisioning` external GPU should accept lookahead preparation while booting.
@@ -812,6 +844,46 @@ impl ExternalGpu {
             note: self.note.clone(),
             registered_at: self.registered_at,
             last_telemetry_at: self.telemetry.last_telemetry_at,
+            owner_agent_id: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.owner_agent_id.clone())
+                .or_else(|| self.owner_agent_id.clone()),
+            max_runtime_secs: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.max_runtime_secs)
+                .or(self.max_runtime_secs),
+            deadline_at: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.deadline_at),
+            idle_timeout_secs: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.idle_timeout_secs)
+                .or(self.idle_timeout_secs),
+            idle_warn_secs: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.effective_idle_warn_secs())
+                .or(self.idle_warn_secs),
+            idle_since: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.idle_since),
+            idle_extended_until: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.idle_extended_until),
+            extension_count: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .map_or(0, |g| g.extension_count),
+            observe_only: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .map_or_else(|| self.is_observe_only(), |g| g.observe_only),
         }
     }
 }
@@ -932,6 +1004,8 @@ pub struct ExternalDemand {
     pub estimated_local_backlog_secs: f64,
     pub raw_expected_queued_secs: f64,
     pub demand_by_class: Vec<ClassDemand>,
+    pub top_queued_agent_id: Option<String>,
+    pub demanding_agent_by_class: BTreeMap<String, String>,
 }
 
 impl PartialEq for ExternalDemand {
@@ -958,6 +1032,8 @@ impl PartialEq for ExternalDemand {
                 .iter()
                 .zip(other.demand_by_class.iter())
                 .all(|(a, b)| class_demand_eq(a, b))
+            && self.top_queued_agent_id == other.top_queued_agent_id
+            && self.demanding_agent_by_class == other.demanding_agent_by_class
     }
 }
 
@@ -978,6 +1054,8 @@ impl ExternalDemand {
             estimated_local_backlog_secs: self.estimated_local_backlog_secs,
             raw_expected_queued_secs: self.raw_expected_queued_secs,
             demand_by_class: self.demand_by_class.clone(),
+            top_queued_agent_id: self.top_queued_agent_id.clone(),
+            demanding_agent_by_class: self.demanding_agent_by_class.clone(),
         }
     }
 }
@@ -1008,6 +1086,25 @@ pub fn compute_demand_at(
         let mut estimated_local_ineligible_gpu_secs = 0.0_f64;
         let mut raw_expected_queued_secs = 0.0_f64;
         let mut by_class = BTreeMap::<String, ClassDemand>::new();
+        type AgentRank = (
+            usize,
+            bool,
+            std::cmp::Reverse<i64>,
+            std::cmp::Reverse<i8>,
+            u64,
+            u64,
+        );
+        let mut top_agent: Option<(AgentRank, String)> = None;
+        let mut agent_by_class = BTreeMap::<String, (AgentRank, String)>::new();
+        let line_positions: HashMap<(Side, u64), usize> = s
+            .line()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, (_, e))| match e {
+                super::state::Entry::Job(side, id) => Some(((side, id), idx + 1)),
+                super::state::Entry::Ninfer => None,
+            })
+            .collect();
 
         // Calibrated local GPU backlog: remaining GPU seconds on active local job(s) plus
         // local-eligible non-idle queued jobs.
@@ -1116,7 +1213,48 @@ pub fn compute_demand_at(
                 } else {
                     0.0
                 };
+                let agent_opt = job
+                    .spec
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let rank: AgentRank = {
+                    let pos = line_positions
+                        .get(&(job.side, job.id))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    let sub_us = if job.submitted_at.is_finite() && job.submitted_at >= 0.0 {
+                        (job.submitted_at * 1e6) as u64
+                    } else {
+                        u64::MAX
+                    };
+                    (
+                        pos,
+                        job.spec.max_priority.is_none(),
+                        std::cmp::Reverse(job.spec.max_priority.unwrap_or(0)),
+                        std::cmp::Reverse(job.spec.priority),
+                        sub_us,
+                        job.id,
+                    )
+                };
+                if let Some(ref aid) = agent_opt {
+                    if top_agent.as_ref().is_none_or(|(best, _)| rank < *best) {
+                        top_agent = Some((rank, aid.clone()));
+                    }
+                }
                 for cls in job_classes {
+                    if let Some(ref aid) = agent_opt {
+                        agent_by_class
+                            .entry(cls.clone())
+                            .and_modify(|cur| {
+                                if rank < cur.0 {
+                                    *cur = (rank, aid.clone());
+                                }
+                            })
+                            .or_insert_with(|| (rank, aid.clone()));
+                    }
                     let entry = by_class.entry(cls.clone()).or_insert_with(|| ClassDemand {
                         gpu_class: cls,
                         ..Default::default()
@@ -1161,6 +1299,11 @@ pub fn compute_demand_at(
             estimated_local_backlog_secs: quantize_decisecs(active_local_rem + queued_local_secs),
             raw_expected_queued_secs: quantize_decisecs(raw_expected_queued_secs),
             demand_by_class,
+            top_queued_agent_id: top_agent.map(|(_, aid)| aid),
+            demanding_agent_by_class: agent_by_class
+                .into_iter()
+                .map(|(cls, (_, aid))| (cls, aid))
+                .collect(),
         }
     })
 }
@@ -1225,6 +1368,7 @@ fn validate_registration(
             return Err("note must be at most 256 bytes".into());
         }
     }
+    reg.validate_governance()?;
     parse_authorized_sides(peer_uid, &reg.authorized_sides)
 }
 
@@ -1258,10 +1402,22 @@ pub fn register_gpu(
         }
     }
     let now_ts = now_unix();
-    let (registered_at, mut telemetry) = match s.external_gpus.get(&reg.gpu_id) {
-        Some(prev) => (prev.registered_at, prev.telemetry.clone()),
-        None => (now_ts, ExternalTelemetry::default()),
-    };
+    let is_reregistration = s.external_gpus.contains_key(&reg.gpu_id);
+    let (registered_at, rented_since, provision_started_at, mut telemetry) =
+        match s.external_gpus.get(&reg.gpu_id) {
+            Some(prev) => (
+                prev.registered_at,
+                prev.rented_since.or(reg.rented_since),
+                prev.provision_started_at.or(reg.provision_started_at),
+                prev.telemetry.clone(),
+            ),
+            None => (
+                now_ts,
+                reg.rented_since,
+                reg.provision_started_at,
+                ExternalTelemetry::default(),
+            ),
+        };
     if reg.host_ram_used_bytes.is_some() {
         telemetry.host_ram_used_bytes = reg.host_ram_used_bytes;
     }
@@ -1280,11 +1436,18 @@ pub fn register_gpu(
         &reg.instance_id,
         reg.machine_alias.as_deref(),
     );
+    super::rental_gov::on_gpu_registered(s, &reg, registered_at, is_reregistration);
     let mut rental_reg =
         super::rentals::RentalRegistration::from_external_registration(&reg, now_ts);
     rental_reg.machine_alias = Some(alias.clone());
     rental_reg.device_alias = Some(format!("{alias}:{}", reg.device_ordinal));
     let gpu_id = reg.gpu_id.clone();
+    let owner_agent_id = reg
+        .owner_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
         provider: reg.provider,
@@ -1298,7 +1461,13 @@ pub fn register_gpu(
         pcie_bw_gbps: reg.pcie_bw_gbps,
         billing: reg.billing,
         host_ram_total_bytes: reg.host_ram_total_bytes,
-        rented_since: reg.rented_since,
+        rented_since,
+        provision_started_at,
+        owner_agent_id,
+        max_runtime_secs: reg.max_runtime_secs,
+        idle_timeout_secs: reg.idle_timeout_secs,
+        idle_warn_secs: reg.idle_warn_secs,
+        observe_only: reg.observe_only,
         trusted: reg.trusted,
         interruptible: reg.interruptible,
         prefer_busy: reg.prefer_busy,
@@ -1514,6 +1683,13 @@ pub(crate) fn update_telemetry_at(
         );
     }
     if let Some(new_state) = state_transition {
+        if let Some((prov, inst)) = s
+            .external_gpus
+            .get(&gpu_id)
+            .map(|g| (g.provider.clone(), g.instance_id.clone()))
+        {
+            super::rental_gov::on_gpu_state_changed(s, &prov, &inst, new_state);
+        }
         s.rentals.on_gpu_state_changed(&gpu_id, new_state, now_ts);
         super::persist::save_rentals(d, s);
     } else {
@@ -1961,6 +2137,7 @@ fn remove_and_notify(d: &Daemon, s: &mut State, gpu_id: &str, reason: &str) {
     let Some(gpu) = s.external_gpus.remove(gpu_id) else {
         return;
     };
+    super::rental_gov::on_gpu_unregistered(s, &gpu.provider, &gpu.instance_id);
     let last_good = gpu.telemetry.last_telemetry_at.or(Some(gpu.registered_at));
     let now = now_unix();
     let final_spent = gpu.billing.as_ref().and_then(|b| b.spent);
@@ -2883,6 +3060,31 @@ mod tests {
         let decoded: ProviderEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, ev);
 
+        // Agent attribution: set distinct agent IDs on queued external jobs and verify
+        // top_queued_agent_id (oldest/highest-priority) and demanding_agent_by_class.
+        s.job_mut(side, 5).unwrap().spec.agent_id = Some("T3-agent-pro6000".into());
+        s.job_mut(side, 6).unwrap().spec.agent_id = Some("T3-agent-b200".into());
+        s.job_mut(side, 7).unwrap().spec.agent_id = Some("T3-agent-any".into());
+        let d_agents = compute_demand_at(&s, side, &["opsec".into()], now_ts, t_now);
+        assert_ne!(d1, d_agents, "agent attribution change must trigger demand diff");
+        assert_eq!(
+            d_agents.top_queued_agent_id.as_deref(),
+            Some("T3-agent-pro6000")
+        );
+        assert_eq!(
+            d_agents.demanding_agent_by_class,
+            BTreeMap::from([
+                ("any".into(), "T3-agent-any".into()),
+                ("b200".into(), "T3-agent-b200".into()),
+                ("rtx_pro_6000".into(), "T3-agent-pro6000".into()),
+            ])
+        );
+        // Giving job 6 max_priority makes it top_queued_agent_id!
+        s.job_mut(side, 6).unwrap().spec.max_priority = Some(10);
+        let d_prio = compute_demand_at(&s, side, &["opsec".into()], now_ts, t_now);
+        assert_eq!(d_prio.top_queued_agent_id.as_deref(), Some("T3-agent-b200"));
+        assert_ne!(d_agents, d_prio);
+
         // When eligible_queued == 0, unrelated local backlog changes must NOT cause ExternalDemand
         // inequality (avoiding spurious ProviderEvent::Demand pushes while idle).
         let mut s_idle = State::new(Duration::from_secs(1), true);
@@ -2944,7 +3146,8 @@ mod tests {
             [12, 0],
             96u64 << 30,
             serde_json::json!({"transport": "ssh"}),
-        );
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
         d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
 
         let (id, _job_rx) = enter(
@@ -3137,7 +3340,8 @@ mod tests {
             [9, 0],
             80u64 << 30,
             serde_json::json!({"transport": "ssh"}),
-        );
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
         d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
 
         let (id, _job_rx) = enter(
@@ -3238,7 +3442,8 @@ mod tests {
                 [12, 0],
                 96u64 << 30,
                 serde_json::json!({"host": format!("{instance_id}.internal"), "port": 22000 + ord}),
-            );
+            )
+            .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
             reg.prefer_busy = prefer_busy;
             reg.verify_on_release = false;
             reg.billing = cost.map(|c| MachineBilling {
@@ -3551,7 +3756,8 @@ mod tests {
             [9, 0],
             80u64 << 30,
             serde_json::json!({"transport": "ssh"}),
-        );
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
         d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
 
         let mut job_spec = JobSpec {
