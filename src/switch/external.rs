@@ -3,7 +3,7 @@
 //! bidirectional relay, and fail-closed loss notifications (`external_gpu_protocol: 2`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -15,13 +15,22 @@ use crate::protocol::{
     ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
     ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
     JobAlert, JobState, MachineBilling, Mode, PluginTabView, PluginTableColumn, PluginTooltip,
-    ProviderEvent, Sig,
+    ProviderEvent, Sig, DEFAULT_RELOAD_GRACE_SECS, MAX_RELOAD_GRACE_SECS,
     QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Association, Job, JobGpuProcess, Party, Side, State};
 
 const MIB: u64 = 1 << 20;
+
+/// Why an external GPU slot is currently detached waiting for provider reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachedReason {
+    /// Restored from `state.json` after a smooth `gpu-switch` restart.
+    DaemonRestart,
+    /// Provider explicitly invoked `PrepareReload` before disconnecting for a hot-swap.
+    ProviderReload,
+}
 
 /// Live ownership of a registered external GPU slot.
 pub enum ProviderOwner {
@@ -30,10 +39,21 @@ pub enum ProviderOwner {
         peer_uid: u32,
         tx: mpsc::UnboundedSender<ProviderEvent>,
     },
-    /// Restored from `state.json` after a smooth daemon restart; waiting for the provider to reconnect.
+    /// Temporarily detached during a smooth `gpu-switch` restart or graceful provider reload;
+    /// waiting for the provider to reclaim ownership via `register_gpu` before `until`.
     Detached {
         peer_uid: u32,
         until: Instant,
+        reason: DetachedReason,
+        /// Events (`JobReleased`, `JobSignal`, `ReleaseRental`) emitted while detached and
+        /// replayed in order as soon as the provider reclaims this slot via `register_gpu`.
+        pending_events: Vec<ProviderEvent>,
+        /// True if `notify_released` transitioned this slot into `Cleaning` while detached;
+        /// stops a stale `state: Ready` re-registration from bypassing post-job cleanup.
+        entered_cleaning: bool,
+        /// True if rental governance transitioned this slot into `Draining` while detached;
+        /// stops a stale `state: Ready` re-registration from reviving a releasing rental.
+        entered_draining: bool,
     },
 }
 
@@ -215,6 +235,12 @@ pub struct SavedExternalGpu {
     pub registered_at: f64,
     pub telemetry: ExternalTelemetry,
     pub peer_uid: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_events: Vec<ProviderEvent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entered_cleaning: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entered_draining: bool,
 }
 
 fn format_bytes_short(bytes: u64) -> String {
@@ -447,6 +473,30 @@ impl ExternalGpu {
         }
     }
 
+    /// Sends `event` immediately while `Active`, or buffers it on `Detached` so it replays in
+    /// order as soon as the restarted provider reclaims this slot via `register_gpu`.
+    pub fn send_or_buffer(&mut self, event: ProviderEvent) {
+        match &mut self.owner {
+            ProviderOwner::Active { tx, .. } => {
+                let _ = tx.send(event);
+            }
+            ProviderOwner::Detached { pending_events, .. } => {
+                pending_events.push(event);
+            }
+        }
+    }
+
+    /// Marks a detached slot as having entered `Draining` via rental governance while offline so
+    /// a stale `state: Ready` re-registration cannot revive it.
+    pub fn mark_detached_draining(&mut self) {
+        if let ProviderOwner::Detached {
+            entered_draining, ..
+        } = &mut self.owner
+        {
+            *entered_draining = true;
+        }
+    }
+
     pub fn hardware_profile(&self) -> GpuHardwareProfile {
         GpuHardwareProfile {
             gpu_id: self.gpu_id.clone(),
@@ -476,6 +526,19 @@ impl ExternalGpu {
     }
 
     pub fn save(&self) -> SavedExternalGpu {
+        let (pending_events, entered_cleaning, entered_draining) = match &self.owner {
+            ProviderOwner::Active { .. } => (Vec::new(), false, false),
+            ProviderOwner::Detached {
+                pending_events,
+                entered_cleaning,
+                entered_draining,
+                ..
+            } => (
+                pending_events.clone(),
+                *entered_cleaning,
+                *entered_draining,
+            ),
+        };
         SavedExternalGpu {
             gpu_id: self.gpu_id.clone(),
             provider: self.provider.clone(),
@@ -509,6 +572,9 @@ impl ExternalGpu {
             registered_at: self.registered_at,
             telemetry: self.telemetry.clone(),
             peer_uid: self.peer_uid(),
+            pending_events,
+            entered_cleaning,
+            entered_draining,
         }
     }
 
@@ -553,6 +619,10 @@ impl ExternalGpu {
             owner: ProviderOwner::Detached {
                 peer_uid: saved.peer_uid,
                 until,
+                reason: DetachedReason::DaemonRestart,
+                pending_events: saved.pending_events,
+                entered_cleaning: saved.entered_cleaning,
+                entered_draining: saved.entered_draining,
             },
         }
     }
@@ -1384,7 +1454,7 @@ pub fn register_gpu(
     conn_id: u64,
     peer_uid: u32,
     tx: mpsc::UnboundedSender<ProviderEvent>,
-    reg: ExternalGpuRegistration,
+    mut reg: ExternalGpuRegistration,
 ) -> Result<(), String> {
     let authorized_sides = validate_registration(peer_uid, &reg)?;
     if let Some(existing) = s.external_gpus.get(&reg.gpu_id) {
@@ -1408,21 +1478,62 @@ pub fn register_gpu(
     }
     let now_ts = now_unix();
     let is_reregistration = s.external_gpus.contains_key(&reg.gpu_id);
-    let (registered_at, rented_since, provision_started_at, mut telemetry) =
-        match s.external_gpus.get(&reg.gpu_id) {
-            Some(prev) => (
+    let (
+        registered_at,
+        rented_since,
+        provision_started_at,
+        mut telemetry,
+        pending_events,
+        entered_cleaning,
+        entered_draining,
+    ) = match s.external_gpus.get_mut(&reg.gpu_id) {
+        Some(prev) => {
+            let (pending_events, entered_cleaning, entered_draining) = match &mut prev.owner {
+                ProviderOwner::Detached {
+                    pending_events,
+                    entered_cleaning,
+                    entered_draining,
+                    ..
+                } => (
+                    std::mem::take(pending_events),
+                    *entered_cleaning,
+                    *entered_draining,
+                ),
+                ProviderOwner::Active { .. } => (Vec::new(), false, false),
+            };
+            (
                 prev.registered_at,
                 prev.rented_since.or(reg.rented_since),
                 prev.provision_started_at.or(reg.provision_started_at),
                 prev.telemetry.clone(),
-            ),
-            None => (
-                now_ts,
-                reg.rented_since,
-                reg.provision_started_at,
-                ExternalTelemetry::default(),
-            ),
-        };
+                pending_events,
+                entered_cleaning,
+                entered_draining,
+            )
+        }
+        None => (
+            now_ts,
+            reg.rented_since,
+            reg.provision_started_at,
+            ExternalTelemetry::default(),
+            Vec::new(),
+            false,
+            false,
+        ),
+    };
+    // Preserve `Cleaning` / `Draining` transitions that occurred while detached so a restarted
+    // provider registering stale `Ready`/`Provisioning` cannot bypass post-job cleanup or revive
+    // a releasing rental before processing the replayed events.
+    if entered_draining && !matches!(reg.state, ExternalGpuState::Unhealthy) {
+        reg.state = ExternalGpuState::Draining;
+    } else if entered_cleaning
+        && matches!(
+            reg.state,
+            ExternalGpuState::Ready | ExternalGpuState::Provisioning
+        )
+    {
+        reg.state = ExternalGpuState::Cleaning;
+    }
     if reg.host_ram_used_bytes.is_some() {
         telemetry.host_ram_used_bytes = reg.host_ram_used_bytes;
     }
@@ -1453,6 +1564,12 @@ pub fn register_gpu(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // Replay buffered events onto `tx` before releasing the state lock so they are delivered right
+    // after `register_gpu`'s Ack and strictly ahead of any newly scheduled `JobAssigned`.
+    let replayed = pending_events.len();
+    for ev in pending_events {
+        let _ = tx.send(ev);
+    }
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
         provider: reg.provider,
@@ -1495,7 +1612,13 @@ pub fn register_gpu(
     s.rentals.on_gpu_registered(rental_reg, now_ts);
     super::persist::save_rentals(d, s);
     d.keep();
-    eprintln!("gpu-switch: external GPU {gpu_id} registered (uid {peer_uid}, alias {alias})");
+    if replayed > 0 {
+        eprintln!(
+            "gpu-switch: external GPU {gpu_id} reclaimed (uid {peer_uid}, alias {alias}, replayed {replayed} buffered event(s))"
+        );
+    } else {
+        eprintln!("gpu-switch: external GPU {gpu_id} registered (uid {peer_uid}, alias {alias})");
+    }
     Ok(())
 }
 
@@ -2107,6 +2230,65 @@ pub fn update_plugin_tab(
     Ok(())
 }
 
+/// Prepares a graceful external provider hot-swap by moving every GPU currently owned by
+/// `conn_id` into `ProviderOwner::Detached` for `grace_secs` (`1..=120` s, default `30` s).
+/// Preserves GPU state, active jobs, prepared places, telemetry, billing, rental ledger entries,
+/// machine aliases, and rental governance until the restarted provider reclaims each GPU via
+/// `register_gpu` or `abandon_detached` expires the grace window fail-closed.
+pub fn prepare_reload(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    peer_uid: u32,
+    grace_secs: Option<u64>,
+) -> Result<usize, String> {
+    prepare_reload_at(d, s, conn_id, peer_uid, grace_secs, Instant::now())
+}
+
+pub(crate) fn prepare_reload_at(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    peer_uid: u32,
+    grace_secs: Option<u64>,
+    now: Instant,
+) -> Result<usize, String> {
+    let grace = grace_secs.unwrap_or(DEFAULT_RELOAD_GRACE_SECS);
+    if grace == 0 || grace > MAX_RELOAD_GRACE_SECS {
+        return Err(format!(
+            "grace_secs must be in 1..={MAX_RELOAD_GRACE_SECS} seconds (got {grace})"
+        ));
+    }
+    let until = now + Duration::from_secs(grace);
+    let mut count = 0usize;
+    for gpu in s.external_gpus.values_mut() {
+        let owned_by_conn = matches!(
+            &gpu.owner,
+            ProviderOwner::Active {
+                conn_id: owner_conn,
+                peer_uid: owner_uid,
+                ..
+            } if *owner_conn == conn_id && *owner_uid == peer_uid
+        );
+        if owned_by_conn {
+            gpu.owner = ProviderOwner::Detached {
+                peer_uid,
+                until,
+                reason: DetachedReason::ProviderReload,
+                pending_events: Vec::new(),
+                entered_cleaning: false,
+                entered_draining: false,
+            };
+            count += 1;
+        }
+    }
+    d.keep();
+    eprintln!(
+        "gpu-switch: external provider conn {conn_id} prepared reload for {count} GPU(s) (grace {grace}s)"
+    );
+    Ok(count)
+}
+
 /// Fail-closed cleanup when a provider connection drops: immediately unregisters every GPU owned
 /// by `conn_id`, clears its plugin status banner and tabs, and notifies all running jobs assigned to them.
 pub fn disconnect_provider(d: &Daemon, s: &mut State, conn_id: u64) -> usize {
@@ -2124,21 +2306,29 @@ pub fn disconnect_provider(d: &Daemon, s: &mut State, conn_id: u64) -> usize {
     owned.len()
 }
 
-/// Expires restored external GPUs whose provider did not reconnect within `reattach_grace_secs`.
+/// Expires detached external GPUs (from smooth `gpu-switch` restarts or graceful provider reloads)
+/// whose provider did not reconnect within the grace period.
 pub fn abandon_detached(d: &Daemon, s: &mut State, now: Instant) {
-    let expired: Vec<String> = s
+    let expired: Vec<(String, DetachedReason)> = s
         .external_gpus
         .iter()
-        .filter(|(_, gpu)| gpu.detached_until().is_some_and(|until| until <= now))
-        .map(|(id, _)| id.clone())
+        .filter_map(|(id, gpu)| match &gpu.owner {
+            ProviderOwner::Detached { until, reason, .. } if *until <= now => {
+                Some((id.clone(), *reason))
+            }
+            _ => None,
+        })
         .collect();
-    for gpu_id in expired {
-        remove_and_notify(
-            d,
-            s,
-            &gpu_id,
-            "provider did not reconnect after gpu-switch restarted",
-        );
+    for (gpu_id, reason) in expired {
+        let why = match reason {
+            DetachedReason::DaemonRestart => {
+                "provider did not reconnect within grace period after gpu-switch restarted"
+            }
+            DetachedReason::ProviderReload => {
+                "provider did not reconnect within reload grace period"
+            }
+        };
+        remove_and_notify(d, s, &gpu_id, why);
     }
 }
 
@@ -2268,8 +2458,15 @@ pub fn notify_released(
         if gpu.verify_on_release && gpu.state == ExternalGpuState::Ready && no_other_running {
             gpu.state = ExternalGpuState::Cleaning;
             entered_cleaning = true;
+            if let ProviderOwner::Detached {
+                entered_cleaning: detached_cleaning,
+                ..
+            } = &mut gpu.owner
+            {
+                *detached_cleaning = true;
+            }
         }
-        gpu.send(ProviderEvent::JobReleased {
+        gpu.send_or_buffer(ProviderEvent::JobReleased {
             gpu_id: gpu_id.to_string(),
             handle: handle.to_string(),
             state,
@@ -2318,16 +2515,16 @@ fn has_preparing_waiter_for_gpu(s: &State, gpu_id: &str) -> bool {
 }
 
 /// Pushes a primary -> secondary queue control signal (`yield`, `cancel`, `kill`) immediately to
-/// the provider owning `gpu_id`.
+/// the provider owning `gpu_id`, or buffers it if `gpu_id` is temporarily `Detached`.
 pub fn notify_job_signal(
-    s: &State,
+    s: &mut State,
     gpu_id: &str,
     handle: &str,
     signal: ExternalJobSignal,
     reason: &str,
 ) {
-    if let Some(gpu) = s.external_gpus.get(gpu_id) {
-        gpu.send(ProviderEvent::JobSignal {
+    if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
+        gpu.send_or_buffer(ProviderEvent::JobSignal {
             gpu_id: gpu_id.to_string(),
             handle: handle.to_string(),
             signal,
@@ -2425,6 +2622,8 @@ pub fn external_wait_reason(s: &State, job: &Job) -> String {
             Some(gpu) if gpu.authorized_sides.contains(&job.side) => {
                 if let Err(why) = match_gpu_hardware(&gpu.hardware_profile(), job) {
                     format!("external GPU {pin} incompatible: {why}")
+                } else if gpu.detached_until().is_some() {
+                    format!("waiting for external GPU {pin} provider to reconnect")
                 } else if !gpu.state.admits_new() {
                     format!("waiting for external GPU {pin} (state: {})", gpu.state.as_str())
                 } else if let Err(why) = gpu.fits_budget(s, job) {
@@ -2460,6 +2659,12 @@ pub fn external_wait_reason(s: &State, job: &Job) -> String {
     });
     if any_cleaning {
         format!("waiting for a matching external GPU ({runner}) to finish cleaning")
+    } else if s.external_gpus.values().any(|gpu| {
+        gpu.detached_until().is_some()
+            && gpu.matches_job_constraints(job)
+            && gpu.fits_budget(s, job).is_ok()
+    }) {
+        format!("waiting for a matching external GPU ({runner}) provider to reconnect")
     } else {
         format!("waiting for a matching external GPU ({runner}) to register")
     }
@@ -3902,6 +4107,257 @@ mod tests {
             let own = crate::switch::view::own_job_of(s, side, job);
             let warnings = own.warnings(&handle);
             assert_eq!(warnings.len(), 3);
+        });
+    }
+
+    #[test]
+    fn prepare_reload_validates_grace_guards_uid_and_replays_detached_events() {
+        use crate::protocol::{ExecutionTarget, JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx_other, _rx_other) = mpsc::unbounded_channel();
+
+        let make_reg = |gpu_id: &str, inst: &str, ord: u32, verify: bool| {
+            ExternalGpuRegistration::untrusted_opsec(
+                gpu_id,
+                "vast",
+                inst,
+                ord,
+                "NVIDIA H100 80GB HBM3",
+                [9, 0],
+                80u64 << 30,
+                serde_json::json!({"host": "10.0.9.1", "ordinal": ord}),
+            )
+            .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
+            .with_verify_on_release(verify)
+            .with_billing(Some(MachineBilling {
+                account: "vast-acc".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.5,
+                remaining_budget: Some(30.0),
+                spent: Some(0.5),
+            }))
+        };
+
+        let target_any = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: false,
+            allow_external: true,
+            opsec: Some(true),
+            ..Default::default()
+        };
+        let make_job_spec = |pin: Option<&str>| JobSpec {
+            mode: Mode::Exclusive,
+            expected_runtime_secs: Some(60),
+            execution_target: Some(ExecutionTarget {
+                gpu_id: pin.map(str::to_string),
+                ..target_any.clone()
+            }),
+            ..spec(Some("uid-1000"))
+        };
+
+        // Register two GPUs on conn 1 (uid 1000) and one GPU on conn 2 (uid 1000).
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx1.clone(), make_reg("vast-r:0", "r1", 0, true)).unwrap();
+            register_gpu(&d, s, 1, 1000, tx1.clone(), make_reg("vast-r:1", "r1", 1, true)).unwrap();
+            register_gpu(
+                &d,
+                s,
+                2,
+                1000,
+                tx_other.clone(),
+                make_reg("vast-other:0", "r2", 0, false),
+            )
+            .unwrap();
+        });
+
+        let (running_id, _) = enter(&d, side, make_job_spec(Some("vast-r:0")), false, None);
+        let (queued_idle_id, _) = enter(&d, side, make_job_spec(Some("vast-r:1")), false, None);
+        let (place_id, _) = enter(&d, side, make_job_spec(None), true, None);
+
+        let running_handle = d.with(|s| {
+            let assign0 = s.external_gpus.get("vast-r:0").unwrap().assignment();
+            let job = s.job_mut(side, running_id).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some("vast-r:0".into());
+            job.runs = 1;
+            let handle = job.handle.clone();
+
+            let pj = s.job_mut(side, place_id).unwrap();
+            let p = pj.place.as_mut().unwrap();
+            p.told_at = Some(now_unix());
+            p.set_prepared_target(Some(assign0));
+            handle
+        });
+
+        // 1. Grace bounds validation is fail-closed: 0 and > 120 rejected without detaching.
+        d.with(|s| {
+            assert!(prepare_reload_at(&d, s, 1, 1000, Some(0), t0).is_err());
+            assert!(prepare_reload_at(&d, s, 1, 1000, Some(MAX_RELOAD_GRACE_SECS + 1), t0).is_err());
+            assert_eq!(s.external_gpus.get("vast-r:0").unwrap().active_conn(), Some(1));
+            assert_eq!(s.external_gpus.get("vast-r:1").unwrap().active_conn(), Some(1));
+        });
+
+        // 2. Valid prepare_reload detaches ONLY conn 1's GPUs; conn 2 remains Active.
+        d.with(|s| {
+            let n = prepare_reload_at(&d, s, 1, 1000, Some(10), t0).unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(s.external_gpus.get("vast-r:0").unwrap().active_conn(), None);
+            assert_eq!(
+                s.external_gpus.get("vast-r:0").unwrap().detached_until(),
+                Some(t0 + Duration::from_secs(10))
+            );
+            assert_eq!(s.external_gpus.get("vast-r:1").unwrap().active_conn(), None);
+            assert_eq!(s.external_gpus.get("vast-other:0").unwrap().active_conn(), Some(2));
+
+            // Disconnecting conn 1 removes 0 GPUs because they are already Detached.
+            assert_eq!(disconnect_provider(&d, s, 1), 0);
+            assert!(s.external_gpus.contains_key("vast-r:0"));
+            assert!(s.external_gpus.contains_key("vast-r:1"));
+
+            // Detached GPUs admit no new work and accept no new lookahead, while keeping
+            // prepared places and Status visibility intact.
+            let g1 = s.external_gpus.get("vast-r:1").unwrap();
+            let q1 = s.job(side, queued_idle_id).unwrap();
+            assert!(!g1.matches_job(s, q1));
+            assert!(!g1.accepts_lookahead_now());
+            assert_eq!(pick_external_gpu(s, q1, false), None);
+            assert!(
+                external_wait_reason(s, q1).contains("provider to reconnect"),
+                "{}",
+                external_wait_reason(s, q1)
+            );
+            let place = s.job(side, place_id).unwrap().place.as_ref().unwrap();
+            assert_eq!(place.prepared_gpu_id.as_deref(), Some("vast-r:0"));
+            assert_eq!(place.prepared_provider.as_deref(), Some("vast"));
+            assert_eq!(place.prepared_instance_id.as_deref(), Some("r1"));
+
+            let view0 = s.external_gpus.get("vast-r:0").unwrap().view(s, side);
+            assert_eq!(view0.active_jobs, 1);
+            assert_eq!(view0.active_handles, vec![running_handle.clone()]);
+            assert_eq!(view0.state, ExternalGpuState::Ready);
+
+            // 3. Wrong non-root peer_uid cannot hijack or unregister a Detached GPU.
+            let (tx_bad, _rx_bad) = mpsc::unbounded_channel();
+            assert!(
+                register_gpu(&d, s, 9, 1001, tx_bad, make_reg("vast-r:0", "r1", 0, true)).is_err()
+            );
+            assert!(unregister_gpu(&d, s, 9, 1001, "vast-r:0", "hijack").is_err());
+            assert!(s.external_gpus.contains_key("vast-r:0"));
+        });
+
+        // 4. Signal + job release during Detached transitions GPU to Cleaning and buffers both events.
+        d.with(|s| {
+            notify_job_signal(
+                s,
+                "vast-r:0",
+                &running_handle,
+                ExternalJobSignal::Cancel,
+                "cancelled while detached",
+            );
+            s.job_mut(side, running_id).unwrap().state = JobState::Cancelled;
+            notify_released(
+                &d,
+                s,
+                "vast-r:0",
+                &running_handle,
+                JobState::Cancelled,
+                12.0,
+                1.0,
+                now_unix(),
+            );
+            assert_eq!(
+                s.external_gpus.get("vast-r:0").unwrap().state,
+                ExternalGpuState::Cleaning
+            );
+
+            // Verify SavedExternalGpu preserves pending_events and entered_cleaning across save/restore.
+            let saved = s.external_gpus.get("vast-r:0").unwrap().save();
+            assert!(saved.entered_cleaning);
+            assert_eq!(saved.pending_events.len(), 2);
+            let restored = ExternalGpu::restore(saved, t0 + Duration::from_secs(10));
+            assert_eq!(restored.state, ExternalGpuState::Cleaning);
+
+            // Still fails closed against wrong UID without consuming buffered events.
+            let (tx_bad, _rx_bad) = mpsc::unbounded_channel();
+            assert!(
+                register_gpu(&d, s, 9, 1001, tx_bad, make_reg("vast-r:0", "r1", 0, true)).is_err()
+            );
+
+            // 5. Original UID reclaims vast-r:0 with stale state=Ready:
+            //    - GPU MUST stay in Cleaning (not clobbered to Ready)
+            //    - Replayed events arrive in exact causal order: [JobSignal, JobReleased(Cleaning)]
+            //    - Zero duplicate active rental records
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let rentals_before = s.rentals.active_rentals().len();
+            register_gpu(&d, s, 3, 1000, tx2, make_reg("vast-r:0", "r1", 0, true)).unwrap();
+            assert_eq!(s.rentals.active_rentals().len(), rentals_before);
+            let g0 = s.external_gpus.get("vast-r:0").unwrap();
+            assert_eq!(g0.active_conn(), Some(3));
+            assert_eq!(g0.state, ExternalGpuState::Cleaning);
+            assert_eq!(
+                s.rentals.get_active("vast-r:0").unwrap().state,
+                ExternalGpuState::Cleaning.as_str()
+            );
+
+            let ev1 = rx2.try_recv().expect("replayed JobSignal");
+            let ev2 = rx2.try_recv().expect("replayed JobReleased");
+            assert!(rx2.try_recv().is_err(), "no extra buffered events");
+            assert_eq!(
+                ev1,
+                ProviderEvent::JobSignal {
+                    gpu_id: "vast-r:0".into(),
+                    handle: running_handle.clone(),
+                    signal: ExternalJobSignal::Cancel,
+                    reason: "cancelled while detached".into(),
+                }
+            );
+            assert_eq!(
+                ev2,
+                ProviderEvent::JobReleased {
+                    gpu_id: "vast-r:0".into(),
+                    handle: running_handle.clone(),
+                    state: JobState::Cancelled,
+                    gpu_state: ExternalGpuState::Cleaning,
+                }
+            );
+
+            // After provider finishes NVML cleanup and publishes Ready telemetry, GPU admits work.
+            update_telemetry(
+                &d,
+                s,
+                3,
+                ExternalGpuTelemetryUpdate::for_gpu("vast-r:0").with_state(ExternalGpuState::Ready),
+            )
+            .unwrap();
+            assert_eq!(
+                s.external_gpus.get("vast-r:0").unwrap().state,
+                ExternalGpuState::Ready
+            );
+
+            // 6. vast-r:1 was NOT reclaimed -> expires fail-closed at t0 + 10s (not at t0 + 9s).
+            abandon_detached(&d, s, t0 + Duration::from_secs(9));
+            assert!(s.external_gpus.contains_key("vast-r:1"));
+            abandon_detached(&d, s, t0 + Duration::from_secs(10));
+            assert!(!s.external_gpus.contains_key("vast-r:1"));
+            // vast-r:0 (reclaimed) and vast-other:0 (other conn) remain intact.
+            assert!(s.external_gpus.contains_key("vast-r:0"));
+            assert!(s.external_gpus.contains_key("vast-other:0"));
+            // Prepared place on machine r1 stays intact because sibling vast-r:0 is still registered.
+            assert_eq!(
+                s.job(side, place_id)
+                    .unwrap()
+                    .place
+                    .as_ref()
+                    .unwrap()
+                    .prepared_instance_id
+                    .as_deref(),
+                Some("r1")
+            );
         });
     }
 }

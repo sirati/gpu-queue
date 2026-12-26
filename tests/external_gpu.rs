@@ -3682,3 +3682,562 @@ fn rental_governance_cli_provider_hub_release_demand_agents_and_emergency_ninfer
         hub_task.await.unwrap().unwrap();
     });
 }
+
+#[test]
+fn provider_prepare_reload_preserves_running_job_and_warm_idle_gpu_across_hotswap() {
+    use gpu_arbiter::protocol::{ExternalGpuState, Status};
+    use gpu_switch_provider::{
+        BoxFuture, ExternalGpuBackend, ExternalGpuRegistration, ExternalGpuTelemetryUpdate,
+        JobAssignedEvent, JobReleasedEvent, MachineBilling, ProviderError, ProviderHub,
+        ProviderHubConfig, ProviderSessionConfig,
+    };
+
+    struct TrackingBackend {
+        assigned: Mutex<Vec<JobAssignedEvent>>,
+        released: Mutex<Vec<JobReleasedEvent>>,
+    }
+
+    impl ExternalGpuBackend for TrackingBackend {
+        fn provider_name(&self) -> &str {
+            "vast"
+        }
+
+        fn on_job_assigned(&self, event: JobAssignedEvent) -> BoxFuture<'_, ()> {
+            self.assigned.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+
+        fn on_job_released(&self, event: JobReleasedEvent) -> BoxFuture<'_, Option<ExternalGpuState>> {
+            let needs_ready = event.gpu_state == ExternalGpuState::Cleaning;
+            self.released.lock().unwrap().push(event);
+            Box::pin(async move { needs_ready.then_some(ExternalGpuState::Ready) })
+        }
+    }
+
+    let h = Harness::start("ext-reload-ok", Opts::default());
+    let sock = h.sock(Who::Host).to_path_buf();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let b1 = Arc::new(TrackingBackend {
+            assigned: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+        });
+        let mut hub1 = ProviderHub::new(
+            ProviderHubConfig::new(ProviderSessionConfig::new(&sock, "opsec").watch_opsec())
+                .reconnect_backoff(Duration::from_millis(20), Duration::from_millis(50)),
+        );
+        hub1.add_backend(Arc::clone(&b1) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle1 = hub1.handle();
+        let mut conn1 = handle1.connected_watch();
+        let hub1_task = tokio::spawn(hub1.run());
+        tokio::time::timeout(T, async {
+            while !*conn1.borrow() {
+                conn1.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub1 connected");
+
+        let mk_reg = |ord: u32| {
+            ExternalGpuRegistration::untrusted_opsec(
+                format!("vast-hot:{ord}"),
+                "vast",
+                "hot",
+                ord,
+                "NVIDIA H100 80GB HBM3",
+                [9, 0],
+                80u64 << 30,
+                json!({"host": "10.0.10.1", "ordinal": ord}),
+            )
+            .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
+            .with_verify_on_release(true)
+            .with_billing(Some(MachineBilling {
+                account: "vast-hot-acct".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.5,
+                remaining_budget: Some(50.0),
+                spent: Some(0.25),
+            }))
+        };
+        handle1.register_gpu(mk_reg(0)).await.unwrap();
+        handle1.register_gpu(mk_reg(1)).await.unwrap();
+
+        // Start a long-running external lease on vast-hot:0 while vast-hot:1 stays warm & idle.
+        let sock_lease = sock.clone();
+        let mut lease_busy = tokio::task::spawn_blocking(move || {
+            Lease::acquire(
+                &sock_lease,
+                lease_req(
+                    Some(ExecutionTarget {
+                        runner: Some("opsec".into()),
+                        allow_local: false,
+                        allow_external: true,
+                        gpu_id: Some("vast-hot:0".into()),
+                        ..Default::default()
+                    }),
+                    false,
+                ),
+                |_| {},
+            )
+            .expect("busy external lease")
+        })
+        .await
+        .unwrap();
+        assert_eq!(lease_busy.assignment.as_ref().unwrap().gpu_id, "vast-hot:0");
+
+        handle1
+            .update_gpu_telemetry(
+                ExternalGpuTelemetryUpdate::for_gpu("vast-hot:0")
+                    .with_utilization(Some(77), Some(42))
+                    .with_temp_c(64),
+            )
+            .await
+            .unwrap();
+
+        let st_before: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let v0_before = st_before
+            .external_gpus
+            .iter()
+            .find(|g| g.gpu_id == "vast-hot:0")
+            .unwrap();
+        let orig_registered_at = v0_before.registered_at;
+        assert_eq!(v0_before.gpu_util_pct, Some(77));
+        assert_eq!(st_before.rentals.as_ref().unwrap().active_rentals.len(), 2);
+
+        // Invalid grace_secs must be rejected fail-closed without detaching or stopping hub1.
+        assert!(matches!(
+            handle1.prepare_reload(Some(0)).await,
+            Err(ProviderError::CommandRejected { ref op, .. }) if op == "prepare_reload"
+        ));
+        assert!(matches!(
+            handle1.prepare_reload(Some(121)).await,
+            Err(ProviderError::CommandRejected { ref op, .. }) if op == "prepare_reload"
+        ));
+        assert!(handle1.is_connected());
+
+        // Trigger graceful reload on hub1 and verify hub1 exits cleanly without reconnecting.
+        handle1.prepare_reload(Some(10)).await.unwrap();
+        tokio::time::timeout(T, hub1_task)
+            .await
+            .expect("hub1 exits cleanly after prepare_reload")
+            .unwrap()
+            .unwrap();
+
+        // While Detached (old provider socket closed):
+        // 1) Running job stays Running with zero DeviceLost.
+        // 2) Both GPUs remain visible in Status with preserved telemetry.
+        // 3) No new job can be admitted onto warm idle Detached GPU vast-hot:1.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let rep_mid = lease_busy.notices.lock().unwrap().report().text();
+        assert!(
+            !rep_mid.contains("\"state\":\"lost\""),
+            "running job must survive prepare_reload + socket close: {rep_mid}"
+        );
+        let st_detached: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        assert_eq!(st_detached.external_gpus.len(), 2);
+        let v0_det = st_detached
+            .external_gpus
+            .iter()
+            .find(|g| g.gpu_id == "vast-hot:0")
+            .unwrap();
+        assert_eq!(v0_det.active_jobs, 1);
+        assert_eq!(v0_det.gpu_util_pct, Some(77));
+
+        let q_idle = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--runner",
+                "opsec",
+                "--external-only",
+                "--gpu-id",
+                "vast-hot:1",
+            ],
+            &["true"],
+        );
+        h.wait_job_state(Who::Host, q_idle, "queued");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            h.job(Who::Host, q_idle)["state"],
+            "queued",
+            "detached GPU must not admit new work during reload window"
+        );
+
+        // Start restarted ProviderHub (hub2) and reclaim both GPUs via register_gpu.
+        let b2 = Arc::new(TrackingBackend {
+            assigned: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+        });
+        let mut hub2 = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(&sock, "opsec").watch_opsec(),
+        ));
+        hub2.add_backend(Arc::clone(&b2) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle2 = hub2.handle();
+        let shutdown2 = hub2.shutdown_handle();
+        let mut conn2 = handle2.connected_watch();
+        let hub2_task = tokio::spawn(hub2.run());
+        tokio::time::timeout(T, async {
+            while !*conn2.borrow() {
+                conn2.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub2 connected");
+
+        handle2.register_gpu(mk_reg(0)).await.unwrap();
+        handle2.register_gpu(mk_reg(1)).await.unwrap();
+
+        // Queued job on vast-hot:1 immediately admits and completes cleanly.
+        assert_eq!(h.wait_job(Who::Host, q_idle), 0);
+
+        // Running job on vast-hot:0 stayed running with zero DeviceLost and zero duplicate JobAssigned.
+        let rep_after = lease_busy.notices.lock().unwrap().report().text();
+        assert!(
+            !rep_after.contains("\"state\":\"lost\""),
+            "running job must stay healthy after reclaim: {rep_after}"
+        );
+        assert!(
+            !b2.assigned
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| ev.gpu_id == "vast-hot:0"),
+            "reclaim must not send duplicate JobAssigned for already-running job"
+        );
+
+        let st_reclaimed: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let v0_after = st_reclaimed
+            .external_gpus
+            .iter()
+            .find(|g| g.gpu_id == "vast-hot:0")
+            .unwrap();
+        assert!((v0_after.registered_at - orig_registered_at).abs() < 1e-6);
+        assert_eq!(v0_after.gpu_util_pct, Some(77));
+        assert_eq!(v0_after.active_jobs, 1);
+        assert_eq!(
+            st_reclaimed.rentals.as_ref().unwrap().active_rentals.len(),
+            2,
+            "reclaim must not create duplicate active rental records"
+        );
+        assert!(
+            st_reclaimed.rentals.as_ref().unwrap().past_rentals.is_empty(),
+            "graceful reload must not close active rentals into history"
+        );
+
+        // Release the running job and confirm hub2 receives JobReleased and transitions Cleaning -> Ready.
+        tokio::task::spawn_blocking(move || lease_busy.release())
+            .await
+            .unwrap();
+        let deadline = Instant::now() + T;
+        loop {
+            if b2
+                .released
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| ev.gpu_id == "vast-hot:0" && ev.gpu_state == ExternalGpuState::Cleaning)
+            {
+                let st_done: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+                if st_done
+                    .external_gpus
+                    .iter()
+                    .find(|g| g.gpu_id == "vast-hot:0")
+                    .is_some_and(|g| g.state == ExternalGpuState::Ready && g.active_jobs == 0)
+                {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for post-reload release & cleanup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown2.shutdown();
+        hub2_task.await.unwrap().unwrap();
+    });
+}
+
+#[test]
+fn provider_prepare_reload_expires_fail_closed_without_reconnect() {
+    let h = Harness::start("ext-reload-exp", Opts::default());
+    let (mut p, reply) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(p.cmd(&reg_msg("vast-exp:0", 0, true))["ok"], true);
+
+    let target = ExecutionTarget {
+        runner: Some("opsec".into()),
+        allow_local: false,
+        allow_external: true,
+        gpu_id: Some("vast-exp:0".into()),
+        ..Default::default()
+    };
+    let mut lease = Lease::acquire(h.sock(Who::Host), lease_req(Some(target), false), |_| {})
+        .expect("external lease");
+    assert_eq!(lease.assignment.as_ref().unwrap().gpu_id, "vast-exp:0");
+
+    // Prepare reload with 1s grace, then disconnect and never reconnect.
+    let ack = p.cmd(&json!({"op": "prepare_reload", "grace_secs": 1}));
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(ack["op"], "prepare_reload");
+    drop(p);
+
+    // Immediately after disconnect (well within 1s grace), job is still alive and GPU is visible.
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !lease
+            .notices
+            .lock()
+            .unwrap()
+            .report()
+            .text()
+            .contains("\"state\":\"lost\""),
+        "must not fail before reload grace expires"
+    );
+
+    // After grace expires, abandon_detached fires fail-closed DeviceLost and removes the GPU.
+    let deadline = Instant::now() + T;
+    let mut saw_lost = false;
+    while Instant::now() < deadline {
+        let rep = lease.notices.lock().unwrap().report().text();
+        if rep.contains("\"state\":\"lost\"")
+            && rep.contains("external GPU vast-exp:0 lost")
+            && rep.contains("provider did not reconnect within reload grace period")
+        {
+            saw_lost = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_lost,
+        "expired prepare_reload must fail closed with DeviceLost: {}",
+        lease.notices.lock().unwrap().report().text()
+    );
+
+    let st = h.status(Who::Host);
+    assert!(
+        st.get("external_gpus").is_none() || st["external_gpus"].as_array().unwrap().is_empty(),
+        "expired detached GPU must be removed from Status: {st}"
+    );
+    lease.release();
+}
+
+#[test]
+fn provider_prepare_reload_replays_detached_job_release_and_preserves_cleaning() {
+    use gpu_arbiter::protocol::{ExternalGpuState, Status};
+    use gpu_switch_provider::{
+        BoxFuture, ExternalGpuBackend, ExternalGpuRegistration, JobReleasedEvent, ProviderHub,
+        ProviderHubConfig, ProviderSessionConfig,
+    };
+
+    struct GatedCleanupBackend {
+        released: Mutex<Vec<JobReleasedEvent>>,
+        allow_ready: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl ExternalGpuBackend for GatedCleanupBackend {
+        fn provider_name(&self) -> &str {
+            "vast"
+        }
+
+        fn on_job_released(&self, event: JobReleasedEvent) -> BoxFuture<'_, Option<ExternalGpuState>> {
+            let needs_ready = event.gpu_state == ExternalGpuState::Cleaning;
+            self.released.lock().unwrap().push(event);
+            let mut gate = self.allow_ready.clone();
+            Box::pin(async move {
+                if !needs_ready {
+                    return None;
+                }
+                while !*gate.borrow() {
+                    if gate.changed().await.is_err() {
+                        return None;
+                    }
+                }
+                Some(ExternalGpuState::Ready)
+            })
+        }
+    }
+
+    let h = Harness::start("ext-reload-clean", Opts::default());
+    let sock = h.sock(Who::Host).to_path_buf();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let (_gate_tx1, gate_rx1) = tokio::sync::watch::channel(true);
+        let mut hub1 = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(&sock, "opsec").watch_opsec(),
+        ));
+        hub1.add_backend(Arc::new(GatedCleanupBackend {
+            released: Mutex::new(Vec::new()),
+            allow_ready: gate_rx1,
+        }))
+        .unwrap();
+        let handle1 = hub1.handle();
+        let mut conn1 = handle1.connected_watch();
+        let hub1_task = tokio::spawn(hub1.run());
+        tokio::time::timeout(T, async {
+            while !*conn1.borrow() {
+                conn1.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub1 connected");
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            "vast-clean:0",
+            "vast",
+            "clean",
+            0,
+            "NVIDIA H100 80GB HBM3",
+            [9, 0],
+            80u64 << 30,
+            json!({"host": "10.0.11.1", "ordinal": 0}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
+        .with_verify_on_release(true);
+        handle1.register_gpu(reg.clone()).await.unwrap();
+
+        let sock_lease = sock.clone();
+        let mut lease1 = tokio::task::spawn_blocking(move || {
+            Lease::acquire(
+                &sock_lease,
+                lease_req(
+                    Some(ExecutionTarget {
+                        runner: Some("opsec".into()),
+                        allow_local: false,
+                        allow_external: true,
+                        gpu_id: Some("vast-clean:0".into()),
+                        ..Default::default()
+                    }),
+                    false,
+                ),
+                |_| {},
+            )
+            .expect("lease1 on vast-clean:0")
+        })
+        .await
+        .unwrap();
+        let lease1_handle = lease1.handle.clone();
+
+        // Enter graceful reload window and exit hub1 cleanly.
+        handle1.prepare_reload(Some(15)).await.unwrap();
+        tokio::time::timeout(T, hub1_task)
+            .await
+            .expect("hub1 exits cleanly")
+            .unwrap()
+            .unwrap();
+
+        // Release lease1 WHILE vast-clean:0 is Detached -> GPU transitions Ready -> Cleaning and buffers JobReleased.
+        tokio::task::spawn_blocking(move || lease1.release())
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + T;
+        loop {
+            let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+            if st
+                .external_gpus
+                .iter()
+                .find(|g| g.gpu_id == "vast-clean:0")
+                .is_some_and(|g| g.state == ExternalGpuState::Cleaning && g.active_jobs == 0)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "GPU must enter Cleaning while detached");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Queue a follow-up job pinned to vast-clean:0; it must NOT run until cleanup completes.
+        let q2 = h.submit(
+            Who::Host,
+            &[
+                "--exclusive",
+                "--category",
+                "test",
+                "--runner",
+                "opsec",
+                "--external-only",
+                "--gpu-id",
+                "vast-clean:0",
+            ],
+            &["true"],
+        );
+        h.wait_job_state(Who::Host, q2, "queued");
+
+        // Restarted ProviderHub (hub2) connects and re-registers vast-clean:0 with stale state=Ready.
+        let (gate_tx2, gate_rx2) = tokio::sync::watch::channel(false);
+        let b2 = Arc::new(GatedCleanupBackend {
+            released: Mutex::new(Vec::new()),
+            allow_ready: gate_rx2,
+        });
+        let mut hub2 = ProviderHub::new(ProviderHubConfig::new(
+            ProviderSessionConfig::new(&sock, "opsec").watch_opsec(),
+        ));
+        hub2.add_backend(Arc::clone(&b2) as Arc<dyn ExternalGpuBackend>)
+            .unwrap();
+        let handle2 = hub2.handle();
+        let shutdown2 = hub2.shutdown_handle();
+        let mut conn2 = handle2.connected_watch();
+        let hub2_task = tokio::spawn(hub2.run());
+        tokio::time::timeout(T, async {
+            while !*conn2.borrow() {
+                conn2.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("hub2 connected");
+
+        assert_eq!(reg.state, ExternalGpuState::Ready);
+        handle2.register_gpu(reg).await.unwrap();
+
+        // Wait for hub2 to receive the replayed JobReleased { gpu_state: Cleaning }.
+        let deadline = Instant::now() + T;
+        loop {
+            if !b2.released.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hub2 must receive replayed JobReleased on reclaim"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rels = b2.released.lock().unwrap().clone();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].gpu_id, "vast-clean:0");
+        assert_eq!(rels[0].handle, lease1_handle);
+        assert_eq!(rels[0].gpu_state, ExternalGpuState::Cleaning);
+
+        // Because cleanup gate is still closed, vast-clean:0 MUST still be Cleaning (not clobbered
+        // by register_gpu's stale state=Ready), and q2 MUST still be queued!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let st_cleaning: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+        let g_clean = st_cleaning
+            .external_gpus
+            .iter()
+            .find(|g| g.gpu_id == "vast-clean:0")
+            .unwrap();
+        assert_eq!(g_clean.state, ExternalGpuState::Cleaning);
+        assert_eq!(h.job(Who::Host, q2)["state"], "queued");
+        assert_eq!(st_cleaning.rentals.as_ref().unwrap().active_rentals.len(), 1);
+
+        // Open cleanup gate -> backend finishes NVML verification and publishes Ready -> q2 runs and finishes!
+        let _ = gate_tx2.send(true);
+        assert_eq!(h.wait_job(Who::Host, q2), 0);
+
+        shutdown2.shutdown();
+        hub2_task.await.unwrap().unwrap();
+    });
+}

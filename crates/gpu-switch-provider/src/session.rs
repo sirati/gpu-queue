@@ -484,6 +484,14 @@ impl ProviderSession {
         self.send_cmd(&ProviderCmd::UpdatePluginTab(update.clone()))
             .await
     }
+
+    /// Requests a graceful provider hot-swap from `gpu-switch`, detaching all GPUs owned by this
+    /// session for `grace_secs` (`1..=120` s, default `30` s) so the restarted provider can
+    /// reclaim them via `register_gpu` without dropping active jobs or prepared places.
+    pub async fn prepare_reload(&self, grace_secs: Option<u64>) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::PrepareReload { grace_secs })
+            .await
+    }
 }
 
 impl Drop for ProviderSession {

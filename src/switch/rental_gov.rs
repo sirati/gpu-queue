@@ -484,6 +484,7 @@ fn emit_machine_release(
     let primary_gpu_id = gpu_ids[0].clone();
 
     let mut any_state_changed = false;
+    let mut any_sent_active = false;
     let mut notified_conns: HashSet<u64> = HashSet::new();
     let event = ProviderEvent::ReleaseRental {
         gpu_id: primary_gpu_id,
@@ -501,11 +502,18 @@ fn emit_machine_release(
                 gpu.state = ExternalGpuState::Draining;
                 any_state_changed = true;
             }
+            gpu.mark_detached_draining();
             if let Some(conn_id) = gpu.active_conn() {
                 if notified_conns.insert(conn_id) {
                     gpu.send(event.clone());
+                    any_sent_active = true;
                 }
             }
+        }
+    }
+    if !any_sent_active {
+        if let Some(primary) = s.external_gpus.get_mut(&gpu_ids[0]) {
+            primary.send_or_buffer(event);
         }
     }
     if any_state_changed {

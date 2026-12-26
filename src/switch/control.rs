@@ -3154,6 +3154,31 @@ async fn external_provider_session(
                                 },
                             }
                         }
+                        ProviderCmd::PrepareReload { grace_secs } => {
+                            let res = d.update(|s| {
+                                super::external::prepare_reload(
+                                    &d,
+                                    s,
+                                    conn_id,
+                                    peer_uid,
+                                    grace_secs,
+                                )
+                            });
+                            match res {
+                                Ok(_) => ProviderEvent::Ack {
+                                    op: "prepare_reload".into(),
+                                    gpu_id: None,
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "prepare_reload".into(),
+                                    gpu_id: None,
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
                     };
                     if write_line(&mut w, &ack).await.is_err() {
                         break;

@@ -12,8 +12,9 @@ pub use gpu_switch_provider::protocol::{
     ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
     GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
     PluginTableColumn, PluginTooltip, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
-    COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV,
-    OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
+    COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, DEFAULT_RELOAD_GRACE_SECS,
+    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, MAX_RELOAD_GRACE_SECS, OPSEC_RUNNER,
+    QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use serde::{Deserialize, Serialize};
 

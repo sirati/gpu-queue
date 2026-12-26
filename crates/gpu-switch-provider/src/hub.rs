@@ -69,11 +69,22 @@ struct TrackedSlot {
 #[derive(Default)]
 struct HubSharedInner {
     active_session: Option<(u64, Arc<ProviderSession>)>,
+    reloading: bool,
     next_session_id: u64,
     tracked_slots: BTreeMap<String, TrackedSlot>,
     gpu_owner: HashMap<String, String>,
     plugin_status: Option<ExternalPluginStatusUpdate>,
     plugin_tabs: BTreeMap<String, ExternalPluginTabUpdate>,
+}
+
+impl HubSharedInner {
+    fn live_session(&self) -> Option<(u64, Arc<ProviderSession>)> {
+        if self.reloading {
+            None
+        } else {
+            self.active_session.clone()
+        }
+    }
 }
 
 struct HubShared {
@@ -114,7 +125,7 @@ pub struct ProviderHubHandle {
 
 impl ProviderHubHandle {
     fn current_session(&self) -> Option<(u64, Arc<ProviderSession>)> {
-        self.shared.inner.lock().unwrap().active_session.clone()
+        self.shared.inner.lock().unwrap().live_session()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -171,7 +182,7 @@ impl ProviderHubHandle {
                     synced_session_id: 0,
                 },
             );
-            guard.active_session.clone()
+            guard.live_session()
         };
         let Some((session_id, session)) = session else {
             return Err(ProviderError::Disconnected(
@@ -298,7 +309,7 @@ impl ProviderHubHandle {
                     ids.push(id.clone());
                 }
             }
-            (ids, guard.active_session.clone())
+            (ids, guard.live_session())
         };
         if gpu_ids.is_empty() {
             return Ok(gpu_ids);
@@ -347,7 +358,7 @@ impl ProviderHubHandle {
                 guard.tracked_slots.remove(id);
                 guard.gpu_owner.remove(id);
             }
-            (ids, guard.active_session.clone())
+            (ids, guard.live_session())
         };
         if gpu_ids.is_empty() {
             return Ok(gpu_ids);
@@ -454,6 +465,28 @@ impl ProviderHubHandle {
             ));
         };
         session.update_plugin_tab(&update).await
+    }
+
+    /// Requests a graceful hot-swap reload from `gpu-switch`, transitioning all GPUs owned by the
+    /// active session into `Detached` state for `grace_secs` (`1..=120` s, default `30` s).
+    ///
+    /// Invoke this from the daemon's `SIGTERM` handler before exiting so the restarted process can
+    /// reclaim all GPUs via `register_gpu` without dropping running jobs or prepared places. Once
+    /// `gpu-switch` acknowledges `prepare_reload`, further commands on the old session are blocked
+    /// and [`ProviderHub::run`] exits cleanly without attempting to reconnect.
+    pub async fn prepare_reload(&self, grace_secs: Option<u64>) -> Result<(), ProviderError> {
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.prepare_reload(grace_secs).await?;
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            guard.reloading = true;
+        }
+        let _ = self.shared.shutdown_tx.send(true);
+        Ok(())
     }
 }
 
@@ -625,7 +658,14 @@ impl ProviderHub {
             // Flush any slots dynamically added to `tracked_slots` while `resync_session` ran.
             if !self.flush_unsynced_slots(session_id, &session).await {
                 self.mark_disconnected(session_id).await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 continue;
+            }
+            if *shutdown_rx.borrow() {
+                self.mark_disconnected(session_id).await;
+                return Ok(());
             }
 
             let _ = self.shared.connected_tx.send(true);
@@ -667,6 +707,12 @@ impl ProviderHub {
                                 }
                             }
                             Some(ProviderPushEvent::JobReleased(ev)) => {
+                                {
+                                    let mut guard = self.shared.inner.lock().unwrap();
+                                    if let Some(entry) = guard.tracked_slots.get_mut(&ev.gpu_id) {
+                                        entry.registration.state = ev.gpu_state;
+                                    }
+                                }
                                 if let Some(backend) = self.backend_for_gpu(&ev.gpu_id) {
                                     let gpu_id = ev.gpu_id.clone();
                                     dispatch_gpu_slot_event(
@@ -733,6 +779,9 @@ impl ProviderHub {
             gpu_queues.clear();
             tasks.abort_all();
             self.mark_disconnected(session_id).await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -1200,6 +1249,179 @@ mod tests {
 
         shutdown.shutdown();
         task.await.unwrap().unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn provider_hub_handle_prepare_reload_exits_without_reconnecting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-switch-provider-hub-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("hub-reload.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let saw_reload_grace = Arc::new(StdMutex::new(Vec::<Option<u64>>::new()));
+        let saw_reload_srv = Arc::clone(&saw_reload_grace);
+        let (stop_srv_tx, mut stop_srv_rx) = watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop_srv_rx.changed() => {
+                        if *stop_srv_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let saw_reload_conn = Arc::clone(&saw_reload_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let hs = serde_json::json!({
+                        "ok": true,
+                        "external_gpu_protocol": EXTERNAL_GPU_PROTOCOL,
+                    });
+                    let _ = w.write_all(format!("{hs}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let cmd: ProviderCmd = serde_json::from_str(line.trim()).unwrap();
+                        let ack = match cmd {
+                            ProviderCmd::RegisterGpu(reg) => ProviderEvent::Ack {
+                                op: "register_gpu".into(),
+                                gpu_id: Some(reg.gpu_id),
+                                ok: true,
+                                error: None,
+                            },
+                            ProviderCmd::PrepareReload { grace_secs } => {
+                                saw_reload_conn.lock().unwrap().push(grace_secs);
+                                if grace_secs == Some(0) {
+                                    ProviderEvent::Ack {
+                                        op: "prepare_reload".into(),
+                                        gpu_id: None,
+                                        ok: false,
+                                        error: Some("grace_secs must be in 1..=120".into()),
+                                    }
+                                } else {
+                                    ProviderEvent::Ack {
+                                        op: "prepare_reload".into(),
+                                        gpu_id: None,
+                                        ok: true,
+                                        error: None,
+                                    }
+                                }
+                            }
+                            other => ProviderEvent::Ack {
+                                op: other.op_name().into(),
+                                gpu_id: None,
+                                ok: true,
+                                error: None,
+                            },
+                        };
+                        if w.write_all(
+                            format!("{}\n", serde_json::to_string(&ack).unwrap()).as_bytes(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        let _ = w.flush().await;
+                    }
+                });
+            }
+        });
+
+        let mut hub = ProviderHub::new(
+            ProviderHubConfig::new(ProviderSessionConfig::new(&sock, "opsec"))
+                .reconnect_backoff(Duration::from_millis(20), Duration::from_millis(50)),
+        );
+        hub.add_backend(Arc::new(RecordingBackend {
+            name: "vast".into(),
+            releases: StdMutex::new(Vec::new()),
+        }))
+        .unwrap();
+        let handle = hub.handle();
+        let mut conn_rx = handle.connected_watch();
+        let hub_task = tokio::spawn(hub.run());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*conn_rx.borrow() {
+                conn_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            "vast-reload:0",
+            "vast",
+            "reload",
+            0,
+            "NVIDIA H100",
+            [9, 0],
+            80u64 << 30,
+            serde_json::json!({"host": "10.0.0.9"}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+        handle.register_gpu(reg.clone()).await.unwrap();
+
+        // Rejected prepare_reload returns CommandRejected and keeps hub connected.
+        let err = handle.prepare_reload(Some(0)).await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::CommandRejected { ref op, .. } if op == "prepare_reload"),
+            "unexpected error: {err:?}"
+        );
+        assert!(handle.is_connected());
+
+        // Valid prepare_reload gets Ack, blocks further writes on old session, and exits hub cleanly.
+        handle.prepare_reload(Some(25)).await.unwrap();
+        assert!(matches!(
+            handle
+                .update_gpu_telemetry(ExternalGpuTelemetryUpdate::for_gpu("vast-reload:0"))
+                .await,
+            Err(ProviderError::Disconnected(_))
+        ));
+        assert!(matches!(
+            handle.register_gpu(reg).await,
+            Err(ProviderError::Disconnected(_))
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), hub_task)
+            .await
+            .expect("hub.run must exit promptly after prepare_reload")
+            .unwrap()
+            .unwrap();
+
+        // Wait longer than reconnect backoff and verify no reconnect occurred.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *saw_reload_grace.lock().unwrap(),
+            vec![Some(0), Some(25)]
+        );
+
+        let _ = stop_srv_tx.send(true);
         server.await.unwrap();
         let _ = std::fs::remove_file(&sock);
     }

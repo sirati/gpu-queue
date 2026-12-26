@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 /// Wire protocol version for external GPU providers and dynamic local/external assignment.
 pub const EXTERNAL_GPU_PROTOCOL: u64 = 2;
 
+/// Default grace period (seconds) for `ProviderCmd::PrepareReload` when `grace_secs` is omitted.
+pub const DEFAULT_RELOAD_GRACE_SECS: u64 = 30;
+
+/// Maximum accepted grace period (seconds) for `ProviderCmd::PrepareReload`.
+pub const MAX_RELOAD_GRACE_SECS: u64 = 120;
+
 /// First-class runner name for OpSec remote execution jobs.
 pub const OPSEC_RUNNER: &str = "opsec";
 
@@ -1291,6 +1297,13 @@ pub enum ProviderCmd {
     /// Publishes or updates a plugin-owned tab rendered inside `gpu-run status --live`
     /// (strictly scoped by `authorized_sides`; empty `title` removes `tab_id`).
     UpdatePluginTab(ExternalPluginTabUpdate),
+    /// Requests a graceful provider hot-swap: moves all GPUs owned by this connection into
+    /// `Detached` state for `grace_secs` (`1..=120` s, default `30` s) so a restarted provider
+    /// daemon can reclaim them via `register_gpu` without dropping active jobs or prepared places.
+    PrepareReload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_secs: Option<u64>,
+    },
 }
 
 impl ProviderCmd {
@@ -1303,6 +1316,7 @@ impl ProviderCmd {
             Self::ReportJobEvent(_) => "report_job_event",
             Self::UpdatePluginStatus(_) => "update_plugin_status",
             Self::UpdatePluginTab(_) => "update_plugin_tab",
+            Self::PrepareReload { .. } => "prepare_reload",
         }
     }
 }
@@ -1922,5 +1936,27 @@ mod tests {
         .unwrap();
         assert!(legacy.running_tooltips.is_empty());
         assert!(legacy.body_tooltips.is_empty());
+    }
+
+    #[test]
+    fn prepare_reload_wire_round_trip() {
+        let default_cmd = ProviderCmd::PrepareReload { grace_secs: None };
+        assert_eq!(default_cmd.op_name(), "prepare_reload");
+        let enc_default = serde_json::to_value(&default_cmd).unwrap();
+        assert_eq!(enc_default, serde_json::json!({"op": "prepare_reload"}));
+        let dec_default: ProviderCmd = serde_json::from_value(enc_default).unwrap();
+        assert_eq!(dec_default, default_cmd);
+
+        let custom_cmd = ProviderCmd::PrepareReload {
+            grace_secs: Some(45),
+        };
+        assert_eq!(custom_cmd.op_name(), "prepare_reload");
+        let enc_custom = serde_json::to_value(&custom_cmd).unwrap();
+        assert_eq!(
+            enc_custom,
+            serde_json::json!({"op": "prepare_reload", "grace_secs": 45})
+        );
+        let dec_custom: ProviderCmd = serde_json::from_value(enc_custom).unwrap();
+        assert_eq!(dec_custom, custom_cmd);
     }
 }

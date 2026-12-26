@@ -279,10 +279,19 @@ impl Drop for LiveWatch {
     }
 }
 
-/// Returns the shortest upcoming daemon timer deadline (currently from machine-scoped rental
-/// governance) so `daemon::run` wakes promptly without busy polling.
-fn next_deadline(s: &State, now_ts: f64) -> Option<Duration> {
-    super::rental_gov::next_deadline(s, now_ts)
+/// Returns the shortest upcoming daemon timer deadline (machine-scoped rental governance and
+/// detached external GPU grace windows) so `daemon::run` wakes promptly without busy polling.
+fn next_deadline(s: &State, now: Instant, now_ts: f64) -> Option<Duration> {
+    let mut earliest = super::rental_gov::next_deadline(s, now_ts);
+    for until in s
+        .external_gpus
+        .values()
+        .filter_map(super::external::ExternalGpu::detached_until)
+    {
+        let rem = until.saturating_duration_since(now);
+        earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+    }
+    earliest
 }
 
 pub async fn run(d: Arc<Daemon>) {
@@ -298,6 +307,7 @@ pub async fn run(d: Arc<Daemon>) {
             let needs_fast = s.departing_vram.is_some()
                 || s.restart_drain.is_some()
                 || !matches!(s.ninfer.phase, NPhase::Idle | NPhase::Serving)
+                || s.external_gpus.values().any(|g| g.detached_until().is_some())
                 || s.jobs().any(|j| {
                     j.kill.is_some()
                         || j.retention.is_some()
@@ -316,7 +326,7 @@ pub async fn run(d: Arc<Daemon>) {
             } else {
                 steady_tick
             };
-            if let Some(deadline_wait) = next_deadline(s, now_unix()) {
+            if let Some(deadline_wait) = next_deadline(s, now, now_unix()) {
                 wait = wait.min(deadline_wait.max(Duration::from_millis(25)));
             }
             wait
