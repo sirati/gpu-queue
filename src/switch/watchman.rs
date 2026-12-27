@@ -556,11 +556,16 @@ fn check_running_jobs<P: ProcProbe>(
     let mut persist_needed = false;
 
     for job in s.sides.values_mut().flat_map(|side| side.jobs.values_mut()) {
-        if job.state != JobState::Running || job.is_external() {
+        if job.state != JobState::Running {
             continue;
         }
         let key = (job.side, job.id);
         active_keys.insert(key);
+        if job.is_external() {
+            // Keep external running jobs' WatchmanState alive across local NVML polls;
+            // external jobs are evaluated by `check_external_spin_hang` on incoming telemetry.
+            continue;
+        }
         let watch = watchman.jobs.entry(key).or_default();
         if watch.run != job.runs {
             *watch = JobWatch {
@@ -821,6 +826,117 @@ fn check_running_jobs<P: ProcProbe>(
     if persist_needed {
         d.keep();
     }
+}
+
+/// Host-evaluated Heuristic 3 (infinite-spin GPU hang) for an external/remote running job using
+/// raw telemetry received from the remote provider. Never trusts remote-generated alerts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_external_spin_hang(
+    d: &Daemon,
+    job: &mut Job,
+    watchman: &mut WatchmanState,
+    figures: &crate::gpu::Figures,
+    own_sm: u32,
+    own_mem: u32,
+    now: Instant,
+    now_ts: f64,
+    device_label: &str,
+) -> bool {
+    if job.state != JobState::Running || !job.is_external() {
+        return false;
+    }
+    let key = (job.side, job.id);
+    let watch = watchman.jobs.entry(key).or_default();
+    if watch.run != job.runs {
+        *watch = JobWatch {
+            run: job.runs,
+            ..JobWatch::default()
+        };
+    }
+
+    if job.retention.is_some()
+        || job.kill.is_some()
+        || job.end_reason.is_some()
+        || job.gate_waiting()
+    {
+        watch.spin_since = None;
+        return false;
+    }
+
+    let card_sm = figures.utilization.unwrap_or(0);
+    let card_mem = figures.memory_utilization.unwrap_or(0);
+    let high_sm =
+        own_sm >= SPIN_SM_THRESHOLD || (job.spec.mode == Mode::Exclusive && card_sm >= SPIN_SM_THRESHOLD);
+    let low_dram = figures.memory_utilization.is_some()
+        && own_mem <= SPIN_DRAM_THRESHOLD
+        && card_mem <= SPIN_DRAM_THRESHOLD;
+
+    if high_sm && low_dram {
+        let spin_since = *watch.spin_since.get_or_insert(now);
+        let spin_secs = now.saturating_duration_since(spin_since).as_secs_f64();
+        if let Some(summary) = job.telemetry.summary() {
+            let mem_p90 = summary.memory_utilization.and_then(|f| f.p90);
+            let proc_mem_p90 = summary.process_memory_utilization.and_then(|f| f.p90);
+            let mean_power = summary
+                .power_watts
+                .and_then(|f| f.mean)
+                .or(figures.power_draw);
+            let dram_flat = mem_p90.is_some_and(|p| p <= SPIN_DRAM_THRESHOLD as f64)
+                && proc_mem_p90.is_none_or(|p| p <= SPIN_DRAM_THRESHOLD as f64);
+
+            let cond_low_power = dram_flat
+                && spin_secs >= d.config.infinite_spin_secs
+                && mean_power.is_some_and(|w| w < d.config.infinite_spin_power_watts);
+            let cond_over_expected = dram_flat
+                && spin_secs >= SPIN_OVER_EXPECTED_MIN_SECS
+                && job.spec.expected_runtime_secs.is_some_and(|exp| {
+                    exp > 0 && spin_secs >= SPIN_OVER_EXPECTED_MULTIPLIER * (exp as f64)
+                });
+
+            if cond_low_power || cond_over_expected {
+                let spin_renotify = secs(d.config.infinite_spin_renotify_secs);
+                if watch
+                    .spin_last_notified
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= spin_renotify)
+                {
+                    watch.spin_last_notified = Some(now);
+                    watch.spin_alert_count += 1;
+                    let power_str = mean_power
+                        .map(|w| format!("{w:.0} W"))
+                        .unwrap_or_else(|| "n/a".into());
+                    let expected_str = job
+                        .spec
+                        .expected_runtime_secs
+                        .map(|e| format!(" (expected {e}s)"))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "suspected infinite-spin GPU hang on {device_label}: {own_sm}% SM (card {card_sm}%), \
+                         DRAM p90={:.0}%, mean power={power_str} for {:.0}s{expected_str}. \
+                         Run `gpu-run cancel {}` to release the remote GPU.",
+                        mem_p90.unwrap_or(0.0),
+                        spin_secs,
+                        job.handle,
+                    );
+                    job.cached_terminal_json = None;
+                    upsert_job_alert(job, AlertKind::InfiniteSpinHang, text.clone(), now_ts);
+                    // Never suppressed by cluster cooldown: steer directly.
+                    steer_job(
+                        d,
+                        job,
+                        format!(
+                            "gpu-switch:infinite-spin:{}:{}:{}",
+                            job.handle, job.runs, watch.spin_alert_count
+                        ),
+                        text,
+                    );
+                    return true;
+                }
+            }
+        }
+    } else {
+        watch.spin_since = None;
+    }
+    false
 }
 
 /// Heuristic 1: unmanaged / foreign GPU compute process detection + T3 steering.

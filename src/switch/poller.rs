@@ -649,59 +649,207 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
             && !job.train_efficiency_checked
         {
             job.train_efficiency.observe(window, tick, &reading, max_gap);
-            check_train_efficiency(d, job, sample, now_ts);
         }
-        if job.state == JobState::Running
-            && job.spec.mode == crate::protocol::Mode::Exclusive
-            && job.kill.is_none()
-            && job.end_reason.is_none()
-            && (job.spec.mean_power_alert_watts.is_some()
-                || job.spec.mean_usage_alert_percent.is_some())
-        {
-            if let Some(summary) = job.telemetry.summary() {
-                if summary.seconds > MEAN_ALERT_MIN_SECS {
-                    if let Some(min_w) = job.spec.mean_power_alert_watts {
-                        if let Some(mean_w) = summary.power_watts.and_then(|f| f.mean) {
-                            if mean_w < min_w {
-                                super::t3_notify::queue_job_alert(
-                                    job,
-                                    crate::protocol::AlertKind::MeanPowerLow,
-                                    format!(
-                                        "exclusive mean power {mean_w:.0} W fell below alert threshold {min_w:.0} W over {:.0} s",
-                                        summary.seconds
-                                    ),
-                                    now_ts,
-                                );
+        evaluate_telemetry_alerts(d, job, &sample.figures, now_ts, None);
+    }
+    d.t3.flush_due_suites(now_ts);
+}
+
+/// Evaluates host-trusted telemetry alerts for a running job (both local NVML samples and remote
+/// provider telemetry forwarded to `gpu-switch`):
+/// 1. `TrainLowEfficiency` over the `[30, 90]` s post-utilization-start window for `train` jobs.
+/// 2. Explicit `--mean-power-alert` / `--mean-usage-alert` thresholds for exclusive jobs past 10 s.
+/// 3. Automatic low-utilization / low-power warnings for exclusive external/remote jobs past
+///    `external_low_util_min_secs` (default 90 s), evaluated strictly on `gpu-switch` from raw
+///    received telemetry so untrusted remote workers never generate or suppress alerts.
+///
+/// Returns `true` if `job`'s persisted alert or efficiency-check state changed.
+pub(super) fn evaluate_telemetry_alerts(
+    d: &Daemon,
+    job: &mut super::state::Job,
+    figures: &crate::gpu::Figures,
+    now_ts: f64,
+    device_label: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    if job.state == JobState::Running
+        && job.spec.category == crate::protocol::Category::Train
+        && job.kill.is_none()
+        && job.end_reason.is_none()
+        && !job.train_efficiency_checked
+        && check_train_efficiency(d, job, figures.power_limit, now_ts)
+    {
+        changed = true;
+    }
+    if job.state == JobState::Running
+        && job.spec.mode == crate::protocol::Mode::Exclusive
+        && job.kill.is_none()
+        && job.end_reason.is_none()
+    {
+        if let Some(summary) = job.telemetry.summary() {
+            if summary.seconds > MEAN_ALERT_MIN_SECS {
+                if let Some(min_w) = job.spec.mean_power_alert_watts {
+                    if let Some(mean_w) = summary.power_watts.and_then(|f| f.mean) {
+                        if mean_w < min_w
+                            && super::t3_notify::queue_job_alert(
+                                job,
+                                crate::protocol::AlertKind::MeanPowerLow,
+                                format!(
+                                    "exclusive mean power {mean_w:.0} W fell below alert threshold {min_w:.0} W over {:.0} s",
+                                    summary.seconds
+                                ),
+                                now_ts,
+                            )
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(min_u) = job.spec.mean_usage_alert_percent {
+                    let mean_u = summary
+                        .gpu_utilization
+                        .or(summary.process_sm_utilization)
+                        .and_then(|f| f.mean);
+                    if let Some(mean_u) = mean_u {
+                        if mean_u < min_u
+                            && super::t3_notify::queue_job_alert(
+                                job,
+                                crate::protocol::AlertKind::MeanUsageLow,
+                                format!(
+                                    "exclusive mean utilization {mean_u:.0}% fell below alert threshold {min_u:.0}% over {:.0} s",
+                                    summary.seconds
+                                ),
+                                now_ts,
+                            )
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Automatic host-evaluated warnings for exclusive external/remote GPU jobs (non-train;
+            // `train` jobs already run the stricter 99% check via `check_train_efficiency`).
+            if job.is_external()
+                && job.spec.category != crate::protocol::Category::Train
+                && d.config.external_low_util_min_secs > 0.0
+                && summary.seconds >= d.config.external_low_util_min_secs
+            {
+                let already_no_util_budget =
+                    job.no_util_budget_warned_run == job.runs && job.no_util_budget_stage > 0;
+                let mean_u = summary
+                    .gpu_utilization
+                    .or(summary.process_sm_utilization)
+                    .and_then(|f| f.mean);
+                let mean_w = summary.power_watts.and_then(|f| f.mean);
+                let power_cap = summary
+                    .power_limit_watts
+                    .and_then(|f| f.mean)
+                    .or(figures.power_limit)
+                    .filter(|&cap| cap.is_finite() && cap > 0.0);
+                let mem_desc = match summary.memory_utilization {
+                    Some(m) => match (m.mean, m.p90) {
+                        (Some(mean), Some(p90)) => format!("DRAM mean {mean:.0}% / p90 {p90:.0}%"),
+                        (Some(mean), None) => format!("DRAM mean {mean:.0}%"),
+                        _ => "DRAM n/a".into(),
+                    },
+                    None => "DRAM n/a".into(),
+                };
+                let sm_desc = mean_u
+                    .map(|u| format!("SM mean {u:.0}%"))
+                    .unwrap_or_else(|| "SM n/a".into());
+                let power_desc = match (mean_w, power_cap) {
+                    (Some(w), Some(cap)) => {
+                        format!("{w:.0} W / {cap:.0} W ({:.0}% of cap)", (w / cap) * 100.0)
+                    }
+                    (Some(w), None) => format!("{w:.0} W"),
+                    _ => "power n/a".into(),
+                };
+                let device_desc = device_label
+                    .or(job.assigned_gpu.as_deref())
+                    .unwrap_or("external")
+                    .to_string();
+                let expected_desc = job
+                    .spec
+                    .expected_runtime_secs
+                    .filter(|&e| e > 0)
+                    .map(|e| format!(" (expected {e} s)"))
+                    .unwrap_or_default();
+
+                if job.spec.mean_usage_alert_percent.is_none()
+                    && !already_no_util_budget
+                    && d.config.external_low_util_percent > 0.0
+                {
+                    if let Some(u) = mean_u {
+                        if u < d.config.external_low_util_percent {
+                            let body = format!(
+                                "remote exclusive GPU low utilization: {sm_desc} fell below {:.0}% over {:.0} s{expected_desc} on {device_desc} ({power_desc}, {mem_desc}). \
+                                 Investigate GPU saturation or cancel with `gpu-run cancel {}`.",
+                                d.config.external_low_util_percent,
+                                summary.seconds,
+                                job.handle,
+                            );
+                            if super::t3_notify::queue_job_alert(
+                                job,
+                                crate::protocol::AlertKind::MeanUsageLow,
+                                body,
+                                now_ts,
+                            ) {
+                                changed = true;
                             }
                         }
                     }
-                    if let Some(min_u) = job.spec.mean_usage_alert_percent {
-                        let mean_u = summary
-                            .gpu_utilization
-                            .or(summary.process_sm_utilization)
-                            .and_then(|f| f.mean);
-                        if let Some(mean_u) = mean_u {
-                            if mean_u < min_u {
-                                super::t3_notify::queue_job_alert(
-                                    job,
-                                    crate::protocol::AlertKind::MeanUsageLow,
-                                    format!(
-                                        "exclusive mean utilization {mean_u:.0}% fell below alert threshold {min_u:.0}% over {:.0} s",
-                                        summary.seconds
-                                    ),
-                                    now_ts,
-                                );
+                }
+
+                let skip_idle_power_dup =
+                    already_no_util_budget && mean_u.is_some_and(|u| u < 5.0);
+                if job.spec.mean_power_alert_watts.is_none() && !skip_idle_power_dup {
+                    let target = match power_cap {
+                        Some(cap) if d.config.external_low_power_fraction > 0.0 => {
+                            Some((
+                                cap * d.config.external_low_power_fraction,
+                                format!(
+                                    "{:.0} W ({:.0}% of cap)",
+                                    cap * d.config.external_low_power_fraction,
+                                    d.config.external_low_power_fraction * 100.0
+                                ),
+                            ))
+                        }
+                        _ if d.config.external_low_power_fallback_watts > 0.0 => Some((
+                            d.config.external_low_power_fallback_watts,
+                            format!("{:.0} W", d.config.external_low_power_fallback_watts),
+                        )),
+                        _ => None,
+                    };
+                    if let (Some(w), Some((min_w, target_desc))) = (mean_w, target) {
+                        if w < min_w {
+                            let body = format!(
+                                "remote exclusive GPU low power: {power_desc} fell below {target_desc} over {:.0} s{expected_desc} on {device_desc} ({sm_desc}, {mem_desc}). \
+                                 Investigate stalled/underutilized kernels or cancel with `gpu-run cancel {}`.",
+                                summary.seconds,
+                                job.handle,
+                            );
+                            if super::t3_notify::queue_job_alert(
+                                job,
+                                crate::protocol::AlertKind::MeanPowerLow,
+                                body,
+                                now_ts,
+                            ) {
+                                changed = true;
                             }
                         }
                     }
                 }
             }
         }
-        if job.state == JobState::Running && !job.pending_alerts.is_empty() {
-            super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_ts, false);
-        }
     }
-    d.t3.flush_due_suites(now_ts);
+    if job.state == JobState::Running && !job.pending_alerts.is_empty() {
+        super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_ts, false);
+    }
+    if changed {
+        job.cached_terminal_json = None;
+    }
+    changed
 }
 
 /// Evaluates a `train` job once after 90 s have elapsed since GPU utilization started (>= 1 s of
@@ -713,18 +861,18 @@ fn record(d: &Daemon, s: &mut State, sample: &Sample, tick: u64, max_gap: u64) {
 fn check_train_efficiency(
     d: &Daemon,
     job: &mut super::state::Job,
-    sample: &Sample,
+    sample_power_limit: Option<f64>,
     now_ts: f64,
-) {
+) -> bool {
     let Some(summary) = job.train_efficiency.completed_summary() else {
-        return;
+        return false;
     };
     job.train_efficiency_checked = true;
     let mean_u = summary.mean_util;
     let mean_w = summary.mean_power_watts;
     let power_cap = summary
         .mean_power_limit_watts
-        .or(sample.figures.power_limit)
+        .or(sample_power_limit)
         .filter(|&cap| cap.is_finite() && cap > 0.0);
     let power_target = power_cap.map(|cap| cap * TRAIN_EFFICIENCY_POWER_FRACTION);
 
@@ -767,6 +915,7 @@ fn check_train_efficiency(
     if !job.pending_alerts.is_empty() {
         super::t3_notify::flush_job_alerts(d, job, Instant::now(), now_ts, false);
     }
+    true
 }
 
 /// Each running or stopping job's processes on the card in this sample, compute and graphics alike, each
@@ -1444,7 +1593,12 @@ mod tests {
                     if job.spec.category == Category::Train && !job.train_efficiency_checked {
                         job.train_efficiency
                             .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
-                        check_train_efficiency(&d, job, &smp, crate::protocol::now_unix());
+                        check_train_efficiency(
+                            &d,
+                            job,
+                            smp.figures.power_limit,
+                            crate::protocol::now_unix(),
+                        );
                     }
                 });
             }
@@ -1474,7 +1628,12 @@ mod tests {
                 if !job.train_efficiency_checked {
                     job.train_efficiency
                         .observe(100 * S, (100 + sec) * S, &reading, 5 * S);
-                    check_train_efficiency(&d, job, &smp_low_util, crate::protocol::now_unix());
+                    check_train_efficiency(
+                        &d,
+                        job,
+                        smp_low_util.figures.power_limit,
+                        crate::protocol::now_unix(),
+                    );
                 }
             });
         }

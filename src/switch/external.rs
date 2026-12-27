@@ -1638,6 +1638,17 @@ pub(crate) fn update_telemetry_at(
     upd: ExternalGpuTelemetryUpdate,
     at: u64,
 ) -> Result<bool, String> {
+    update_telemetry_at_with_now(d, s, conn_id, upd, at, Instant::now())
+}
+
+pub(crate) fn update_telemetry_at_with_now(
+    d: &Daemon,
+    s: &mut State,
+    conn_id: u64,
+    upd: ExternalGpuTelemetryUpdate,
+    at: u64,
+    now: Instant,
+) -> Result<bool, String> {
     if let Some(p) = upd.power_watts {
         if !p.is_finite() || p < 0.0 {
             return Err("power_watts must be a non-negative finite number".into());
@@ -1826,6 +1837,15 @@ pub(crate) fn update_telemetry_at(
     if active_jobs.is_empty() {
         return Ok(lookahead_grew);
     }
+    let device_label = s
+        .external_gpus
+        .get(&gpu_id)
+        .and_then(|g| {
+            s.machine_aliases
+                .get_alias(&g.provider, &g.instance_id)
+                .map(|alias| format!("{alias}:{}", g.device_ordinal))
+        })
+        .unwrap_or_else(|| gpu_id.clone());
     let shared = active_jobs.len() > 1;
     let sole_exclusive = active_jobs.len() == 1 && active_jobs[0].3 == Mode::Exclusive;
     let figures = crate::gpu::Figures {
@@ -1838,6 +1858,7 @@ pub(crate) fn update_telemetry_at(
         throttle: upd.throttle_reasons.map(crate::gpu::throttle_reasons_from_bits),
         energy: upd.energy_mj,
     };
+    let mut watchman = std::mem::take(&mut s.view.watchman);
     let mut job_persist = false;
     for (side, id, handle, _) in active_jobs {
         let matched_procs: Vec<&ExternalGpuProcess> = current_procs
@@ -1911,6 +1932,15 @@ pub(crate) fn update_telemetry_at(
                 if let Some(window) = job.open_grant() {
                     job.telemetry
                         .observe(window, at, &reading, EXTERNAL_TELEM_MAX_GAP_NS);
+                    if !job.gate_waiting()
+                        && job.spec.category == crate::protocol::Category::Train
+                        && job.kill.is_none()
+                        && job.end_reason.is_none()
+                        && !job.train_efficiency_checked
+                    {
+                        job.train_efficiency
+                            .observe(window, at, &reading, EXTERNAL_TELEM_MAX_GAP_NS);
+                    }
                 }
                 if !job.gate_waiting() {
                     let has_positive_proc_vram = matched_procs
@@ -1960,7 +1990,29 @@ pub(crate) fn update_telemetry_at(
                             EXTERNAL_TELEM_MAX_GAP_NS,
                         );
                     }
-                    if super::watchman::check_job_no_util_budget(d, job, now_unix()) {
+                    if super::watchman::check_job_no_util_budget(d, job, now_ts) {
+                        job_persist = true;
+                    }
+                    if super::poller::evaluate_telemetry_alerts(
+                        d,
+                        job,
+                        &figures,
+                        now_ts,
+                        Some(&device_label),
+                    ) {
+                        job_persist = true;
+                    }
+                    if super::watchman::check_external_spin_hang(
+                        d,
+                        job,
+                        &mut watchman,
+                        &figures,
+                        reading.sm,
+                        reading.memory,
+                        now,
+                        now_ts,
+                        &device_label,
+                    ) {
                         job_persist = true;
                     }
                     if has_vram == Some(true) || has_unknown_proc_vram {
@@ -1981,6 +2033,8 @@ pub(crate) fn update_telemetry_at(
             }
         }
     }
+    s.view.watchman = watchman;
+    d.t3.flush_due_suites(now_ts);
     if job_persist {
         d.keep();
     }
@@ -4359,5 +4413,286 @@ mod tests {
                 Some("r1")
             );
         });
+    }
+
+    #[test]
+    fn external_host_evaluated_low_power_catches_job_15854_without_false_positives_on_healthy_runs() {
+        use crate::protocol::{Category, JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const S: u64 = 1_000_000_000;
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let side = Side::Host(1000);
+        let conn_id = 71;
+        let gpu_id = "colab-g4-15854:0";
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "colab",
+            "colab-g4-15854",
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": "10.0.1.5", "ordinal": 0}),
+        )
+        .with_owner_agent_id("T3-owner-colab");
+        d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
+
+        // 1. Job 15854 profile: exclusive benchmark, expected=15s, no explicit mean alert flags,
+        //    198 W / 600 W (33% cap), 100% SM, 7% DRAM. Silent at 60s, alerts at 90s to owning agent.
+        let job_spec = JobSpec {
+            mode: Mode::Exclusive,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(15),
+            agent_id: Some("T3-belief-kernel-owner".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (id, _job_rx) = enter(&d, side, job_spec, false, None);
+        let t0 = 5_000 * S;
+        let handle = d.with(|s| {
+            let job = s.job_mut(side, id).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t0);
+            job.handle.clone()
+        });
+
+        let feed_sample = |offset_s: u64, power_w: f64, sm: u32, mem: u32| {
+            let mut upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(22u64 << 30)
+                .with_utilization(Some(sm), Some(mem));
+            upd.power_watts = Some(power_w);
+            upd.power_limit_watts = Some(600.0);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + offset_s * S).unwrap());
+        };
+
+        for sec in (0u64..=60).step_by(3) {
+            feed_sample(sec, 198.5, 100, 7);
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "short runs (<90s) must not trigger automatic low-power alert"
+        );
+
+        for sec in (63u64..=96).step_by(3) {
+            feed_sample(sec, 198.5, 100, 7);
+        }
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1, "expected exactly one MeanPowerLow alert: {log:?}");
+            assert_eq!(log[0].0, "belief-kernel-owner");
+            assert_eq!(log[0].1, format!("gpu-switch:job:{handle}:mean_power_low"));
+            assert!(log[0].2.contains("198 W / 600 W") || log[0].2.contains("199 W / 600 W"));
+            assert!(log[0].2.contains("330 W"));
+            assert!(log[0].2.contains("DRAM mean 7%"));
+            assert!(log[0].2.contains("colab-1:0"));
+            assert!(log[0].2.contains(&format!("gpu-run cancel {handle}")));
+        }
+        d.with(|s| {
+            let job = s.job(side, id).unwrap();
+            let kinds: Vec<AlertKind> = job.alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds, vec![AlertKind::MeanPowerLow]);
+        });
+
+        // 2. Healthy Pro 6000 run (475 W / 600 W, 97% SM, 70% DRAM) over 120s -> zero alerts.
+        d.with(|s| {
+            s.job_mut(side, id).unwrap().state = JobState::Done;
+        });
+        d.t3.sent_log.lock().unwrap().clear();
+
+        let healthy_spec = JobSpec {
+            mode: Mode::Exclusive,
+            category: Category::Inference,
+            expected_runtime_secs: Some(300),
+            agent_id: Some("T3-healthy-owner".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (hid, _hrx) = enter(&d, side, healthy_spec, false, None);
+        let t1 = 10_000 * S;
+        d.with(|s| {
+            let job = s.job_mut(side, hid).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t1);
+        });
+        for sec in (0u64..=120).step_by(3) {
+            let mut upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(90u64 << 30)
+                .with_utilization(Some(97), Some(70));
+            upd.power_watts = Some(475.0);
+            upd.power_limit_watts = Some(600.0);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t1 + sec * S).unwrap());
+        }
+        assert!(
+            d.t3.sent_log.lock().unwrap().is_empty(),
+            "healthy 475W/97% run must emit zero alerts"
+        );
+    }
+
+    #[test]
+    fn external_host_evaluated_low_util_train_efficiency_and_infinite_spin_route_to_owning_agent() {
+        use crate::protocol::{Category, JobSpec, Mode};
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const S: u64 = 1_000_000_000;
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let side = Side::Host(1000);
+        let conn_id = 72;
+        let gpu_id = "nebius-b200-1:0";
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "nebius",
+            "inst-b200-1",
+            0,
+            "NVIDIA B200",
+            [10, 0],
+            180u64 << 30,
+            serde_json::json!({"host": "10.0.2.5", "ordinal": 0}),
+        )
+        .with_owner_agent_id("T3-owner-nebius");
+        d.with(|s| register_gpu(&d, s, conn_id, 1000, tx, reg).unwrap());
+
+        // 1. External `train` job: 85% SM & 700W / 1000W over 30..90s triggers TrainLowEfficiency.
+        let train_spec = JobSpec {
+            mode: Mode::Exclusive,
+            category: Category::Train,
+            expected_runtime_secs: Some(600),
+            agent_id: Some("T3-train-owner".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (tid, _trx) = enter(&d, side, train_spec, false, None);
+        let t0 = 2_000 * S;
+        d.with(|s| {
+            let job = s.job_mut(side, tid).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t0);
+        });
+        for sec in (0u64..=96).step_by(2) {
+            let mut upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(80u64 << 30)
+                .with_utilization(Some(85), Some(40));
+            upd.power_watts = Some(700.0);
+            upd.power_limit_watts = Some(1000.0);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t0 + sec * S).unwrap());
+        }
+        d.with(|s| {
+            let job = s.job(side, tid).unwrap();
+            assert!(job.train_efficiency_checked);
+            let kinds: Vec<AlertKind> = job.alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds, vec![AlertKind::TrainLowEfficiency]);
+            s.job_mut(side, tid).unwrap().state = JobState::Done;
+        });
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "train-owner");
+            assert!(log[0].2.contains("Low utilisation 85.0%"));
+            assert!(log[0].2.contains("700.0 W/1000 W"));
+        }
+
+        // 2. External non-train low SM utilization (30% SM, 600W/1000W) -> MeanUsageLow at 90s.
+        d.t3.sent_log.lock().unwrap().clear();
+        let low_u_spec = JobSpec {
+            mode: Mode::Exclusive,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(300),
+            agent_id: Some("T3-low-u-owner".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (uid, _urx) = enter(&d, side, low_u_spec, false, None);
+        let t1 = 4_000 * S;
+        d.with(|s| {
+            let job = s.job_mut(side, uid).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(Instant::now());
+            job.timing.get_or_insert_with(Default::default).begin(t1);
+        });
+        for sec in (0u64..=96).step_by(3) {
+            let mut upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(40u64 << 30)
+                .with_utilization(Some(30), Some(15));
+            upd.power_watts = Some(600.0);
+            upd.power_limit_watts = Some(1000.0);
+            d.with(|s| update_telemetry_at(&d, s, conn_id, upd, t1 + sec * S).unwrap());
+        }
+        d.with(|s| {
+            let job = s.job(side, uid).unwrap();
+            let kinds: Vec<AlertKind> = job.alerts.iter().map(|a| a.kind).collect();
+            assert_eq!(kinds, vec![AlertKind::MeanUsageLow]);
+            s.job_mut(side, uid).unwrap().state = JobState::Done;
+        });
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "low-u-owner");
+            assert!(log[0].2.contains("SM mean 30%"));
+        }
+
+        // 3. External infinite-spin hang (100% SM, 0% DRAM, 180 W for 95s) survives local
+        //    watchman observe calls and alerts InfiniteSpinHang directly to owning agent.
+        d.t3.sent_log.lock().unwrap().clear();
+        let spin_spec = JobSpec {
+            mode: Mode::Exclusive,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(30),
+            agent_id: Some("T3-spin-owner".into()),
+            ..spec(Some("uid-1000"))
+        };
+        let (sid, _srx) = enter(&d, side, spin_spec, false, None);
+        let t2 = 6_000 * S;
+        let now0 = Instant::now();
+        d.with(|s| {
+            let job = s.job_mut(side, sid).unwrap();
+            job.state = JobState::Running;
+            job.assigned_gpu = Some(gpu_id.into());
+            job.runs = 1;
+            job.admitted_at = Some(now0);
+            job.timing.get_or_insert_with(Default::default).begin(t2);
+        });
+        let local_sample = crate::gpu::Sample::default();
+        for sec in (0u64..=96).step_by(3) {
+            let mut upd = ExternalGpuTelemetryUpdate::for_gpu(gpu_id)
+                .with_vram_used(20u64 << 30)
+                .with_utilization(Some(100), Some(0));
+            upd.power_watts = Some(180.0);
+            upd.power_limit_watts = Some(1000.0);
+            let tick_now = now0 + Duration::from_secs(sec);
+            d.with(|s| {
+                update_telemetry_at_with_now(&d, s, conn_id, upd, t2 + sec * S, tick_now).unwrap();
+                // Interleave local NVML watchman observation to verify external spin timer is retained.
+                crate::switch::watchman::observe(&d, s, &local_sample, tick_now);
+            });
+        }
+        d.with(|s| {
+            let job = s.job(side, sid).unwrap();
+            assert!(
+                job.alerts.iter().any(|a| a.kind == AlertKind::InfiniteSpinHang),
+                "expected InfiniteSpinHang alert, got {:?}",
+                job.alerts
+            );
+        });
+        {
+            let log = d.t3.sent_log.lock().unwrap();
+            assert!(
+                log.iter()
+                    .any(|(tid, req, body)| tid == "spin-owner"
+                        && req.contains("infinite-spin")
+                        && body.contains("suspected infinite-spin GPU hang on nebius-1:0")),
+                "expected InfiniteSpinHang steer for spin-owner, got {log:?}"
+            );
+        }
     }
 }

@@ -226,6 +226,21 @@ pub struct SwitchConfig {
     /// Minimum interval (seconds) between Heuristic 5 CPU-starvation alerts for the same T3 thread (default 300s).
     #[serde(default = "d_host_cpu_alert_cooldown")]
     pub host_cpu_alert_cooldown_secs: f64,
+    /// Minimum telemetry duration (seconds) before automatic host-evaluated low-utilization /
+    /// low-power alerts fire on exclusive external/remote GPU jobs; `0.0` disables them (default 90s).
+    #[serde(default = "d_external_low_util_min_secs")]
+    pub external_low_util_min_secs: f64,
+    /// Mean GPU SM utilization floor (%) for automatic exclusive external GPU low-utilization alerts (default 50%).
+    #[serde(default = "d_external_low_util_percent")]
+    pub external_low_util_percent: f64,
+    /// Mean power draw floor as a fraction of reported GPU power limit for automatic exclusive
+    /// external GPU low-power alerts (default 0.55, e.g. 330 W on a 600 W GPU).
+    #[serde(default = "d_external_low_power_fraction")]
+    pub external_low_power_fraction: f64,
+    /// Fallback mean power floor (watts) for automatic exclusive external GPU low-power alerts
+    /// when the remote provider does not report `power_limit_watts` (default 250 W).
+    #[serde(default = "d_external_low_power_fallback_watts")]
+    pub external_low_power_fallback_watts: f64,
 }
 
 fn d_linger() -> f64 {
@@ -375,6 +390,18 @@ fn d_host_cpu_anytime_secs() -> f64 {
 fn d_host_cpu_alert_cooldown() -> f64 {
     300.0
 }
+fn d_external_low_util_min_secs() -> f64 {
+    90.0
+}
+fn d_external_low_util_percent() -> f64 {
+    50.0
+}
+fn d_external_low_power_fraction() -> f64 {
+    0.55
+}
+fn d_external_low_power_fallback_watts() -> f64 {
+    250.0
+}
 
 pub fn secs(v: f64) -> Duration {
     Duration::from_secs_f64(v.max(0.0))
@@ -477,11 +504,24 @@ impl SwitchConfig {
             ("host_cpu_anytime_pct", self.host_cpu_anytime_pct),
             ("host_cpu_anytime_secs", self.host_cpu_anytime_secs),
             ("host_cpu_alert_cooldown_secs", self.host_cpu_alert_cooldown_secs),
+            ("external_low_util_min_secs", self.external_low_util_min_secs),
+            ("external_low_util_percent", self.external_low_util_percent),
+            ("external_low_power_fraction", self.external_low_power_fraction),
+            (
+                "external_low_power_fallback_watts",
+                self.external_low_power_fallback_watts,
+            ),
         ];
         for (name, v) in all {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{name} must be a non-negative number"));
             }
+        }
+        if self.external_low_util_percent > 100.0 {
+            return Err("external_low_util_percent must be <= 100".into());
+        }
+        if self.external_low_power_fraction > 1.0 {
+            return Err("external_low_power_fraction must be <= 1.0".into());
         }
         for (name, v) in [
             ("gpu_poll_interval_secs", self.gpu_poll_interval_secs),
