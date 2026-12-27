@@ -265,6 +265,13 @@ impl ProviderSession {
                                 requested_compute_caps,
                                 requested_gpu_classes,
                                 min_pcie_bw_gbps,
+                                min_pci_gen,
+                                min_gpu_lanes,
+                                min_host_ram_bytes,
+                                requested_categories,
+                                interruptible_eligible_queued,
+                                all_demand_allows_china,
+                                idle_only_queued,
                                 max_expected_runtime_secs,
                                 estimated_queued_gpu_secs,
                                 estimated_local_ineligible_gpu_secs,
@@ -281,6 +288,13 @@ impl ProviderSession {
                                     requested_compute_caps,
                                     requested_gpu_classes,
                                     min_pcie_bw_gbps,
+                                    min_pci_gen,
+                                    min_gpu_lanes,
+                                    min_host_ram_bytes,
+                                    requested_categories,
+                                    interruptible_eligible_queued,
+                                    all_demand_allows_china,
+                                    idle_only_queued,
                                     max_expected_runtime_secs,
                                     estimated_queued_gpu_secs,
                                     estimated_local_ineligible_gpu_secs,
@@ -572,7 +586,11 @@ pub async fn query_demand(
     let mut demand = QueueDemand::default();
     let mut caps = BTreeSet::<[u32; 2]>::new();
     let mut classes = BTreeSet::<String>::new();
+    let mut categories = BTreeSet::<Category>::new();
+    let mut all_china = true;
     let mut by_class = BTreeMap::<String, ClassDemand>::new();
+    let mut class_cats = BTreeMap::<String, BTreeSet<Category>>::new();
+    let mut class_all_china = BTreeMap::<String, bool>::new();
     type AgentRank = (usize, bool, std::cmp::Reverse<i64>, std::cmp::Reverse<i8>, u64, u64);
     let mut top_agent: Option<(AgentRank, String)> = None;
     let mut agent_by_class = BTreeMap::<String, (AgentRank, String)>::new();
@@ -582,17 +600,31 @@ pub async fn query_demand(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let local_gpu_class = reply
+    let local_card_obj = reply
         .get("status")
         .and_then(|s| s.get("card"))
-        .and_then(|c| c.get("Read").or(Some(c)))
-        .and_then(|c| {
-            c.get("gpu_class")
-                .and_then(Value::as_str)
-                .map(normalize_gpu_class)
-                .filter(|s| !s.is_empty())
-                .or_else(|| c.get("name").and_then(Value::as_str).and_then(infer_gpu_class))
-        });
+        .and_then(|c| c.get("Read").or(Some(c)));
+    let local_gpu_class = local_card_obj.and_then(|c| {
+        c.get("gpu_class")
+            .and_then(Value::as_str)
+            .map(normalize_gpu_class)
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.get("name").and_then(Value::as_str).and_then(infer_gpu_class))
+    });
+    let local_pci_gen = local_card_obj
+        .and_then(|c| c.get("pci_gen"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let local_gpu_lanes = local_card_obj
+        .and_then(|c| c.get("gpu_lanes"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let local_host_ram_bytes = reply
+        .get("status")
+        .and_then(|s| s.get("host_memory"))
+        .and_then(|m| m.get("total_mib"))
+        .and_then(Value::as_u64)
+        .map(|mib| mib << 20);
 
     let Some(jobs) = reply
         .get("status")
@@ -636,6 +668,27 @@ pub async fn query_demand(
                     .iter()
                     .any(|c| normalize_gpu_class(c) == *local_cls)
                 {
+                    return false;
+                }
+            }
+        }
+        if let Some(min_gen) = t.min_pci_gen {
+            if let Some(local_gen) = local_pci_gen {
+                if local_gen < min_gen {
+                    return false;
+                }
+            }
+        }
+        if let Some(min_lanes) = t.min_gpu_lanes {
+            if let Some(lanes) = local_gpu_lanes {
+                if lanes < min_lanes {
+                    return false;
+                }
+            }
+        }
+        if let Some(min_ram) = t.min_host_ram_bytes {
+            if let Some(total) = local_host_ram_bytes {
+                if total < min_ram {
                     return false;
                 }
             }
@@ -706,8 +759,22 @@ pub async fn query_demand(
         if runner == Some(OPSEC_RUNNER) && !target.effective_opsec() {
             continue;
         }
-        if state == "queued" && !idle_only {
+        if state == "queued" && idle_only {
+            demand.idle_only_queued += 1;
+        } else if state == "queued" && !idle_only {
+            let cat = job
+                .get("category")
+                .and_then(Value::as_str)
+                .and_then(Category::parse)
+                .unwrap_or_default();
+            let int_ok = target.effective_allow_interruptible(cat);
+            let cn_ok = target.effective_allow_china(cat);
             demand.eligible_queued += 1;
+            categories.insert(cat);
+            if int_ok {
+                demand.interruptible_eligible_queued += 1;
+            }
+            all_china &= cn_ok;
             let vram = job.get("vram").and_then(Value::as_u64).unwrap_or(0);
             let min_vram = target.min_vram_bytes.unwrap_or(0);
             demand.max_vram_bytes = demand.max_vram_bytes.max(vram).max(min_vram);
@@ -732,6 +799,17 @@ pub async fn query_demand(
             if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
                 demand.min_pcie_bw_gbps =
                     Some(demand.min_pcie_bw_gbps.map_or(bw, |cur| cur.max(bw)));
+            }
+            if let Some(gen_num) = target.min_pci_gen {
+                demand.min_pci_gen = Some(demand.min_pci_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+            }
+            if let Some(lanes) = target.min_gpu_lanes {
+                demand.min_gpu_lanes =
+                    Some(demand.min_gpu_lanes.map_or(lanes, |cur| cur.max(lanes)));
+            }
+            if let Some(ram) = target.min_host_ram_bytes {
+                demand.min_host_ram_bytes =
+                    Some(demand.min_host_ram_bytes.map_or(ram, |cur| cur.max(ram)));
             }
             let rt = job
                 .get("expected_runtime_secs")
@@ -812,7 +890,7 @@ pub async fn query_demand(
                         .or_insert_with(|| (rank, aid.clone()));
                 }
                 let entry = by_class.entry(cls.clone()).or_insert_with(|| ClassDemand {
-                    gpu_class: cls,
+                    gpu_class: cls.clone(),
                     ..Default::default()
                 });
                 entry.queued += 1;
@@ -821,6 +899,26 @@ pub async fn query_demand(
                     entry.estimated_local_ineligible_gpu_secs += job_est;
                 }
                 entry.oldest_wait_secs = entry.oldest_wait_secs.max(wait_secs);
+                if int_ok {
+                    entry.interruptible_eligible_queued += 1;
+                }
+                if let Some(gen_num) = target.min_pci_gen {
+                    entry.min_pci_gen =
+                        Some(entry.min_pci_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+                }
+                if let Some(lanes) = target.min_gpu_lanes {
+                    entry.min_gpu_lanes =
+                        Some(entry.min_gpu_lanes.map_or(lanes, |cur| cur.max(lanes)));
+                }
+                if let Some(ram) = target.min_host_ram_bytes {
+                    entry.min_host_ram_bytes =
+                        Some(entry.min_host_ram_bytes.map_or(ram, |cur| cur.max(ram)));
+                }
+                class_cats.entry(cls.clone()).or_default().insert(cat);
+                class_all_china
+                    .entry(cls)
+                    .and_modify(|v| *v &= cn_ok)
+                    .or_insert(cn_ok);
             }
         } else if matches!(state, "running" | "stopping") && is_external {
             demand.eligible_running_external += 1;
@@ -836,6 +934,8 @@ pub async fn query_demand(
     };
     demand.requested_compute_caps = caps.into_iter().collect();
     demand.requested_gpu_classes = classes.into_iter().collect();
+    demand.requested_categories = categories.into_iter().collect();
+    demand.all_demand_allows_china = demand.eligible_queued > 0 && all_china;
     demand.estimated_queued_gpu_secs = round_decisecs(est_queued);
     demand.estimated_local_ineligible_gpu_secs = round_decisecs(est_local_ineligible);
     demand.estimated_local_backlog_secs = round_decisecs(active_local_rem + queued_local_secs);
@@ -846,6 +946,11 @@ pub async fn query_demand(
             c.estimated_queued_gpu_secs = round_decisecs(c.estimated_queued_gpu_secs);
             c.estimated_local_ineligible_gpu_secs =
                 round_decisecs(c.estimated_local_ineligible_gpu_secs);
+            if let Some(cats) = class_cats.remove(&c.gpu_class) {
+                c.categories = cats.into_iter().collect();
+            }
+            c.all_allows_china =
+                c.queued > 0 && class_all_china.get(&c.gpu_class).copied().unwrap_or(false);
             c
         })
         .collect();

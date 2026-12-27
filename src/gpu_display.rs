@@ -958,6 +958,20 @@ pub fn local_card_satisfies_target(
             }
         }
     }
+    if let Some(min_gen) = target.min_pci_gen {
+        if let Some(gen_num) = card.pci_gen {
+            if gen_num < min_gen {
+                return false;
+            }
+        }
+    }
+    if let Some(min_lanes) = target.min_gpu_lanes {
+        if let Some(lanes) = card.gpu_lanes {
+            if lanes < min_lanes {
+                return false;
+            }
+        }
+    }
     if let Some(sub) = target.gpu_name_contains.as_deref() {
         if !card.name.trim().is_empty()
             && !card.name.to_ascii_lowercase().contains(&sub.to_ascii_lowercase())
@@ -1652,6 +1666,21 @@ impl GpuDisplayContext {
             if let Some(bw) = t.min_pcie_bw_gbps {
                 lines.push(format!("min pcie: {bw:.1} GB/s"));
             }
+            match (t.min_pci_gen, t.min_gpu_lanes) {
+                (Some(g), Some(l)) => lines.push(format!("pcie:     Gen{g} x{l}+")),
+                (Some(g), None) => lines.push(format!("pcie:     Gen{g}+")),
+                (None, Some(l)) => lines.push(format!("pcie:     x{l}+")),
+                (None, None) => {}
+            }
+            if let Some(ram) = t.min_host_ram_bytes.filter(|&b| b > 0) {
+                lines.push(format!("host ram: {}+", format_vram_amount(ram)));
+            }
+            if let Some(allow_int) = t.allow_interruptible {
+                lines.push(format!("spot:     {}", if allow_int { "allowed" } else { "disallowed" }));
+            }
+            if t.allow_china {
+                lines.push("china:    allowed (inference)".into());
+            }
             if let Some(sub) = t.gpu_name_contains.as_deref() {
                 lines.push(format!("name has: {}", printable(sub)));
             }
@@ -1746,6 +1775,9 @@ fn has_hardware_filter(t: &ExecutionTarget) -> bool {
         || t.min_sm_count.is_some()
         || t.max_sm_count.is_some()
         || t.min_pcie_bw_gbps.is_some()
+        || t.min_pci_gen.is_some()
+        || t.min_gpu_lanes.is_some()
+        || t.min_host_ram_bytes.is_some_and(|b| b > 0)
         || t.gpu_name_contains
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
@@ -1891,32 +1923,45 @@ fn summary_reports_failure(summary: &str) -> bool {
         .any(|w| matches!(w, "error" | "errors" | "fault" | "unhealthy"))
 }
 
-/// Emits compact warning lines ONLY for plugins in an abnormal state (`paused`, `error`,
-/// `degraded`, circuit breaker, failure). Returns an empty `Vec` when all plugins are healthy,
-/// and never renders a `PLUGIN` table header.
+fn format_provider_warning_body(p: &ExternalPluginView) -> String {
+    let name = printable(p.plugin.trim());
+    let state = printable(
+        p.state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("degraded"),
+    );
+    let state_lower = state.to_ascii_lowercase();
+    let summary = printable(p.summary.trim());
+    let lead = if state_lower == "paused" {
+        format!("{name} auto-provisioning paused")
+    } else if matches!(
+        state_lower.as_str(),
+        "" | "active" | "idle" | "ok" | "ready" | "healthy" | "running" | "connected" | "watching"
+    ) {
+        format!("{name} provider warning")
+    } else {
+        format!("{name} provider {state}")
+    };
+    if summary.is_empty() {
+        lead
+    } else {
+        format!(
+            "{lead}: {}",
+            truncate_ellipsis(&summary, MAX_WARNING_SUMMARY_CHARS)
+        )
+    }
+}
+
+/// Emits compact warning lines ONLY for providers in an abnormal state (`paused`, `error`,
+/// `degraded`, circuit breaker, failure). Returns an empty `Vec` when all providers are healthy,
+/// and never renders a `PLUGIN` table header or raw `plugin` jargon.
 pub fn render_plugin_warnings(plugins: &[ExternalPluginView]) -> Vec<String> {
     plugins
         .iter()
         .filter(|p| is_plugin_abnormal(p))
-        .map(|p| {
-            let name = printable(p.plugin.trim());
-            let state = printable(
-                p.state
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("degraded"),
-            );
-            let summary = printable(p.summary.trim());
-            if summary.is_empty() {
-                format!("warning: plugin {name} [{state}]")
-            } else {
-                format!(
-                    "warning: plugin {name} [{state}]: {}",
-                    truncate_ellipsis(&summary, MAX_WARNING_SUMMARY_CHARS)
-                )
-            }
-        })
+        .map(|p| format!("warning: {}", format_provider_warning_body(p)))
         .collect()
 }
 
@@ -3880,9 +3925,8 @@ fn render_live_machines_panel_with_context(
         }
     }
 
-    // ---- 4. Abnormal-only plugin warning banners ----
+    // ---- 4. Abnormal-only provider warning banners ----
     for p in status.external_plugins.iter().filter(|p| is_plugin_abnormal(p)) {
-        let name = printable(p.plugin.trim());
         let state = printable(
             p.state
                 .as_deref()
@@ -3890,15 +3934,7 @@ fn render_live_machines_panel_with_context(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("degraded"),
         );
-        let summary = printable(p.summary.trim());
-        let body = if summary.is_empty() {
-            format!("plugin {name} [{state}]")
-        } else {
-            format!(
-                "plugin {name} [{state}]: {}",
-                truncate_ellipsis(&summary, MAX_WARNING_SUMMARY_CHARS)
-            )
-        };
+        let body = format_provider_warning_body(p);
         let is_err = matches!(
             state.to_ascii_lowercase().as_str(),
             "error" | "failed" | "down" | "crash" | "fatal"
@@ -3939,6 +3975,8 @@ mod tests {
             compute_cap: Some([12, 0]),
             sm_count: Some(170),
             pcie_bw_gbps: Some(63.0),
+            pci_gen: Some(5),
+            gpu_lanes: Some(16),
             memory_utilization: Some(37),
             sm_clock_mhz: Some(2940),
             throttle_reasons: Some(SW_POWER_CAP_BIT),
@@ -3969,6 +4007,10 @@ mod tests {
             vram_total_bytes: vram_gib << 30,
             vram_reserved_bytes: 0,
             pcie_bw_gbps: None,
+            pci_gen: None,
+            gpu_lanes: None,
+            country_code: None,
+            region: None,
             billing: None,
             max_runtime_remaining_secs: None,
             host_ram_total_bytes: None,
@@ -4780,20 +4822,38 @@ mod tests {
             );
         }
 
-        // 8. Abnormal plugin states emit compact warning lines (never a PLUGIN table).
+        // 8. Abnormal provider states emit compact warning lines without internal `plugin` jargon.
         st.external_plugins[0].state = Some("paused".into());
         st.external_plugins[0].summary = "budget cap reached".into();
         st.external_plugins[1].state = Some("error".into());
         st.external_plugins[1].summary = "circuit breaker open after 3 failures".into();
         let warns = render_plugin_warnings(&st.external_plugins);
         assert_eq!(warns.len(), 2);
-        assert!(warns[0].contains("colab-rental") && warns[0].contains("[paused]"));
-        assert!(warns[1].contains("nebius-rental") && warns[1].contains("[error]"));
+        assert!(
+            warns[0].contains("colab-rental auto-provisioning paused: budget cap reached"),
+            "got: {}",
+            warns[0]
+        );
+        assert!(
+            warns[1].contains("nebius-rental provider error: circuit breaker open after 3 failures"),
+            "got: {}",
+            warns[1]
+        );
+        assert!(!warns.iter().any(|w| w.contains("plugin ")));
 
         let abnormal_panel = render_unified_machines_panel_at(&st, Some("papa"), None, now);
         assert!(!abnormal_panel.iter().any(|l| l.starts_with("PLUGIN")));
-        assert!(abnormal_panel.iter().any(|l| l.contains("warning: plugin colab-rental")));
-        assert!(abnormal_panel.iter().any(|l| l.contains("warning: plugin nebius-rental")));
+        assert!(
+            abnormal_panel
+                .iter()
+                .any(|l| l.contains("warning: colab-rental auto-provisioning paused"))
+        );
+        assert!(
+            abnormal_panel
+                .iter()
+                .any(|l| l.contains("warning: nebius-rental provider error"))
+        );
+        assert!(!abnormal_panel.iter().any(|l| l.contains("plugin ")));
     }
 
     #[test]
@@ -4838,8 +4898,9 @@ mod tests {
         ];
         let lines = render_plugin_warnings(&degraded);
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("p3") && lines[0].contains("circuit breaker tripped"));
-        assert!(lines[1].contains("p4") && lines[1].contains("[degraded]"));
+        assert!(lines[0].contains("p3 provider warning: circuit breaker tripped"));
+        assert!(lines[1].contains("p4 provider degraded: API timeout"));
+        assert!(!lines.iter().any(|l| l.contains("plugin ")));
     }
 
     #[test]

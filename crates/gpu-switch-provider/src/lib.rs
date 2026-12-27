@@ -25,9 +25,9 @@ pub use backend::{
 pub use error::ProviderError;
 pub use hub::{ProviderHub, ProviderHubConfig, ProviderHubHandle, ProviderHubShutdown};
 pub use protocol::{
-    default_host_socket_path, format_gpu_id, infer_gpu_class, normalize_gpu_class,
-    parse_compute_cap, sanitize_gpu_id_segment, truncate_note, validate_gpu_id_token, Category,
-    ClassDemand, ExecutionTarget, ExternalDiskBilling, ExternalDiskInfo, ExternalDiskKind,
+    default_host_socket_path, format_gpu_id, infer_gpu_class, is_china_location,
+    normalize_gpu_class, parse_compute_cap, sanitize_gpu_id_segment, truncate_note,
+    validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalDiskBilling, ExternalDiskInfo, ExternalDiskKind,
     ExternalDiskState, ExternalGpuJobSummary, ExternalGpuProcess, ExternalGpuRegistration,
     ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView, ExternalJobAction,
     ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate, ExternalPluginTabUpdate,

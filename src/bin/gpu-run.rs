@@ -37,7 +37,8 @@ usage: gpu-run [--socket PATH] COMMAND
          [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
          [--gpu-class C[,C...]] [--arch sm_XYZ[,...]] [--compute-cap M.m[,...]]
          [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N] [--max-sm-count N]
-         [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID]
+         [--min-pcie-bw GBPS] [--min-pci-gen N] [--min-gpu-lanes N] [--min-host-ram SIZE]
+         [--allow-interruptible | --no-interruptible] [--allow-china] [--gpu-name-contains TEXT] [--gpu-id ID]
          [--notify-t3] [--notify-message TEXT] [--work-id ID] [--] CMD...
                                  queue CMD in the joint GPU line; it runs with this
                                  env/cwd/umask. SIZE like 12G, 1536M, 2.5GiB or bytes.
@@ -82,7 +83,8 @@ usage: gpu-run [--socket PATH] COMMAND
         [--runner R] [--opsec | --no-opsec] [--allow-external] [--no-local | --external-only] [--prefer-local]
         [--gpu-class C[,C...]] [--arch sm_XYZ[,...]] [--compute-cap M.m[,...]]
         [--min-compute-cap M.m] [--exact-compute-cap M.m] [--min-vram SIZE] [--min-sm-count N] [--max-sm-count N]
-        [--min-pcie-bw GBPS] [--gpu-name-contains TEXT] [--gpu-id ID] [--cancel-file PATH] -- ARGV
+        [--min-pcie-bw GBPS] [--min-pci-gen N] [--min-gpu-lanes N] [--min-host-ram SIZE]
+        [--allow-interruptible | --no-interruptible] [--allow-china] [--gpu-name-contains TEXT] [--gpu-id ID] [--cancel-file PATH] -- ARGV
                                  hold a place in the line; once gpu-switch says to prepare,
                                  execute ARGV here with the place in GPU_QUEUE_PLACE. Exit 125
                                  if PATH appears first, 75 if gpu-switch is unreachable or lacks
@@ -570,6 +572,11 @@ struct SpecFlags {
     min_sm_count: Option<u32>,
     max_sm_count: Option<u32>,
     min_pcie_bw_gbps: Option<f64>,
+    min_pci_gen: Option<u32>,
+    min_gpu_lanes: Option<u32>,
+    min_host_ram_bytes: Option<u64>,
+    allow_interruptible: Option<bool>,
+    allow_china: bool,
     gpu_name_contains: Option<String>,
     gpu_id: Option<String>,
     notify_on_complete: bool,
@@ -719,6 +726,43 @@ impl SpecFlags {
                         .map_err(|_| format!("--min-pcie-bw needs GB/s, not {v:?}"))?,
                 );
             }
+            cli::MIN_PCI_GEN => {
+                let v = value()?;
+                let gen_num = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("--min-pci-gen needs a positive integer (e.g. 5), not {v:?}"))?;
+                self.min_pci_gen = Some(gen_num);
+            }
+            cli::MIN_GPU_LANES => {
+                let v = value()?;
+                let lanes = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("--min-gpu-lanes needs a positive integer (e.g. 16), not {v:?}"))?;
+                self.min_gpu_lanes = Some(lanes);
+            }
+            cli::MIN_HOST_RAM => {
+                let v = value()?;
+                self.min_host_ram_bytes = Some(parse_vram(&v).ok_or_else(|| {
+                    format!("not a RAM size for --min-host-ram: {v:?} (e.g. 48G, 64GiB)")
+                })?);
+            }
+            cli::ALLOW_INTERRUPTIBLE => {
+                if self.allow_interruptible == Some(false) {
+                    return Err("--allow-interruptible cannot be combined with --no-interruptible".into());
+                }
+                self.allow_interruptible = Some(true);
+            }
+            cli::NO_INTERRUPTIBLE => {
+                if self.allow_interruptible == Some(true) {
+                    return Err("--no-interruptible cannot be combined with --allow-interruptible".into());
+                }
+                self.allow_interruptible = Some(false);
+            }
+            cli::ALLOW_CHINA => self.allow_china = true,
             cli::GPU_NAME_CONTAINS => self.gpu_name_contains = Some(value()?),
             cli::GPU_ID => self.gpu_id = Some(value()?),
             cli::NOTIFY_T3 => self.notify_on_complete = true,
@@ -777,6 +821,11 @@ impl SpecFlags {
             || self.min_sm_count.is_some()
             || self.max_sm_count.is_some()
             || self.min_pcie_bw_gbps.is_some()
+            || self.min_pci_gen.is_some()
+            || self.min_gpu_lanes.is_some()
+            || self.min_host_ram_bytes.is_some()
+            || self.allow_interruptible.is_some()
+            || self.allow_china
             || self.gpu_name_contains.is_some()
             || self.gpu_id.is_some();
         let runner = self
@@ -801,6 +850,11 @@ impl SpecFlags {
             min_sm_count: self.min_sm_count,
             max_sm_count: self.max_sm_count,
             min_pcie_bw_gbps: self.min_pcie_bw_gbps,
+            min_pci_gen: self.min_pci_gen,
+            min_gpu_lanes: self.min_gpu_lanes,
+            min_host_ram_bytes: self.min_host_ram_bytes,
+            allow_interruptible: self.allow_interruptible,
+            allow_china: self.allow_china,
             gpu_name_contains: self.gpu_name_contains,
             gpu_id: self.gpu_id,
             opsec: self.opsec,

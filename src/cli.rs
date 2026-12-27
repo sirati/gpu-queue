@@ -116,6 +116,12 @@ pub const MIN_VRAM: &str = "--min-vram";
 pub const MIN_SM_COUNT: &str = "--min-sm-count";
 pub const MAX_SM_COUNT: &str = "--max-sm-count";
 pub const MIN_PCIE_BW: &str = "--min-pcie-bw";
+pub const MIN_PCI_GEN: &str = "--min-pci-gen";
+pub const MIN_GPU_LANES: &str = "--min-gpu-lanes";
+pub const MIN_HOST_RAM: &str = "--min-host-ram";
+pub const ALLOW_INTERRUPTIBLE: &str = "--allow-interruptible";
+pub const NO_INTERRUPTIBLE: &str = "--no-interruptible";
+pub const ALLOW_CHINA: &str = "--allow-china";
 pub const GPU_NAME_CONTAINS: &str = "--gpu-name-contains";
 pub const GPU_ID: &str = "--gpu-id";
 pub const NOTIFY_T3: &str = "--notify-t3";
@@ -179,6 +185,12 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     MIN_SM_COUNT,
     MAX_SM_COUNT,
     MIN_PCIE_BW,
+    MIN_PCI_GEN,
+    MIN_GPU_LANES,
+    MIN_HOST_RAM,
+    ALLOW_INTERRUPTIBLE,
+    NO_INTERRUPTIBLE,
+    ALLOW_CHINA,
     GPU_NAME_CONTAINS,
     GPU_ID,
     NOTIFY_T3,
@@ -221,6 +233,9 @@ pub const VALUED: &[&str] = &[
     MIN_SM_COUNT,
     MAX_SM_COUNT,
     MIN_PCIE_BW,
+    MIN_PCI_GEN,
+    MIN_GPU_LANES,
+    MIN_HOST_RAM,
     GPU_NAME_CONTAINS,
     GPU_ID,
     NOTIFY_MESSAGE,
@@ -382,7 +397,8 @@ pub fn complete(
                 | ITERATION_NAME | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER
                 | MEAN_POWER_ALERT | MEAN_USAGE_ALERT | RUNNER | GPU_CLASS | ARCH | COMPUTE_CAP
                 | MIN_COMPUTE_CAP | EXACT_COMPUTE_CAP | MIN_VRAM | MIN_SM_COUNT | MAX_SM_COUNT
-                | MIN_PCIE_BW | GPU_NAME_CONTAINS | GPU_ID | NOTIFY_MESSAGE | NOTIFY_THREAD
+                | MIN_PCIE_BW | MIN_PCI_GEN | MIN_GPU_LANES | MIN_HOST_RAM
+                | GPU_NAME_CONTAINS | GPU_ID | NOTIFY_MESSAGE | NOTIFY_THREAD
                 | CHECKPOINT | WORK_ID => Vec::new(),
                 _ => {
                     let has_mode = before.iter().any(|w| MODES.contains(&w.as_str()));

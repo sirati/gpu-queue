@@ -164,6 +164,10 @@ pub struct ExternalGpu {
     pub sm_count: Option<u32>,
     pub vram_total_bytes: u64,
     pub pcie_bw_gbps: Option<f64>,
+    pub pci_gen: Option<u32>,
+    pub gpu_lanes: Option<u32>,
+    pub country_code: Option<String>,
+    pub region: Option<String>,
     pub billing: Option<MachineBilling>,
     pub host_ram_total_bytes: Option<u64>,
     pub rented_since: Option<f64>,
@@ -184,6 +188,10 @@ pub struct ExternalGpu {
     pub note: Option<String>,
     pub endpoint: serde_json::Value,
     pub registered_at: f64,
+    /// Wall Unix timestamp when this slot entered `Cleaning` (for bounded 60s stall watchdog).
+    pub cleaning_since_ts: Option<f64>,
+    /// Monotonic timestamp when this Ready slot became empty with no normal waiters (for external idle-only filler dwell).
+    pub idle_since: Option<Instant>,
     pub telemetry: ExternalTelemetry,
     pub owner: ProviderOwner,
 }
@@ -202,6 +210,14 @@ pub struct SavedExternalGpu {
     pub sm_count: Option<u32>,
     pub vram_total_bytes: u64,
     pub pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<MachineBilling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +291,35 @@ pub fn match_gpu_hardware_spec(
         .is_some_and(|t| t.effective_opsec());
     if !gpu.trusted && !is_opsec {
         return Err(format!("untrusted GPU {} requires --opsec", gpu.gpu_id));
+    }
+    let allow_interruptible = spec
+        .execution_target
+        .as_ref()
+        .map_or(spec.category != Category::Train, |t| {
+            t.effective_allow_interruptible(spec.category)
+        });
+    if gpu.interruptible && !allow_interruptible {
+        return Err(format!(
+            "interruptible GPU {} disallowed for {} job (pass --allow-interruptible to override)",
+            gpu.gpu_id,
+            spec.category.as_str()
+        ));
+    }
+    let allow_china = spec
+        .execution_target
+        .as_ref()
+        .is_some_and(|t| t.effective_allow_china(spec.category));
+    if crate::protocol::is_china_location(gpu.country_code.as_deref(), gpu.region.as_deref())
+        && !allow_china
+    {
+        return Err(format!(
+            "GPU {} is in China ({}); requires --category inference --allow-china",
+            gpu.gpu_id,
+            gpu.region
+                .as_deref()
+                .or(gpu.country_code.as_deref())
+                .unwrap_or("CN")
+        ));
     }
     let min_target = spec
         .execution_target
@@ -384,6 +429,33 @@ pub fn match_gpu_hardware_spec(
             ));
         }
     }
+    if let Some(min_gen) = target.min_pci_gen {
+        if !gpu.pci_gen.is_some_and(|g| g >= min_gen) {
+            return Err(format!(
+                "PCIe gen {:?} < required Gen{min_gen}",
+                gpu.pci_gen
+            ));
+        }
+    }
+    if let Some(min_lanes) = target.min_gpu_lanes {
+        if !gpu.gpu_lanes.is_some_and(|l| l >= min_lanes) {
+            return Err(format!(
+                "PCIe width {:?} < required x{min_lanes}",
+                gpu.gpu_lanes
+            ));
+        }
+    }
+    if let Some(min_ram) = target.min_host_ram_bytes.filter(|&b| b > 0) {
+        if !gpu.host_ram_total_bytes.is_some_and(|r| r >= min_ram) {
+            return Err(format!(
+                "host RAM {} < required {}",
+                gpu.host_ram_total_bytes
+                    .map(format_bytes_short)
+                    .unwrap_or_else(|| "unknown".into()),
+                format_bytes_short(min_ram)
+            ));
+        }
+    }
     if let Some(sub) = &target.gpu_name_contains {
         if !gpu
             .name
@@ -424,7 +496,13 @@ pub fn local_hardware_profile(s: &State) -> Option<GpuHardwareProfile> {
         sm_count: sample.card.sm_count,
         vram_total_bytes: total_bytes,
         pcie_bw_gbps: sample.card.pcie_bw_gbps,
+        pci_gen: sample.card.pci_gen,
+        gpu_lanes: sample.card.gpu_lanes,
+        host_ram_total_bytes: super::preparation::read_local_total_ram_bytes(),
         trusted: true,
+        interruptible: false,
+        country_code: None,
+        region: None,
     })
 }
 
@@ -506,7 +584,16 @@ impl ExternalGpu {
             sm_count: self.sm_count,
             vram_total_bytes: self.vram_total_bytes,
             pcie_bw_gbps: self.pcie_bw_gbps,
+            pci_gen: self.pci_gen,
+            gpu_lanes: self.gpu_lanes,
+            host_ram_total_bytes: self
+                .telemetry
+                .host_ram_total_bytes
+                .or(self.host_ram_total_bytes),
             trusted: self.trusted,
+            interruptible: self.interruptible,
+            country_code: self.country_code.clone(),
+            region: self.region.clone(),
         }
     }
 
@@ -550,6 +637,10 @@ impl ExternalGpu {
             sm_count: self.sm_count,
             vram_total_bytes: self.vram_total_bytes,
             pcie_bw_gbps: self.pcie_bw_gbps,
+            pci_gen: self.pci_gen,
+            gpu_lanes: self.gpu_lanes,
+            country_code: self.country_code.clone(),
+            region: self.region.clone(),
             billing: self.billing.clone(),
             host_ram_total_bytes: self.host_ram_total_bytes,
             rented_since: self.rented_since,
@@ -595,6 +686,10 @@ impl ExternalGpu {
             sm_count: saved.sm_count,
             vram_total_bytes: saved.vram_total_bytes,
             pcie_bw_gbps: saved.pcie_bw_gbps,
+            pci_gen: saved.pci_gen,
+            gpu_lanes: saved.gpu_lanes,
+            country_code: saved.country_code,
+            region: saved.region,
             billing: saved.billing,
             host_ram_total_bytes: saved.host_ram_total_bytes,
             rented_since: saved.rented_since,
@@ -615,6 +710,8 @@ impl ExternalGpu {
             note: saved.note,
             endpoint: saved.endpoint,
             registered_at: saved.registered_at,
+            cleaning_since_ts: (saved.state == ExternalGpuState::Cleaning).then(now_unix),
+            idle_since: None,
             telemetry: saved.telemetry,
             owner: ProviderOwner::Detached {
                 peer_uid: saved.peer_uid,
@@ -883,6 +980,10 @@ impl ExternalGpu {
             vram_total_bytes: self.vram_total_bytes,
             vram_reserved_bytes: self.reserved_vram_bytes(s),
             pcie_bw_gbps: self.pcie_bw_gbps,
+            pci_gen: self.pci_gen,
+            gpu_lanes: self.gpu_lanes,
+            country_code: self.country_code.clone(),
+            region: self.region.clone(),
             billing: self.billing.clone(),
             max_runtime_remaining_secs: self.effective_max_runtime_remaining_secs(s),
             host_ram_total_bytes: self
@@ -1057,6 +1158,12 @@ fn class_demand_eq(a: &ClassDemand, b: &ClassDemand) -> bool {
         && quantize_decisecs_key(a.estimated_local_ineligible_gpu_secs)
             == quantize_decisecs_key(b.estimated_local_ineligible_gpu_secs)
         && quantize_5s_key(a.oldest_wait_secs) == quantize_5s_key(b.oldest_wait_secs)
+        && a.categories == b.categories
+        && a.interruptible_eligible_queued == b.interruptible_eligible_queued
+        && a.all_allows_china == b.all_allows_china
+        && a.min_pci_gen == b.min_pci_gen
+        && a.min_gpu_lanes == b.min_gpu_lanes
+        && a.min_host_ram_bytes == b.min_host_ram_bytes
 }
 
 /// Comparable snapshot of queued/running external demand for one side (`Side::Host(peer_uid)`)
@@ -1073,6 +1180,13 @@ pub struct ExternalDemand {
     pub requested_compute_caps: Vec<[u32; 2]>,
     pub requested_gpu_classes: Vec<String>,
     min_pcie_bw_bits: Option<u64>,
+    pub min_pci_gen: Option<u32>,
+    pub min_gpu_lanes: Option<u32>,
+    pub min_host_ram_bytes: Option<u64>,
+    pub requested_categories: Vec<Category>,
+    pub interruptible_eligible_queued: usize,
+    pub all_demand_allows_china: bool,
+    pub idle_only_queued: usize,
     pub max_expected_runtime_secs: Option<u64>,
     pub estimated_queued_gpu_secs: f64,
     pub estimated_local_ineligible_gpu_secs: f64,
@@ -1091,6 +1205,13 @@ impl PartialEq for ExternalDemand {
             && self.requested_compute_caps == other.requested_compute_caps
             && self.requested_gpu_classes == other.requested_gpu_classes
             && self.min_pcie_bw_bits == other.min_pcie_bw_bits
+            && self.min_pci_gen == other.min_pci_gen
+            && self.min_gpu_lanes == other.min_gpu_lanes
+            && self.min_host_ram_bytes == other.min_host_ram_bytes
+            && self.requested_categories == other.requested_categories
+            && self.interruptible_eligible_queued == other.interruptible_eligible_queued
+            && self.all_demand_allows_china == other.all_demand_allows_china
+            && self.idle_only_queued == other.idle_only_queued
             && self.max_expected_runtime_secs == other.max_expected_runtime_secs
             && quantize_decisecs_key(self.estimated_queued_gpu_secs)
                 == quantize_decisecs_key(other.estimated_queued_gpu_secs)
@@ -1123,6 +1244,13 @@ impl ExternalDemand {
             requested_compute_caps: self.requested_compute_caps.clone(),
             requested_gpu_classes: self.requested_gpu_classes.clone(),
             min_pcie_bw_gbps: self.min_pcie_bw_bits.map(f64::from_bits),
+            min_pci_gen: self.min_pci_gen,
+            min_gpu_lanes: self.min_gpu_lanes,
+            min_host_ram_bytes: self.min_host_ram_bytes,
+            requested_categories: self.requested_categories.clone(),
+            interruptible_eligible_queued: self.interruptible_eligible_queued,
+            all_demand_allows_china: self.all_demand_allows_china,
+            idle_only_queued: self.idle_only_queued,
             max_expected_runtime_secs: self.max_expected_runtime_secs,
             estimated_queued_gpu_secs: self.estimated_queued_gpu_secs,
             estimated_local_ineligible_gpu_secs: self.estimated_local_ineligible_gpu_secs,
@@ -1155,12 +1283,21 @@ pub fn compute_demand_at(
         let mut max_vram_bytes = 0u64;
         let mut caps = BTreeSet::<[u32; 2]>::new();
         let mut classes = BTreeSet::<String>::new();
+        let mut categories = BTreeSet::<Category>::new();
         let mut min_pcie_bw: Option<f64> = None;
+        let mut min_pci_gen: Option<u32> = None;
+        let mut min_gpu_lanes: Option<u32> = None;
+        let mut min_host_ram_bytes: Option<u64> = None;
+        let mut interruptible_eligible_queued = 0usize;
+        let mut all_china = true;
+        let mut idle_only_queued = 0usize;
         let mut max_expected_runtime_secs: Option<u64> = None;
         let mut estimated_queued_gpu_secs = 0.0_f64;
         let mut estimated_local_ineligible_gpu_secs = 0.0_f64;
         let mut raw_expected_queued_secs = 0.0_f64;
         let mut by_class = BTreeMap::<String, ClassDemand>::new();
+        let mut class_cats = BTreeMap::<String, BTreeSet<Category>>::new();
+        let mut class_all_china = BTreeMap::<String, bool>::new();
         type AgentRank = (
             usize,
             bool,
@@ -1246,8 +1383,17 @@ pub fn compute_demand_at(
             if runner == Some("opsec") && !target.effective_opsec() {
                 continue;
             }
-            if job.state == JobState::Queued && !job.spec.idle_only {
+            if job.state == JobState::Queued && job.spec.idle_only {
+                idle_only_queued += 1;
+            } else if job.state == JobState::Queued && !job.spec.idle_only {
+                let int_ok = target.effective_allow_interruptible(job.spec.category);
+                let cn_ok = target.effective_allow_china(job.spec.category);
                 eligible_queued += 1;
+                categories.insert(job.spec.category);
+                if int_ok {
+                    interruptible_eligible_queued += 1;
+                }
+                all_china &= cn_ok;
                 max_vram_bytes = max_vram_bytes.max(job.required_vram_bytes());
                 if !target.allowed_compute_caps.is_empty() {
                     for cc in &target.allowed_compute_caps {
@@ -1269,6 +1415,16 @@ pub fn compute_demand_at(
                 }
                 if let Some(bw) = target.min_pcie_bw_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
                     min_pcie_bw = Some(min_pcie_bw.map_or(bw, |cur| cur.max(bw)));
+                }
+                if let Some(gen_num) = target.min_pci_gen {
+                    min_pci_gen = Some(min_pci_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+                }
+                if let Some(lanes) = target.min_gpu_lanes {
+                    min_gpu_lanes = Some(min_gpu_lanes.map_or(lanes, |cur| cur.max(lanes)));
+                }
+                if let Some(ram) = target.min_host_ram_bytes {
+                    min_host_ram_bytes =
+                        Some(min_host_ram_bytes.map_or(ram, |cur| cur.max(ram)));
                 }
                 if let Some(rt) = job.budget_runtime_secs() {
                     max_expected_runtime_secs =
@@ -1331,7 +1487,7 @@ pub fn compute_demand_at(
                             .or_insert_with(|| (rank, aid.clone()));
                     }
                     let entry = by_class.entry(cls.clone()).or_insert_with(|| ClassDemand {
-                        gpu_class: cls,
+                        gpu_class: cls.clone(),
                         ..Default::default()
                     });
                     entry.queued += 1;
@@ -1340,6 +1496,29 @@ pub fn compute_demand_at(
                         entry.estimated_local_ineligible_gpu_secs += job_est;
                     }
                     entry.oldest_wait_secs = entry.oldest_wait_secs.max(wait_secs);
+                    if int_ok {
+                        entry.interruptible_eligible_queued += 1;
+                    }
+                    if let Some(gen_num) = target.min_pci_gen {
+                        entry.min_pci_gen =
+                            Some(entry.min_pci_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+                    }
+                    if let Some(lanes) = target.min_gpu_lanes {
+                        entry.min_gpu_lanes =
+                            Some(entry.min_gpu_lanes.map_or(lanes, |cur| cur.max(lanes)));
+                    }
+                    if let Some(ram) = target.min_host_ram_bytes {
+                        entry.min_host_ram_bytes =
+                            Some(entry.min_host_ram_bytes.map_or(ram, |cur| cur.max(ram)));
+                    }
+                    class_cats
+                        .entry(cls.clone())
+                        .or_default()
+                        .insert(job.spec.category);
+                    class_all_china
+                        .entry(cls)
+                        .and_modify(|v| *v &= cn_ok)
+                        .or_insert(cn_ok);
                 }
             } else if matches!(job.state, JobState::Running | JobState::Stopping)
                 && job.is_external()
@@ -1355,6 +1534,11 @@ pub fn compute_demand_at(
                 c.estimated_local_ineligible_gpu_secs =
                     quantize_decisecs(c.estimated_local_ineligible_gpu_secs);
                 c.oldest_wait_secs = quantize_5s(c.oldest_wait_secs);
+                if let Some(cats) = class_cats.remove(&c.gpu_class) {
+                    c.categories = cats.into_iter().collect();
+                }
+                c.all_allows_china =
+                    c.queued > 0 && class_all_china.get(&c.gpu_class).copied().unwrap_or(false);
                 c
             })
             .collect();
@@ -1366,6 +1550,13 @@ pub fn compute_demand_at(
             requested_compute_caps: caps.into_iter().collect(),
             requested_gpu_classes: classes.into_iter().collect(),
             min_pcie_bw_bits: min_pcie_bw.map(f64::to_bits),
+            min_pci_gen,
+            min_gpu_lanes,
+            min_host_ram_bytes,
+            requested_categories: categories.into_iter().collect(),
+            interruptible_eligible_queued,
+            all_demand_allows_china: eligible_queued > 0 && all_china,
+            idle_only_queued,
             max_expected_runtime_secs,
             estimated_queued_gpu_secs: quantize_decisecs(estimated_queued_gpu_secs),
             estimated_local_ineligible_gpu_secs: quantize_decisecs(
@@ -1412,6 +1603,25 @@ fn validate_registration(
     if let Some(bw) = reg.pcie_bw_gbps {
         if !bw.is_finite() || bw < 0.0 {
             return Err("pcie_bw_gbps must be a non-negative finite number".into());
+        }
+    }
+    if reg.pci_gen == Some(0) {
+        return Err("pci_gen must be >= 1".into());
+    }
+    if reg.gpu_lanes == Some(0) {
+        return Err("gpu_lanes must be >= 1".into());
+    }
+    if let Some(cc) = &reg.country_code {
+        let t = cc.trim();
+        if t.len() < 2 || t.len() > 3 || !t.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(format!(
+                "country_code must be a 2..=3 letter ISO country code, not {cc:?}"
+            ));
+        }
+    }
+    if let Some(region) = &reg.region {
+        if region.len() > 128 {
+            return Err("region must be at most 128 bytes".into());
         }
     }
     if let Some(billing) = &reg.billing {
@@ -1570,6 +1780,24 @@ pub fn register_gpu(
     for ev in pending_events {
         let _ = tx.send(ev);
     }
+    let prev_cleaning_since = s
+        .external_gpus
+        .get(&reg.gpu_id)
+        .and_then(|g| g.cleaning_since_ts);
+    let cleaning_since_ts = (reg.state == ExternalGpuState::Cleaning)
+        .then(|| prev_cleaning_since.unwrap_or(now_ts));
+    let country_code = reg
+        .country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let region = reg
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
         provider: reg.provider,
@@ -1581,6 +1809,10 @@ pub fn register_gpu(
         sm_count: reg.sm_count,
         vram_total_bytes: reg.vram_total_bytes,
         pcie_bw_gbps: reg.pcie_bw_gbps,
+        pci_gen: reg.pci_gen,
+        gpu_lanes: reg.gpu_lanes,
+        country_code,
+        region,
         billing: reg.billing,
         host_ram_total_bytes: reg.host_ram_total_bytes,
         rented_since,
@@ -1601,6 +1833,8 @@ pub fn register_gpu(
         note: reg.note.filter(|n| !n.is_empty()),
         endpoint: reg.endpoint,
         registered_at,
+        cleaning_since_ts,
+        idle_since: None,
         telemetry,
         owner: ProviderOwner::Active {
             conn_id,
@@ -1719,6 +1953,14 @@ pub(crate) fn update_telemetry_at_with_now(
     if let Some(new_state) = upd.state {
         if gpu.state != new_state {
             gpu.state = new_state;
+            if new_state == ExternalGpuState::Cleaning {
+                gpu.cleaning_since_ts = Some(now_unix());
+            } else {
+                gpu.cleaning_since_ts = None;
+            }
+            if new_state != ExternalGpuState::Ready {
+                gpu.idle_since = None;
+            }
             state_transition = Some(new_state);
             persist = true;
         }
@@ -2066,6 +2308,14 @@ pub fn report_job_event(
     if let Some(new_state) = ev.gpu_state {
         if gpu.state != new_state {
             gpu.state = new_state;
+            if new_state == ExternalGpuState::Cleaning {
+                gpu.cleaning_since_ts = Some(now_unix());
+            } else {
+                gpu.cleaning_since_ts = None;
+            }
+            if new_state != ExternalGpuState::Ready {
+                gpu.idle_since = None;
+            }
             state_changed = Some(new_state);
         }
     }
@@ -2585,6 +2835,8 @@ pub fn notify_released(
     if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
         if gpu.verify_on_release && gpu.state == ExternalGpuState::Ready && no_other_running {
             gpu.state = ExternalGpuState::Cleaning;
+            gpu.cleaning_since_ts = Some(finished_ts);
+            gpu.idle_since = None;
             entered_cleaning = true;
             if let ProviderOwner::Detached {
                 entered_cleaning: detached_cleaning,
@@ -2659,6 +2911,238 @@ pub fn notify_job_signal(
             reason: reason.to_string(),
         });
     }
+}
+
+/// Maximum dwell time (seconds) before an `--idle-only --allow-external` job may fill an
+/// empty `prefer_busy` external GPU with no normal waiters.
+pub const EXTERNAL_IDLE_DWELL_CAP_SECS: f64 = 2.0;
+
+/// Maximum seconds an active external GPU may remain stuck in `Cleaning` with 0 running jobs
+/// before `gpu-switch` marks it `Unhealthy` and alerts the owning agent.
+pub const CLEANING_STALL_TIMEOUT_SECS: f64 = 60.0;
+
+/// Transitions any connected external GPU stuck in `Cleaning` for >= [`CLEANING_STALL_TIMEOUT_SECS`]
+/// with 0 running jobs to `Unhealthy`, stopping lookahead staging onto the hung slot and alerting
+/// the machine's `owner_agent_id` (with string-only T3 emergency metadata).
+pub fn check_cleaning_stalls(d: &Daemon, s: &mut State, now_ts: f64) -> usize {
+    let stalled: Vec<(String, String, String, String, Option<String>, f64)> = s
+        .external_gpus
+        .values()
+        .filter_map(|g| {
+            if g.state != ExternalGpuState::Cleaning || g.active_conn().is_none() {
+                return None;
+            }
+            if s.external_running(&g.gpu_id).next().is_some() {
+                return None;
+            }
+            let since = g.cleaning_since_ts?;
+            let elapsed = now_ts - since;
+            if elapsed < CLEANING_STALL_TIMEOUT_SECS {
+                return None;
+            }
+            let alias = s
+                .machine_aliases
+                .get_alias(&g.provider, &g.instance_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| g.machine_id());
+            let owner = s
+                .rental_gov
+                .get(&(g.provider.clone(), g.instance_id.clone()))
+                .and_then(|gov| gov.owner_agent_id.clone())
+                .or_else(|| g.owner_agent_id.clone());
+            Some((
+                g.gpu_id.clone(),
+                g.provider.clone(),
+                g.instance_id.clone(),
+                alias,
+                owner,
+                elapsed,
+            ))
+        })
+        .collect();
+    if stalled.is_empty() {
+        return 0;
+    }
+    for (gpu_id, provider, instance_id, alias, owner, elapsed) in &stalled {
+        let secs_u64 = elapsed.max(0.0).round() as u64;
+        if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
+            gpu.state = ExternalGpuState::Unhealthy;
+            gpu.cleaning_since_ts = None;
+            gpu.idle_since = None;
+            gpu.note = Some(format!("cleaning timed out after {secs_u64}s"));
+        }
+        s.rentals
+            .on_gpu_state_changed(gpu_id, ExternalGpuState::Unhealthy, now_ts);
+        eprintln!(
+            "gpu-switch: external GPU {gpu_id} ({alias}) stuck in Cleaning for {secs_u64}s; marked Unhealthy"
+        );
+        if let Some(owner_id) = owner.as_deref() {
+            let mut meta = serde_json::Map::new();
+            meta.insert("machineAlias".into(), serde_json::Value::String(alias.clone()));
+            meta.insert("gpuId".into(), serde_json::Value::String(gpu_id.clone()));
+            meta.insert("provider".into(), serde_json::Value::String(provider.clone()));
+            meta.insert(
+                "instanceId".into(),
+                serde_json::Value::String(instance_id.clone()),
+            );
+            meta.insert(
+                "cleaningElapsedSecs".into(),
+                serde_json::Value::String(secs_u64.to_string()),
+            );
+            let emergency_id = format!("gpu-switch:cleaning-stall:{gpu_id}:{}", now_ts as u64);
+            let msg = format!(
+                "FIRST ACTION: call t3_emergency_ack with emergencyId \"{emergency_id}\".\n\
+                 External GPU {alias} ({gpu_id}, provider={provider}) stayed stuck in Cleaning for {secs_u64}s (> {}s limit) with no active job and was marked Unhealthy so queued work does not stall.\n\
+                 Inspect the provider or release with: gpu-run rental stop {alias} --force --reason \"cleaning stall\"",
+                CLEANING_STALL_TIMEOUT_SECS as u64
+            );
+            d.t3.send_emergency(
+                owner_id,
+                emergency_id,
+                "cleaning_stall".into(),
+                msg,
+                super::rental_gov::DEFAULT_ACK_TIMEOUT_SECS,
+                serde_json::Value::Object(meta),
+            );
+        }
+    }
+    super::persist::save_rentals(d, s);
+    d.keep();
+    stalled.len()
+}
+
+/// Shortest remaining time until any active `Cleaning` GPU hits [`CLEANING_STALL_TIMEOUT_SECS`].
+pub fn next_cleaning_deadline(s: &State, now_ts: f64) -> Option<Duration> {
+    s.external_gpus
+        .values()
+        .filter(|g| g.state == ExternalGpuState::Cleaning && g.active_conn().is_some())
+        .filter_map(|g| g.cleaning_since_ts)
+        .map(|since| Duration::from_secs_f64((since + CLEANING_STALL_TIMEOUT_SECS - now_ts).max(0.0)))
+        .min()
+}
+
+/// True if any non-idle queued job (admissible, preparing, or waiting) matches `gpu_id`.
+/// Used to keep `--idle-only --allow-external` filler work strictly behind all normal work on
+/// that external GPU.
+pub fn has_normal_waiter_for_gpu(s: &State, gpu_id: &str) -> bool {
+    let Some(gpu) = s.external_gpus.get(gpu_id) else {
+        return false;
+    };
+    s.jobs().any(|j| {
+        if j.state != JobState::Queued || j.spec.idle_only {
+            return false;
+        }
+        if let Some(place) = j.place.as_ref().filter(|p| p.told() && !p.parked && !p.stalled) {
+            if place.prepared_gpu_hint() == Some(gpu_id)
+                || place.prepared_host() == Some((gpu.provider.as_str(), gpu.instance_id.as_str()))
+            {
+                return true;
+            }
+        }
+        gpu.matches_job(s, j)
+    })
+}
+
+/// Refreshes each external GPU's `idle_since` clock (`Ready`, connected, 0 running jobs, and no
+/// normal waiters) and returns the set of external GPU IDs that currently have a normal waiter
+/// or are no longer `Ready` (so told external-targeted `idle_only` places on them can be revoked).
+pub fn update_external_idle_clocks(s: &mut State, now: Instant) -> BTreeSet<String> {
+    let gpu_ids: Vec<String> = s.external_gpus.keys().cloned().collect();
+    let mut blocked = BTreeSet::new();
+    for gpu_id in gpu_ids {
+        let is_free_for_idle = {
+            let Some(gpu) = s.external_gpus.get(&gpu_id) else {
+                continue;
+            };
+            gpu.state.admits_new()
+                && gpu.active_conn().is_some()
+                && s.external_running(&gpu_id).next().is_none()
+                && !has_normal_waiter_for_gpu(s, &gpu_id)
+        };
+        if let Some(gpu) = s.external_gpus.get_mut(&gpu_id) {
+            if is_free_for_idle {
+                gpu.idle_since.get_or_insert(now);
+            } else {
+                gpu.idle_since = None;
+                blocked.insert(gpu_id);
+            }
+        }
+    }
+    blocked
+}
+
+/// Chooses the best free external GPU eligible for an `--idle-only --allow-external` filler job.
+/// Requires 0 running jobs on that GPU, no normal waiters for that GPU, and continuous external
+/// idle dwell (`<= 2s` on `prefer_busy` external GPUs so rented capacity fills gaps immediately).
+pub fn pick_external_gpu_for_idle(
+    s: &State,
+    job: &Job,
+    now: Instant,
+    default_dwell_secs: f64,
+) -> Option<String> {
+    if !job.spec.idle_only || !job.allows_external() {
+        return None;
+    }
+    let job_dwell = job
+        .spec
+        .idle_dwell_secs
+        .unwrap_or(default_dwell_secs)
+        .max(0.0);
+    let prepared_gpu = job.place.as_ref().and_then(|p| p.prepared_gpu_hint());
+    let prepared_host = job
+        .place
+        .as_ref()
+        .and_then(|p| p.prepared_host())
+        .or_else(|| {
+            prepared_gpu
+                .and_then(|gid| s.external_gpus.get(gid))
+                .map(|g| (g.provider.as_str(), g.instance_id.as_str()))
+        });
+    let rank = |gpu: &ExternalGpu| {
+        let same_machine_rank: u8 =
+            if prepared_host == Some((gpu.provider.as_str(), gpu.instance_id.as_str())) {
+                0
+            } else {
+                1
+            };
+        let same_gpu_hint_rank: u8 = if prepared_gpu == Some(gpu.gpu_id.as_str()) {
+            0
+        } else {
+            1
+        };
+        let cost = gpu.billing.as_ref().map(|m| m.cost_per_hour).unwrap_or(0.0);
+        (same_machine_rank, !gpu.prefer_busy, cost, same_gpu_hint_rank)
+    };
+    s.external_gpus
+        .values()
+        .filter(|gpu| {
+            if !gpu.matches_job(s, job) || !gpu.room_fits(s, job) {
+                return false;
+            }
+            if s.external_running(&gpu.gpu_id).next().is_some()
+                || has_normal_waiter_for_gpu(s, &gpu.gpu_id)
+            {
+                return false;
+            }
+            let eff_dwell = if gpu.prefer_busy {
+                job_dwell.min(EXTERNAL_IDLE_DWELL_CAP_SECS)
+            } else {
+                job_dwell
+            };
+            gpu.idle_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= Duration::from_secs_f64(eff_dwell)
+            })
+        })
+        .min_by(|a, b| {
+            let (am, apb, ac, ag) = rank(a);
+            let (bm, bpb, bc, bg) = rank(b);
+            am.cmp(&bm)
+                .then_with(|| apb.cmp(&bpb))
+                .then_with(|| ac.total_cmp(&bc))
+                .then_with(|| ag.cmp(&bg))
+                .then_with(|| a.gpu_id.cmp(&b.gpu_id))
+        })
+        .map(|gpu| gpu.gpu_id.clone())
 }
 
 /// True if another admissible non-idle queued job matches `gpu_id` (used for cooperative yield
@@ -3370,6 +3854,12 @@ mod tests {
                     estimated_queued_gpu_secs: 13.5,
                     estimated_local_ineligible_gpu_secs: 0.0,
                     oldest_wait_secs: 5.0,
+                    categories: vec![Category::Eval],
+                    interruptible_eligible_queued: 1,
+                    all_allows_china: false,
+                    min_pci_gen: None,
+                    min_gpu_lanes: None,
+                    min_host_ram_bytes: None,
                 },
                 ClassDemand {
                     gpu_class: "b200".into(),
@@ -3377,6 +3867,12 @@ mod tests {
                     estimated_queued_gpu_secs: 1801.5,
                     estimated_local_ineligible_gpu_secs: 1801.5,
                     oldest_wait_secs: 10.0,
+                    categories: vec![Category::Train],
+                    interruptible_eligible_queued: 0,
+                    all_allows_china: false,
+                    min_pci_gen: None,
+                    min_gpu_lanes: None,
+                    min_host_ram_bytes: None,
                 },
                 ClassDemand {
                     gpu_class: "rtx_pro_6000".into(),
@@ -3384,6 +3880,12 @@ mod tests {
                     estimated_queued_gpu_secs: 21.5,
                     estimated_local_ineligible_gpu_secs: 21.5,
                     oldest_wait_secs: 30.0,
+                    categories: vec![Category::Benchmark],
+                    interruptible_eligible_queued: 1,
+                    all_allows_china: false,
+                    min_pci_gen: None,
+                    min_gpu_lanes: None,
+                    min_host_ram_bytes: None,
                 },
             ]
         );
@@ -4767,6 +5269,335 @@ mod tests {
                         && body.contains("suspected infinite-spin GPU hang on nebius-1:0")),
                 "expected InfiniteSpinHang steer for spin-owner, got {log:?}"
             );
+        }
+    }
+
+    #[test]
+    fn jurisdiction_interruptible_pcie_host_ram_and_demand_policy() {
+        use crate::protocol::{ExecutionTarget, JobSpec, Mode, Placement, WatchdogPolicy};
+        use crate::switch::state::{Conn, Job, SideJobs};
+
+        let make_spec = |category: Category, target: ExecutionTarget, idle_only: bool| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category,
+            cooperative: false,
+            priority: 0,
+            max_priority: None,
+            max_runtime_secs: None,
+            expected_runtime_secs: Some(60),
+            watchdog: WatchdogPolicy::Standard,
+            share: None,
+            turn_secs: None,
+            idle_only,
+            idle_dwell_secs: None,
+            prepare_lead_secs: None,
+            startup: None,
+            host_memory_bytes: None,
+            agent_id: Some("T3-owner".into()),
+            identity: None,
+            cluster: None,
+            mean_power_alert_watts: None,
+            mean_usage_alert_percent: None,
+            execution_target: Some(target),
+            notify_on_complete: false,
+            notify_message: None,
+            work_id: None,
+        };
+
+        let non_china_5090_gen5 = GpuHardwareProfile {
+            gpu_id: "vast-be:0".into(),
+            name: "NVIDIA GeForce RTX 5090".into(),
+            gpu_class: "rtx_5090".into(),
+            compute_cap: Some([12, 0]),
+            sm_count: Some(170),
+            vram_total_bytes: 32u64 << 30,
+            pcie_bw_gbps: Some(54.2),
+            pci_gen: Some(5),
+            gpu_lanes: Some(16),
+            host_ram_total_bytes: Some(64u64 << 30),
+            trusted: false,
+            interruptible: true,
+            country_code: Some("BE".into()),
+            region: Some("Belgium, BE".into()),
+        };
+        let non_china_5090_gen4 = GpuHardwareProfile {
+            gpu_id: "vast-ca:0".into(),
+            pci_gen: Some(4),
+            gpu_lanes: Some(8),
+            host_ram_total_bytes: Some(64u64 << 30),
+            country_code: Some("CA".into()),
+            region: Some("Alberta, CA".into()),
+            ..non_china_5090_gen5.clone()
+        };
+        let china_5090 = GpuHardwareProfile {
+            gpu_id: "vast-cn:0".into(),
+            country_code: Some("CN".into()),
+            region: Some("Shanghai, CN".into()),
+            ..non_china_5090_gen5.clone()
+        };
+        let taiwan_5090 = GpuHardwareProfile {
+            gpu_id: "vast-tw:0".into(),
+            country_code: Some("TW".into()),
+            region: Some("Taipei, TW".into()),
+            ..non_china_5090_gen5.clone()
+        };
+
+        // 1. Engram benchmark requesting PCIe Gen5 x16 + >48G RAM matches BE Gen5 x16 and TW,
+        //    skips CA Gen4 x8 (stays on local 5090 instead), and NEVER runs in China.
+        let engram_target = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            opsec: Some(true),
+            min_pci_gen: Some(5),
+            min_gpu_lanes: Some(16),
+            min_host_ram_bytes: Some(49u64 << 30),
+            ..Default::default()
+        };
+        let engram_spec = make_spec(Category::Benchmark, engram_target.clone(), false);
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen5, &engram_spec).is_ok());
+        assert!(match_gpu_hardware_spec(&taiwan_5090, &engram_spec).is_ok());
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen4, &engram_spec).is_err());
+        assert!(match_gpu_hardware_spec(&china_5090, &engram_spec).is_err());
+
+        // 2. MoE benchmark with no PCIe gen/lanes constraint runs on CA Gen4 x8 too,
+        //    still blocked from China.
+        let moe_target = ExecutionTarget {
+            runner: Some("opsec".into()),
+            allow_local: true,
+            allow_external: true,
+            opsec: Some(true),
+            ..Default::default()
+        };
+        let moe_spec = make_spec(Category::Benchmark, moe_target.clone(), false);
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen4, &moe_spec).is_ok());
+        assert!(match_gpu_hardware_spec(&china_5090, &moe_spec).is_err());
+
+        // 3. Long Train stays off interruptible Vast GPUs by default; explicit opt-in allows it;
+        //    explicit --no-interruptible blocks even Benchmark on interruptible GPUs.
+        let train_spec = make_spec(Category::Train, moe_target.clone(), false);
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen5, &train_spec).is_err());
+        let train_opt_in = make_spec(
+            Category::Train,
+            ExecutionTarget {
+                allow_interruptible: Some(true),
+                ..moe_target.clone()
+            },
+            false,
+        );
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen5, &train_opt_in).is_ok());
+        let bench_no_spot = make_spec(
+            Category::Benchmark,
+            ExecutionTarget {
+                allow_interruptible: Some(false),
+                ..moe_target.clone()
+            },
+            false,
+        );
+        assert!(match_gpu_hardware_spec(&non_china_5090_gen5, &bench_no_spot).is_err());
+
+        // 4. China is blocked by default even for Inference, and admitted ONLY when BOTH
+        //    category == Inference AND allow_china == true.
+        let infer_default = make_spec(Category::Inference, moe_target.clone(), false);
+        assert!(match_gpu_hardware_spec(&china_5090, &infer_default).is_err());
+        let infer_china = make_spec(
+            Category::Inference,
+            ExecutionTarget {
+                allow_china: true,
+                ..moe_target.clone()
+            },
+            false,
+        );
+        assert!(infer_china.validate().is_ok());
+        assert!(match_gpu_hardware_spec(&china_5090, &infer_china).is_ok());
+        // Non-Inference with allow_china fails JobSpec::validate() fail-closed.
+        let bench_china = make_spec(
+            Category::Benchmark,
+            ExecutionTarget {
+                allow_china: true,
+                ..moe_target.clone()
+            },
+            false,
+        );
+        assert!(bench_china.validate().is_err());
+        assert!(match_gpu_hardware_spec(&china_5090, &bench_china).is_err());
+
+        // 5. QueueDemand aggregates PCIe gen/lanes, host RAM, categories, interruptible count,
+        //    all_demand_allows_china, and separates idle_only_queued from eligible_queued.
+        let mut s = State::new(Duration::from_secs(1), true);
+        let side = Side::Host(1000);
+        let mut jobs = BTreeMap::new();
+        let wrap = |id: u64, spec: JobSpec| Job {
+            gpu_start: None,
+            retention: None,
+            settled_vram: None,
+            terminal_status: None,
+            violations: Vec::new(),
+            alerts: Vec::new(),
+            alerts_fired: Default::default(),
+            pending_alerts: Vec::new(),
+            train_efficiency_checked: false,
+            alert_batch_flushed_run: 0,
+            no_util_budget_warned_run: 0,
+            no_util_budget_stage: 0,
+            main_phase_started_at: None,
+            run_telem_baseline_secs: 0.0,
+            lineage: Vec::new(),
+            boosted_nice: Default::default(),
+            device_lost: Vec::new(),
+            gpu_processes: Vec::new(),
+            host_memory_used_bytes: None,
+            ready_memory: None,
+            cpu_cores: None,
+            timing: None,
+            telemetry: Default::default(),
+            id,
+            handle: format!("s{id}"),
+            side,
+            spec,
+            share: "host-1000".into(),
+            cmd: Vec::new(),
+            label: None,
+            group: None,
+            lease: true,
+            token: String::new(),
+            cwd: String::new(),
+            log: String::new(),
+            state: JobState::Queued,
+            exit_code: None,
+            signal: None,
+            error: None,
+            runner_pid: 1,
+            pid_inner: None,
+            pid_host: Some(1),
+            submitted_at: 100.0,
+            started_at: None,
+            finished_at: None,
+            archived: false,
+            entered_ns: id,
+            key: Placement { class: 1, ns: id },
+            requeued: false,
+            runs: 0,
+            admitted_at: None,
+            yield_sent: false,
+            end_reason: None,
+            police: Default::default(),
+            shutdown_grace_secs: None,
+            shutdown: None,
+            process_started: None,
+            kill: None,
+            departing: false,
+            place: None,
+            reason: None,
+            blocker: None,
+            transferred_from: None,
+            assigned_gpu: None,
+            turn_receipts: Vec::new(),
+            archived_receipts: 0,
+            train_efficiency: Default::default(),
+            checkpoint_saved: false,
+            cached_terminal_json: None,
+            conn: Conn::Detached {
+                until: Instant::now() + Duration::from_secs(60),
+            },
+        };
+        jobs.insert(1, wrap(1, infer_china.clone()));
+        // Idle-only external CoT filler must NOT count in eligible_queued, only in idle_only_queued.
+        jobs.insert(
+            2,
+            wrap(
+                2,
+                make_spec(
+                    Category::Inference,
+                    ExecutionTarget {
+                        allow_china: true,
+                        ..moe_target.clone()
+                    },
+                    true,
+                ),
+            ),
+        );
+        s.sides.insert(
+            side,
+            SideJobs {
+                prefix: "s".into(),
+                next_id: 3,
+                jobs,
+            },
+        );
+        let d_cn = compute_demand_at(&s, side, &["opsec".into()], 110.0, Instant::now());
+        assert_eq!(d_cn.eligible_queued, 1);
+        assert_eq!(d_cn.idle_only_queued, 1);
+        assert_eq!(d_cn.interruptible_eligible_queued, 1);
+        assert!(d_cn.all_demand_allows_china);
+        assert_eq!(d_cn.min_pci_gen, None);
+
+        // Adding a non-China Engram benchmark flips all_demand_allows_china to false and raises
+        // min_pci_gen/min_gpu_lanes/min_host_ram_bytes dynamically.
+        s.sides
+            .get_mut(&side)
+            .unwrap()
+            .jobs
+            .insert(3, wrap(3, engram_spec));
+        let d_mix = compute_demand_at(&s, side, &["opsec".into()], 110.0, Instant::now());
+        assert_eq!(d_mix.eligible_queued, 2);
+        assert_eq!(d_mix.idle_only_queued, 1);
+        assert_eq!(d_mix.interruptible_eligible_queued, 2);
+        assert!(!d_mix.all_demand_allows_china);
+        assert_eq!(d_mix.min_pci_gen, Some(5));
+        assert_eq!(d_mix.min_gpu_lanes, Some(16));
+        assert_eq!(d_mix.min_host_ram_bytes, Some(49u64 << 30));
+    }
+
+    #[test]
+    fn cleaning_stall_watchdog_marks_gpu_unhealthy_and_alerts_with_string_metadata() {
+        let (d, _dir) = crate::switch::control::tests::daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let side = Side::Host(1000);
+        let gpu_id = "colab-stuck:0";
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "colab",
+            "inst-stuck",
+            0,
+            "NVIDIA RTX PRO 6000",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": "127.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-cleaning-owner")
+        .with_state(ExternalGpuState::Ready);
+        let t0 = 50_000.0;
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            notify_released(&d, s, gpu_id, "s1", JobState::Done, 10.0, 0.0, t0);
+            assert_eq!(s.external_gpus[gpu_id].state, ExternalGpuState::Cleaning);
+            assert_eq!(s.external_gpus[gpu_id].cleaning_since_ts, Some(t0));
+            // 59s elapsed -> still Cleaning.
+            assert_eq!(check_cleaning_stalls(&d, s, t0 + 59.0), 0);
+            assert_eq!(s.external_gpus[gpu_id].state, ExternalGpuState::Cleaning);
+            // 61s elapsed -> transitioned to Unhealthy with stringified metadata emergency alert.
+            assert_eq!(check_cleaning_stalls(&d, s, t0 + 61.0), 1);
+            assert_eq!(s.external_gpus[gpu_id].state, ExternalGpuState::Unhealthy);
+            assert_eq!(s.external_gpus[gpu_id].cleaning_since_ts, None);
+            assert!(s.external_gpus[gpu_id]
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("cleaning timed out"));
+        });
+        let _ = side;
+        let emergencies = d.t3.emergency_log.lock().unwrap();
+        assert_eq!(emergencies.len(), 1);
+        assert_eq!(emergencies[0].thread_id, "cleaning-owner");
+        assert_eq!(emergencies[0].reason, "cleaning_stall");
+        let meta = emergencies[0]
+            .metadata
+            .as_object()
+            .expect("metadata object");
+        for (k, v) in meta {
+            assert!(v.is_string(), "metadata {k} must be string, got {v:?}");
         }
     }
 }

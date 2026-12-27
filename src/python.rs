@@ -119,7 +119,7 @@ fn parse_py_execution_target(
     py: Python<'_>,
     value: Option<&Bound<'_, PyAny>>,
     opsec: Option<bool>,
-    idle_only: bool,
+    _idle_only: bool,
 ) -> PyResult<Option<ExecutionTarget>> {
     let mut target = match value {
         Some(obj) if !obj.is_none() => {
@@ -158,11 +158,6 @@ fn parse_py_execution_target(
     }
     if let Some(t) = target.as_ref() {
         t.validate().map_err(PyValueError::new_err)?;
-        if idle_only && t.allow_external {
-            return Err(PyValueError::new_err(
-                "--idle-only cannot be combined with allow_external",
-            ));
-        }
     }
     Ok(target)
 }

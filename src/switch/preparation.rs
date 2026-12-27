@@ -857,6 +857,11 @@ pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
     read_meminfo_kib()
 }
 
+/// Returns this host's total physical RAM in bytes from cached `/proc/meminfo`.
+pub(crate) fn read_local_total_ram_bytes() -> Option<u64> {
+    read_meminfo_kib().map(|(total_kib, _)| total_kib.saturating_mul(1024))
+}
+
 /// Host-RAM telling guard: enforces a ceiling on total host RAM held across all counted local
 /// queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
 /// only the remaining *unallocated* headroom (`declared.saturating_sub(rss)`) of `Preparing`
@@ -2619,6 +2624,92 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         &mut machine_used,
         &mut total_preparing_host_bytes,
     );
+    // Pass 4 (external idle-only filler lookahead): when a Ready external GPU has no active jobs,
+    // no normal waiters, no normal preparing places, and has satisfied external idle dwell, wake
+    // at most 1 matching untold `--idle-only --allow-external` place (e.g. NInfer / Inkling CoT)
+    // to pre-stage and fill idle gaps without blocking or displacing normal jobs.
+    if !ext_capacity.is_empty() {
+        let mut ext_idle_told_gpus: HashSet<String> = HashSet::new();
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            let Some(job) = s.job(side, id) else { continue };
+            if !job.spec.idle_only || !job.allows_external() {
+                continue;
+            }
+            if let Some(gid) = job
+                .place
+                .as_ref()
+                .filter(|p| p.told() && !p.parked && !p.stalled)
+                .and_then(|p| p.prepared_gpu_hint())
+            {
+                ext_idle_told_gpus.insert(gid.to_string());
+            }
+        }
+        for (_, entry) in s.line() {
+            let Entry::Job(side, id) = entry else {
+                continue;
+            };
+            if already_told.contains(&(side, id)) {
+                continue;
+            }
+            let Some(job) = s.job(side, id) else { continue };
+            if !job.spec.idle_only || !job.allows_external() {
+                continue;
+            }
+            let waiting_untold = job.place.as_ref().is_some_and(|p| !p.told());
+            if !waiting_untold {
+                continue;
+            }
+            let Some(gpu_id) = super::external::pick_external_gpu_for_idle(
+                s,
+                job,
+                now,
+                d.config.idle_only_dwell_secs,
+            ) else {
+                continue;
+            };
+            if ext_used.get(&gpu_id).copied().unwrap_or(0) > 0
+                || ext_idle_told_gpus.contains(&gpu_id)
+            {
+                continue;
+            }
+            let Some(gpu) = s.external_gpus.get(&gpu_id) else {
+                continue;
+            };
+            let next_local_bytes = external_job_local_bytes(job);
+            if !host_budget
+                .allows_external_reserve_only(next_local_bytes, total_preparing_host_bytes)
+            {
+                continue;
+            }
+            let target = gpu.assignment();
+            let cap = ext_capacity.get(&gpu_id).copied().unwrap_or(1);
+            total_preparing_host_bytes =
+                total_preparing_host_bytes.saturating_add(next_local_bytes);
+            ext_idle_told_gpus.insert(gpu_id);
+            already_told.insert((side, id));
+            untold.remove(&(side, id));
+            told.push((
+                side,
+                id,
+                Telling {
+                    counted_ahead: 0,
+                    counted_share_ahead: 0,
+                    places: cap,
+                    per_share,
+                    wave: 0,
+                    shadow_wait_secs: Some(0.0),
+                    prepare_lead_secs: job
+                        .spec
+                        .prepare_lead_secs
+                        .unwrap_or(d.config.preparation_lead_secs),
+                    target: Some(target),
+                },
+            ));
+        }
+    }
     let mut records = Vec::new();
     for (side, id, telling) in &told {
         let job = s.job_mut(*side, *id).expect("waiting job");
@@ -2906,6 +2997,10 @@ mod tests {
             sm_count: Some(188),
             vram_total_bytes: 96 * GIB,
             pcie_bw_gbps: Some(64.0),
+            pci_gen: None,
+            gpu_lanes: None,
+            country_code: None,
+            region: None,
             billing: None,
             host_ram_total_bytes,
             rented_since: None,
@@ -2926,6 +3021,8 @@ mod tests {
             note: None,
             endpoint,
             registered_at: 0.0,
+            cleaning_since_ts: None,
+            idle_since: None,
             telemetry: ExternalTelemetry {
                 host_ram_total_bytes,
                 host_ram_used_bytes,

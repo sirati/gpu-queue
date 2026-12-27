@@ -534,7 +534,8 @@ fn provider_demand_push_is_side_scoped_and_remote_telemetry_feeds_live_job_stats
     let paused_panel = live_frame(&st_paused, false, &LivePrefs::default()).panel.join("\n");
     assert!(!paused_panel.contains("PLUGIN"), "{paused_panel}");
     assert!(
-        paused_panel.contains("plugin vast [paused]")
+        paused_panel.contains("vast auto-provisioning paused")
+            && !paused_panel.contains("plugin vast")
             && paused_panel.contains("budget cap reached"),
         "{paused_panel}"
     );

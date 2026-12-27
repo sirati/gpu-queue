@@ -540,17 +540,17 @@ fn format_duration_compact(secs: f64) -> String {
 
 fn build_emergency_metadata(facts: &MachineFacts) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
-    obj.insert("machineAlias".into(), serde_json::json!(facts.alias));
-    obj.insert("gpuId".into(), serde_json::json!(facts.primary_gpu_id));
-    obj.insert("gpuIds".into(), serde_json::json!(facts.gpu_ids));
-    obj.insert("provider".into(), serde_json::json!(facts.provider));
-    obj.insert("instanceId".into(), serde_json::json!(facts.instance_id));
+    obj.insert("machineAlias".into(), serde_json::Value::String(facts.alias.clone()));
+    obj.insert("gpuId".into(), serde_json::Value::String(facts.primary_gpu_id.clone()));
+    obj.insert("gpuIds".into(), serde_json::Value::String(facts.gpu_ids.join(",")));
+    obj.insert("provider".into(), serde_json::Value::String(facts.provider.clone()));
+    obj.insert("instanceId".into(), serde_json::Value::String(facts.instance_id.clone()));
     if let Some(ref acc) = facts.account {
-        obj.insert("account".into(), serde_json::json!(acc));
+        obj.insert("account".into(), serde_json::Value::String(acc.clone()));
     }
-    obj.insert("gpuModel".into(), serde_json::json!(facts.gpu_name));
-    obj.insert("gpuCount".into(), serde_json::json!(facts.slot_count));
-    obj.insert("observeOnly".into(), serde_json::json!(facts.observe_only));
+    obj.insert("gpuModel".into(), serde_json::Value::String(facts.gpu_name.clone()));
+    obj.insert("gpuCount".into(), serde_json::Value::String(facts.slot_count.to_string()));
+    obj.insert("observeOnly".into(), serde_json::Value::String(facts.observe_only.to_string()));
     serde_json::Value::Object(obj)
 }
 
@@ -1474,6 +1474,23 @@ mod tests {
             idle_msgs.insert(msg);
         }
         assert_eq!(idle_msgs.len(), IDLE_TEMPLATE_COUNT);
+        let meta = build_emergency_metadata(&facts);
+        let obj = meta.as_object().expect("metadata must be JSON object");
+        for (k, v) in obj {
+            assert!(
+                v.is_string(),
+                "T3 EmergencyMetadata requires Record<string, string>, but {k} was {v:?}"
+            );
+        }
+        assert_eq!(obj["gpuCount"], "8");
+        assert_eq!(obj["observeOnly"], "false");
+        assert_eq!(
+            obj["gpuIds"],
+            (0..8)
+                .map(|i| format!("nebius-b200-node:{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
 
         let mut dl_msgs = HashSet::new();
         for idx in 0..DEADLINE_TEMPLATE_COUNT {

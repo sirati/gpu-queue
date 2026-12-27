@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 pub use gpu_switch_provider::protocol::{
     default_host_socket_path, format_gpu_id, format_machine_id, infer_gpu_class,
-    normalize_gpu_class, parse_compute_cap, sanitize_gpu_id_segment, truncate_note,
-    validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalDiskBilling,
+    is_china_location, normalize_gpu_class, parse_compute_cap, sanitize_gpu_id_segment,
+    truncate_note, validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalDiskBilling,
     ExternalDiskInfo, ExternalDiskKind, ExternalDiskState, ExternalGpuJobSummary,
     ExternalGpuProcess, ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate,
     ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
@@ -392,8 +392,11 @@ impl JobSpec {
         )?;
         if let Some(target) = &self.execution_target {
             target.validate()?;
-            if self.idle_only && target.allow_external {
-                return Err("--idle-only cannot be combined with allow_external".into());
+            if target.allow_china && self.category != Category::Inference {
+                return Err(format!(
+                    "--allow-china is only permitted for inference/data-generation jobs (--category inference), not {}",
+                    self.category.as_str()
+                ));
             }
         }
         if self.share.as_ref().is_some_and(|share| {
@@ -1585,6 +1588,12 @@ pub struct Card {
     /// Peak PCIe link bandwidth in GB/s derived from NVML max link gen and width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcie_bw_gbps: Option<f64>,
+    /// Max PCIe link generation reported by NVML (e.g. `5` for PCIe Gen 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_gen: Option<u32>,
+    /// Max PCIe link width reported by NVML (e.g. `16` for x16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lanes: Option<u32>,
     /// Memory controller utilization percent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_utilization: Option<u32>,

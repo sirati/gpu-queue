@@ -283,6 +283,9 @@ impl Drop for LiveWatch {
 /// detached external GPU grace windows) so `daemon::run` wakes promptly without busy polling.
 fn next_deadline(s: &State, now: Instant, now_ts: f64) -> Option<Duration> {
     let mut earliest = super::rental_gov::next_deadline(s, now_ts);
+    if let Some(rem) = super::external::next_cleaning_deadline(s, now_ts) {
+        earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+    }
     for until in s
         .external_gpus
         .values()
@@ -419,8 +422,13 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 }
             }
             // tools/gpu_cooperative.py: yield only if that frees the card for a waiting entry.
+            // `--idle-only` fillers yield immediately (`min_hold = 0`) when any normal waiter arrives.
             let grace = job.shutdown_grace_secs.unwrap_or(cfg.job_kill_grace_secs);
-            let min_hold = secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold);
+            let min_hold = if job.spec.idle_only {
+                Duration::ZERO
+            } else {
+                secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold)
+            };
             let waiter = if let Some(gpu_id) = job.assigned_gpu.as_deref() {
                 ext_waiters.contains(gpu_id)
             } else {
@@ -593,9 +601,15 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     } else {
         s.idle_since = Some(s.idle_since.unwrap_or(now));
     }
+    let now_ts = now_unix();
+    super::external::check_cleaning_stalls(d, s, now_ts);
+    let blocked_ext_idle = super::external::update_external_idle_clocks(s, now);
+    if revoke_external_idle_places(d, s, &blocked_ext_idle) {
+        d.keep();
+    }
     schedule_at(d, s, now);
     super::durable::reconcile(d, s, now);
-    super::rental_gov::tick(d, s, now_unix());
+    super::rental_gov::tick(d, s, now_ts);
 }
 
 fn start_ninfer(d: &Daemon, s: &mut State) {
@@ -1270,15 +1284,18 @@ fn idle_card_pending(d: &Daemon, s: &State) -> Option<String> {
     }
 }
 
-/// Immediately revokes every queued idle-only place that was already told to prepare (whether still preparing or
-/// prepared-but-not-yet-admitted) so its client aborts CPU prep and releases host memory at once.
+/// Immediately revokes every queued local idle-only place that was already told to prepare
+/// (leaving external-targeted idle-only places intact so local GPU work does not disrupt remote
+/// idle fillers) so its client aborts CPU prep and releases host memory at once.
 fn revoke_idle_places(d: &Daemon, s: &mut State, reason: String) -> bool {
     let doomed: Vec<(Side, u64)> = s
         .jobs()
         .filter(|j| {
             j.state == JobState::Queued
                 && j.spec.idle_only
-                && j.place.as_ref().is_some_and(|p| p.told())
+                && j.place
+                    .as_ref()
+                    .is_some_and(|p| p.told() && !p.is_external_prepared())
         })
         .map(|j| (j.side, j.id))
         .collect();
@@ -1299,6 +1316,50 @@ fn revoke_idle_places(d: &Daemon, s: &mut State, reason: String) -> bool {
             eprintln!("gpu-switch: revoking idle-only place {}: {why}", job.handle);
         }
         end_job(d, s, side, id, JobState::Cancelled, why.clone());
+    }
+    true
+}
+
+/// Immediately revokes any told external-targeted `--idle-only` place whose prepared external GPU
+/// is now in `blocked_gpus` (normal job arrived, active job started, or GPU left `Ready`).
+fn revoke_external_idle_places(
+    d: &Daemon,
+    s: &mut State,
+    blocked_gpus: &std::collections::BTreeSet<String>,
+) -> bool {
+    if blocked_gpus.is_empty() {
+        return false;
+    }
+    let doomed: Vec<(Side, u64, String)> = s
+        .jobs()
+        .filter_map(|j| {
+            if j.state != JobState::Queued || !j.spec.idle_only {
+                return None;
+            }
+            let place = j.place.as_ref().filter(|p| p.told() && p.is_external_prepared())?;
+            let gid = place.prepared_gpu_hint()?;
+            blocked_gpus
+                .contains(gid)
+                .then(|| (j.side, j.id, gid.to_string()))
+        })
+        .collect();
+    if doomed.is_empty() {
+        return false;
+    }
+    for (side, id, gid) in doomed {
+        let why = format!("idle-only place revoked: external GPU {gid} is no longer idle");
+        if let Some(job) = s.job_mut(side, id) {
+            job.send_client(crate::protocol::ClientMsg::Revoked {
+                revoked: why.clone(),
+            });
+            if matches!(job.conn, Conn::Client(_)) {
+                super::control::hang_up(job);
+            } else if matches!(job.conn, Conn::MuxClient { .. }) {
+                job.conn = Conn::Client(tokio::sync::mpsc::unbounded_channel().0);
+            }
+            eprintln!("gpu-switch: revoking external idle-only place {}: {why}", job.handle);
+        }
+        end_job(d, s, side, id, JobState::Cancelled, why);
     }
     true
 }
@@ -1338,7 +1399,10 @@ fn admit(d: &Daemon, s: &mut State, side: Side, id: u64, now: Instant) {
 }
 
 fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String, now: Instant) {
-    let Some(assignment) = s.external_gpus.get(&gpu_id).map(|g| g.assignment()) else {
+    let Some(assignment) = s.external_gpus.get_mut(&gpu_id).map(|g| {
+        g.idle_since = None;
+        g.assignment()
+    }) else {
         return;
     };
     let (handle, mode, vram) = {
@@ -1454,6 +1518,37 @@ fn admit_external_pass(d: &Daemon, s: &mut State, now: Instant, prefer_external_
     }
 }
 
+/// Pass 4: assigns queued admissible `--idle-only --allow-external` filler jobs onto free,
+/// dwelled external GPUs that have 0 running jobs and no normal waiters.
+fn admit_external_idle_pass(d: &Daemon, s: &mut State, now: Instant) {
+    if s.external_gpus.is_empty() {
+        return;
+    }
+    let line = s.line();
+    for (_, entry) in line {
+        let Entry::Job(side, id) = entry else {
+            continue;
+        };
+        let picked = {
+            let Some(job) = s.job(side, id) else {
+                continue;
+            };
+            if job.state != JobState::Queued
+                || !job.admissible()
+                || job.detached().is_some()
+                || !job.spec.idle_only
+                || !job.allows_external()
+            {
+                continue;
+            }
+            super::external::pick_external_gpu_for_idle(s, job, now, d.config.idle_only_dwell_secs)
+        };
+        if let Some(gpu_id) = picked {
+            admit_external(d, s, side, id, gpu_id, now);
+        }
+    }
+}
+
 /// The running jobs as admission weighs them, recomputed after each admission.
 struct Holders {
     count: usize,
@@ -1514,6 +1609,7 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
         return;
     }
     admit_members(d, s, now);
+    super::external::update_external_idle_clocks(s, now);
     let untold = super::preparation::tell(d, s, now);
     // Pass 1: assign prefer_external jobs to free prefer_busy external GPUs before local admission.
     admit_external_pass(d, s, now, true);
@@ -1523,6 +1619,8 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     }
     // Pass 3: spill any remaining allow_external jobs onto still-free matching external GPUs.
     admit_external_pass(d, s, now, false);
+    // Pass 4: fill free dwelled external GPUs (with no normal waiters) using `--idle-only` jobs.
+    admit_external_idle_pass(d, s, now);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8894,6 +8992,10 @@ mod tests {
                             sm_count: Some(188),
                             vram_total_bytes: 96 * GIB,
                             pcie_bw_gbps: Some(64.0),
+                            pci_gen: None,
+                            gpu_lanes: None,
+                            country_code: None,
+                            region: None,
                             billing: None,
                             host_ram_total_bytes: Some(168 * GIB),
                             host_ram_used_bytes: Some(10 * GIB),
@@ -9156,6 +9258,10 @@ mod tests {
                             sm_count: Some(188),
                             vram_total_bytes: 96 * GIB,
                             pcie_bw_gbps: Some(64.0),
+                            pci_gen: None,
+                            gpu_lanes: None,
+                            country_code: None,
+                            region: None,
                             billing: None,
                             host_ram_total_bytes: Some(176 * GIB),
                             host_ram_used_bytes: Some(4 * GIB),
@@ -9313,6 +9419,10 @@ mod tests {
                             sm_count: Some(188),
                             vram_total_bytes: 96 * GIB,
                             pcie_bw_gbps: Some(64.0),
+                            pci_gen: None,
+                            gpu_lanes: None,
+                            country_code: None,
+                            region: None,
                             billing: None,
                             host_ram_total_bytes: Some(168 * GIB),
                             host_ram_used_bytes: Some(10 * GIB),
@@ -9595,6 +9705,133 @@ mod tests {
                     assert_eq!(p_after.prepared_instance_id, None);
                     assert_eq!(p_after.prepared_machine, None);
                 });
+            }
+
+            #[test]
+            fn external_idle_only_filler_runs_while_local_trains_and_yields_immediately_to_normal() {
+                use crate::protocol::{
+                    Category, ExecutionTarget, ExternalGpuRegistration, ExternalGpuState,
+                };
+                use tokio::sync::mpsc;
+
+                let mock = crate::roles::nvml_mock();
+                let (d, _dir) = daemon(serde_json::json!({
+                    "nvml": mock,
+                    "idle_only_dwell_secs": 30.0,
+                    "coop_min_hold_secs": 60.0,
+                }));
+                let t0 = Instant::now();
+                observe_at(&d, crate::gpu::Sample::default(), t0);
+
+                // Register a prefer_busy interruptible Vast RTX 5090 (non-China).
+                let (prov_tx, _prov_rx) = mpsc::unbounded_channel();
+                let uid = match SIDE {
+                    Side::Host(u) => u,
+                    Side::Container => 1000,
+                };
+                let reg = ExternalGpuRegistration::untrusted_opsec(
+                    "vast-5090:0",
+                    "vast",
+                    "inst-5090",
+                    0,
+                    "NVIDIA GeForce RTX 5090",
+                    [12, 0],
+                    32 * GIB,
+                    serde_json::json!({"host": "10.0.0.50", "port": 22050}),
+                )
+                .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
+                .with_pci_gen(Some(5))
+                .with_gpu_lanes(Some(16))
+                .with_country_code(Some("BE"))
+                .with_state(ExternalGpuState::Ready);
+                d.with(|s| {
+                    crate::switch::external::register_gpu(&d, s, 1, uid, prov_tx, reg).unwrap();
+                });
+
+                // 1. Start a local long Train job on papa:0 (local GPU is busy).
+                let (local_train, _) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        category: Category::Train,
+                        expected_runtime_secs: Some(3600),
+                        ..spec(Some("local_train"))
+                    },
+                    false,
+                    None,
+                );
+                // 2. Submit a cooperative `--idle-only --allow-external` Inference CoT filler.
+                let filler_target = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: true,
+                    allow_external: true,
+                    opsec: Some(true),
+                    allow_china: true,
+                    ..Default::default()
+                };
+                let (filler, _filler_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        category: Category::Inference,
+                        cooperative: true,
+                        idle_only: true,
+                        idle_dwell_secs: Some(30.0),
+                        expected_runtime_secs: Some(300),
+                        execution_target: Some(filler_target),
+                        ..spec(Some("cot_filler"))
+                    },
+                    false,
+                    None,
+                );
+
+                // At t0: local train runs on local GPU; external idle clock starts; filler waits.
+                d.with(|s| reconcile(&d, s, t0));
+                assert_eq!(d.with(|s| s.job(SIDE, local_train).unwrap().state), JobState::Running);
+                assert_eq!(d.with(|s| s.job(SIDE, local_train).unwrap().assigned_gpu.clone()), None);
+                assert_eq!(d.with(|s| s.job(SIDE, filler).unwrap().state), JobState::Queued);
+
+                // At t0 + 3s (> 2s prefer_busy external dwell cap, even though job dwell is 30s and
+                // local GPU is actively training!): filler MUST admit onto vast-5090:0.
+                let t1 = t0 + Duration::from_secs(3);
+                d.with(|s| reconcile(&d, s, t1));
+                assert_eq!(d.with(|s| s.job(SIDE, filler).unwrap().state), JobState::Running);
+                assert_eq!(
+                    d.with(|s| s.job(SIDE, filler).unwrap().assigned_gpu.clone()).as_deref(),
+                    Some("vast-5090:0")
+                );
+
+                // 3. Normal Benchmark arrives 1s later (well below 60s coop_min_hold_secs):
+                //    cooperative `--idle-only` filler MUST yield IMMEDIATELY (`min_hold = 0`).
+                let bench_target = ExecutionTarget {
+                    runner: Some("opsec".into()),
+                    allow_local: false,
+                    allow_external: true,
+                    opsec: Some(true),
+                    ..Default::default()
+                };
+                let (bench, _bench_rx) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        category: Category::Benchmark,
+                        expected_runtime_secs: Some(30),
+                        execution_target: Some(bench_target),
+                        ..spec(Some("kernel_bench"))
+                    },
+                    false,
+                    None,
+                );
+                let t2 = t1 + Duration::from_secs(1);
+                d.with(|s| reconcile(&d, s, t2));
+                assert!(
+                    d.with(|s| s.job(SIDE, filler).unwrap().yield_sent),
+                    "cooperative idle-only filler on external GPU must yield immediately when normal benchmark arrives"
+                );
+                assert_eq!(d.with(|s| s.job(SIDE, bench).unwrap().state), JobState::Queued);
             }
         }
     }

@@ -552,10 +552,11 @@ fn card(
             .map(|cores| cores / cps),
         None => None,
     };
-    let pcie_bw_gbps = match (
-        optional_metadata("nvmlDeviceGetMaxPcieLinkGeneration", device.max_pcie_link_gen())?,
-        optional_metadata("nvmlDeviceGetMaxPcieLinkWidth", device.max_pcie_link_width())?,
-    ) {
+    let pci_gen =
+        optional_metadata("nvmlDeviceGetMaxPcieLinkGeneration", device.max_pcie_link_gen())?;
+    let gpu_lanes =
+        optional_metadata("nvmlDeviceGetMaxPcieLinkWidth", device.max_pcie_link_width())?;
+    let pcie_bw_gbps = match (pci_gen, gpu_lanes) {
         (Some(gen), Some(width)) => pcie_bandwidth_gbps(gen, width),
         _ => None,
     };
@@ -584,6 +585,8 @@ fn card(
         compute_cap,
         sm_count,
         pcie_bw_gbps,
+        pci_gen,
+        gpu_lanes,
         memory_utilization: figures.memory_utilization,
         sm_clock_mhz: figures.sm_clock,
         throttle_reasons: throttle_bits,

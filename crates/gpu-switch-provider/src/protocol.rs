@@ -62,7 +62,7 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Category {
     Train,
@@ -266,6 +266,12 @@ pub struct ExecutionTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_pcie_bw_gbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pci_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpu_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_name_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_id: Option<String>,
@@ -274,6 +280,16 @@ pub struct ExecutionTarget {
     /// on trusted devices (including the local GPU).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opsec: Option<bool>,
+    /// Interruptible-GPU tolerance: `None` defaults to `false` for `Category::Train` (keeping
+    /// long training on non-interruptible local/dedicated GPUs) and `true` for all other
+    /// categories (`test`, `benchmark`, `accuracy`, `eval`, `inference`, `other`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_interruptible: Option<bool>,
+    /// Explicit fine-grained opt-in allowing China-located servers (`CN`/`HK`/`MO`), strictly
+    /// restricted to `Category::Inference` data-generation workloads (e.g. NInfer / Inkling CoT
+    /// and counterfactual distillation). Default `false` (fail-closed for all jobs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_china: bool,
 }
 
 impl Default for ExecutionTarget {
@@ -291,9 +307,14 @@ impl Default for ExecutionTarget {
             min_sm_count: None,
             max_sm_count: None,
             min_pcie_bw_gbps: None,
+            min_pci_gen: None,
+            min_gpu_lanes: None,
+            min_host_ram_bytes: None,
             gpu_name_contains: None,
             gpu_id: None,
             opsec: None,
+            allow_interruptible: None,
+            allow_china: false,
         }
     }
 }
@@ -310,6 +331,19 @@ impl ExecutionTarget {
     pub fn effective_opsec(&self) -> bool {
         self.opsec
             .unwrap_or_else(|| self.runner.as_deref() == Some(OPSEC_RUNNER))
+    }
+
+    /// True when this job is allowed to execute on an interruptible/spot GPU.
+    /// Defaults to `false` for `Category::Train` unless explicitly opted in, and `true` otherwise.
+    pub fn effective_allow_interruptible(&self, category: Category) -> bool {
+        self.allow_interruptible
+            .unwrap_or(category != Category::Train)
+    }
+
+    /// True when this job is explicitly cleared to run on a China-located GPU (`allow_china` set
+    /// AND `category == Category::Inference`).
+    pub fn effective_allow_china(&self, category: Category) -> bool {
+        self.allow_china && category == Category::Inference
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -357,6 +391,12 @@ impl ExecutionTarget {
                     "execution_target.min_pcie_bw_gbps must be a non-negative finite number".into(),
                 );
             }
+        }
+        if self.min_pci_gen == Some(0) {
+            return Err("execution_target.min_pci_gen must be >= 1".into());
+        }
+        if self.min_gpu_lanes == Some(0) {
+            return Err("execution_target.min_gpu_lanes must be >= 1".into());
         }
         if let (Some(min), Some(exact)) = (self.min_compute_cap, self.exact_compute_cap) {
             if exact < min {
@@ -608,6 +648,38 @@ pub fn parse_compute_cap(text: &str) -> Result<[u32; 2], String> {
     ))
 }
 
+/// Returns true if `country_code` or `region` places a host in China (PRC: `CN`, `HK`, `MO`),
+/// without ever false-matching Taiwan (`TW`) or unrelated substrings.
+pub fn is_china_location(country_code: Option<&str>, region: Option<&str>) -> bool {
+    if let Some(cc) = country_code {
+        let upper = cc.trim().to_ascii_uppercase();
+        if matches!(upper.as_str(), "CN" | "CHN" | "HK" | "HKG" | "MO" | "MAC") {
+            return true;
+        }
+    }
+    if let Some(reg) = region {
+        let upper = reg.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return false;
+        }
+        if upper.contains("CHINA")
+            || upper.contains("HONG KONG")
+            || upper.contains("HONGKONG")
+            || upper.contains("MACAU")
+            || upper.contains("MACAO")
+        {
+            return true;
+        }
+        for seg in upper.split([',', '/', ';', '(', ')']) {
+            let trimmed = seg.trim();
+            if matches!(trimmed, "CN" | "CHN" | "HK" | "HKG" | "MO" | "MAC") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Hardware & trust profile of any GPU (local or external) used for uniform job affinity matching.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuHardwareProfile {
@@ -618,7 +690,13 @@ pub struct GpuHardwareProfile {
     pub sm_count: Option<u32>,
     pub vram_total_bytes: u64,
     pub pcie_bw_gbps: Option<f64>,
+    pub pci_gen: Option<u32>,
+    pub gpu_lanes: Option<u32>,
+    pub host_ram_total_bytes: Option<u64>,
     pub trusted: bool,
+    pub interruptible: bool,
+    pub country_code: Option<String>,
+    pub region: Option<String>,
 }
 
 /// Lifecycle state of a registered external GPU slot.
@@ -970,6 +1048,18 @@ pub struct ExternalGpuRegistration {
     pub vram_total_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcie_bw_gbps: Option<f64>,
+    /// PCIe link generation (e.g. `5` for PCIe Gen 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_gen: Option<u32>,
+    /// PCIe lane count attached to the GPU (e.g. `16` for x16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lanes: Option<u32>,
+    /// Optional ISO-3166-1 alpha-2 country code (e.g. `"BE"`, `"DE"`, `"US"`, `"CN"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    /// Optional human-readable region / geolocation (e.g. `"Belgium, BE"`, `"eu-west1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     /// Optional metered billing / budget info for rented machines (omit for owned/unmetered hosts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<MachineBilling>,
@@ -1058,6 +1148,10 @@ impl ExternalGpuRegistration {
             sm_count: None,
             vram_total_bytes,
             pcie_bw_gbps: None,
+            pci_gen: None,
+            gpu_lanes: None,
+            country_code: None,
+            region: None,
             billing: None,
             host_ram_total_bytes: None,
             host_ram_used_bytes: None,
@@ -1108,6 +1202,10 @@ impl ExternalGpuRegistration {
             sm_count: None,
             vram_total_bytes,
             pcie_bw_gbps: None,
+            pci_gen: None,
+            gpu_lanes: None,
+            country_code: None,
+            region: None,
             billing: None,
             host_ram_total_bytes: None,
             host_ram_used_bytes: None,
@@ -1145,6 +1243,32 @@ impl ExternalGpuRegistration {
 
     pub fn with_pcie_bw_gbps(mut self, pcie_bw_gbps: Option<f64>) -> Self {
         self.pcie_bw_gbps = pcie_bw_gbps;
+        self
+    }
+
+    pub fn with_pci_gen(mut self, pci_gen: Option<u32>) -> Self {
+        self.pci_gen = pci_gen;
+        self
+    }
+
+    pub fn with_gpu_lanes(mut self, gpu_lanes: Option<u32>) -> Self {
+        self.gpu_lanes = gpu_lanes;
+        self
+    }
+
+    pub fn with_country_code(mut self, country_code: Option<impl Into<String>>) -> Self {
+        self.country_code = country_code
+            .map(Into::into)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_region(mut self, region: Option<impl Into<String>>) -> Self {
+        self.region = region
+            .map(Into::into)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -1632,6 +1756,22 @@ pub struct ClassDemand {
     pub estimated_local_ineligible_gpu_secs: f64,
     #[serde(default)]
     pub oldest_wait_secs: f64,
+    /// Distinct categories of eligible queued jobs for this GPU class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
+    /// Number of eligible queued jobs for this class permitted on interruptible GPUs.
+    #[serde(default)]
+    pub interruptible_eligible_queued: usize,
+    /// True only when `queued > 0` and every queued job for this class explicitly opted into China
+    /// (`allow_china && category == Inference`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_allows_china: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pci_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpu_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_ram_bytes: Option<u64>,
 }
 
 /// Reason category carried on [`ProviderEvent::ReleaseRental`].
@@ -1657,6 +1797,25 @@ pub struct QueueDemand {
     pub requested_gpu_classes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pci_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpu_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_categories: Vec<Category>,
+    /// Number of eligible queued jobs permitted on interruptible GPUs (e.g. excludes non-opted-in `train`).
+    #[serde(default)]
+    pub interruptible_eligible_queued: usize,
+    /// True only when `eligible_queued > 0` and EVERY eligible queued job explicitly opted into
+    /// China (`allow_china && category == Inference`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_demand_allows_china: bool,
+    /// Informational count of queued `--idle-only` jobs allowed to fill idle external GPUs
+    /// (excluded from `eligible_queued` so filler work never triggers renting new GPUs).
+    #[serde(default)]
+    pub idle_only_queued: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_expected_runtime_secs: Option<u64>,
     #[serde(default)]
@@ -1734,6 +1893,20 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_pcie_bw_gbps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_pci_gen: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_gpu_lanes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_host_ram_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requested_categories: Vec<Category>,
+        #[serde(default)]
+        interruptible_eligible_queued: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_demand_allows_china: bool,
+        #[serde(default)]
+        idle_only_queued: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_expected_runtime_secs: Option<u64>,
         #[serde(default)]
         estimated_queued_gpu_secs: f64,
@@ -1802,6 +1975,14 @@ pub struct ExternalGpuView {
     pub vram_reserved_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcie_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<MachineBilling>,
     /// Computed maximum remaining runtime in seconds across all active machines sharing
@@ -2025,6 +2206,13 @@ mod tests {
             requested_compute_caps: vec![[12, 0], [10, 0]],
             requested_gpu_classes: vec!["b200".into(), "rtx_pro_6000".into()],
             min_pcie_bw_gbps: Some(16.0),
+            min_pci_gen: Some(5),
+            min_gpu_lanes: Some(16),
+            min_host_ram_bytes: Some(48u64 << 30),
+            requested_categories: vec![Category::Benchmark, Category::Inference],
+            interruptible_eligible_queued: 2,
+            all_demand_allows_china: false,
+            idle_only_queued: 1,
             max_expected_runtime_secs: Some(1800),
             estimated_queued_gpu_secs: 185.0,
             estimated_local_ineligible_gpu_secs: 120.5,
@@ -2037,6 +2225,12 @@ mod tests {
                     estimated_queued_gpu_secs: 120.5,
                     estimated_local_ineligible_gpu_secs: 120.5,
                     oldest_wait_secs: 15.0,
+                    categories: vec![Category::Benchmark],
+                    interruptible_eligible_queued: 1,
+                    all_allows_china: false,
+                    min_pci_gen: Some(5),
+                    min_gpu_lanes: Some(16),
+                    min_host_ram_bytes: Some(48u64 << 30),
                 },
                 ClassDemand {
                     gpu_class: "rtx_pro_6000".into(),
@@ -2044,6 +2238,12 @@ mod tests {
                     estimated_queued_gpu_secs: 64.5,
                     estimated_local_ineligible_gpu_secs: 0.0,
                     oldest_wait_secs: 5.0,
+                    categories: vec![Category::Inference],
+                    interruptible_eligible_queued: 1,
+                    all_allows_china: true,
+                    min_pci_gen: None,
+                    min_gpu_lanes: None,
+                    min_host_ram_bytes: None,
                 },
             ],
             top_queued_agent_id: Some("T3-agent-1".into()),
@@ -2085,6 +2285,13 @@ mod tests {
                 requested_compute_caps: Vec::new(),
                 requested_gpu_classes: Vec::new(),
                 min_pcie_bw_gbps: None,
+                min_pci_gen: None,
+                min_gpu_lanes: None,
+                min_host_ram_bytes: None,
+                requested_categories: Vec::new(),
+                interruptible_eligible_queued: 0,
+                all_demand_allows_china: false,
+                idle_only_queued: 0,
                 max_expected_runtime_secs: None,
                 estimated_queued_gpu_secs: 0.0,
                 estimated_local_ineligible_gpu_secs: 0.0,
@@ -2095,6 +2302,20 @@ mod tests {
                 demanding_agent_by_class: BTreeMap::new(),
             }
         );
+
+        // China jurisdiction helper matches CN/HK/MO without false-matching Taiwan or unrelated names.
+        assert!(is_china_location(Some("CN"), None));
+        assert!(is_china_location(Some("cn"), None));
+        assert!(is_china_location(Some("HK"), None));
+        assert!(is_china_location(Some("MO"), None));
+        assert!(is_china_location(None, Some("Shanghai, CN")));
+        assert!(is_china_location(None, Some("Beijing, China")));
+        assert!(is_china_location(None, Some("Hong Kong, HK")));
+        assert!(!is_china_location(Some("TW"), Some("Taiwan, TW")));
+        assert!(!is_china_location(Some("BE"), Some("Belgium, BE")));
+        assert!(!is_china_location(Some("CA"), Some("Ontario, CA")));
+        assert!(!is_china_location(Some("NP"), Some("Nepal, NP")));
+        assert!(!is_china_location(None, Some("Macon, US")));
     }
 
     #[test]
