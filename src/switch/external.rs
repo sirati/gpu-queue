@@ -10,13 +10,13 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{
     format_machine_id, infer_gpu_class, normalize_gpu_class, now_unix, validate_gpu_id_token,
-    AlertKind, Category, ClassDemand, DeviceLoss, ExternalGpuJobSummary, ExternalGpuProcess,
-    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
-    ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
-    ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
-    JobAlert, JobState, MachineBilling, Mode, PluginTabView, PluginTableColumn, PluginTooltip,
-    ProviderEvent, Sig, DEFAULT_RELOAD_GRACE_SECS, MAX_RELOAD_GRACE_SECS,
-    QUEUED_JOB_HANDOVER_FLOOR_SECS,
+    AlertKind, Category, ClassDemand, DeviceLoss, ExternalDiskInfo, ExternalGpuJobSummary,
+    ExternalGpuProcess, ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate,
+    ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
+    ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
+    GpuHardwareProfile, GpuLocation, JobAlert, JobState, MachineBilling, Mode, PluginTabView,
+    PluginTableColumn, PluginTooltip, ProviderEvent, Sig, DEFAULT_RELOAD_GRACE_SECS,
+    MAX_RELOAD_GRACE_SECS, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use crate::switch::daemon::Daemon;
 use crate::switch::state::{Association, Job, JobGpuProcess, Party, Side, State};
@@ -2282,6 +2282,80 @@ pub fn update_plugin_tab(
         },
     );
     Ok(())
+}
+
+/// Reconciles an authoritative cloud disk/volume snapshot for `(provider, account)` in the
+/// permanent `state_dir/disks.json` ledger. Active disks absent from `disks` in that scope move
+/// to permanent history.
+pub fn sync_disks(
+    d: &Daemon,
+    s: &mut State,
+    provider: &str,
+    account: Option<&str>,
+    disks: Vec<ExternalDiskInfo>,
+) -> Result<(usize, usize), String> {
+    let provider = provider.trim();
+    if provider.is_empty() || provider.len() > 64 {
+        return Err("provider must be 1..=64 bytes".into());
+    }
+    if disks.len() > 1024 {
+        return Err("sync_disks may report at most 1024 disks".into());
+    }
+    let mut resolved = Vec::with_capacity(disks.len());
+    for mut disk in disks {
+        if disk.provider.trim().is_empty() {
+            disk.provider = provider.to_string();
+        }
+        disk.validate()?;
+        let alias = disk
+            .attached_instance_id
+            .as_deref()
+            .and_then(|inst| s.machine_aliases.get_alias(&disk.provider, inst))
+            .map(str::to_string);
+        resolved.push((disk, alias));
+    }
+    let res = s.disks.sync_disks(provider, account, resolved, now_unix());
+    super::persist::save_disks(d, s);
+    Ok(res)
+}
+
+/// Creates or updates one active cloud disk/volume in the permanent `state_dir/disks.json` ledger.
+pub fn upsert_disk(d: &Daemon, s: &mut State, disk: ExternalDiskInfo) -> Result<(), String> {
+    disk.validate()?;
+    let alias = disk
+        .attached_instance_id
+        .as_deref()
+        .and_then(|inst| s.machine_aliases.get_alias(&disk.provider, inst))
+        .map(str::to_string);
+    s.disks.upsert_disk(disk, alias, now_unix());
+    super::persist::save_disks(d, s);
+    Ok(())
+}
+
+/// Marks a cloud disk/volume deleted/deprovisioned and archives it to permanent history.
+pub fn remove_disk(
+    d: &Daemon,
+    s: &mut State,
+    disk_id: &str,
+    reason: &str,
+    final_spent: Option<f64>,
+) -> Result<bool, String> {
+    if disk_id.trim().is_empty() || disk_id.len() > 256 {
+        return Err("disk_id must be 1..=256 bytes".into());
+    }
+    if let Some(spent) = final_spent {
+        if !spent.is_finite() || spent < 0.0 {
+            return Err("final_spent must be a non-negative finite number".into());
+        }
+    }
+    let removed = s
+        .disks
+        .remove_disk(disk_id, reason, final_spent, now_unix())
+        .is_some();
+    if removed {
+        super::persist::save_disks(d, s);
+    }
+    Ok(removed)
 }
 
 /// Prepares a graceful external provider hot-swap by moving every GPU currently owned by

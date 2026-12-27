@@ -472,6 +472,13 @@ pub(crate) fn save(d: &Daemon) {
         {
             save_rentals(d, s);
         }
+        if s.disks_dirty
+            && (stopping
+                || s.disks_last_saved
+                    .is_none_or(|t| t.elapsed() >= RENTALS_TELEMETRY_SAVE_INTERVAL))
+        {
+            save_disks(d, s);
+        }
     });
 }
 
@@ -491,6 +498,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
                 eprintln!("gpu-switch: no saved state at {}; starting empty", file.display());
                 super::durable::restore_durable(d, true)?;
                 restore_rentals(d, false)?;
+                restore_disks(d)?;
                 return Ok(());
             }
             Optional::Failed(error) => return Err(error),
@@ -502,6 +510,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
         d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
         super::durable::restore_durable(d, !same_boot)?;
         restore_rentals(d, same_boot)?;
+        restore_disks(d)?;
         eprintln!("gpu-switch: state restored from {}", file.display());
         return Ok(());
     }
@@ -522,6 +531,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
             super::durable::restore_durable(d, !same_boot)?;
             restore_rentals(d, same_boot)?;
+            restore_disks(d)?;
             // Seed `last_prefs` from disk if `prefs.json` already exists so we do not rewrite it unless changed.
             if let Optional::Present(disk_prefs) = saved_file::read(&prefs_file).decode(&prefs_file, decoded_prefs) {
                 *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_prefs);
@@ -543,6 +553,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             d.with(|s| apply(s, saved, same_boot, grace, d.config.machine_name.as_deref()));
             super::durable::restore_durable(d, !same_boot)?;
             restore_rentals(d, same_boot)?;
+            restore_disks(d)?;
             save(d);
             if runtime_file.exists() && prefs_file.exists() {
                 let _ = std::fs::remove_file(&legacy_file);
@@ -565,6 +576,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
             *d.saves.last_prefs.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
             super::durable::restore_durable(d, true)?;
             restore_rentals(d, false)?;
+            restore_disks(d)?;
             eprintln!("gpu-switch: preferences restored from {}", prefs_file.display());
             Ok(())
         }
@@ -572,6 +584,7 @@ pub fn restore(d: &Daemon) -> Result<(), String> {
         Optional::Absent => {
             super::durable::restore_durable(d, true)?;
             restore_rentals(d, false)?;
+            restore_disks(d)?;
             eprintln!(
                 "gpu-switch: no saved state at {} or {}; starting empty",
                 runtime_file.display(),
@@ -623,6 +636,52 @@ pub(crate) fn flush_rentals(d: &Daemon) {
             save_rentals(d, s);
         }
     });
+}
+
+/// Atomically persists `s.disks` to `state_dir/disks.json` immediately.
+pub(crate) fn save_disks(d: &Daemon, s: &mut State) {
+    let Some(dir) = rentals_dir(d) else {
+        s.disks_dirty = false;
+        return;
+    };
+    let target = super::disks::DiskLedger::path(dir);
+    if let Err(e) = s.disks.save_to(&target) {
+        eprintln!("gpu-switch: saving {}: {e}", target.display());
+    } else {
+        s.disks_last_saved = Some(Instant::now());
+        s.disks_dirty = false;
+    }
+}
+
+/// Flushes `s.disks` to `state_dir/disks.json` immediately if any throttled changes are pending.
+pub(crate) fn flush_disks(d: &Daemon) {
+    d.with(|s| {
+        if s.disks_dirty {
+            save_disks(d, s);
+        }
+    });
+}
+
+/// Restores `state_dir/disks.json` on startup. Unlike GPU rentals, active cloud disks continue
+/// to exist and accrue charges in the cloud across host reboots and provider restarts, so active
+/// records are preserved until a provider reconciles them via `sync_disks` or `remove_disk`.
+fn restore_disks(d: &Daemon) -> Result<(), String> {
+    let Some(dir) = rentals_dir(d) else {
+        return Ok(());
+    };
+    let file = super::disks::DiskLedger::path(dir);
+    let primary_missing = !file.exists();
+    let recovered_from_backup =
+        primary_missing && super::disks::DiskLedger::backup_path(&file).exists();
+    let ledger = super::disks::DiskLedger::load_from(&file)?;
+    d.with(|s| {
+        s.disks = ledger;
+        s.disks_dirty = false;
+        if recovered_from_backup {
+            save_disks(d, s);
+        }
+    });
+    Ok(())
 }
 
 fn next_rentals_due(d: &Daemon) -> Option<tokio::time::Instant> {
@@ -984,6 +1043,7 @@ impl Saver {
         let _ = task.await;
         save_covering(d);
         flush_rentals(d);
+        flush_disks(d);
     }
 }
 
@@ -1019,6 +1079,7 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stopped: oneshot::Receiver<()>) {
         };
         let Some(wait) = wait else {
             flush_rentals(&d);
+            flush_disks(&d);
             rentals_due = None;
             continue;
         };

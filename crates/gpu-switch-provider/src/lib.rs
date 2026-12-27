@@ -27,13 +27,14 @@ pub use hub::{ProviderHub, ProviderHubConfig, ProviderHubHandle, ProviderHubShut
 pub use protocol::{
     default_host_socket_path, format_gpu_id, infer_gpu_class, normalize_gpu_class,
     parse_compute_cap, sanitize_gpu_id_segment, truncate_note, validate_gpu_id_token, Category,
-    ClassDemand, ExecutionTarget, ExternalGpuJobSummary, ExternalGpuProcess,
-    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView,
-    ExternalJobAction, ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate,
-    ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation,
-    JobState, MachineBilling, Mode, PluginAlign, PluginTabView, PluginTableColumn, PluginTooltip,
-    ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason, COLD_START_DEFAULT_SECS,
-    DEFAULT_HOST_SOCKET_PATH, DEFAULT_RELOAD_GRACE_SECS, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV,
+    ClassDemand, ExecutionTarget, ExternalDiskBilling, ExternalDiskInfo, ExternalDiskKind,
+    ExternalDiskState, ExternalGpuJobSummary, ExternalGpuProcess, ExternalGpuRegistration,
+    ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalGpuView, ExternalJobAction,
+    ExternalJobEvent, ExternalJobSignal, ExternalPluginStatusUpdate, ExternalPluginTabUpdate,
+    ExternalPluginView, GpuAssignment, GpuHardwareProfile, GpuLocation, JobState, MachineBilling,
+    Mode, PluginAlign, PluginTabView, PluginTableColumn, PluginTooltip, ProviderCmd, ProviderEvent,
+    QueueDemand, ReleaseReason, COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH,
+    DEFAULT_RELOAD_GRACE_SECS, EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, HOURS_PER_MONTH,
     MAX_RELOAD_GRACE_SECS, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 pub use session::{

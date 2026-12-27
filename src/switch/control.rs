@@ -458,6 +458,23 @@ async fn connection(
                     Reply::error("record_historical_rental is only allowed on the host socket")
                 }
             },
+            Request::RecordHistoricalDisk { record, overwrite } => match side {
+                Side::Host(_) => {
+                    d.update(|s| match s.disks.record_historical(*record, overwrite) {
+                        Ok(saved) => {
+                            super::persist::save_disks(&d, s);
+                            Reply::message(format!(
+                                "recorded historical disk {} ({} / {})",
+                                saved.disk_id, saved.name, saved.provider
+                            ))
+                        }
+                        Err(e) => Reply::error(e),
+                    })
+                }
+                Side::Container => {
+                    Reply::error("record_historical_disk is only allowed on the host socket")
+                }
+            },
             Request::RentalStop {
                 target,
                 reason,
@@ -3174,6 +3191,76 @@ async fn external_provider_session(
                                 Err(err) => ProviderEvent::Ack {
                                     op: "prepare_reload".into(),
                                     gpu_id: None,
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::SyncDisks {
+                            provider,
+                            account,
+                            disks,
+                        } => {
+                            let res = d.observe(|s| {
+                                super::external::sync_disks(
+                                    &d,
+                                    s,
+                                    &provider,
+                                    account.as_deref(),
+                                    disks,
+                                )
+                            });
+                            match res {
+                                Ok(_) => ProviderEvent::Ack {
+                                    op: "sync_disks".into(),
+                                    gpu_id: None,
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "sync_disks".into(),
+                                    gpu_id: None,
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::UpsertDisk(disk) => {
+                            let disk_id = disk.disk_id.clone();
+                            let res = d.observe(|s| super::external::upsert_disk(&d, s, disk));
+                            match res {
+                                Ok(()) => ProviderEvent::Ack {
+                                    op: "upsert_disk".into(),
+                                    gpu_id: Some(disk_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "upsert_disk".into(),
+                                    gpu_id: Some(disk_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                        ProviderCmd::RemoveDisk {
+                            disk_id,
+                            reason,
+                            final_spent,
+                        } => {
+                            let res = d.observe(|s| {
+                                super::external::remove_disk(&d, s, &disk_id, &reason, final_spent)
+                            });
+                            match res {
+                                Ok(_) => ProviderEvent::Ack {
+                                    op: "remove_disk".into(),
+                                    gpu_id: Some(disk_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "remove_disk".into(),
+                                    gpu_id: Some(disk_id),
                                     ok: false,
                                     error: Some(err),
                                 },

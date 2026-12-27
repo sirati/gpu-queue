@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 use crate::backend::{JobAssignedEvent, JobReleasedEvent, JobSignalEvent, ReleaseRentalEvent};
 use crate::error::ProviderError;
 use crate::protocol::{
-    infer_gpu_class, normalize_gpu_class, Category, ClassDemand, ExecutionTarget,
+    infer_gpu_class, normalize_gpu_class, Category, ClassDemand, ExecutionTarget, ExternalDiskInfo,
     ExternalGpuRegistration, ExternalGpuTelemetryUpdate, ExternalJobEvent,
     ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ProviderCmd, ProviderEvent, QueueDemand,
     COLD_START_DEFAULT_SECS, EXTERNAL_GPU_PROTOCOL, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
@@ -491,6 +491,42 @@ impl ProviderSession {
     pub async fn prepare_reload(&self, grace_secs: Option<u64>) -> Result<(), ProviderError> {
         self.send_cmd(&ProviderCmd::PrepareReload { grace_secs })
             .await
+    }
+
+    /// Publishes an authoritative snapshot of all currently provisioned cloud disks/volumes for
+    /// `provider` (optionally scoped to `account`).
+    pub async fn sync_disks(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        disks: &[ExternalDiskInfo],
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::SyncDisks {
+            provider: provider.to_string(),
+            account: account.map(str::to_string),
+            disks: disks.to_vec(),
+        })
+        .await
+    }
+
+    /// Creates or updates one active cloud disk/volume in `gpu-switch`.
+    pub async fn upsert_disk(&self, disk: &ExternalDiskInfo) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::UpsertDisk(disk.clone())).await
+    }
+
+    /// Marks a cloud disk/volume as deleted/deprovisioned in `gpu-switch`.
+    pub async fn remove_disk(
+        &self,
+        disk_id: impl Into<String>,
+        reason: impl Into<String>,
+        final_spent: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::RemoveDisk {
+            disk_id: disk_id.into(),
+            reason: reason.into(),
+            final_spent,
+        })
+        .await
     }
 }
 

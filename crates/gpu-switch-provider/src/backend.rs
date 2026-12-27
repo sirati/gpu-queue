@@ -8,8 +8,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::protocol::{
-    ExternalGpuRegistration, ExternalGpuState, ExternalJobSignal, JobState, Mode, QueueDemand,
-    ReleaseReason,
+    ExternalDiskInfo, ExternalGpuRegistration, ExternalGpuState, ExternalJobSignal, JobState, Mode,
+    QueueDemand, ReleaseReason,
 };
 
 /// Object-safe boxed future alias used by [`ExternalGpuBackend`] (zero proc-macro dependencies).
@@ -71,6 +71,17 @@ pub trait ExternalGpuBackend: Send + Sync + 'static {
     ///   [`crate::hub::ProviderHubHandle::register_gpu`] / `unregister_gpu`: the hub preserves and
     ///   re-registers those dynamically tracked slots across reconnects.
     fn snapshot_registrations(&self) -> BoxFuture<'_, Option<Vec<ExternalGpuRegistration>>> {
+        Box::pin(async { None })
+    }
+
+    /// Optional authoritative snapshot of all currently provisioned cloud disks/volumes owned by
+    /// this backend (including attached instance disks, stopped-instance disks, and standalone
+    /// detached volumes).
+    ///
+    /// Return `Some(disks)` to have [`crate::hub::ProviderHub`] call `sync_disks` on connect and
+    /// reconnect for [`Self::provider_name`]; return `None` (default) if this backend does not
+    /// manage disks or pushes them explicitly via [`crate::hub::ProviderHubHandle::sync_disks`].
+    fn snapshot_disks(&self) -> BoxFuture<'_, Option<Vec<ExternalDiskInfo>>> {
         Box::pin(async { None })
     }
 

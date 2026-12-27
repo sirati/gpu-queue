@@ -18,6 +18,7 @@ pub const CANCEL_RESTART: &str = "cancel-restart";
 pub const PLACE: &str = "place";
 pub const STATUS: &str = "status";
 pub const GPUS: &str = "gpus";
+pub const DISKS: &str = "disks";
 pub const SWITCH_GPU: &str = "switch-gpu";
 pub const SWITCH_NINFER: &str = "switch-ninfer";
 pub const EMERGENCY_NINFER: &str = "emergency-ninfer";
@@ -48,6 +49,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     PLACE,
     STATUS,
     GPUS,
+    DISKS,
     SWITCH_GPU,
     SWITCH_NINFER,
     EMERGENCY_NINFER,
@@ -461,8 +463,8 @@ pub fn complete(
             );
             v
         }
-        GPUS if before.is_empty() => vec![JSON.into(), RECORD_HISTORICAL.into()],
-        GPUS if before.first().map(String::as_str) == Some(RECORD_HISTORICAL) => {
+        GPUS | DISKS if before.is_empty() => vec![JSON.into(), RECORD_HISTORICAL.into()],
+        GPUS | DISKS if before.first().map(String::as_str) == Some(RECORD_HISTORICAL) => {
             if matches!(prev, JSON_FILE | JSON) {
                 Vec::new()
             } else {

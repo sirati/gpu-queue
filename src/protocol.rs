@@ -6,14 +6,15 @@ use std::collections::BTreeMap;
 pub use gpu_switch_provider::protocol::{
     default_host_socket_path, format_gpu_id, format_machine_id, infer_gpu_class,
     normalize_gpu_class, parse_compute_cap, sanitize_gpu_id_segment, truncate_note,
-    validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalGpuJobSummary,
+    validate_gpu_id_token, Category, ClassDemand, ExecutionTarget, ExternalDiskBilling,
+    ExternalDiskInfo, ExternalDiskKind, ExternalDiskState, ExternalGpuJobSummary,
     ExternalGpuProcess, ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate,
     ExternalGpuView, ExternalJobAction, ExternalJobEvent, ExternalJobSignal,
     ExternalPluginStatusUpdate, ExternalPluginTabUpdate, ExternalPluginView, GpuAssignment,
     GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
     PluginTableColumn, PluginTooltip, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
     COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, DEFAULT_RELOAD_GRACE_SECS,
-    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, MAX_RELOAD_GRACE_SECS, OPSEC_RUNNER,
+    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, HOURS_PER_MONTH, MAX_RELOAD_GRACE_SECS, OPSEC_RUNNER,
     QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use serde::{Deserialize, Serialize};
@@ -659,6 +660,13 @@ pub enum Request {
     /// the permanent `state_dir/rentals.json` ledger.
     RecordHistoricalRental {
         record: Box<crate::switch::rentals::RentalRecord>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Host socket only: backfill or update a historical (already-deleted) cloud disk record in
+    /// the permanent `state_dir/disks.json` ledger.
+    RecordHistoricalDisk {
+        record: Box<crate::switch::disks::DiskRecord>,
         #[serde(default)]
         overwrite: bool,
     },
@@ -1822,6 +1830,9 @@ pub struct Status {
     /// Live and historical GPU rental accounting snapshot for host viewers (`GPUs` tab / `gpu-run gpus`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rentals: Option<crate::switch::rentals::RentalsSnapshot>,
+    /// Live and historical cloud disk/volume accounting snapshot for host viewers (`Disks` tab / `gpu-run disks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks: Option<crate::switch::disks::DisksSnapshot>,
 }
 
 // ---- gpu-switch <-> gpu-arbiter ----

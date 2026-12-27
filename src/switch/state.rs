@@ -763,12 +763,18 @@ pub struct State {
     pub machine_aliases: crate::gpu_display::MachineAliasRegistry,
     /// Durable GPU rental session ledger (`state_dir/rentals.json`).
     pub rentals: super::rentals::RentalLedger,
+    /// Permanent cross-reboot cloud disk/volume rental ledger (`state_dir/disks.json`).
+    pub disks: super::disks::DiskLedger,
     /// Machine-scoped rental governance state keyed by `(provider, instance_id)`.
     pub rental_gov: BTreeMap<(String, String), super::rental_gov::MachineGovernance>,
     /// Monotonic timestamp of the last `rentals.json` flush (used to throttle telemetry-only writes).
     pub rentals_last_saved: Option<Instant>,
     /// True when `rentals` has unflushed telemetry changes pending the next throttled or shutdown save.
     pub rentals_dirty: bool,
+    /// Monotonic timestamp of the last `disks.json` flush.
+    pub disks_last_saved: Option<Instant>,
+    /// True when `disks` has unflushed changes pending the next throttled or shutdown save.
+    pub disks_dirty: bool,
     /// Reboot-durable pending work queue and zero-process T3 completion watches (`state_dir/pending_work.json`).
     pub durable: super::durable::DurableState,
     /// Active `gpu-run prepare-restart` drain freezing admissions until all jobs and NInfer exit.
@@ -830,9 +836,12 @@ impl State {
             external_loss_seq: 0,
             machine_aliases: crate::gpu_display::MachineAliasRegistry::default(),
             rentals: super::rentals::RentalLedger::new(),
+            disks: super::disks::DiskLedger::new(),
             rental_gov: BTreeMap::new(),
             rentals_last_saved: None,
             rentals_dirty: false,
+            disks_last_saved: None,
+            disks_dirty: false,
             durable: super::durable::DurableState::default(),
             restart_drain: None,
             cached_profile: None,

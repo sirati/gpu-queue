@@ -9,6 +9,7 @@ pub mod contract;
 pub mod control;
 pub mod daemon;
 pub mod departure;
+pub mod disks;
 pub mod durable;
 pub mod enforcement;
 pub mod external;

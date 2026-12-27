@@ -15,6 +15,7 @@ use crate::protocol::{
     RestartDrainView, ServeStatus, Status, Telemetry,
 };
 use crate::switch::daemon::Daemon;
+use crate::switch::disks::DisksSnapshot;
 use crate::switch::rentals::{LocalGpuCounters, LocalGpuSummary, RentalsSnapshot};
 use crate::switch::state::{Conn, Entry, Job, NPhase, Side, SideJobs, State, TerminalJsonCache};
 use crate::switch::t3_notify::ThreadTitleInfo;
@@ -345,6 +346,8 @@ pub struct StatusWire {
     local_machine_alias: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rentals: Option<RentalsSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disks: Option<DisksSnapshot>,
 }
 
 fn local_machine_alias(d: &Daemon, s: &State) -> String {
@@ -452,6 +455,13 @@ fn build_rentals_snapshot(
     let counters = s.rentals.local_counters();
     let local = build_local_gpu_summary(card, owner, s.sides.get(&viewer), &counters, local_alias);
     Some(s.rentals.snapshot_with_local(now_ts, vec![local]))
+}
+
+fn build_disks_snapshot(s: &State, viewer: Side, now_ts: f64) -> Option<DisksSnapshot> {
+    if !matches!(viewer, Side::Host(_)) {
+        return None;
+    }
+    Some(s.disks.snapshot(now_ts))
 }
 
 /// Wire-compatible twin of `Reply { ok: true, status: Some(status), .. }`.
@@ -575,6 +585,7 @@ fn status_wire_at(
     let pending_work = super::durable::list_pending(s, viewer);
     let local_alias = local_machine_alias(d, s);
     let rentals = build_rentals_snapshot(s, viewer, &card, &owner, &local_alias, now_ts);
+    let disks = build_disks_snapshot(s, viewer, now_ts);
 
     let title_ver = d.t3.title_version();
     let mut title_cache: HashMap<String, Option<ThreadTitleInfo>> = HashMap::new();
@@ -658,6 +669,7 @@ fn status_wire_at(
         pending_work,
         local_machine_alias: Some(local_alias),
         rentals,
+        disks,
     }
 }
 
@@ -703,6 +715,7 @@ fn status_at(
     let card = super::card::telemetry(d, s);
     let local_alias = local_machine_alias(d, s);
     let rentals = build_rentals_snapshot(s, viewer, &card, &owner, &local_alias, now_ts);
+    let disks = build_disks_snapshot(s, viewer, now_ts);
     Status {
         summary,
         serve,
@@ -772,6 +785,7 @@ fn status_at(
         pending_work: super::durable::list_pending(s, viewer),
         local_machine_alias: Some(local_alias),
         rentals,
+        disks,
     }
 }
 

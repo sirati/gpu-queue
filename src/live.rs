@@ -28,10 +28,12 @@ use ratatui::Terminal;
 
 use crate::cells;
 use crate::compile_tab::COMPILE_TAB_ID;
+use crate::disks_view::{self, DisksFrame, DISKS_TAB_ID, DISKS_TAB_TITLE};
 use crate::live_config::{default_columns, ColId, ColumnPref, DiskMeta, LivePrefs, LoadedLivePrefs};
 use crate::protocol::{PluginTabView, Status};
 use crate::rentals_view::{self, RentalsFrame, GPUS_TAB_ID, GPUS_TAB_TITLE};
 use crate::status_view::{self, LiveFrame, Tooltip};
+use crate::switch::disks::DisksSnapshot;
 use crate::switch::rentals::{RentalsSnapshot, RentalsSummary};
 use crate::theme;
 
@@ -56,6 +58,13 @@ impl TabEntry {
         Self {
             id: GPUS_TAB_ID.into(),
             title: GPUS_TAB_TITLE.into(),
+        }
+    }
+
+    pub fn disks() -> Self {
+        Self {
+            id: DISKS_TAB_ID.into(),
+            title: DISKS_TAB_TITLE.into(),
         }
     }
 }
@@ -2891,7 +2900,7 @@ fn collect_tabs(
     update: Option<&LiveUpdate>,
     local_tab: Option<&PluginTabView>,
 ) -> Vec<TabEntry> {
-    let mut tabs = vec![TabEntry::gpu(), TabEntry::gpus()];
+    let mut tabs = vec![TabEntry::gpu(), TabEntry::gpus(), TabEntry::disks()];
     let mut has_compile = false;
     if let Some(LiveUpdate::Status(s)) = update {
         for t in &s.plugin_tabs {
@@ -2941,12 +2950,28 @@ fn rentals_snapshot_from_update(update: Option<&LiveUpdate>) -> RentalsSnapshot 
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ActiveNativeView {
+    Rentals(RentalsSnapshot, RentalsFrame),
+    Disks(DisksSnapshot, DisksFrame),
+}
+
+fn disks_snapshot_from_update(update: Option<&LiveUpdate>) -> DisksSnapshot {
+    let Some(LiveUpdate::Status(s)) = update else {
+        return DisksSnapshot::default();
+    };
+    s.disks.clone().unwrap_or_else(|| DisksSnapshot {
+        generated_at: crate::protocol::now_unix(),
+        ..Default::default()
+    })
+}
+
 fn active_plugin_tab<'a>(
     active_tab: &str,
     update: Option<&'a LiveUpdate>,
     local_tab: Option<&'a PluginTabView>,
 ) -> Option<&'a PluginTabView> {
-    if active_tab == GPU_TAB_ID || active_tab == GPUS_TAB_ID {
+    if active_tab == GPU_TAB_ID || active_tab == GPUS_TAB_ID || active_tab == DISKS_TAB_ID {
         return None;
     }
     if let Some(LiveUpdate::Status(s)) = update {
@@ -2963,13 +2988,19 @@ fn render_active_view(
     local_tab: Option<&PluginTabView>,
     show_command: bool,
     prefs: &LivePrefs,
-) -> (LiveFrame, Option<(RentalsSnapshot, RentalsFrame)>) {
+) -> (LiveFrame, Option<ActiveNativeView>) {
     theme::set_colors_enabled(prefs.colors);
     if active_tab == GPUS_TAB_ID {
         let snap = rentals_snapshot_from_update(update);
         let rframe = rentals_view::render_live_frame(&snap);
         let live = rframe.live.clone();
-        return (live, Some((snap, rframe)));
+        return (live, Some(ActiveNativeView::Rentals(snap, rframe)));
+    }
+    if active_tab == DISKS_TAB_ID {
+        let snap = disks_snapshot_from_update(update);
+        let dframe = disks_view::render_live_frame(&snap);
+        let live = dframe.live.clone();
+        return (live, Some(ActiveNativeView::Disks(snap, dframe)));
     }
     if let Some(tab) = active_plugin_tab(active_tab, update, local_tab) {
         return (status_view::plugin_tab_frame(tab), None);
@@ -3021,7 +3052,7 @@ fn drive_loop(
     let mut last_update: Option<LiveUpdate> = None;
     let mut local_tab: Option<PluginTabView> = None;
     let mut frame = LiveFrame::default();
-    let mut active_rentals: Option<(RentalsSnapshot, RentalsFrame)> = None;
+    let mut active_native: Option<ActiveNativeView> = None;
     let mut esc_buf = EscapeBuffer::default();
     let mut last_size = (0, 0);
     let mut dirty = true;
@@ -3065,9 +3096,28 @@ fn drive_loop(
                 })
             } else if state.active_tab == GPUS_TAB_ID {
                 state.hover.and_then(|(mx, my)| {
-                    let (snap, rframe) = active_rentals.as_ref()?;
+                    let Some(ActiveNativeView::Rentals(snap, rframe)) = active_native.as_ref()
+                    else {
+                        return None;
+                    };
                     rentals_view::hover_tooltip(
                         rframe,
+                        snap,
+                        state.window,
+                        rows,
+                        tab_rows,
+                        mx,
+                        my,
+                    )
+                    .map(|tip| (mx, my, tip))
+                })
+            } else if state.active_tab == DISKS_TAB_ID {
+                state.hover.and_then(|(mx, my)| {
+                    let Some(ActiveNativeView::Disks(snap, dframe)) = active_native.as_ref() else {
+                        return None;
+                    };
+                    disks_view::hover_tooltip(
+                        dframe,
                         snap,
                         state.window,
                         rows,
@@ -3226,7 +3276,7 @@ fn drive_loop(
                     if !filtered.is_empty() {
                         let (prefs_changed, text_dirty) = state.handle_save_as_bytes(&filtered);
                         if prefs_changed {
-                            let (next_frame, next_rentals) = render_active_view(
+                            let (next_frame, next_native) = render_active_view(
                                 &state.active_tab,
                                 last_update.as_ref(),
                                 local_tab.as_ref(),
@@ -3234,7 +3284,7 @@ fn drive_loop(
                                 &state.prefs,
                             );
                             frame = next_frame;
-                            active_rentals = next_rentals;
+                            active_native = next_native;
                             dirty = true;
                         } else if text_dirty {
                             dirty = true;
@@ -3266,16 +3316,16 @@ fn drive_loop(
                         dirty = true;
                     }
                     if status_updated || tab_changed || !state.is_gpu_tab() {
-                        let (next_frame, next_rentals) = render_active_view(
+                        let (next_frame, next_native) = render_active_view(
                             &state.active_tab,
                             last_update.as_ref(),
                             local_tab.as_ref(),
                             show_command,
                             &state.prefs,
                         );
-                        if next_frame != frame || next_rentals != active_rentals {
+                        if next_frame != frame || next_native != active_native {
                             frame = next_frame;
-                            active_rentals = next_rentals;
+                            active_native = next_native;
                             dirty = true;
                         }
                     }
@@ -3305,7 +3355,7 @@ fn drive_loop(
                 return Ok(());
             }
             if rerender {
-                let (next_frame, next_rentals) = render_active_view(
+                let (next_frame, next_native) = render_active_view(
                     &state.active_tab,
                     last_update.as_ref(),
                     local_tab.as_ref(),
@@ -3313,7 +3363,7 @@ fn drive_loop(
                     &state.prefs,
                 );
                 frame = next_frame;
-                active_rentals = next_rentals;
+                active_native = next_native;
                 dirty = true;
             } else if key_dirty {
                 dirty = true;
@@ -4383,6 +4433,7 @@ mod tests {
             vec![
                 (GPU_TAB_ID, "GPU Queue"),
                 (GPUS_TAB_ID, "GPUs"),
+                (DISKS_TAB_ID, "Disks"),
                 (COMPILE_TAB_ID, "Compile Queue"),
             ]
         );
@@ -4394,9 +4445,9 @@ mod tests {
         live_st.sync_tabs(tabs);
         assert_eq!(live_st.tab_bar_rows(), 1);
 
-        let (gpu_frame, gpu_rentals) =
+        let (gpu_frame, gpu_native) =
             render_active_view(&live_st.active_tab, Some(&update), Some(&compile_tab), false, &live_st.prefs);
-        assert!(gpu_rentals.is_none());
+        assert!(gpu_native.is_none());
 
         // Press `2` -> switches to native GPUs tab; layout prefs remain untouched.
         let (_, rerender, _) = live_st.handle_key(Key::TabSelect(1), &gpu_frame, 24, 120);
@@ -4404,9 +4455,11 @@ mod tests {
         assert_eq!(live_st.active_tab, GPUS_TAB_ID);
         assert_eq!(live_st.prefs, saved_prefs);
 
-        let (frame, rentals_pair) =
+        let (frame, rentals_native) =
             render_active_view(&live_st.active_tab, Some(&update), Some(&compile_tab), false, &live_st.prefs);
-        let (snap, rframe) = rentals_pair.expect("GPUs tab renders native RentalsFrame");
+        let Some(ActiveNativeView::Rentals(snap, rframe)) = rentals_native else {
+            panic!("GPUs tab renders native RentalsFrame");
+        };
         assert!(frame.header.contains("MACHINE") && frame.header.contains("BRINGUP"));
         let joined = frame.running_rows.join("\n");
         assert!(joined.contains("papa:0") && joined.contains("colab-1:0") && joined.contains("Google Colab"));
@@ -4427,8 +4480,20 @@ mod tests {
         .expect("hover on colab-1:0 row");
         assert!(tip.lines.join("\n").contains(raw_uid));
 
-        // Tab -> Compile Queue, hover resolves plugin tab tooltips, Shift+Tab -> GPUs, `1` -> GPU Queue.
+        // Tab -> Disks -> Compile Queue, hover resolves plugin tab tooltips, Shift+Tab back.
         live_st.handle_key(Key::TabNext, &frame, 24, 120);
+        assert_eq!(live_st.active_tab, DISKS_TAB_ID);
+        let (disks_frame, disks_native) = render_active_view(
+            &live_st.active_tab,
+            Some(&update),
+            Some(&compile_tab),
+            false,
+            &live_st.prefs,
+        );
+        assert!(matches!(disks_native, Some(ActiveNativeView::Disks(_, _))));
+        assert!(disks_frame.header.contains("DISK") && disks_frame.header.contains("IDLE/LEAK"));
+
+        live_st.handle_key(Key::TabNext, &disks_frame, 24, 120);
         assert_eq!(live_st.active_tab, COMPILE_TAB_ID);
         let (compile_frame, _) = render_active_view(
             &live_st.active_tab,
@@ -4465,7 +4530,9 @@ mod tests {
         .expect("hover on Compile Queue body row");
         assert!(compile_body_tip.lines.join("\n").contains("0123456789abcdfghijklmnpqrsvwxyz"));
 
-        live_st.handle_key(Key::TabPrev, &frame, 24, 120);
+        live_st.handle_key(Key::TabPrev, &compile_frame, 24, 120);
+        assert_eq!(live_st.active_tab, DISKS_TAB_ID);
+        live_st.handle_key(Key::TabPrev, &disks_frame, 24, 120);
         assert_eq!(live_st.active_tab, GPUS_TAB_ID);
         live_st.handle_key(Key::TabSelect(0), &frame, 24, 120);
         assert_eq!(live_st.active_tab, GPU_TAB_ID);

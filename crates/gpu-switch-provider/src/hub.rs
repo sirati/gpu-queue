@@ -21,8 +21,8 @@ use crate::backend::{
 };
 use crate::error::ProviderError;
 use crate::protocol::{
-    ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate, ExternalJobEvent,
-    ExternalPluginStatusUpdate, ExternalPluginTabUpdate, QueueDemand,
+    ExternalDiskInfo, ExternalGpuRegistration, ExternalGpuState, ExternalGpuTelemetryUpdate,
+    ExternalJobEvent, ExternalPluginStatusUpdate, ExternalPluginTabUpdate, QueueDemand,
 };
 use crate::session::{ProviderPushEvent, ProviderSession, ProviderSessionConfig};
 
@@ -75,6 +75,7 @@ struct HubSharedInner {
     gpu_owner: HashMap<String, String>,
     plugin_status: Option<ExternalPluginStatusUpdate>,
     plugin_tabs: BTreeMap<String, ExternalPluginTabUpdate>,
+    synced_disks: BTreeMap<(String, Option<String>), Vec<ExternalDiskInfo>>,
 }
 
 impl HubSharedInner {
@@ -467,6 +468,61 @@ impl ProviderHubHandle {
         session.update_plugin_tab(&update).await
     }
 
+    /// Publishes an authoritative snapshot of all live cloud disks/volumes for `(provider, account)`
+    /// and caches it for automatic reconnect resync.
+    pub async fn sync_disks(
+        &self,
+        provider: impl Into<String>,
+        account: Option<String>,
+        disks: Vec<ExternalDiskInfo>,
+    ) -> Result<(), ProviderError> {
+        let provider = provider.into();
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            guard
+                .synced_disks
+                .insert((provider.clone(), account.clone()), disks.clone());
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected; disk snapshot cached for reconnect".into(),
+            ));
+        };
+        session.sync_disks(&provider, account.as_deref(), &disks).await
+    }
+
+    /// Creates or updates one active cloud disk/volume in `gpu-switch`.
+    pub async fn upsert_disk(&self, disk: ExternalDiskInfo) -> Result<(), ProviderError> {
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.upsert_disk(&disk).await
+    }
+
+    /// Marks a cloud disk/volume as deleted/deprovisioned in `gpu-switch`.
+    pub async fn remove_disk(
+        &self,
+        disk_id: impl Into<String>,
+        reason: impl Into<String>,
+        final_spent: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        let disk_id = disk_id.into();
+        {
+            let mut guard = self.shared.inner.lock().unwrap();
+            for list in guard.synced_disks.values_mut() {
+                list.retain(|d| d.disk_id != disk_id);
+            }
+        }
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session.remove_disk(disk_id, reason, final_spent).await
+    }
+
     /// Requests a graceful hot-swap reload from `gpu-switch`, transitioning all GPUs owned by the
     /// active session into `Detached` state for `grace_secs` (`1..=120` s, default `30` s).
     ///
@@ -811,8 +867,20 @@ impl ProviderHub {
                 authoritative.push((expected_provider, regs));
             }
         }
+        let mut authoritative_disks: Vec<(String, Vec<ExternalDiskInfo>)> = Vec::new();
+        for backend in &backends {
+            let expected_provider = backend.provider_name().to_string();
+            if let Some(mut disks) = backend.snapshot_disks().await {
+                for d in &mut disks {
+                    if d.provider.trim().is_empty() {
+                        d.provider = expected_provider.clone();
+                    }
+                }
+                authoritative_disks.push((expected_provider, disks));
+            }
+        }
 
-        let (pruned_ids, to_register, cached_status, cached_tabs) = {
+        let (pruned_ids, to_register, cached_status, cached_tabs, cached_disks) = {
             let mut guard = self.shared.inner.lock().unwrap();
             let mut pruned_ids = Vec::new();
             for (provider_name, regs) in authoritative {
@@ -850,9 +918,17 @@ impl ProviderHub {
                 .filter(|slot| slot.synced_session_id != session_id)
                 .map(|slot| slot.registration.clone())
                 .collect();
+            for (provider_name, disks) in authoritative_disks {
+                guard.synced_disks.insert((provider_name, None), disks);
+            }
             let status = guard.plugin_status.clone();
             let tabs: Vec<ExternalPluginTabUpdate> = guard.plugin_tabs.values().cloned().collect();
-            (pruned_ids, regs, status, tabs)
+            let disks: Vec<(String, Option<String>, Vec<ExternalDiskInfo>)> = guard
+                .synced_disks
+                .iter()
+                .map(|((p, a), d)| (p.clone(), a.clone(), d.clone()))
+                .collect();
+            (pruned_ids, regs, status, tabs, disks)
         };
 
         for stale_id in pruned_ids {
@@ -892,6 +968,18 @@ impl ProviderHub {
         for tab in cached_tabs {
             if matches!(
                 session.update_plugin_tab(&tab).await,
+                Err(ProviderError::Disconnected(_))
+                    | Err(ProviderError::Io(_))
+                    | Err(ProviderError::Timeout { .. })
+            ) {
+                return false;
+            }
+        }
+        for (provider, account, disks) in cached_disks {
+            if matches!(
+                session
+                    .sync_disks(&provider, account.as_deref(), &disks)
+                    .await,
                 Err(ProviderError::Disconnected(_))
                     | Err(ProviderError::Io(_))
                     | Err(ProviderError::Timeout { .. })

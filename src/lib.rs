@@ -5,6 +5,7 @@ pub mod cli;
 pub mod client;
 pub mod compile_tab;
 pub mod compiler;
+pub mod disks_view;
 pub mod estimate;
 pub mod front_end;
 #[cfg(test)]

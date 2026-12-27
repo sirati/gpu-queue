@@ -17,11 +17,13 @@ use gpu_arbiter::protocol::{
     parse_priority_arg, parse_vram, Category, DeferWorkRequest, ExecutionTarget, JobSpec,
     JobState, LeaseRequest, Mode, OwnJob, PendingWorkView, Request, Status, WatchdogPolicy,
 };
+use gpu_arbiter::disks_view;
 use gpu_arbiter::rentals_view;
 use gpu_arbiter::status_view::{
     self, command_line, display_state, duration, exit_of, profile_line, queued_time, ram_cell,
     size, what,
 };
+use gpu_arbiter::switch::disks::{DiskRecord, DisksSnapshot};
 use gpu_arbiter::switch::rentals::{RentalRecord, RentalsSnapshot, RentalsSummary};
 
 const USAGE: &str = "\
@@ -93,6 +95,10 @@ usage: gpu-run [--socket PATH] COMMAND
                                  utilisation, and bring-up/job-prep/teardown waste accounting
   gpus record-historical (--json-file PATH | --json JSON) [--overwrite]
                                  backfill one or more past RentalRecord entries into the permanent ledger
+  disks [--json]                 active rented cloud disks/volumes (flagging stopped/detached leaks)
+                                 and permanent cross-reboot disk spend across all providers
+  disks record-historical (--json-file PATH | --json JSON) [--overwrite]
+                                 backfill one or more past DiskRecord entries into the permanent disk ledger
   history [--limit N] [--json]   your finished jobs on disk, the last finished first (N: 50); --json
                                  prints one job per line, as status ID --json does
   switch-gpu                     stop NInfer and hand the GPU to the queued work
@@ -198,6 +204,7 @@ fn main() -> ExitCode {
         cli::PLACE => Ok(place(&socket, rest)),
         cli::STATUS => status(&socket, &rest_str),
         cli::GPUS => gpus_cmd(&socket, &rest_str),
+        cli::DISKS => disks_cmd(&socket, &rest_str),
         cli::SWITCH_GPU if rest.is_empty() => simple(&socket, Request::SwitchGpu),
         cli::SWITCH_NINFER if rest.is_empty() => simple(&socket, Request::SwitchNinfer),
         cli::EMERGENCY_NINFER => emergency_ninfer_cmd(&socket, &rest_str),
@@ -1686,6 +1693,151 @@ fn gpus_record_historical(socket: &Path, args: &[String]) -> Result<ExitCode, St
             request(
                 socket,
                 &Request::RecordHistoricalRental {
+                    record: Box::new(rec),
+                    overwrite,
+                },
+            )
+            .map_err(|e| {
+                if total > 1 {
+                    format!("record #{}: {e}", idx + 1)
+                } else {
+                    e
+                }
+            })?,
+        )
+        .map_err(|e| {
+            if total > 1 {
+                format!("record #{}: {e}", idx + 1)
+            } else {
+                e
+            }
+        })?;
+        if let Some(msg) = reply.message {
+            println!("{msg}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn disks_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    if let Some((first, rest)) = args.split_first() {
+        if first == cli::RECORD_HISTORICAL {
+            return disks_record_historical(socket, rest);
+        }
+    }
+    let json = match args {
+        [] => false,
+        [flag] if flag == cli::JSON => true,
+        _ => {
+            return Err(
+                "usage: gpu-run disks [--json] | gpu-run disks record-historical (--json-file PATH | --json JSON) [--overwrite]"
+                    .into(),
+            )
+        }
+    };
+    let s = get_status(socket)?;
+    let disks = s.disks.clone().unwrap_or_else(|| DisksSnapshot {
+        generated_at: now_unix(),
+        ..Default::default()
+    });
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&disks).expect("serializable")
+        );
+    } else {
+        for line in disks_view::render_cli(&disks) {
+            println!("{line}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn disks_record_historical(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    const USAGE_MSG: &str =
+        "usage: gpu-run disks record-historical (--json-file PATH | --json JSON) [--overwrite]";
+    let mut json_file: Option<String> = None;
+    let mut inline_json: Option<String> = None;
+    let mut overwrite = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == cli::JSON_FILE {
+            let path = words
+                .next()
+                .ok_or_else(|| format!("--json-file requires a path; {USAGE_MSG}"))?;
+            if json_file.is_some() {
+                return Err("--json-file specified more than once".into());
+            }
+            json_file = Some(path.clone());
+        } else if let Some(path) = word.strip_prefix("--json-file=") {
+            if json_file.is_some() {
+                return Err("--json-file specified more than once".into());
+            }
+            json_file = Some(path.to_string());
+        } else if word == cli::JSON {
+            let payload = words
+                .next()
+                .ok_or_else(|| format!("--json requires a JSON payload; {USAGE_MSG}"))?;
+            if inline_json.is_some() {
+                return Err("--json specified more than once".into());
+            }
+            inline_json = Some(payload.clone());
+        } else if let Some(payload) = word.strip_prefix("--json=") {
+            if inline_json.is_some() {
+                return Err("--json specified more than once".into());
+            }
+            inline_json = Some(payload.to_string());
+        } else if word == cli::OVERWRITE {
+            overwrite = true;
+        } else {
+            return Err(format!("unexpected argument {word:?}; {USAGE_MSG}"));
+        }
+    }
+
+    let raw = match (json_file, inline_json) {
+        (Some(_), Some(_)) => {
+            return Err("pass either --json-file or --json, not both".into());
+        }
+        (None, None) => return Err(USAGE_MSG.into()),
+        (Some(path), None) => {
+            if path == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("reading historical disk JSON from stdin: {e}"))?;
+                buf
+            } else {
+                std::fs::read_to_string(&path)
+                    .map_err(|e| format!("reading {path}: {e}"))?
+            }
+        }
+        (None, Some(payload)) => payload,
+    };
+
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parsing historical disk JSON: {e}"))?;
+    let records: Vec<DiskRecord> = match value {
+        serde_json::Value::Array(_) => serde_json::from_value(value)
+            .map_err(|e| format!("decoding historical disk array: {e}"))?,
+        serde_json::Value::Object(_) => vec![serde_json::from_value(value)
+            .map_err(|e| format!("decoding historical disk record: {e}"))?],
+        _ => {
+            return Err(
+                "historical disk JSON must be a DiskRecord object or an array of objects".into(),
+            )
+        }
+    };
+    if records.is_empty() {
+        return Err("historical disk JSON array is empty".into());
+    }
+
+    let total = records.len();
+    for (idx, rec) in records.into_iter().enumerate() {
+        let reply = checked(
+            request(
+                socket,
+                &Request::RecordHistoricalDisk {
                     record: Box::new(rec),
                     overwrite,
                 },

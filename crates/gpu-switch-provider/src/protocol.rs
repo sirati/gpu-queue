@@ -707,6 +707,232 @@ impl MachineBilling {
     }
 }
 
+/// Average hours per calendar month (`365 * 24 / 12`), used to convert `cost_per_gb_month` to an
+/// hourly burn rate when a provider omits `cost_per_hour`.
+pub const HOURS_PER_MONTH: f64 = 730.0;
+
+/// Lifecycle state of a rented external/cloud disk or storage volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalDiskState {
+    /// Disk or volume is being created / provisioned.
+    Provisioning,
+    /// Attached to an active, running VM / instance.
+    #[default]
+    Attached,
+    /// Attached to a stopped/paused instance (e.g. a stopped Vast.ai instance) where compute
+    /// billing stopped but storage billing continues indefinitely until destroyed.
+    StoppedInstance,
+    /// Unattached standalone volume or orphaned cloud disk (e.g. Vast volume, Nebius compute disk,
+    /// GCP non-auto-delete Hyperdisk) continuing to accrue storage charges indefinitely.
+    Detached,
+    /// Deletion / teardown requested and in progress.
+    Deleting,
+}
+
+impl ExternalDiskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Attached => "attached",
+            Self::StoppedInstance => "stopped_instance",
+            Self::Detached => "detached",
+            Self::Deleting => "deleting",
+        }
+    }
+
+    /// True when the disk is not attached to a running VM and is therefore silently burning
+    /// storage spend unless cleaned up or intentionally retained.
+    pub fn is_idle_billing(self) -> bool {
+        matches!(self, Self::StoppedInstance | Self::Detached)
+    }
+}
+
+/// Storage kind / technology of a rented external/cloud disk or volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalDiskKind {
+    /// Container / VM root or instance-bound disk (e.g. Vast.ai `disk_space` allocation).
+    InstanceDisk,
+    /// Standalone persistent cloud volume (e.g. Vast.ai Volume, NVIDIA persistent volume).
+    Volume,
+    /// GCP Hyperdisk (e.g. `hyperdisk-balanced` boot or payload/checkpoint disk).
+    Hyperdisk,
+    /// Cloud network block disk (e.g. Nebius `compute disk`, GCP `pd-balanced`/`pd-ssd`).
+    BlockDisk,
+    /// Ephemeral local scratch / runtime disk (e.g. Colab runtime storage, local NVMe).
+    Ephemeral,
+    #[default]
+    Other,
+}
+
+impl ExternalDiskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InstanceDisk => "instance_disk",
+            Self::Volume => "volume",
+            Self::Hyperdisk => "hyperdisk",
+            Self::BlockDisk => "block_disk",
+            Self::Ephemeral => "ephemeral",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Optional metered storage billing metadata for a rented cloud disk/volume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalDiskBilling {
+    /// Currency or credit unit (e.g. `"USD"`, `"EUR"`, `"CU"`).
+    pub unit: String,
+    /// Explicit hourly storage cost in `unit` per hour (`>= 0.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_hour: Option<f64>,
+    /// Storage tariff in `unit` per GiB-month (`>= 0.0`); used to derive `cost_per_hour` when
+    /// `cost_per_hour` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_gb_month: Option<f64>,
+    /// Cumulative amount spent on this disk so far in `unit` (`None` if daemon should estimate
+    /// from rate * elapsed duration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<f64>,
+}
+
+impl ExternalDiskBilling {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.unit.trim().is_empty() || self.unit.len() > 32 {
+            return Err("disk billing.unit must be 1..=32 bytes".into());
+        }
+        if let Some(r) = self.cost_per_hour {
+            if !r.is_finite() || r < 0.0 {
+                return Err("disk billing.cost_per_hour must be a non-negative finite number".into());
+            }
+        }
+        if let Some(m) = self.cost_per_gb_month {
+            if !m.is_finite() || m < 0.0 {
+                return Err(
+                    "disk billing.cost_per_gb_month must be a non-negative finite number".into(),
+                );
+            }
+        }
+        if let Some(s) = self.spent {
+            if !s.is_finite() || s < 0.0 {
+                return Err("disk billing.spent must be a non-negative finite number".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective hourly burn rate for a disk of `size_bytes`, preferring explicit
+    /// `cost_per_hour` and falling back to `cost_per_gb_month * (size_bytes / 1 GiB) / 730.0`.
+    pub fn effective_cost_per_hour(&self, size_bytes: u64) -> Option<f64> {
+        if let Some(r) = self.cost_per_hour {
+            if r.is_finite() && r >= 0.0 {
+                return Some(r);
+            }
+        }
+        let monthly = self.cost_per_gb_month?;
+        if !monthly.is_finite() || monthly < 0.0 {
+            return None;
+        }
+        let gib = (size_bytes as f64) / ((1u64 << 30) as f64);
+        Some((monthly * gib) / HOURS_PER_MONTH)
+    }
+}
+
+/// Wire snapshot / upsert payload describing one currently provisioned cloud disk or volume
+/// reported by an external GPU/cloud provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalDiskInfo {
+    /// Canonical globally-unique disk identifier (e.g. `"vast:inst-12345:disk"`,
+    /// `"vast:vol-9988"`, `"gcp:us-central1-a/payload-disk"`, `"nebius:disk-u00..."`).
+    pub disk_id: String,
+    /// Provider slug (e.g. `"vast"`, `"nebius"`, `"gcp"`, `"nvidia"`, `"colab"`).
+    pub provider: String,
+    /// Provider-native disk / volume / instance ID (shown in hover tooltips & `--json`).
+    #[serde(default)]
+    pub raw_disk_id: String,
+    /// Short human-readable disk name or label.
+    #[serde(default)]
+    pub name: String,
+    /// Storage kind (instance disk, standalone volume, Hyperdisk, network block disk, etc.).
+    #[serde(default)]
+    pub kind: ExternalDiskKind,
+    /// Current attachment / billing lifecycle state.
+    #[serde(default)]
+    pub state: ExternalDiskState,
+    /// Provisioned disk capacity in bytes.
+    pub size_bytes: u64,
+    /// Optional currently used space in bytes (when reported by the provider/host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    /// Raw cloud instance ID this disk is currently attached to (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_instance_id: Option<String>,
+    /// Optional short machine alias (e.g. `"vast-1"`); resolved by `gpu-switch` from
+    /// `attached_instance_id` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_machine_alias: Option<String>,
+    /// Cloud region (e.g. `"us-central1"`, `"eu-north1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Cloud availability zone (e.g. `"us-central1-a"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// Cloud / payment account label (e.g. `"vast-main"`, `"opsec-sa"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Optional responsible agent / T3 thread ID (e.g. `"T3-<uuid>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    /// Optional metered storage billing metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<ExternalDiskBilling>,
+    /// Unix timestamp (seconds) when the disk was created / started billing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<f64>,
+    /// Whether terminating the attached VM automatically deletes this disk (`Some(false)` flags
+    /// persistent disks that survive VM teardown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delete: Option<bool>,
+    /// Optional concise operational note (truncated/bounded to `MAX_NOTE_BYTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Viewer side authorization list (`"self"`, `"host"`, `"uid:<N>"`); empty defaults to `["self"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_sides: Vec<String>,
+}
+
+impl ExternalDiskInfo {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.disk_id.trim().is_empty() || self.disk_id.len() > 256 {
+            return Err("disk_id must be 1..=256 bytes".into());
+        }
+        if self.provider.trim().is_empty() || self.provider.len() > 64 {
+            return Err("provider must be 1..=64 bytes".into());
+        }
+        if self.raw_disk_id.len() > 256 {
+            return Err("raw_disk_id must be at most 256 bytes".into());
+        }
+        if self.name.len() > 128 {
+            return Err("name must be at most 128 bytes".into());
+        }
+        if let Some(ref billing) = self.billing {
+            billing.validate()?;
+        }
+        if let Some(ts) = self.created_at {
+            if !ts.is_finite() || ts < 0.0 {
+                return Err("created_at must be a non-negative finite timestamp".into());
+            }
+        }
+        if let Some(ref note) = self.note {
+            if note.len() > MAX_NOTE_BYTES {
+                return Err(format!("note must be at most {MAX_NOTE_BYTES} bytes"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One live GPU process relayed from a remote machine's secondary GPU queue / NVML monitor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalGpuProcess {
@@ -1304,6 +1530,26 @@ pub enum ProviderCmd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grace_secs: Option<u64>,
     },
+    /// Publishes an authoritative snapshot of all currently provisioned cloud disks/volumes for
+    /// `provider` (optionally scoped to `account`). Previously active disks in that scope absent
+    /// from `disks` are closed and moved into permanent history (`state_dir/disks.json`).
+    SyncDisks {
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default)]
+        disks: Vec<ExternalDiskInfo>,
+    },
+    /// Creates or updates one active cloud disk/volume in the permanent disk ledger.
+    UpsertDisk(ExternalDiskInfo),
+    /// Marks a cloud disk/volume as deleted/deprovisioned and archives it to permanent history.
+    RemoveDisk {
+        disk_id: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_spent: Option<f64>,
+    },
 }
 
 impl ProviderCmd {
@@ -1317,6 +1563,9 @@ impl ProviderCmd {
             Self::UpdatePluginStatus(_) => "update_plugin_status",
             Self::UpdatePluginTab(_) => "update_plugin_tab",
             Self::PrepareReload { .. } => "prepare_reload",
+            Self::SyncDisks { .. } => "sync_disks",
+            Self::UpsertDisk(_) => "upsert_disk",
+            Self::RemoveDisk { .. } => "remove_disk",
         }
     }
 }
@@ -1958,5 +2207,68 @@ mod tests {
         );
         let dec_custom: ProviderCmd = serde_json::from_value(enc_custom).unwrap();
         assert_eq!(dec_custom, custom_cmd);
+    }
+
+    #[test]
+    fn external_disk_commands_wire_round_trip_and_rate_derivation() {
+        let billing = ExternalDiskBilling {
+            unit: "USD".into(),
+            cost_per_hour: None,
+            cost_per_gb_month: Some(0.15),
+            spent: None,
+        };
+        billing.validate().unwrap();
+        let rate = billing.effective_cost_per_hour(100u64 << 30).unwrap();
+        assert!((rate - (15.0 / 730.0)).abs() < 1e-9);
+
+        let disk = ExternalDiskInfo {
+            disk_id: "vast:inst-42:disk".into(),
+            provider: "vast".into(),
+            raw_disk_id: "42".into(),
+            name: "vast-42-disk".into(),
+            kind: ExternalDiskKind::InstanceDisk,
+            state: ExternalDiskState::StoppedInstance,
+            size_bytes: 100u64 << 30,
+            used_bytes: Some(25u64 << 30),
+            attached_instance_id: Some("42".into()),
+            attached_machine_alias: Some("vast-1".into()),
+            region: Some("US".into()),
+            zone: None,
+            account: Some("vast-main".into()),
+            owner_agent_id: Some("T3-owner".into()),
+            billing: Some(billing),
+            created_at: Some(1_700_000_000.0),
+            auto_delete: Some(false),
+            note: Some("stopped instance still billing storage".into()),
+            authorized_sides: vec!["self".into()],
+        };
+        disk.validate().unwrap();
+        assert!(disk.state.is_idle_billing());
+
+        let sync = ProviderCmd::SyncDisks {
+            provider: "vast".into(),
+            account: Some("vast-main".into()),
+            disks: vec![disk.clone()],
+        };
+        assert_eq!(sync.op_name(), "sync_disks");
+        let dec_sync: ProviderCmd =
+            serde_json::from_value(serde_json::to_value(&sync).unwrap()).unwrap();
+        assert_eq!(dec_sync, sync);
+
+        let upsert = ProviderCmd::UpsertDisk(disk);
+        assert_eq!(upsert.op_name(), "upsert_disk");
+        let dec_upsert: ProviderCmd =
+            serde_json::from_value(serde_json::to_value(&upsert).unwrap()).unwrap();
+        assert_eq!(dec_upsert, upsert);
+
+        let remove = ProviderCmd::RemoveDisk {
+            disk_id: "vast:inst-42:disk".into(),
+            reason: "instance destroyed".into(),
+            final_spent: Some(1.42),
+        };
+        assert_eq!(remove.op_name(), "remove_disk");
+        let dec_remove: ProviderCmd =
+            serde_json::from_value(serde_json::to_value(&remove).unwrap()).unwrap();
+        assert_eq!(dec_remove, remove);
     }
 }
