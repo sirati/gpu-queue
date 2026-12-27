@@ -668,6 +668,16 @@ pub fn read_live_builds(dir: &Path, now_secs: f64) -> Vec<ActiveNixBuild> {
         {
             continue;
         }
+        if let Some(pid_str) = name
+            .strip_prefix("remote-")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+                    continue;
+                }
+            }
+        }
         let Ok(bytes) = fs::read(entry.path()) else {
             continue;
         };

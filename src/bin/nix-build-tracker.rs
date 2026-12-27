@@ -99,6 +99,60 @@ fn remove_queued_if_owned(dir: &Path, drv_hash: &str, daemon_pid: u32) {
     }
 }
 
+use std::time::{Duration, SystemTime};
+
+const PRUNE_LOCAL_REMOTE_AGE: Duration = Duration::from_secs(30);
+const PRUNE_QUEUED_AGE: Duration = Duration::from_secs(120);
+
+fn parse_pid_filename(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".json")?;
+    let pid_str = stem
+        .strip_prefix("local-")
+        .or_else(|| stem.strip_prefix("remote-"))?;
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn prune_stale_tracker_files(dir: &Path, keep_daemon_pid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for ent in entries.flatten() {
+        let file_name = ent.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(pid) = parse_pid_filename(name) {
+            if pid == keep_daemon_pid || Path::new(&format!("/proc/{pid}")).exists() {
+                continue;
+            }
+            let old_enough = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_some_and(|age| age >= PRUNE_LOCAL_REMOTE_AGE);
+            if old_enough {
+                let _ = fs::remove_file(ent.path());
+            }
+        } else if name.starts_with("queued-") {
+            let old_enough = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_some_and(|age| age >= PRUNE_QUEUED_AGE);
+            if old_enough {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
+}
+
 fn run_pre_build_hook(args: &[String]) {
     let mut state_dir: Option<PathBuf> = None;
     let mut positional: Vec<&str> = Vec::new();
@@ -170,6 +224,7 @@ fn run_pre_build_hook(args: &[String]) {
     if !drv_hash.is_empty() {
         let _ = fs::remove_file(dir.join(format!("queued-{drv_hash}.json")));
     }
+    prune_stale_tracker_files(&dir, daemon_pid);
 }
 
 #[derive(Debug, Clone)]
