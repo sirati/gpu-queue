@@ -3596,10 +3596,18 @@ impl Engine {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Compilations share the service cgroup with the actor and any
-                // successor it spawns; they must never outrank either.
+                // successor it spawns; they must never outrank either or preempt
+                // waking GPU trainer threads. Use SCHED_BATCH (not SCHED_IDLE)
+                // because each compile is pinned to a single CPU core above and
+                // SCHED_IDLE would starve completely whenever a SCHED_OTHER task
+                // shares that core.
                 if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                let batch_param = libc::sched_param { sched_priority: 0 };
+                let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &batch_param);
+                // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_IDLE = 3 (shifted by 13 bits).
+                let _ = libc::syscall(libc::SYS_ioprio_set, 1i32, 0i32, 3i32 << 13);
                 // The host's OOM killer takes a compilation, which runs again, before anything else.
                 let adjust = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                 if adjust >= 0 {

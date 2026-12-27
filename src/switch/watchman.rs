@@ -1215,8 +1215,8 @@ fn check_host_cpu_starvation<P: ProcProbe>(
         let tid = t3_thread_id(&agent_id).unwrap_or("unknown");
         let body = format!(
             "Off-GPU NI<=0 CPU starvation ({reason}): {:.0}% total CPU across {} PID(s) / {} thread(s) for {}s: {}. \
-             Immediate fix: `renice -n 19 -p {renice_pids}` (or stop runaway processes). \
-             Launch fix: prefix off-GPU scripts/builds with `nice -n 19 ionice -c 3 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 ...` \
+             Immediate fix: `renice -n 19 -p {renice_pids}` and `chrt -i -p 0 {first_pid}` (or stop runaway processes). \
+             Launch fix: prefix off-GPU scripts/builds with `chrt -i 0 nice -n 19 ionice -c 3 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 ...` \
              and scope `pytest` to targeted test files instead of whole-repo runs.",
             total_cpu_pct,
             entries.len(),

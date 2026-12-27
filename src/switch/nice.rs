@@ -1,6 +1,8 @@
-//! Dynamic CPU niceness boost (`-1`) for running exclusive GPU jobs that use fewer than half the
-//! host's logical CPU cores. Restores original niceness as soon as core usage reaches half the host
-//! cores, the job enters teardown, or the grant ends.
+//! Dynamic CPU priority boost (`SCHED_OTHER`, nice `-5`) for running exclusive GPU jobs that use
+//! fewer than half the host's logical CPU cores. Elevates `SCHED_IDLE` / `SCHED_BATCH` worker
+//! threads back to `SCHED_OTHER`, re-applies if externally drifted, and restores original policy
+//! and niceness as soon as core usage reaches half the host cores, the job enters teardown, or the
+//! grant ends.
 
 use std::collections::HashSet;
 use std::fs;
@@ -8,6 +10,17 @@ use std::sync::OnceLock;
 
 use crate::protocol::{JobState, Mode};
 use crate::switch::state::Job;
+
+/// Target niceness for qualifying exclusive local GPU jobs (matches `system76-scheduler` `games`,
+/// giving ~3x weight over `NI=0` and ~208x over `NI=19` while staying below `pipewire` `-6`).
+pub const BOOST_NICE: i32 = -5;
+
+/// Original `(sched_policy, nice)` recorded before boosting a thread so restoration is lossless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedPriority {
+    pub policy: i32,
+    pub nice: i32,
+}
 
 /// Logical CPU count on this host (cached once).
 pub fn host_cores() -> usize {
@@ -20,7 +33,7 @@ pub fn host_cores() -> usize {
     })
 }
 
-/// Pure decision predicate for whether an exclusive job qualifies for nice `-1`.
+/// Pure decision predicate for whether an exclusive job qualifies for the CPU priority boost.
 pub fn should_boost(
     state: JobState,
     mode: Mode,
@@ -33,6 +46,31 @@ pub fn should_boost(
     }
     let half = (total_cores.max(1) as f64) * 0.5;
     cpu_cores.unwrap_or(0.0) < half
+}
+
+fn is_normal_or_background_policy(policy: i32) -> bool {
+    matches!(
+        policy,
+        libc::SCHED_OTHER | libc::SCHED_BATCH | libc::SCHED_IDLE
+    )
+}
+
+/// Reads the current scheduling policy of thread/process `tid` (stripping `SCHED_RESET_ON_FORK`).
+fn get_policy(tid: u32) -> Option<i32> {
+    // SAFETY: sched_getscheduler takes a pid_t value argument.
+    let raw = unsafe { libc::sched_getscheduler(tid as libc::pid_t) };
+    if raw < 0 {
+        None
+    } else {
+        Some(raw & !libc::SCHED_RESET_ON_FORK)
+    }
+}
+
+/// Sets a non-RT scheduling policy (`SCHED_OTHER` / `SCHED_BATCH` / `SCHED_IDLE`) on `tid`.
+fn set_policy(tid: u32, policy: i32) -> bool {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: sched_setscheduler with valid non-RT policy and zero priority.
+    unsafe { libc::sched_setscheduler(tid as libc::pid_t, policy, &param) == 0 }
 }
 
 /// Reads the current nice value of thread/process `tid` via `getpriority(PRIO_PROCESS, tid)`.
@@ -78,7 +116,7 @@ fn task_tids(pids: &HashSet<u32>) -> Vec<u32> {
     tids
 }
 
-/// Reconciles CPU niceness for `job` against its verified `owned` process tree.
+/// Reconciles CPU scheduling policy and niceness for `job` against its verified `owned` process tree.
 pub fn reconcile_job(job: &mut Job, owned: &HashSet<u32>) {
     let boost = should_boost(
         job.state,
@@ -100,26 +138,63 @@ pub fn reconcile_job(job: &mut Job, owned: &HashSet<u32>) {
     job.boosted_nice.retain(|tid, _| live.contains(tid));
     for tid in tids {
         if job.boosted_nice.contains_key(&tid) {
+            // Re-assert if an external daemon (e.g. system76-scheduler) drifted policy or nice.
+            if get_policy(tid).is_some_and(|p| p != libc::SCHED_OTHER && is_normal_or_background_policy(p)) {
+                let _ = set_policy(tid, libc::SCHED_OTHER);
+            }
+            if get_nice(tid).is_some_and(|n| n > BOOST_NICE) {
+                let _ = set_nice(tid, BOOST_NICE);
+            }
             continue;
         }
-        if let Some(cur) = get_nice(tid) {
-            // Only boost processes currently at normal or lower priority (>= 0); never worsen nicer processes.
-            if cur >= 0 && set_nice(tid, -1) {
-                job.boosted_nice.insert(tid, cur);
-            }
+        let Some(cur_policy) = get_policy(tid) else {
+            continue;
+        };
+        if !is_normal_or_background_policy(cur_policy) {
+            continue;
+        }
+        let Some(cur_nice) = get_nice(tid) else {
+            continue;
+        };
+        let needs_policy = cur_policy != libc::SCHED_OTHER;
+        // Only lower niceness for processes at normal/background priority (>= 0); never worsen nicer processes.
+        let needs_nice = cur_nice >= 0;
+        if !needs_policy && !needs_nice {
+            continue;
+        }
+        let mut changed = false;
+        if needs_policy && set_policy(tid, libc::SCHED_OTHER) {
+            changed = true;
+        }
+        if needs_nice && set_nice(tid, BOOST_NICE) {
+            changed = true;
+        }
+        if changed {
+            job.boosted_nice.insert(
+                tid,
+                SavedPriority {
+                    policy: cur_policy,
+                    nice: cur_nice,
+                },
+            );
         }
     }
 }
 
-/// Restores any tids previously boosted for `job` back to their saved original niceness.
+/// Restores any tids previously boosted for `job` back to their saved original policy and niceness.
 pub fn restore_job(job: &mut Job) {
     if job.boosted_nice.is_empty() {
         return;
     }
     for (tid, orig) in job.boosted_nice.drain() {
-        // Only restore if the tid is still at -1 so we don't clobber external renicing or reused tids.
-        if get_nice(tid) == Some(-1) {
-            let _ = set_nice(tid, orig);
+        // Only restore if the tid is still at our boosted settings so we don't clobber external renicing or reused tids.
+        let cur_nice = get_nice(tid);
+        let cur_policy = get_policy(tid);
+        if orig.nice >= 0 && cur_nice == Some(BOOST_NICE) {
+            let _ = set_nice(tid, orig.nice);
+        }
+        if orig.policy != libc::SCHED_OTHER && cur_policy == Some(libc::SCHED_OTHER) {
+            let _ = set_policy(tid, orig.policy);
         }
     }
 }
@@ -130,6 +205,11 @@ mod tests {
 
     #[test]
     fn boost_predicate_requires_running_exclusive_below_half_cores() {
+        assert_eq!(BOOST_NICE, -5);
+        assert!(is_normal_or_background_policy(libc::SCHED_OTHER));
+        assert!(is_normal_or_background_policy(libc::SCHED_BATCH));
+        assert!(is_normal_or_background_policy(libc::SCHED_IDLE));
+        assert!(!is_normal_or_background_policy(libc::SCHED_FIFO));
         assert!(should_boost(JobState::Running, Mode::Exclusive, false, Some(0.0), 32));
         assert!(should_boost(JobState::Running, Mode::Exclusive, false, Some(15.9), 32));
         assert!(should_boost(JobState::Running, Mode::Exclusive, false, None, 32));

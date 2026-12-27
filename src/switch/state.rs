@@ -158,9 +158,9 @@ pub struct Job {
     pub run_telem_baseline_secs: f64,
     /// `(pid, birth_ticks)` starting at peer PID and walking supervisor ancestors for cooperative continuation.
     pub lineage: Vec<(u32, u64)>,
-    /// Thread IDs whose CPU niceness was lowered to `-1` while this exclusive job used < half the host cores,
-    /// mapped to their original nice values for restoration.
-    pub boosted_nice: HashMap<u32, i32>,
+    /// Thread IDs whose CPU policy/niceness were boosted while this exclusive job used < half the
+    /// host cores, mapped to their original `(policy, nice)` for restoration.
+    pub boosted_nice: HashMap<u32, super::nice::SavedPriority>,
     /// The card losses linked to its runs, one association per run (`super::card`).
     pub device_lost: Vec<crate::protocol::GrantLoss>,
     /// The GPU processes of the job's tree in the latest card sample (`super::poller`).

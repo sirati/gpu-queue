@@ -72,6 +72,15 @@ fn publish_delegation(runtime: &Path) -> Result<(), String> {
     )
 }
 
+/// Keep background local compiles politely below active GPU trainers in `app.slice`.
+fn publish_cpu_priority(runtime: &Path) -> Result<(), String> {
+    publish_dropin(
+        runtime,
+        "cpu-priority.conf",
+        "[Service]\nCPUWeight=10\nIOWeight=10\n",
+    )
+}
+
 fn systemctl(arguments: &[&str]) -> Result<(), String> {
     let executable = option_env!("COMPILER_SYSTEMCTL").unwrap_or("systemctl");
     let result = std::process::Command::new(executable)
@@ -118,6 +127,7 @@ pub fn activate(unit: &Path) -> Result<(), String> {
     }
     let previous = std::fs::read_link(runtime.join("systemd/user/doggy-compile.service")).ok();
     publish_delegation(&runtime)?;
+    publish_cpu_priority(&runtime)?;
     publish(unit, &runtime)?;
     systemctl(&["daemon-reload"])?;
     let _ = systemctl(&["reset-failed", "doggy-compile.service"]);
