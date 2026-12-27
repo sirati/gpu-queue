@@ -15,11 +15,20 @@ use crate::switch::state::Job;
 /// giving ~3x weight over `NI=0` and ~208x over `NI=19` while staying below `pipewire` `-6`).
 pub const BOOST_NICE: i32 = -5;
 
-/// Original `(sched_policy, nice)` recorded before boosting a thread so restoration is lossless.
+const IOPRIO_WHO_PROCESS: i32 = 1;
+const IOPRIO_CLASS_NONE: i32 = 0;
+const IOPRIO_CLASS_BE: i32 = 2;
+const IOPRIO_CLASS_IDLE: i32 = 3;
+/// Target I/O priority (`IOPRIO_CLASS_BE`, level 0) shielding exclusive GPU leases from background
+/// ext4/storage bursts without starving kernel or RT I/O.
+pub const BOOST_IOPRIO: i32 = IOPRIO_CLASS_BE << 13;
+
+/// Original `(sched_policy, nice, ioprio)` recorded before boosting a thread so restoration is lossless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedPriority {
     pub policy: i32,
     pub nice: i32,
+    pub ioprio: Option<i32>,
 }
 
 /// Logical CPU count on this host (cached once).
@@ -93,6 +102,45 @@ fn set_nice(tid: u32, nice: i32) -> bool {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice) == 0 }
 }
 
+fn ioprio_class(ioprio: i32) -> i32 {
+    (ioprio >> 13) & 0x7
+}
+
+fn ioprio_data(ioprio: i32) -> i32 {
+    ioprio & 0x1fff
+}
+
+/// True when `ioprio` is strictly lower priority than `IOPRIO_CLASS_BE` level 0 (never worsens RT or BE-0).
+fn should_boost_ioprio(ioprio: i32) -> bool {
+    match ioprio_class(ioprio) {
+        IOPRIO_CLASS_NONE | IOPRIO_CLASS_IDLE => true,
+        IOPRIO_CLASS_BE => ioprio_data(ioprio) > 0,
+        _ => false,
+    }
+}
+
+fn get_ioprio(tid: u32) -> Option<i32> {
+    // SAFETY: Linux ioprio_get(IOPRIO_WHO_PROCESS, tid) takes integer value arguments.
+    let raw = unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, tid as libc::pid_t) };
+    if raw < 0 {
+        None
+    } else {
+        Some(raw as i32)
+    }
+}
+
+fn set_ioprio(tid: u32, ioprio: i32) -> bool {
+    // SAFETY: Linux ioprio_set(IOPRIO_WHO_PROCESS, tid, ioprio) takes integer value arguments.
+    unsafe {
+        libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            tid as libc::pid_t,
+            ioprio,
+        ) == 0
+    }
+}
+
 /// Lists all thread IDs of `pids` via `/proc/<pid>/task`.
 fn task_tids(pids: &HashSet<u32>) -> Vec<u32> {
     let mut tids = Vec::new();
@@ -138,12 +186,15 @@ pub fn reconcile_job(job: &mut Job, owned: &HashSet<u32>) {
     job.boosted_nice.retain(|tid, _| live.contains(tid));
     for tid in tids {
         if job.boosted_nice.contains_key(&tid) {
-            // Re-assert if an external daemon (e.g. system76-scheduler) drifted policy or nice.
+            // Re-assert if an external daemon (e.g. system76-scheduler) drifted policy, nice, or ioprio.
             if get_policy(tid).is_some_and(|p| p != libc::SCHED_OTHER && is_normal_or_background_policy(p)) {
                 let _ = set_policy(tid, libc::SCHED_OTHER);
             }
             if get_nice(tid).is_some_and(|n| n > BOOST_NICE) {
                 let _ = set_nice(tid, BOOST_NICE);
+            }
+            if get_ioprio(tid).is_some_and(should_boost_ioprio) {
+                let _ = set_ioprio(tid, BOOST_IOPRIO);
             }
             continue;
         }
@@ -156,10 +207,12 @@ pub fn reconcile_job(job: &mut Job, owned: &HashSet<u32>) {
         let Some(cur_nice) = get_nice(tid) else {
             continue;
         };
+        let cur_ioprio = get_ioprio(tid);
         let needs_policy = cur_policy != libc::SCHED_OTHER;
         // Only lower niceness for processes at normal/background priority (>= 0); never worsen nicer processes.
         let needs_nice = cur_nice >= 0;
-        if !needs_policy && !needs_nice {
+        let needs_ioprio = cur_ioprio.is_some_and(should_boost_ioprio);
+        if !needs_policy && !needs_nice && !needs_ioprio {
             continue;
         }
         let mut changed = false;
@@ -169,19 +222,26 @@ pub fn reconcile_job(job: &mut Job, owned: &HashSet<u32>) {
         if needs_nice && set_nice(tid, BOOST_NICE) {
             changed = true;
         }
+        let saved_ioprio = if needs_ioprio && set_ioprio(tid, BOOST_IOPRIO) {
+            changed = true;
+            cur_ioprio
+        } else {
+            None
+        };
         if changed {
             job.boosted_nice.insert(
                 tid,
                 SavedPriority {
                     policy: cur_policy,
                     nice: cur_nice,
+                    ioprio: saved_ioprio,
                 },
             );
         }
     }
 }
 
-/// Restores any tids previously boosted for `job` back to their saved original policy and niceness.
+/// Restores any tids previously boosted for `job` back to their saved original policy, niceness, and ioprio.
 pub fn restore_job(job: &mut Job) {
     if job.boosted_nice.is_empty() {
         return;
@@ -196,6 +256,11 @@ pub fn restore_job(job: &mut Job) {
         if orig.policy != libc::SCHED_OTHER && cur_policy == Some(libc::SCHED_OTHER) {
             let _ = set_policy(tid, orig.policy);
         }
+        if let Some(orig_io) = orig.ioprio {
+            if get_ioprio(tid) == Some(BOOST_IOPRIO) {
+                let _ = set_ioprio(tid, orig_io);
+            }
+        }
     }
 }
 
@@ -206,6 +271,12 @@ mod tests {
     #[test]
     fn boost_predicate_requires_running_exclusive_below_half_cores() {
         assert_eq!(BOOST_NICE, -5);
+        assert_eq!(BOOST_IOPRIO, 2 << 13);
+        assert!(should_boost_ioprio(0));
+        assert!(should_boost_ioprio(3 << 13));
+        assert!(should_boost_ioprio((2 << 13) | 4));
+        assert!(!should_boost_ioprio(2 << 13));
+        assert!(!should_boost_ioprio(1 << 13));
         assert!(is_normal_or_background_policy(libc::SCHED_OTHER));
         assert!(is_normal_or_background_policy(libc::SCHED_BATCH));
         assert!(is_normal_or_background_policy(libc::SCHED_IDLE));
