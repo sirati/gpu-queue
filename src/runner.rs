@@ -405,7 +405,12 @@ async fn run(socket: PathBuf, cmd: Vec<OsString>, spec: JobSpec) -> ExitCode {
                 _ = sleep_until(at(term_at)), if term_at.is_some() => {
                     timed_out = true;
                     term_at = None;
-                    kill_at = Some(Instant::now() + TIMEOUT_GRACE);
+                    let timeout_grace = spec
+                        .kill_grace_secs
+                        .filter(|g| g.is_finite() && *g >= 0.0)
+                        .map(Duration::from_secs_f64)
+                        .unwrap_or(TIMEOUT_GRACE);
+                    kill_at = Some(Instant::now() + timeout_grace);
                     let limit = format!(
                         "run-time limit of {}s reached",
                         spec.max_runtime_secs.unwrap_or(0)

@@ -375,11 +375,8 @@ impl PythonLease {
                 "shared leases require vram > 0",
             ));
         }
-        if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
-            return Err(PyValueError::new_err(
-                "shutdown grace must be 0..60 seconds",
-            ));
-        }
+        crate::protocol::validate_shutdown_grace(Some(shutdown_grace_secs))
+            .map_err(PyValueError::new_err)?;
         let (agent_id, identity) = resolve_identity_and_agent(
             mode,
             category,
@@ -1458,11 +1455,8 @@ impl PythonPlaceWaiter {
                 "shared leases require vram > 0",
             ));
         }
-        if !shutdown_grace_secs.is_finite() || !(0.0..=60.0).contains(&shutdown_grace_secs) {
-            return Err(PyValueError::new_err(
-                "shutdown grace must be 0..60 seconds",
-            ));
-        }
+        crate::protocol::validate_shutdown_grace(Some(shutdown_grace_secs))
+            .map_err(PyValueError::new_err)?;
         let (agent_id, identity) = resolve_identity_and_agent(
             mode,
             category,
@@ -2140,6 +2134,7 @@ fn defer_work<'py>(
         execution_target,
         notify_on_complete,
         notify_message,
+        kill_grace_secs: None,
         work_id: None,
     };
     spec.validate().map_err(PyValueError::new_err)?;

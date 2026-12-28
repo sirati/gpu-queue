@@ -29,7 +29,7 @@ use gpu_arbiter::switch::rentals::{RentalRecord, RentalsSnapshot, RentalsSummary
 const USAGE: &str = "\
 usage: gpu-run [--socket PATH] COMMAND
   submit (--exclusive | --shared --vram SIZE) [--category C] [--cooperative [--turn-secs T]]
-         [--name NAME] [--priority N|maxN] [--timeout SECS] [--expected-secs SECS] [--share S]
+         [--name NAME] [--priority N|maxN] [--timeout SECS] [--kill-grace-secs F] [--expected-secs SECS] [--share S]
          [--idle-only [--idle-dwell-secs D]] [--agent T3-UUID|I_AM_NOT_AN_AGENT]
          [--kernel-name K --measurement-cell CELL|NONE | --experiment-name E --iteration-name I
           | --model-name M --purpose P] [--git-version SHA] [--git-branch BR] [--cluster ID]
@@ -545,6 +545,7 @@ struct SpecFlags {
     expected_runtime_secs: Option<i64>,
     watchdog: WatchdogPolicy,
     share: Option<String>,
+    kill_grace_secs: Option<f64>,
     idle_only: bool,
     idle_dwell_secs: Option<f64>,
     agent_id: Option<String>,
@@ -626,6 +627,14 @@ impl SpecFlags {
             }
             cli::WATCHDOG => self.watchdog = WatchdogPolicy::parse(&value()?)?,
             cli::SHARE => self.share = Some(value()?),
+            cli::KILL_GRACE => {
+                let v = value()?;
+                let g = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("--kill-grace-secs needs seconds (0..=120), not {v:?}"))?;
+                gpu_arbiter::protocol::validate_shutdown_grace(Some(g))?;
+                self.kill_grace_secs = Some(g);
+            }
             cli::IDLE_ONLY => self.idle_only = true,
             cli::IDLE_DWELL => {
                 let v = value()?;
@@ -891,6 +900,7 @@ impl SpecFlags {
             execution_target,
             notify_on_complete: self.notify_on_complete,
             notify_message: self.notify_message,
+            kill_grace_secs: self.kill_grace_secs,
             work_id,
         };
         spec.validate()?;
@@ -972,12 +982,11 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             cli::CANCEL_FILE => cancel = Some(PathBuf::from(value()?)),
             cli::SHUTDOWN_GRACE => {
                 let v = value()?;
-                grace = Some(
-                    v.parse::<f64>()
-                        .ok()
-                        .filter(|s| s.is_finite() && (0.0..=60.0).contains(s))
-                        .ok_or_else(|| format!("shutdown grace must be 0..60 seconds: {v:?}"))?,
-                );
+                let g = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("shutdown grace must be 0..120 seconds: {v:?}"))?;
+                gpu_arbiter::protocol::validate_shutdown_grace(Some(g))?;
+                grace = Some(g);
             }
             cli::PREPARE_LEAD => {
                 let v = value()?;

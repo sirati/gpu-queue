@@ -15,8 +15,8 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Instant};
 
 use crate::arbiter::config::secs;
-use crate::arbiter::state::Shared;
-use crate::protocol::{ArbiterCmd, ArbiterEvent, Reply, Request};
+use crate::arbiter::state::{Shared, SwitchServeStatus};
+use crate::protocol::{ArbiterCmd, ArbiterEvent, ArbiterModelDemand, Reply, Request};
 
 /// The NInfer child and what it is doing, across links.
 struct Ninfer {
@@ -38,10 +38,12 @@ pub async fn run(shared: Arc<Shared>) {
         match connect(&shared).await {
             Ok((lines, mut w)) => {
                 backoff = initial;
+                shared.set_link_attached(true);
                 eprintln!("gpu-arbiter: attached to gpu-switch");
-                if report(&mut ninfer, &mut w).await {
+                if report(&shared, &mut ninfer, &mut w).await {
                     session(&shared, &mut ninfer, lines, w).await;
                 }
+                shared.set_link_attached(false);
                 eprintln!("gpu-arbiter: link to gpu-switch lost");
                 lost = Some(Instant::now());
             }
@@ -50,7 +52,7 @@ pub async fn run(shared: Arc<Shared>) {
         let held = ninfer.child.is_some();
         if held && lost.is_some_and(|at| at.elapsed() >= grace) {
             // Fail-safe: no NInfer without a live grant.
-            shared.set_ready(false);
+            shared.set_idle();
             shared.abort_in_flight();
             if let Some(mut c) = ninfer.child.take() {
                 terminate(&shared, &mut c).await;
@@ -67,19 +69,45 @@ pub async fn run(shared: Arc<Shared>) {
     }
 }
 
-/// Tell a (restarted) gpu-switch what runs, first thing on a new link.
-async fn report(ninfer: &mut Ninfer, w: &mut OwnedWriteHalf) -> bool {
+/// Tell a (restarted) gpu-switch our model catalog, what currently runs, and current demand.
+async fn report(shared: &Shared, ninfer: &mut Ninfer, w: &mut OwnedWriteHalf) -> bool {
+    if shared.config.ninfer.has_catalog() {
+        let catalog = ArbiterEvent::Catalog {
+            default_model: shared
+                .config
+                .ninfer
+                .default_model_id()
+                .map(str::to_string),
+            models: shared
+                .config
+                .ninfer
+                .models
+                .iter()
+                .map(|m| m.id.clone())
+                .collect(),
+        };
+        if write_line(w, &catalog).await.is_err() {
+            return false;
+        }
+    }
     let exited = ninfer.child.as_ref().and_then(|c| c.exit.borrow().clone());
     let event = match (&ninfer.child, &ninfer.phase, exited) {
         (Some(_), _, Some(exit)) => {
             ninfer.child = None;
             ninfer.phase = Phase::Idle;
+            shared.set_idle();
             ArbiterEvent::Failed {
                 error: format!("NInfer exited while gpu-switch was away: {exit}"),
             }
         }
-        (Some(c), Phase::Serving, None) => ArbiterEvent::Serving { pid: c.pid },
-        (Some(c), _, None) => ArbiterEvent::Starting { pid: c.pid },
+        (Some(c), Phase::Serving, None) => ArbiterEvent::Serving {
+            pid: c.pid,
+            model: c.model.clone(),
+        },
+        (Some(c), _, None) => ArbiterEvent::Starting {
+            pid: c.pid,
+            model: c.model.clone(),
+        },
         (None, _, _) => ArbiterEvent::Stopped { pid: None },
     };
     write_line(w, &event).await.is_ok()
@@ -115,6 +143,7 @@ async fn write_line<T: serde::Serialize>(w: &mut OwnedWriteHalf, v: &T) -> std::
 
 struct Child {
     pid: u32,
+    model: Option<String>,
     exit: watch::Receiver<Option<String>>,
 }
 
@@ -141,18 +170,39 @@ fn describe(status: ExitStatus) -> String {
 
 fn spawn(
     shared: &Arc<Shared>,
+    requested_model: Option<&str>,
     profile: Option<&str>,
     host_cache: Option<u64>,
 ) -> Result<Child, String> {
     let cfg = &shared.config.ninfer;
-    if !cfg.model.exists() {
-        return Err(format!("model file missing: {}", cfg.model.display()));
+    let (model_id, model_path, model_args, profile_map, eff_profile) = if cfg.has_catalog() {
+        let m = cfg
+            .resolve_model(requested_model)?
+            .ok_or_else(|| "no configured local model".to_string())?;
+        let pmap = m.profiles.as_ref().unwrap_or(&cfg.profiles);
+        let eff_p = profile.or(m.default_profile.as_deref());
+        (
+            Some(m.id.clone()),
+            m.path.clone(),
+            m.args.clone(),
+            pmap,
+            eff_p,
+        )
+    } else {
+        let p = cfg
+            .model
+            .clone()
+            .ok_or_else(|| "ninfer.model not configured".to_string())?;
+        (None, p, Vec::new(), &cfg.profiles, profile)
+    };
+    if !model_path.exists() {
+        return Err(format!("model file missing: {}", model_path.display()));
     }
-    let mut args = vec![cfg.model.display().to_string()];
+    let mut args = vec![model_path.display().to_string()];
     args.extend(cfg.args.iter().cloned());
-    if let Some(p) = profile {
-        let extra = cfg
-            .profiles
+    args.extend(model_args);
+    if let Some(p) = eff_profile {
+        let extra = profile_map
             .get(p)
             .ok_or_else(|| format!("profile {p:?} is not configured in the arbiter"))?;
         args.extend(extra.iter().cloned());
@@ -200,7 +250,11 @@ fn spawn(
         });
         let _ = tx.send(Some(exit));
     });
-    Ok(Child { pid, exit: rx })
+    Ok(Child {
+        pid,
+        model: model_id,
+        exit: rx,
+    })
 }
 
 /// SIGTERM, then SIGKILL after the stop timeout.
@@ -244,6 +298,22 @@ async fn session(
     let mut phase = std::mem::replace(&mut ninfer.phase, Phase::Idle);
     let poll = secs(shared.config.ninfer.health_poll_interval_secs);
     let port = shared.config.ninfer.port;
+    let mut state_rx = shared.subscribe();
+    let mut last_demand: Vec<ArbiterModelDemand> = shared.demand_snapshot();
+    if !last_demand.is_empty()
+        && write_line(
+            &mut w,
+            &ArbiterEvent::Demand {
+                models: last_demand.clone(),
+            },
+        )
+        .await
+        .is_err()
+    {
+        ninfer.child = child;
+        ninfer.phase = phase;
+        return;
+    }
     loop {
         let exited = async {
             match child.as_mut() {
@@ -252,6 +322,18 @@ async fn session(
             }
         };
         tokio::select! {
+            changed = state_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let demand = shared.demand_snapshot();
+                if demand != last_demand {
+                    last_demand = demand.clone();
+                    if write_line(&mut w, &ArbiterEvent::Demand { models: demand }).await.is_err() {
+                        break;
+                    }
+                }
+            }
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
                 let cmd: ArbiterCmd = match serde_json::from_str(&line) {
@@ -262,23 +344,29 @@ async fn session(
                     }
                 };
                 match cmd {
-                    ArbiterCmd::Start { profile, host_context_mib } => {
+                    ArbiterCmd::Start { model, profile, host_context_mib } => {
                         if let Some(c) = &child {
                             if phase == Phase::Serving {
-                                let _ = write_line(&mut w, &ArbiterEvent::Serving { pid: c.pid }).await;
+                                let _ = write_line(&mut w, &ArbiterEvent::Serving {
+                                    pid: c.pid,
+                                    model: c.model.clone(),
+                                }).await;
                             }
                             continue;
                         }
-                        match spawn(shared, profile.as_deref(), host_context_mib) {
+                        match spawn(shared, model.as_deref(), profile.as_deref(), host_context_mib) {
                             Ok(c) => {
                                 let pid = c.pid;
+                                let started_model = c.model.clone();
+                                shared.set_starting(started_model.clone());
                                 child = Some(c);
                                 phase = Phase::Starting(Instant::now() + secs(shared.config.ninfer.startup_timeout_secs));
-                                if write_line(&mut w, &ArbiterEvent::Starting { pid }).await.is_err() {
+                                if write_line(&mut w, &ArbiterEvent::Starting { pid, model: started_model }).await.is_err() {
                                     break;
                                 }
                             }
                             Err(error) => {
+                                shared.set_idle();
                                 eprintln!("gpu-arbiter: {error}");
                                 if write_line(&mut w, &ArbiterEvent::Failed { error }).await.is_err() {
                                     break;
@@ -295,10 +383,31 @@ async fn session(
                             break;
                         }
                     }
+                    ArbiterCmd::Status {
+                        serve_wanted,
+                        on_demand,
+                        phase: sw_phase,
+                        active_model,
+                        queued_model,
+                        queue_position,
+                        reason,
+                        estimated_start_at,
+                    } => {
+                        shared.set_switch_status(SwitchServeStatus {
+                            serve_wanted,
+                            on_demand,
+                            phase: sw_phase,
+                            active_model,
+                            queued_model,
+                            queue_position,
+                            reason,
+                            estimated_start_at,
+                        });
+                    }
                 }
             }
             exit = exited => {
-                shared.set_ready(false);
+                shared.set_idle();
                 let error = match phase {
                     Phase::Starting(_) => format!("NInfer exited during startup: {exit}"),
                     _ => format!("NInfer exited unexpectedly: {exit}"),
@@ -312,18 +421,22 @@ async fn session(
             }
             _ = sleep(poll), if matches!(phase, Phase::Starting(_)) => {
                 let Phase::Starting(deadline) = phase else { continue };
-                let pid = child.as_ref().map(|c| c.pid).unwrap_or(0);
+                let (pid, model) = child
+                    .as_ref()
+                    .map(|c| (c.pid, c.model.clone()))
+                    .unwrap_or((0, None));
                 if health_ok(port).await {
                     phase = Phase::Serving;
-                    shared.set_ready(true);
+                    shared.set_serving(model.clone());
                     eprintln!("gpu-arbiter: NInfer serving");
-                    if write_line(&mut w, &ArbiterEvent::Serving { pid }).await.is_err() {
+                    if write_line(&mut w, &ArbiterEvent::Serving { pid, model }).await.is_err() {
                         break;
                     }
                 } else if Instant::now() >= deadline {
                     if let Some(mut c) = child.take() {
                         terminate(shared, &mut c).await;
                     }
+                    shared.set_idle();
                     phase = Phase::Idle;
                     let error = format!(
                         "NInfer not healthy after {}s",
@@ -351,7 +464,7 @@ async fn stop(
     lines: &mut Lines<BufReader<OwnedReadHalf>>,
     w: &mut OwnedWriteHalf,
 ) -> bool {
-    shared.set_ready(false);
+    shared.set_draining();
     let mut link = true;
     if *phase == Phase::Serving {
         let _ = write_line(w, &ArbiterEvent::Draining).await;
@@ -386,6 +499,7 @@ async fn stop(
     if let Some(mut c) = child.take() {
         terminate(shared, &mut c).await;
     }
+    shared.set_idle();
     *phase = Phase::Idle;
     link
 }
@@ -395,7 +509,7 @@ pub async fn shutdown(shared: &Shared) {
     let Some(pid) = shared.with(|i| i.ninfer_pid) else {
         return;
     };
-    shared.set_ready(false);
+    shared.set_idle();
     // SAFETY: our own child.
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let deadline = Instant::now() + secs(shared.config.ninfer.stop_timeout_secs);

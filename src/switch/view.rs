@@ -50,6 +50,12 @@ pub fn serve_status(d: &Daemon, s: &State, now: Instant) -> ServeStatus {
         } else {
             None
         },
+        active_model: s.ninfer.active_model.clone(),
+        queued_model: s
+            .ninfer
+            .queued_model
+            .clone()
+            .or_else(|| s.ninfer.switch_target_model.clone()),
     }
 }
 

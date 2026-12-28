@@ -279,9 +279,55 @@ impl Drop for LiveWatch {
     }
 }
 
-/// Returns the shortest upcoming daemon timer deadline (machine-scoped rental governance and
-/// detached external GPU grace windows) so `daemon::run` wakes promptly without busy polling.
-fn next_deadline(s: &State, now: Instant, now_ts: f64) -> Option<Duration> {
+/// Earliest-waiting configured model with held requests in `gpu-arbiter`.
+fn pick_demanded_model(s: &State) -> Option<String> {
+    s.ninfer
+        .demand
+        .iter()
+        .filter(|d| d.held_requests > 0)
+        .min_by(|a, b| {
+            let ta = a.oldest_wait_unix.unwrap_or(f64::INFINITY);
+            let tb = b.oldest_wait_unix.unwrap_or(f64::INFINITY);
+            ta.total_cmp(&tb).then_with(|| a.model.cmp(&b.model))
+        })
+        .map(|d| d.model.clone())
+}
+
+fn has_any_demand(s: &State) -> bool {
+    s.ninfer
+        .demand
+        .iter()
+        .any(|d| d.held_requests > 0 || d.in_flight_requests > 0)
+}
+
+fn active_model_busy(s: &State) -> bool {
+    let Some(active) = s.ninfer.active_model.as_deref() else {
+        return has_any_demand(s);
+    };
+    s.ninfer
+        .demand
+        .iter()
+        .any(|d| d.model == active && (d.held_requests > 0 || d.in_flight_requests > 0))
+}
+
+fn other_demanded_model(s: &State) -> Option<String> {
+    let active = s.ninfer.active_model.as_deref()?;
+    s.ninfer
+        .demand
+        .iter()
+        .filter(|d| d.held_requests > 0 && d.model != active)
+        .min_by(|a, b| {
+            let ta = a.oldest_wait_unix.unwrap_or(f64::INFINITY);
+            let tb = b.oldest_wait_unix.unwrap_or(f64::INFINITY);
+            ta.total_cmp(&tb).then_with(|| a.model.cmp(&b.model))
+        })
+        .map(|d| d.model.clone())
+}
+
+/// Returns the shortest upcoming daemon timer deadline (machine-scoped rental governance,
+/// detached external GPU grace windows, and on-demand local LLM idle/switch timers) so
+/// `daemon::run` wakes promptly without busy polling.
+fn next_deadline(cfg: &SwitchConfig, s: &State, now: Instant, now_ts: f64) -> Option<Duration> {
     let mut earliest = super::rental_gov::next_deadline(s, now_ts);
     if let Some(rem) = super::external::next_cleaning_deadline(s, now_ts) {
         earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
@@ -293,6 +339,18 @@ fn next_deadline(s: &State, now: Instant, now_ts: f64) -> Option<Duration> {
     {
         let rem = until.saturating_duration_since(now);
         earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+    }
+    if let Some(idle_since) = s.ninfer.demand_idle_since {
+        let deadline = idle_since + secs(cfg.on_demand_idle_secs);
+        let rem = deadline.saturating_duration_since(now);
+        earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+    }
+    if s.ninfer.phase == NPhase::Serving && other_demanded_model(s).is_some() {
+        if let Some(since) = s.ninfer.serving_since {
+            let deadline = since + secs(cfg.model_switch_min_dwell_secs);
+            let rem = deadline.saturating_duration_since(now);
+            earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+        }
     }
     earliest
 }
@@ -323,13 +381,15 @@ pub async fn run(d: Arc<Daemon>) {
             } else if s.queue_empty()
                 && s.all_running().next().is_none()
                 && !s.serve_wanted
+                && !has_any_demand(s)
+                && s.ninfer.demand_idle_since.is_none()
                 && !s.jobs().any(|j| j.state == JobState::Queued)
             {
                 idle_tick
             } else {
                 steady_tick
             };
-            if let Some(deadline_wait) = next_deadline(s, now, now_unix()) {
+            if let Some(deadline_wait) = next_deadline(&d.config, s, now, now_unix()) {
                 wait = wait.min(deadline_wait.max(Duration::from_millis(25)));
             }
             wait
@@ -422,10 +482,11 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 }
             }
             // tools/gpu_cooperative.py: yield only if that frees the card for a waiting entry.
-            // `--idle-only` fillers yield immediately (`min_hold = 0`) when any normal waiter arrives.
+            // `--idle-only` fillers yield immediately (`min_hold = 0`) by default when a normal
+            // waiter arrives, or honor an explicit `--turn-secs` floor (e.g. cold model load + 1 shard).
             let grace = job.shutdown_grace_secs.unwrap_or(cfg.job_kill_grace_secs);
             let min_hold = if job.spec.idle_only {
-                Duration::ZERO
+                secs(job.spec.turn_secs.unwrap_or(0.0))
             } else {
                 secs(super::fairness::Turn::of(&job.spec, cfg, grace).min_hold)
             };
@@ -484,15 +545,22 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
 
     match s.ninfer.phase {
         NPhase::Idle => {
-            let ready = s.restart_drain.is_none()
-                && s.serve_wanted
+            let demanded = if cfg.on_demand_serving {
+                pick_demanded_model(s)
+            } else {
+                None
+            };
+            let arbiter_ready = s.restart_drain.is_none()
                 && s.arbiter.is_some()
                 && s.ninfer.retry_at.is_none_or(|t| now >= t);
             let lingered = empty
                 && (s.skip_linger
                     || s.empty_since
                         .is_some_and(|t| now - t >= secs(cfg.linger_secs)));
-            if ready && (lingered || s.switch_to_ninfer) {
+            let want_on_demand = arbiter_ready && demanded.is_some();
+            let want_persistent =
+                arbiter_ready && s.serve_wanted && (lingered || s.switch_to_ninfer);
+            if want_on_demand || want_persistent {
                 s.ninfer.key = if s.switch_to_ninfer {
                     // Ahead of every waiter, fresh or re-queued.
                     Placement { class: 0, ns: 0 }
@@ -502,6 +570,13 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                         ns: monotonic_ns(),
                     }
                 };
+                if !s.ninfer.catalog_models.is_empty() {
+                    s.ninfer.queued_model = demanded
+                        .or_else(|| pick_demanded_model(s))
+                        .or_else(|| s.ninfer.default_model.clone());
+                } else {
+                    s.ninfer.queued_model = None;
+                }
                 s.ninfer.phase = NPhase::Queued;
                 s.skip_linger = false;
                 d.keep();
@@ -509,13 +584,53 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
             }
         }
         NPhase::Queued => {
-            if !s.serve_wanted || s.arbiter.is_none() || s.restart_drain.is_some() {
+            let demanded = pick_demanded_model(s);
+            let still_wanted = s.serve_wanted || (cfg.on_demand_serving && demanded.is_some());
+            if !still_wanted || s.arbiter.is_none() || s.restart_drain.is_some() {
                 s.ninfer.phase = NPhase::Idle;
+                s.ninfer.queued_model = None;
                 d.keep();
+            } else if !s.ninfer.catalog_models.is_empty() {
+                if let Some(model) = demanded {
+                    s.ninfer.queued_model = Some(model);
+                } else if s.ninfer.queued_model.is_none() {
+                    s.ninfer.queued_model = s.ninfer.default_model.clone();
+                }
             }
         }
         NPhase::Starting | NPhase::Serving => {
-            let stop = !s.serve_wanted
+            let on_demand_active = cfg.on_demand_serving && !s.serve_wanted;
+            if on_demand_active && s.ninfer.phase == NPhase::Serving && !has_any_demand(s) {
+                s.ninfer.demand_idle_since.get_or_insert(now);
+            } else {
+                s.ninfer.demand_idle_since = None;
+            }
+            let on_demand_release = on_demand_active
+                && s.ninfer.phase == NPhase::Serving
+                && !has_any_demand(s)
+                && (!empty
+                    || s.ninfer.demand_idle_since.is_some_and(|t| {
+                        now.saturating_duration_since(t) >= secs(cfg.on_demand_idle_secs)
+                    }));
+            let model_switch_target = if s.ninfer.phase == NPhase::Serving
+                && !s.switch_requested
+                && !s.restart_requested
+                && s.restart_drain.is_none()
+                && !on_demand_release
+            {
+                other_demanded_model(s).filter(|_| {
+                    !active_model_busy(s)
+                        || s.ninfer.serving_since.is_some_and(|t| {
+                            now.saturating_duration_since(t)
+                                >= secs(cfg.model_switch_min_dwell_secs)
+                        })
+                })
+            } else {
+                None
+            };
+            let stop = (!s.serve_wanted && !cfg.on_demand_serving)
+                || on_demand_release
+                || model_switch_target.is_some()
                 || s.switch_requested
                 || s.restart_requested
                 || s.restart_drain.is_some();
@@ -524,16 +639,28 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 s.ninfer.phase = NPhase::Releasing;
                 s.ninfer.stopped_at = Some(now);
                 s.ninfer.restart = false;
+                s.ninfer.switch_target_model = None;
+                s.ninfer.demand_idle_since = None;
                 d.keep();
             } else if stop && s.arbiter.is_some() {
-                s.ninfer.restart = s.restart_requested
-                    && s.serve_wanted
+                let in_place_switch = model_switch_target.is_some() && (s.serve_wanted || empty);
+                let in_place_restart = s.restart_requested
+                    && (s.serve_wanted || (cfg.on_demand_serving && has_any_demand(s)))
                     && !s.switch_requested
                     && s.restart_drain.is_none();
+                s.ninfer.restart = in_place_switch || in_place_restart;
+                if let Some(next_model) = model_switch_target {
+                    s.ninfer.switch_target_model = Some(next_model);
+                } else if in_place_restart {
+                    s.ninfer.switch_target_model = s.ninfer.active_model.clone();
+                } else {
+                    s.ninfer.switch_target_model = None;
+                }
                 s.switch_requested = false;
                 s.restart_requested = false;
                 s.ninfer.phase = NPhase::Stopping;
                 s.ninfer.draining = false;
+                s.ninfer.demand_idle_since = None;
                 if let Some(a) = &s.arbiter {
                     let _ = a.tx.send(ArbiterCmd::Stop {
                         drain_timeout_secs: cfg.drain_timeout_secs,
@@ -548,12 +675,16 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                 s.ninfer.phase = NPhase::Releasing;
                 s.ninfer.stopped_at = Some(now);
                 s.ninfer.restart = false;
+                s.ninfer.switch_target_model = None;
                 d.keep();
             }
         }
         NPhase::Releasing => {
             let restart = s.ninfer.restart
-                && s.serve_wanted
+                && (s.serve_wanted
+                    || (cfg.on_demand_serving
+                        && (s.ninfer.switch_target_model.is_some()
+                            || pick_demanded_model(s).is_some())))
                 && s.arbiter.is_some()
                 && !s.ninfer.failed
                 && s.restart_drain.is_none();
@@ -569,8 +700,18 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
                     s.ninfer.host_pid = None;
                     s.ninfer.ns_pid = None;
                     match restart {
-                        true => start_ninfer(d, s),
+                        true => {
+                            if let Some(target) = s.ninfer.switch_target_model.take() {
+                                s.ninfer.queued_model = Some(target);
+                            }
+                            start_ninfer(d, s);
+                        }
                         false => {
+                            s.ninfer.switch_target_model = None;
+                            s.ninfer.queued_model = None;
+                            s.ninfer.active_model = None;
+                            s.ninfer.serving_since = None;
+                            s.ninfer.demand_idle_since = None;
                             s.ninfer.phase = NPhase::Idle;
                             s.ninfer.failed = false;
                             s.left_gpu_at = Some(now);
@@ -610,12 +751,134 @@ fn reconcile(d: &Arc<Daemon>, s: &mut State, now: Instant) {
     schedule_at(d, s, now);
     super::durable::reconcile(d, s, now);
     super::rental_gov::tick(d, s, now_ts);
+    push_arbiter_status(d, s, now, now_ts);
+}
+
+fn estimate_ninfer_start_at(s: &State, now_ts: f64) -> Option<f64> {
+    if s.ninfer.phase != NPhase::Queued {
+        return None;
+    }
+    let mut running_end: Option<f64> = None;
+    for j in s.running() {
+        let exp = j.spec.expected_runtime_secs.filter(|&e| e > 0)? as f64;
+        let end = j
+            .started_at
+            .map(|st| (st + exp).max(now_ts))
+            .unwrap_or(now_ts + exp);
+        running_end = Some(running_end.map_or(end, |cur| cur.max(end)));
+    }
+    let mut ahead_secs = 0.0f64;
+    for (_, entry) in s.line() {
+        if entry == Entry::Ninfer {
+            break;
+        }
+        if let Entry::Job(side, id) = entry {
+            if let Some(j) = s.job(side, id) {
+                if j.spec.idle_only || !super::external::local_eligible(s, j) {
+                    continue;
+                }
+                let exp = j.spec.expected_runtime_secs.filter(|&e| e > 0)? as f64;
+                ahead_secs += exp;
+            }
+        }
+    }
+    let eta = match running_end {
+        Some(end) => end + ahead_secs,
+        None if ahead_secs > 0.0 => now_ts + ahead_secs,
+        None => return None,
+    };
+    Some((eta / 5.0).ceil() * 5.0)
+}
+
+fn push_arbiter_status(d: &Daemon, s: &mut State, now: Instant, now_ts: f64) {
+    if s.arbiter.is_none() {
+        return;
+    }
+    let phase = super::view::serve_word(s, now).to_string();
+    let line = s.line();
+    let queue_position = match s.ninfer.phase {
+        NPhase::Queued => line
+            .iter()
+            .position(|(_, e)| *e == Entry::Ninfer)
+            .map(|idx| idx + 1),
+        NPhase::Starting => Some(0),
+        _ => None,
+    };
+    let reason = match s.ninfer.phase {
+        NPhase::Queued => {
+            let running = s.running().count();
+            let ahead = queue_position.map(|p| p.saturating_sub(1)).unwrap_or(0);
+            if running > 0 {
+                Some(format!("Waiting for {running} local GPU job(s) to finish"))
+            } else if ahead > 0 {
+                Some(format!(
+                    "Queued at position {} behind {ahead} local GPU job(s)",
+                    queue_position.unwrap_or(ahead + 1)
+                ))
+            } else {
+                Some("Queued for local GPU".into())
+            }
+        }
+        NPhase::Starting => Some("Loading model weights onto local GPU".into()),
+        NPhase::Serving => Some("Model loaded and serving requests".into()),
+        NPhase::Stopping | NPhase::Releasing => Some("Releasing local GPU".into()),
+        NPhase::Idle => None,
+    };
+    let queued_model = match s.ninfer.phase {
+        NPhase::Queued => s.ninfer.queued_model.clone(),
+        NPhase::Starting | NPhase::Serving => s
+            .ninfer
+            .switch_target_model
+            .clone()
+            .or_else(|| other_demanded_model(s)),
+        NPhase::Stopping | NPhase::Releasing => s
+            .ninfer
+            .switch_target_model
+            .clone()
+            .or_else(|| s.ninfer.queued_model.clone()),
+        NPhase::Idle if s.serve_wanted && !s.ninfer.catalog_models.is_empty() => {
+            pick_demanded_model(s).or_else(|| s.ninfer.default_model.clone())
+        }
+        NPhase::Idle => None,
+    };
+    let estimated_start_at = estimate_ninfer_start_at(s, now_ts);
+    let cmd = ArbiterCmd::Status {
+        serve_wanted: s.serve_wanted,
+        on_demand: d.config.on_demand_serving,
+        phase,
+        active_model: s.ninfer.active_model.clone(),
+        queued_model,
+        queue_position,
+        reason,
+        estimated_start_at,
+    };
+    if s.ninfer.last_pushed_status.as_ref() != Some(&cmd) {
+        if let Some(a) = &s.arbiter {
+            let _ = a.tx.send(cmd.clone());
+        }
+        s.ninfer.last_pushed_status = Some(cmd);
+    }
 }
 
 fn start_ninfer(d: &Daemon, s: &mut State) {
     s.idle_since = None;
     let profile = s.profile_next(&d.config.profile);
     let host_cache = s.host_cache_next(d.config.host_context_mib);
+    let model = if !s.ninfer.catalog_models.is_empty() {
+        s.ninfer
+            .queued_model
+            .take()
+            .or_else(|| s.ninfer.switch_target_model.take())
+            .or_else(|| pick_demanded_model(s))
+            .or_else(|| s.ninfer.default_model.clone())
+    } else {
+        s.ninfer.queued_model = None;
+        s.ninfer.switch_target_model = None;
+        None
+    };
+    s.ninfer.active_model = model.clone();
+    s.ninfer.serving_since = None;
+    s.ninfer.demand_idle_since = None;
     s.profile_current = profile.clone();
     s.host_cache_current = host_cache;
     s.switch_requested = false;
@@ -626,6 +889,7 @@ fn start_ninfer(d: &Daemon, s: &mut State) {
     s.ninfer.draining = false;
     if let Some(a) = &s.arbiter {
         let _ = a.tx.send(ArbiterCmd::Start {
+            model,
             profile,
             host_context_mib: host_cache,
         });
@@ -6067,7 +6331,12 @@ mod tests {
                 reconcile(&gate.d, s, Instant::now());
             });
             assert_eq!(gate.d.with(|s| s.ninfer.phase), NPhase::Releasing, "while lost, NInfer stays releasing");
-            assert!(arbiter.try_recv().is_err(), "no start is sent");
+            while let Ok(cmd) = arbiter.try_recv() {
+                assert!(
+                    !matches!(cmd, ArbiterCmd::Start { .. }),
+                    "no start is sent while GPU is lost, got {cmd:?}"
+                );
+            }
         }
 
         #[test]
@@ -9832,6 +10101,78 @@ mod tests {
                     "cooperative idle-only filler on external GPU must yield immediately when normal benchmark arrives"
                 );
                 assert_eq!(d.with(|s| s.job(SIDE, bench).unwrap().state), JobState::Queued);
+
+                // 4. An idle-only filler declaring `--turn-secs 45` holds its short turn floor
+                //    (protecting 15-25s model cold-load + 1 small shard) before yielding, and
+                //    `cancel` honors per-job `kill_grace_secs: Some(90.0)` instead of 10s.
+                d.with(|s| {
+                    finish_run(&d, s, SIDE, filler, Some(0), None);
+                    end_job(&d, s, SIDE, bench, JobState::Cancelled, "done".into());
+                    // Re-mark external GPU Ready after verify_on_release Cleaning.
+                    s.external_gpus.get_mut("vast-5090:0").unwrap().state = ExternalGpuState::Ready;
+                });
+                let (turn_filler, _) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        category: Category::Inference,
+                        cooperative: true,
+                        turn_secs: Some(45.0),
+                        idle_only: true,
+                        idle_dwell_secs: Some(2.0),
+                        expected_runtime_secs: Some(300),
+                        kill_grace_secs: Some(90.0),
+                        execution_target: Some(ExecutionTarget {
+                            runner: Some("opsec".into()),
+                            allow_local: false,
+                            allow_external: true,
+                            opsec: Some(true),
+                            ..Default::default()
+                        }),
+                        ..spec(Some("inkling_filler"))
+                    },
+                    false,
+                    None,
+                );
+                let t3 = t2 + Duration::from_secs(1);
+                d.with(|s| reconcile(&d, s, t3));
+                let t4 = t3 + Duration::from_secs(3);
+                d.with(|s| reconcile(&d, s, t4));
+                assert_eq!(d.with(|s| s.job(SIDE, turn_filler).unwrap().state), JobState::Running);
+
+                let (bench2, _) = enter(
+                    &d,
+                    SIDE,
+                    JobSpec {
+                        mode: Mode::Exclusive,
+                        category: Category::Benchmark,
+                        expected_runtime_secs: Some(30),
+                        execution_target: Some(ExecutionTarget {
+                            runner: Some("opsec".into()),
+                            allow_local: false,
+                            allow_external: true,
+                            opsec: Some(true),
+                            ..Default::default()
+                        }),
+                        ..spec(Some("kernel_bench_2"))
+                    },
+                    false,
+                    None,
+                );
+                // At +20s (< 45s explicit turn_secs): must NOT yield yet.
+                d.with(|s| reconcile(&d, s, t4 + Duration::from_secs(20)));
+                assert!(
+                    !d.with(|s| s.job(SIDE, turn_filler).unwrap().yield_sent),
+                    "idle-only filler with explicit --turn-secs 45 must not yield during cold load"
+                );
+                // At +46s (>= 45s explicit turn_secs): MUST yield now.
+                d.with(|s| reconcile(&d, s, t4 + Duration::from_secs(46)));
+                assert!(
+                    d.with(|s| s.job(SIDE, turn_filler).unwrap().yield_sent),
+                    "idle-only filler with explicit --turn-secs 45 must yield once turn_secs elapses"
+                );
+                assert_eq!(d.with(|s| s.job(SIDE, bench2).unwrap().state), JobState::Queued);
             }
         }
     }

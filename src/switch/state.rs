@@ -680,6 +680,24 @@ pub struct Ninfer {
     /// The arbiter link dropped (or gpu-switch restarted): NInfer keeps the
     /// GPU for `reattach_grace_secs` while the arbiter reconnects.
     pub link_lost_at: Option<Instant>,
+    /// Currently starting, serving, or stopping model ID (None in legacy single-model mode).
+    pub active_model: Option<String>,
+    /// Model ID queued to start next when NInfer wins the GPU.
+    pub queued_model: Option<String>,
+    /// Default model ID announced by `gpu-arbiter` on attach.
+    pub default_model: Option<String>,
+    /// Ordered list of model IDs announced by `gpu-arbiter` on attach.
+    pub catalog_models: Vec<String>,
+    /// Live per-model request demand reported by `gpu-arbiter`.
+    pub demand: Vec<crate::protocol::ArbiterModelDemand>,
+    /// When an on-demand NInfer instance (`!serve_wanted`) first became completely idle.
+    pub demand_idle_since: Option<Instant>,
+    /// When the currently loaded model entered `NPhase::Serving`.
+    pub serving_since: Option<Instant>,
+    /// Target model ID for an in-place restart/model switch across `Stopping -> Releasing -> Starting`.
+    pub switch_target_model: Option<String>,
+    /// Last `ArbiterCmd::Status` pushed to `gpu-arbiter`, for change-based deduplication.
+    pub last_pushed_status: Option<ArbiterCmd>,
 }
 
 pub struct Arbiter {
@@ -808,6 +826,15 @@ impl State {
                 restart: false,
                 stopped_at: None,
                 link_lost_at: None,
+                active_model: None,
+                queued_model: None,
+                default_model: None,
+                catalog_models: Vec::new(),
+                demand: Vec::new(),
+                demand_idle_since: None,
+                serving_since: None,
+                switch_target_model: None,
+                last_pushed_status: None,
             },
             arbiter: None,
             next_conn: 1,

@@ -75,6 +75,8 @@ pub fn status(jobs: Vec<OwnJob>, other_jobs: Vec<OtherJob>) -> Status {
             phase: "OFF".into(),
             profile_current: None,
             profile_pending: None,
+            active_model: None,
+            queued_model: None,
         },
         serve_wanted: false,
         owner: "queue".into(),

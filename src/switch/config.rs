@@ -26,6 +26,20 @@ pub struct SwitchConfig {
     pub nvml: Option<PathBuf>,
     #[serde(default = "d_linger")]
     pub linger_secs: f64,
+    /// Automatically queue and start NInfer when `gpu-arbiter` reports held requests for a
+    /// configured local model even while `serve_wanted` is `false`, and release the GPU again
+    /// once idle (or immediately when queued local GPU jobs are waiting and no requests remain).
+    #[serde(default)]
+    pub on_demand_serving: bool,
+    /// Seconds an on-demand NInfer instance (`!serve_wanted`) remains loaded with zero held and
+    /// zero in-flight requests before releasing the GPU (default 60s).
+    #[serde(default = "d_on_demand_idle")]
+    pub on_demand_idle_secs: f64,
+    /// Minimum dwell time (seconds) before switching away from a busy serving model when another
+    /// configured model has held requests (default 15s). Switches immediately when the active
+    /// model has no in-flight or held requests.
+    #[serde(default = "d_model_switch_min_dwell")]
+    pub model_switch_min_dwell_secs: f64,
     #[serde(default = "d_poll")]
     pub gpu_poll_interval_secs: f64,
     /// Card poll interval while no job is active/queued, NInfer is steady, and no live viewer or card watcher is
@@ -246,6 +260,12 @@ pub struct SwitchConfig {
 fn d_linger() -> f64 {
     60.0
 }
+fn d_on_demand_idle() -> f64 {
+    60.0
+}
+fn d_model_switch_min_dwell() -> f64 {
+    15.0
+}
 fn d_poll() -> f64 {
     0.25
 }
@@ -455,6 +475,11 @@ impl SwitchConfig {
         }
         let all = [
             ("linger_secs", self.linger_secs),
+            ("on_demand_idle_secs", self.on_demand_idle_secs),
+            (
+                "model_switch_min_dwell_secs",
+                self.model_switch_min_dwell_secs,
+            ),
             ("gpu_poll_interval_secs", self.gpu_poll_interval_secs),
             (
                 "gpu_wanted_poll_interval_secs",

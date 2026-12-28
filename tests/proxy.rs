@@ -373,3 +373,300 @@ fn waiting_arbiter_until_attached() {
     h.start_arbiter();
     h.wait_word("SERVING");
 }
+
+struct TempModelDir(std::path::PathBuf);
+
+impl TempModelDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ga-multimodel-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, file: &str) -> std::path::PathBuf {
+        let p = self.0.join(file);
+        std::fs::write(&p, b"mock weights").unwrap();
+        p
+    }
+}
+
+impl Drop for TempModelDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn message_for(model: &str, stream: bool) -> Value {
+    serde_json::json!({
+        "model": model,
+        "max_tokens": 64,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+}
+
+fn catalog_state_of<'a>(catalog: &'a Value, id: &str) -> Option<&'a str> {
+    catalog["data"]
+        .as_array()?
+        .iter()
+        .find(|m| m["id"].as_str() == Some(id))
+        .and_then(|m| m["serving_state"].as_str())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_model_catalog_non_blocking_sse_on_demand_switch_and_idle_unload() {
+    let models_dir = TempModelDir::new("catalog");
+    let alpha_path = models_dir.write("alpha.ninfer");
+    let beta_path = models_dir.write("beta.ninfer");
+
+    let h = Harness::start(
+        "multimodel",
+        Opts {
+            mock_args: vec!["--health-delay-ms".into(), "400".into()],
+            switch: serde_json::json!({
+                "on_demand_serving": true,
+                "on_demand_idle_secs": 0.7,
+                "model_switch_min_dwell_secs": 0.2,
+            }),
+            arbiter_config: serde_json::json!({
+                "ninfer": {
+                    "default_model": "model-alpha",
+                    "models": [
+                        {
+                            "id": "model-alpha",
+                            "path": alpha_path,
+                            "display_name": "Model Alpha",
+                            "context_length": 262144,
+                            "max_output_tokens": 32768,
+                            "aliases": ["local"],
+                            "api_formats": ["anthropic", "openai"],
+                            "capabilities": {"thinking": true, "tool_search": false, "vision": true},
+                            "args": ["--reply", "reply-from-alpha"]
+                        },
+                        {
+                            "id": "model-beta",
+                            "path": beta_path,
+                            "display_name": "Model Beta",
+                            "context_length": 131072,
+                            "max_output_tokens": 16384,
+                            "aliases": [],
+                            "api_formats": ["anthropic"],
+                            "capabilities": {"thinking": true, "tool_search": false, "vision": false},
+                            "args": ["--reply", "reply-from-beta"]
+                        }
+                    ]
+                }
+            }),
+            ..Opts::default()
+        },
+    );
+    h.wait_word("OFF");
+
+    // 1. GET /v1/models never blocks when OFF and returns provider-owned metadata + inactive state.
+    let t0 = Instant::now();
+    let (status, _, body) = request(h.proxy, "GET", "/v1/models", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "GET /v1/models must be non-blocking while OFF"
+    );
+    let catalog: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(catalog["object"], "list");
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog["data"][0]["id"], "model-alpha");
+    assert_eq!(catalog["data"][0]["context_length"], 262144);
+    assert_eq!(catalog["data"][0]["max_output_tokens"], 32768);
+    assert_eq!(catalog["data"][0]["capabilities"]["vision"], true);
+    assert_eq!(catalog_state_of(&catalog, "model-alpha"), Some("inactive"));
+    assert_eq!(catalog_state_of(&catalog, "model-beta"), Some("inactive"));
+
+    // 2. Unknown model returns immediate 404 and does not start NInfer.
+    let (status, _, body) = request(
+        h.proxy,
+        "POST",
+        "/v1/messages",
+        &[],
+        Some(message_for("no-such-model", false)),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let err: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(err["error"]["type"], "not_found_error");
+    assert!(h.starts().is_empty(), "unknown model must not start NInfer");
+
+    // 3. Open SSE catalog watcher before triggering on-demand model-beta.
+    let (sse_status, sse_headers, mut sse_body) =
+        request(h.proxy, "GET", "/v1/models?watch=true", &[], None).await;
+    assert_eq!(sse_status, 200);
+    assert!(sse_headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let sse_task = tokio::spawn(async move {
+        use http_body_util::BodyExt;
+        let mut buf = String::new();
+        while let Some(frame) = sse_body.frame().await {
+            let Ok(frame) = frame else { break };
+            let Ok(data) = frame.into_data() else { continue };
+            buf.push_str(&String::from_utf8_lossy(&data));
+            while let Some(idx) = buf.find("\n\n") {
+                let block = buf[..idx].to_string();
+                buf.drain(..idx + 2);
+                if let Some(json_line) = block.lines().find_map(|l| l.strip_prefix("data: ")) {
+                    if let Ok(v) = serde_json::from_str::<Value>(json_line) {
+                        if seen_tx.send(v).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Initial SSE snapshot arrives immediately with both models inactive.
+    let first = tokio::time::timeout(Duration::from_secs(3), seen_rx.recv())
+        .await
+        .expect("initial SSE event")
+        .expect("initial SSE payload");
+    assert_eq!(catalog_state_of(&first, "model-beta"), Some("inactive"));
+
+    // 4. Request model-beta while OFF -> auto-queues, loads beta.ninfer, serves reply-from-beta.
+    let (status, _, body) = request(
+        h.proxy,
+        "POST",
+        "/v1/messages",
+        &[],
+        Some(message_for("model-beta", false)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp_beta: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(resp_beta["content"][0]["text"], "reply-from-beta");
+    let starts = h.starts();
+    assert_eq!(starts.len(), 1);
+    assert!(
+        starts[0][1].ends_with("beta.ninfer"),
+        "expected beta.ninfer, got {:?}",
+        starts[0]
+    );
+
+    // Collect SSE transitions and verify model-beta passed through queued -> serving.
+    let mut saw_beta_queued = false;
+    let mut saw_beta_serving = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_beta_queued && saw_beta_serving) && Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await
+        {
+            match catalog_state_of(&ev, "model-beta") {
+                Some("queued") => saw_beta_queued = true,
+                Some("serving") => saw_beta_serving = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_beta_queued, "SSE must emit queued state for model-beta");
+    assert!(
+        saw_beta_serving,
+        "SSE must emit serving state for model-beta"
+    );
+
+    let (status, _, body) = request(h.proxy, "GET", "/v1/models", &[], None).await;
+    assert_eq!(status, 200);
+    let catalog: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(catalog_state_of(&catalog, "model-beta"), Some("serving"));
+    assert_eq!(catalog_state_of(&catalog, "model-alpha"), Some("inactive"));
+
+    // 5. Request alias "local" (-> model-alpha) -> automatically switches GPU from beta to alpha.
+    let (status, _, body) = request(
+        h.proxy,
+        "POST",
+        "/v1/messages",
+        &[],
+        Some(message_for("local", false)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp_alpha: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(resp_alpha["content"][0]["text"], "reply-from-alpha");
+    let starts = h.starts();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts[1][1].ends_with("alpha.ninfer"),
+        "expected alpha.ninfer after model switch, got {:?}",
+        starts[1]
+    );
+    let (status, _, body) = request(h.proxy, "GET", "/v1/models", &[], None).await;
+    assert_eq!(status, 200);
+    let catalog: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(catalog_state_of(&catalog, "model-alpha"), Some("serving"));
+    assert_eq!(catalog_state_of(&catalog, "model-beta"), Some("inactive"));
+
+    // 6. After on_demand_idle_secs with no requests, NInfer unloads cleanly back to OFF/inactive.
+    h.wait_word("OFF");
+    let (status, _, body) = request(h.proxy, "GET", "/v1/models", &[], None).await;
+    assert_eq!(status, 200);
+    let catalog: Value = serde_json::from_str(&text(body).await).unwrap();
+    assert_eq!(catalog_state_of(&catalog, "model-alpha"), Some("inactive"));
+    assert_eq!(catalog_state_of(&catalog, "model-beta"), Some("inactive"));
+    sse_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_demand_serving_yields_immediately_to_queued_gpu_job() {
+    let models_dir = TempModelDir::new("yield");
+    let alpha_path = models_dir.write("alpha.ninfer");
+
+    let h = Harness::start(
+        "ondemand-yield",
+        Opts {
+            switch: serde_json::json!({
+                "on_demand_serving": true,
+                "on_demand_idle_secs": 60.0,
+            }),
+            arbiter_config: serde_json::json!({
+                "ninfer": {
+                    "default_model": "model-alpha",
+                    "models": [
+                        {
+                            "id": "model-alpha",
+                            "path": alpha_path,
+                            "args": ["--reply", "reply-from-alpha"]
+                        }
+                    ]
+                }
+            }),
+            ..Opts::default()
+        },
+    );
+    h.wait_word("OFF");
+    let (status, _, body) = request(
+        h.proxy,
+        "POST",
+        "/v1/messages",
+        &[],
+        Some(message_for("model-alpha", false)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(text(body).await.contains("reply-from-alpha"));
+    h.wait_word("SERVING");
+
+    // Submit a local GPU job while on-demand NInfer has zero in-flight requests:
+    // NInfer must yield immediately instead of waiting on_demand_idle_secs (60s).
+    let t0 = Instant::now();
+    let job = h.submit(Who::Host, EXCL, &["true"]);
+    assert_eq!(h.wait_job(Who::Host, job), 0);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "on-demand NInfer took {:?} to yield to queued GPU job",
+        t0.elapsed()
+    );
+    h.wait_word("OFF");
+}

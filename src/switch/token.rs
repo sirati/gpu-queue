@@ -229,6 +229,7 @@ mod tests {
             execution_target: None,
             notify_on_complete: false,
             notify_message: None,
+            kill_grace_secs: None,
             work_id: None,
         };
         let key = Placement { class: 1, ns: 42 };
@@ -284,6 +285,7 @@ mod tests {
             execution_target: None,
             notify_on_complete: false,
             notify_message: None,
+            kill_grace_secs: None,
             work_id: None,
         };
         let key = Placement { class: 1, ns: 42 };

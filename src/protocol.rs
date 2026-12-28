@@ -343,9 +343,28 @@ pub struct JobSpec {
     /// Optional context note included in the T3 completion message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_message: Option<String>,
+    /// Optional per-job `SIGTERM -> SIGKILL` drain grace (seconds, `0..=120`) for `gpu-run submit`
+    /// cancel and `max_runtime_secs` timeout enforcement. When unset, falls back to daemon config
+    /// `job_kill_grace_secs` (10s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_grace_secs: Option<f64>,
     /// Linked persistent `PendingWork` ID (`w<N>`) when resumed from disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+}
+
+/// Maximum allowed per-job graceful drain window (`shutdown_grace_secs` / `kill_grace_secs`).
+pub const MAX_SHUTDOWN_GRACE_SECS: f64 = 120.0;
+
+/// Validates a per-job graceful drain window (`shutdown_grace_secs` or `kill_grace_secs`).
+pub fn validate_shutdown_grace(grace: Option<f64>) -> Result<(), String> {
+    if grace.is_some_and(|s| !s.is_finite() || !(0.0..=MAX_SHUTDOWN_GRACE_SECS).contains(&s)) {
+        return Err(format!(
+            "shutdown grace must be 0..{} seconds",
+            MAX_SHUTDOWN_GRACE_SECS as u64
+        ));
+    }
+    Ok(())
 }
 
 /// The longest share name a client may give.
@@ -364,6 +383,7 @@ impl JobSpec {
         if self.max_runtime_secs == Some(0) {
             return Err("the run-time limit must be at least one second".into());
         }
+        validate_shutdown_grace(self.kill_grace_secs)?;
         validate_turn(self.turn_secs, self.cooperative)?;
         validate_idle(self.idle_only, self.idle_dwell_secs)?;
         validate_prepare_lead(self.prepare_lead_secs)?;
@@ -1124,6 +1144,10 @@ pub struct ServeStatus {
     pub phase: String,
     pub profile_current: Option<String>,
     pub profile_pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_model: Option<String>,
 }
 
 /// Detailed outcomes preserve the legacy lifecycle state on the wire. No daemon ends a job for a GPU usage
@@ -1846,28 +1870,114 @@ pub struct Status {
 
 // ---- gpu-switch <-> gpu-arbiter ----
 
+/// Capability flags exposed on each model in `GET /v1/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalModelCapabilities {
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default)]
+    pub tool_search: bool,
+    #[serde(default)]
+    pub vision: bool,
+}
+
+/// Per-model serving state exposed on `GET /v1/models` and `GET /v1/models?watch=true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalModelServingState {
+    Serving,
+    Queued,
+    Inactive,
+}
+
+/// Live local serving detail attached to each model in `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalModelServingDetail {
+    pub phase: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
+    pub in_flight_requests: usize,
+    pub held_requests: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_start_at: Option<String>,
+}
+
+/// One model entry in the provider-owned `GET /v1/models` catalog response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalModelCatalogEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub object: String,
+    pub display_name: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub api_formats: Vec<String>,
+    pub capabilities: LocalModelCapabilities,
+    pub serving_state: LocalModelServingState,
+    pub serving_detail: LocalModelServingDetail,
+}
+
+/// Per-model request demand pushed from `gpu-arbiter` to `gpu-switch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArbiterModelDemand {
+    pub model: String,
+    pub held_requests: usize,
+    pub in_flight_requests: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_wait_unix: Option<f64>,
+}
+
 /// Daemon -> arbiter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ArbiterCmd {
     Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         profile: Option<String>,
         host_context_mib: Option<u64>,
     },
     Stop {
         drain_timeout_secs: Option<f64>,
     },
+    /// Live queue/serving status snapshot pushed from `gpu-switch` whenever NInfer state changes.
+    Status {
+        serve_wanted: bool,
+        on_demand: bool,
+        phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_position: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_start_at: Option<f64>,
+    },
 }
 
 /// Arbiter -> daemon. Pids are in the arbiter's namespace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ArbiterEvent {
     Starting {
         pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Serving {
         pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Draining,
     Stopped {
@@ -1876,6 +1986,18 @@ pub enum ArbiterEvent {
     /// Start failed, or NInfer exited by itself. NInfer is not running.
     Failed {
         error: String,
+    },
+    /// Provider-owned model catalog announced by `gpu-arbiter` on attach.
+    Catalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
+        #[serde(default)]
+        models: Vec<String>,
+    },
+    /// Live per-model request demand pushed by `gpu-arbiter` whenever held/in-flight counts change.
+    Demand {
+        #[serde(default)]
+        models: Vec<ArbiterModelDemand>,
     },
 }
 

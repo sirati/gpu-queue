@@ -2777,12 +2777,7 @@ pub fn ready(job: &mut Job, figures: ReadyFigures) -> Result<(), String> {
         None => {}
     }
     spec.validate()?;
-    if figures
-        .shutdown_grace_secs
-        .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
-    {
-        return Err("shutdown grace must be 0..60 seconds".into());
-    }
+    crate::protocol::validate_shutdown_grace(figures.shutdown_grace_secs)?;
     place.ready = Some(figures.clone());
     place.ready_at = Some(now_unix());
     place.waiting = None;
@@ -3192,6 +3187,7 @@ mod tests {
                 execution_target: None,
                 notify_on_complete: false,
                 notify_message: None,
+                kill_grace_secs: None,
                 work_id: None,
             },
             share: "host-1000".into(),

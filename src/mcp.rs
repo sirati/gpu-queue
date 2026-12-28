@@ -455,6 +455,7 @@ impl Server {
             execution_target,
             notify_on_complete: false,
             notify_message: None,
+            kill_grace_secs: None,
             work_id: None,
         };
         spec.validate()?;

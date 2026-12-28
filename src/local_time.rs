@@ -50,6 +50,31 @@ pub fn text(unix: f64) -> String {
     at(unix).map_or_else(|| format!("{unix}"), |local| local.to_string())
 }
 
+/// `unix` as an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`), or `None` if non-finite.
+pub fn utc_rfc3339(unix: f64) -> Option<String> {
+    if !unix.is_finite() {
+        return None;
+    }
+    let seconds = unix as libc::time_t;
+    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: gmtime_r initializes the output on success; neither pointer escapes.
+    let result = unsafe { libc::gmtime_r(&seconds, utc.as_mut_ptr()) };
+    if result.is_null() {
+        return None;
+    }
+    // SAFETY: gmtime_r succeeded above.
+    let utc = unsafe { utc.assume_init() };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        utc.tm_year + 1900,
+        utc.tm_mon + 1,
+        utc.tm_mday,
+        utc.tm_hour,
+        utc.tm_min,
+        utc.tm_sec
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -58,6 +83,11 @@ mod tests {
         assert_eq!(local.to_string().len(), "2023-11-14 22:13:20".len());
         assert_eq!(super::at(f64::NAN), None);
         assert_eq!(super::text(f64::INFINITY), "inf");
+        assert_eq!(
+            super::utc_rfc3339(1_700_000_000.0).as_deref(),
+            Some("2023-11-14T22:13:20Z")
+        );
+        assert_eq!(super::utc_rfc3339(f64::NAN), None);
     }
 }
 

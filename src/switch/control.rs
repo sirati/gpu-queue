@@ -723,7 +723,15 @@ fn set_serve(d: &Daemon, s: &mut State, on: bool) -> Reply {
     let word = view::serve_word(s, now);
     let message = match (on, was) {
         (true, true) => format!("serving already on ({word})"),
-        (false, false) => format!("serving already off ({word})"),
+        (false, false) => {
+            if s.ninfer_owns() {
+                s.switch_requested = true;
+                s.ninfer.switch_target_model = None;
+                format!("serving off: stopping on-demand NInfer ({word})")
+            } else {
+                format!("serving already off ({word})")
+            }
+        }
         (true, false) => {
             s.ninfer.retry_at = None;
             if s.ninfer.phase == NPhase::Idle && s.queue_empty() {
@@ -735,7 +743,9 @@ fn set_serve(d: &Daemon, s: &mut State, on: bool) -> Reply {
         }
         (false, true) => {
             s.switch_to_ninfer = false;
+            s.ninfer.switch_target_model = None;
             if s.ninfer_owns() {
+                s.switch_requested = true;
                 format!("serving off: stopping NInfer ({word})")
             } else {
                 format!("serving off ({word})")
@@ -751,7 +761,7 @@ fn set_serve(d: &Daemon, s: &mut State, on: bool) -> Reply {
 }
 
 fn switch_gpu(s: &mut State) -> Reply {
-    if !s.serve_wanted {
+    if !s.serve_wanted && !s.ninfer_owns() && s.ninfer.phase != NPhase::Queued {
         return Reply::message("serving is off: jobs already run in line order, no switch needed");
     }
     match s.ninfer.phase {
@@ -858,7 +868,7 @@ fn pending_change(s: &mut State, what: &str, active: bool, apply_now: bool) -> R
     if active {
         return Reply::message(format!("{what} is already active"));
     }
-    if apply_now && s.serve_wanted && matches!(s.ninfer.phase, NPhase::Starting | NPhase::Serving) {
+    if apply_now && matches!(s.ninfer.phase, NPhase::Starting | NPhase::Serving) {
         s.restart_requested = true;
         return Reply::message(format!(
             "{what}: restarting NInfer now; the line stays behind it"
@@ -931,10 +941,15 @@ fn set_priority(s: &mut State, side: Side, target: &str, value: &str) -> Reply {
 }
 
 fn cancel(d: &Daemon, s: &mut State, side: Side, id: u64) -> Reply {
-    let grace = secs(d.config.job_kill_grace_secs);
     let Some(job) = s.job_mut(side, id) else {
         return Reply::error(format!("no job {id}"));
     };
+    let grace = secs(
+        job.spec
+            .kill_grace_secs
+            .or(job.shutdown_grace_secs)
+            .unwrap_or(d.config.job_kill_grace_secs),
+    );
     match job.state {
         JobState::Queued => {
             job.runner(RunnerEvent::Cancel);
@@ -2029,12 +2044,8 @@ async fn lease_session(
         notify_message,
         work_id,
     } = request;
-    if shutdown_grace_secs.is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s)) {
-        let _ = write_lease(
-            &mut w,
-            &Reply::error("shutdown grace must be 0..60 seconds"),
-        )
-        .await;
+    if let Err(err) = crate::protocol::validate_shutdown_grace(shutdown_grace_secs) {
+        let _ = write_lease(&mut w, &Reply::error(err)).await;
         return;
     }
     let mut spec = JobSpec {
@@ -2062,6 +2073,7 @@ async fn lease_session(
         execution_target,
         notify_on_complete,
         notify_message,
+        kill_grace_secs: shutdown_grace_secs,
         work_id,
     };
     if let Err(e) = validate_lease(&spec, &group) {
@@ -2562,13 +2574,10 @@ async fn place_mux_session(
                                 notify_message,
                                 work_id,
                             } = request;
-                            if shutdown_grace_secs
-                                .is_some_and(|s| !s.is_finite() || !(0.0..=60.0).contains(&s))
+                            if let Err(error) =
+                                crate::protocol::validate_shutdown_grace(shutdown_grace_secs)
                             {
-                                let ev = PlaceMuxEvent::Error {
-                                    client_id,
-                                    error: "shutdown grace must be 0..60 seconds".into(),
-                                };
+                                let ev = PlaceMuxEvent::Error { client_id, error };
                                 if write_line(&mut w, &ev).await.is_err() {
                                     break;
                                 }
@@ -2599,6 +2608,7 @@ async fn place_mux_session(
                                 execution_target,
                                 notify_on_complete,
                                 notify_message,
+                                kill_grace_secs: shutdown_grace_secs,
                                 work_id,
                             };
                             if let Err(error) = validate_lease(&spec, &group) {
@@ -3315,6 +3325,7 @@ async fn arbiter_session(
         s.next_conn += 1;
         s.arbiter = Some(Arbiter { conn, tx, host_pid });
         s.ninfer.link_lost_at = None;
+        s.ninfer.last_pushed_status = None;
         conn
     });
     eprintln!("gpu-switch: arbiter attached (pid {host_pid})");
@@ -3339,6 +3350,9 @@ async fn arbiter_session(
         if s.arbiter.as_ref().is_some_and(|a| a.conn == conn) {
             s.arbiter = None;
             s.ninfer.link_lost_at = Some(Instant::now());
+            s.ninfer.demand.clear();
+            s.ninfer.demand_idle_since = None;
+            s.ninfer.last_pushed_status = None;
         }
     });
 }
@@ -3359,16 +3373,23 @@ fn adopt(s: &mut State, phase: NPhase) {
 fn arbiter_event(d: &Daemon, s: &mut State, arbiter_pid: u32, ev: ArbiterEvent) {
     let now = Instant::now();
     match ev {
-        ArbiterEvent::Starting { pid } => {
+        ArbiterEvent::Starting { pid, model } => {
             s.ninfer.ns_pid = Some(pid);
             s.ninfer.host_pid = procs::child_by_inner_pid(arbiter_pid, pid);
+            if model.is_some() {
+                s.ninfer.active_model = model;
+            }
             adopt(s, NPhase::Starting);
         }
-        ArbiterEvent::Serving { pid } => {
+        ArbiterEvent::Serving { pid, model } => {
             s.ninfer.ns_pid = Some(pid);
             if s.ninfer.host_pid.is_none() {
                 s.ninfer.host_pid = procs::child_by_inner_pid(arbiter_pid, pid);
             }
+            if model.is_some() {
+                s.ninfer.active_model = model;
+            }
+            let was_serving = s.ninfer.phase == NPhase::Serving;
             adopt(s, NPhase::Serving);
             if s.ninfer.phase == NPhase::Starting {
                 s.ninfer.phase = NPhase::Serving;
@@ -3376,9 +3397,16 @@ fn arbiter_event(d: &Daemon, s: &mut State, arbiter_pid: u32, ev: ArbiterEvent) 
                 s.ninfer.retry_at = None;
                 eprintln!("gpu-switch: NInfer serving");
             }
+            if !was_serving && s.ninfer.phase == NPhase::Serving {
+                s.ninfer.serving_since = Some(now);
+                s.ninfer.demand_idle_since = None;
+            }
         }
         ArbiterEvent::Draining => s.ninfer.draining = true,
         ArbiterEvent::Stopped { .. } => {
+            s.ninfer.active_model = None;
+            s.ninfer.serving_since = None;
+            s.ninfer.demand_idle_since = None;
             if matches!(
                 s.ninfer.phase,
                 NPhase::Starting | NPhase::Serving | NPhase::Stopping
@@ -3392,6 +3420,10 @@ fn arbiter_event(d: &Daemon, s: &mut State, arbiter_pid: u32, ev: ArbiterEvent) 
             s.ninfer.error = Some(error);
             s.ninfer.failed = true;
             s.ninfer.restart = false;
+            s.ninfer.active_model = None;
+            s.ninfer.serving_since = None;
+            s.ninfer.demand_idle_since = None;
+            s.ninfer.switch_target_model = None;
             s.ninfer.retry_at = Some(now + s.ninfer.backoff);
             s.ninfer.backoff = (s.ninfer.backoff * 2).min(secs(d.config.restart_backoff_max_secs));
             s.skip_linger = true;
@@ -3399,6 +3431,22 @@ fn arbiter_event(d: &Daemon, s: &mut State, arbiter_pid: u32, ev: ArbiterEvent) 
                 s.ninfer.phase = NPhase::Releasing;
                 s.ninfer.stopped_at = Some(now);
             }
+        }
+        ArbiterEvent::Catalog {
+            default_model,
+            models,
+        } => {
+            s.ninfer.default_model = default_model;
+            s.ninfer.catalog_models = models;
+        }
+        ArbiterEvent::Demand { models } => {
+            if models
+                .iter()
+                .any(|m| m.held_requests > 0 || m.in_flight_requests > 0)
+            {
+                s.ninfer.demand_idle_since = None;
+            }
+            s.ninfer.demand = models;
         }
     }
 }
@@ -3498,6 +3546,7 @@ pub(crate) mod tests {
             execution_target: None,
             notify_on_complete: false,
             notify_message: None,
+            kill_grace_secs: None,
             work_id: None,
         }
     }
@@ -4572,5 +4621,45 @@ mod cooperative_continuation_tests {
         assert_eq!(reply_val["ok"], true);
         assert!(reply_val["message"].is_string());
         assert!(reply_val["serve"]["phase"].is_string());
+    }
+
+    #[test]
+    fn cancel_honors_per_job_kill_grace_secs_up_to_120s() {
+        let (d, _dir) = tests::daemon(serde_json::json!({ "job_kill_grace_secs": 10.0 }));
+        let (id, _rx) = tests::submit(
+            &d,
+            SIDE,
+            JobSpec {
+                mode: Mode::Exclusive,
+                vram: 0,
+                kill_grace_secs: Some(90.0),
+                ..tests::spec(Some("cot-drain"))
+            },
+        );
+        d.with(|s| {
+            s.job_mut(SIDE, id).unwrap().state = JobState::Running;
+            let reply = cancel(&d, s, SIDE, id);
+            assert!(reply.ok);
+            assert!(
+                reply.message.as_deref().unwrap_or("").contains("90s"),
+                "{reply:?}"
+            );
+            let steps: Vec<(Instant, Sig)> = s
+                .job(SIDE, id)
+                .unwrap()
+                .kill
+                .as_ref()
+                .expect("kill scheduled")
+                .steps
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[0].1, Sig::Term);
+            assert_eq!(steps[1].1, Sig::Kill);
+            assert_eq!(steps[1].0.duration_since(steps[0].0), Duration::from_secs(90));
+        });
+        assert!(crate::protocol::validate_shutdown_grace(Some(120.0)).is_ok());
+        assert!(crate::protocol::validate_shutdown_grace(Some(121.0)).is_err());
     }
 }

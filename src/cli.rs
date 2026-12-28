@@ -85,6 +85,7 @@ pub const PREPARE_LEAD: &str = "--prepare-lead-secs";
 pub const HOST_MEMORY: &str = "--host-memory";
 pub const MAX_RUNTIME: &str = "--max-runtime-secs";
 pub const SHUTDOWN_GRACE: &str = "--shutdown-grace-secs";
+pub const KILL_GRACE: &str = "--kill-grace-secs";
 pub const LABEL: &str = "--label";
 pub const CANCEL_FILE: &str = "--cancel-file";
 pub const AGENT: &str = "--agent";
@@ -154,6 +155,7 @@ pub const SUBMIT_FLAGS: &[&str] = &[
     EXPECTED,
     WATCHDOG,
     SHARE,
+    KILL_GRACE,
     IDLE_ONLY,
     IDLE_DWELL,
     NAME,
@@ -208,6 +210,7 @@ pub const VALUED: &[&str] = &[
     EXPECTED,
     WATCHDOG,
     SHARE,
+    KILL_GRACE,
     IDLE_DWELL,
     NAME,
     AGENT,
@@ -391,7 +394,7 @@ pub fn complete(
                     .iter()
                     .map(|c| c.as_str().to_string())
                     .collect(),
-                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | IDLE_DWELL | NAME
+                VRAM | TURN | PRIORITY | TIMEOUT | EXPECTED | SHARE | KILL_GRACE | IDLE_DWELL | NAME
                 | LABEL | MAX_RUNTIME | SHUTDOWN_GRACE | PREPARE_LEAD | HOST_MEMORY | CANCEL_FILE
                 | CONTINUE_JOB | AGENT | KERNEL_NAME | MEASUREMENT_CELL | EXPERIMENT_NAME
                 | ITERATION_NAME | MODEL_NAME | PURPOSE | GIT_VERSION | GIT_BRANCH | CLUSTER

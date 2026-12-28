@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::protocol::LocalModelCapabilities;
 pub use crate::switch::config::secs;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,11 +55,69 @@ pub struct Listener {
     pub messages_only: bool,
 }
 
+/// One configured local model served by `gpu-arbiter`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalModelConfig {
+    pub id: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default = "d_api_formats")]
+    pub api_formats: Vec<String>,
+    #[serde(default)]
+    pub capabilities: LocalModelCapabilities,
+    /// Optional per-model extra arguments appended after `ninfer.args`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional per-model profile table overriding `ninfer.profiles`.
+    #[serde(default)]
+    pub profiles: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional per-model default profile when `gpu-switch` does not override it.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+}
+
+impl LocalModelConfig {
+    pub fn display_name(&self) -> String {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.id.clone())
+    }
+
+    pub fn created_at(&self) -> &str {
+        self.created_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("2026-01-01T00:00:00Z")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NinferConfig {
     pub executable: PathBuf,
-    pub model: PathBuf,
+    /// Legacy single-model path. Optional when `models` is non-empty.
+    #[serde(default)]
+    pub model: Option<PathBuf>,
+    /// Multi-model catalog owned by `gpu-arbiter` and served via `GET /v1/models`.
+    #[serde(default)]
+    pub models: Vec<LocalModelConfig>,
+    /// Default model ID when `models` is non-empty (defaults to `models[0].id`).
+    #[serde(default)]
+    pub default_model: Option<String>,
     pub port: u16,
     #[serde(default)]
     pub args: Vec<String>,
@@ -73,6 +132,73 @@ pub struct NinferConfig {
     pub stop_timeout_secs: f64,
 }
 
+impl NinferConfig {
+    pub fn has_catalog(&self) -> bool {
+        !self.models.is_empty()
+    }
+
+    pub fn default_model_id(&self) -> Option<&str> {
+        if self.models.is_empty() {
+            return None;
+        }
+        self.default_model
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.models.first().map(|m| m.id.as_str()))
+    }
+
+    pub fn find_model(&self, id: &str) -> Option<&LocalModelConfig> {
+        self.models.iter().find(|m| m.id == id)
+    }
+
+    /// Resolves a client-requested model string against the configured catalog.
+    /// Returns `Ok(None)` in legacy single-model mode (`models` empty).
+    /// Returns `Ok(Some(model))` on exact `id` or `aliases` match (or default when omitted).
+    /// Returns `Err` when `models` is configured and `requested` matches no configured model/alias.
+    pub fn resolve_model(&self, requested: Option<&str>) -> Result<Option<&LocalModelConfig>, String> {
+        if self.models.is_empty() {
+            return Ok(None);
+        }
+        let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+            let def = self
+                .default_model_id()
+                .and_then(|id| self.find_model(id))
+                .or_else(|| self.models.first())
+                .ok_or_else(|| "no local models configured".to_string())?;
+            return Ok(Some(def));
+        };
+        if let Some(m) = self.models.iter().find(|m| m.id == req) {
+            return Ok(Some(m));
+        }
+        if let Some(m) = self
+            .models
+            .iter()
+            .find(|m| m.aliases.iter().any(|a| a == req))
+        {
+            return Ok(Some(m));
+        }
+        let known: Vec<&str> = self.models.iter().map(|m| m.id.as_str()).collect();
+        Err(format!(
+            "unknown local model {req:?}; available models: [{}]",
+            known.join(", ")
+        ))
+    }
+
+    /// Fallback single-model label when `models` is empty (derived from `model` filename stem).
+    pub fn legacy_model_id(&self) -> String {
+        self.model
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+            .to_string()
+    }
+}
+
+fn d_api_formats() -> Vec<String> {
+    vec!["anthropic".into()]
+}
 fn d_reconnect_initial() -> f64 {
     1.0
 }
@@ -140,6 +266,33 @@ impl ArbiterConfig {
         }
         if c.proxy.listen.is_none() && c.proxy.listeners.is_empty() {
             return Err("proxy: no listen address and no listeners".into());
+        }
+        if c.ninfer.model.is_none() && c.ninfer.models.is_empty() {
+            return Err("ninfer: set either model or non-empty models".into());
+        }
+        let mut seen = HashSet::new();
+        for m in &c.ninfer.models {
+            if m.id.trim().is_empty() {
+                return Err("ninfer.models[].id must be non-empty".into());
+            }
+            if !seen.insert(m.id.as_str()) {
+                return Err(format!("duplicate ninfer model id/alias {:?}", m.id));
+            }
+            for alias in &m.aliases {
+                if alias.trim().is_empty() {
+                    return Err(format!("ninfer model {:?} has empty alias", m.id));
+                }
+                if !seen.insert(alias.as_str()) {
+                    return Err(format!("duplicate ninfer model id/alias {:?}", alias));
+                }
+            }
+        }
+        if let Some(def) = c.ninfer.default_model.as_deref() {
+            if !c.ninfer.models.iter().any(|m| m.id == def) {
+                return Err(format!(
+                    "ninfer.default_model {def:?} is not listed in ninfer.models"
+                ));
+            }
         }
         for l in &c.proxy.listeners {
             l.socket_mode()?;

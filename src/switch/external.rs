@@ -3439,6 +3439,7 @@ mod tests {
                 execution_target: Some(target),
                 notify_on_complete: false,
                 notify_message: None,
+                kill_grace_secs: None,
                 work_id: None,
             },
             share: "host-1000".into(),
@@ -3621,6 +3622,7 @@ mod tests {
                 execution_target: target,
                 notify_on_complete: false,
                 notify_message: None,
+                kill_grace_secs: None,
                 work_id: None,
             },
             share: "host-1000".into(),
@@ -5302,6 +5304,7 @@ mod tests {
             execution_target: Some(target),
             notify_on_complete: false,
             notify_message: None,
+            kill_grace_secs: None,
             work_id: None,
         };
 

@@ -113,7 +113,11 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 fn merge(base: &mut Value, extra: &Value) {
     if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
-            b.insert(k.clone(), v.clone());
+            if let (Some(bo), Some(_)) = (b.get_mut(k).filter(|v| v.is_object()), v.as_object()) {
+                merge(bo, v);
+            } else {
+                b.insert(k.clone(), v.clone());
+            }
         }
     }
 }
