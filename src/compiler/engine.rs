@@ -12,7 +12,7 @@ use super::{
     host_memory::{Compiles, InternalClaimState, Opened, Turn},
     memory_client::{Handover, HANDOVER},
     memory_growth::Growth,
-    model::{Cell, ExecutionClass, Group, Job, CLAIM_HANDOFF, EXPECTED_MEMORY, HOST_TASKS, LIVE_RESIZE, REMOTE_COMPILE_SLOTS},
+    model::{Cell, ExecutionClass, Group, Job, CLAIM_HANDOFF, EXPECTED_MEMORY, HOST_TASKS, LIVE_RESIZE, REMOTE_COMPILE_SLOTS, VERIFY_WORKER},
     protection,
     party::{self, Attribution, Parties},
     precedence::{self, At, Attempt, Candidate, Capacity, Catalogue, Class, Head, Lacks, RequestId, Standing, Units, Work},
@@ -52,6 +52,7 @@ const CAPABILITIES: &[&str] = &[
     HOST_TASKS,
     REMOTE_COMPILE_SLOTS,
     LIVE_RESIZE,
+    VERIFY_WORKER,
 ];
 /// Maximum concurrent remote-offloaded compiles so local + remote broker slots stay saturated
 /// without piling up unbounded sleeping Python processes.
@@ -82,6 +83,8 @@ struct Running {
     samples: Samples,
     /// The attempt's facts this instance saw, never persisted: only `record` is ever written.
     account: Account,
+    /// Ephemeral per-attempt secret exported as `COMPILE_QUEUE_TOKEN`, kept in memory only.
+    worker_token: Option<String>,
 }
 impl Running {
     fn execution_class(&self) -> ExecutionClass {
@@ -170,6 +173,75 @@ fn restored_lending(id: &str, record: &Value) -> Result<u64, String> {
             .filter(|lending| *lending <= record["memory_bytes"].as_u64().unwrap_or(0))
             .ok_or_else(|| format!("bad running record {id}: lending_bytes"))
     })
+}
+/// Generates a 128-bit random hex token for one compile worker attempt (kept in memory only).
+fn generate_worker_token() -> Result<String, String> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("cannot generate compile worker token: {e}"))?;
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+/// Constant-time comparison for ephemeral worker tokens.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+/// Whether `peer` is `(target_pid, target_birth)` or a live descendant of it, verified via
+/// `/proc/<pid>/stat` parent + monotonic birth ticks to prevent PID-reuse spoofing.
+fn is_descendant_of(peer: crate::procs::Process, target_pid: u32, target_birth: u64) -> bool {
+    const MAX_DEPTH: usize = 64;
+    if peer.pid == target_pid {
+        return peer.birth == target_birth;
+    }
+    let mut current_pid = peer.pid;
+    let mut current_birth = peer.birth;
+    let mut seen = BTreeSet::new();
+    for _ in 0..MAX_DEPTH {
+        if !seen.insert(current_pid) {
+            return false;
+        }
+        let Some((ppid, birth)) = crate::procs::parent_and_birth(current_pid) else {
+            return false;
+        };
+        if birth != current_birth || ppid == 0 || ppid == current_pid {
+            return false;
+        }
+        let Some(parent_birth) = crate::procs::started(ppid) else {
+            return false;
+        };
+        if parent_birth > current_birth {
+            return false;
+        }
+        if ppid == target_pid {
+            return parent_birth == target_birth;
+        }
+        current_pid = ppid;
+        current_birth = parent_birth;
+    }
+    false
+}
+/// Component-wise check that `peer_cgroup` (`0::` path from `/proc/<pid>/cgroup`) resides inside
+/// `root/job-<job_id>` (exact cell or child subgroup, never a sibling prefix like `job-10` for `job-1`).
+fn cgroup_inside_cell(root: &std::path::Path, job_id: &str, peer_cgroup: &str) -> bool {
+    let expected_cell = root.join(format!("job-{job_id}"));
+    let peer_path = std::path::Path::new("/sys/fs/cgroup")
+        .join(peer_cgroup.trim_start_matches('/'));
+    peer_path.starts_with(&expected_cell)
 }
 struct Admission<'a> {
     sample: &'a Snapshot,
@@ -547,6 +619,7 @@ impl Engine {
                         exit: None,
                         samples: Samples::default(),
                         account: Account::restored(),
+                        worker_token: None,
                     },
                 );
             }
@@ -2048,8 +2121,69 @@ impl Engine {
             "cancel" => self.cancel(&request).await,
             "compile_offload" => self.compile_offload(&request, peer).await,
             "compile_resize" => self.compile_resize(&request).await,
+            "verify_worker" => self.verify_worker(&request, peer),
             _ => Err("unknown compiler operation".into()),
         }
+    }
+    /// Verifies that the socket peer is an admitted running compile worker (or one of its descendants)
+    /// for `job_id`, checking running state, compile execution class, constant-time per-attempt token
+    /// (when held in memory), kernel `SO_PEERPIDFD` PID+birth lineage, and memory cgroup containment.
+    fn verify_worker(&self, request: &Value, peer: &Peer) -> Result<Value, String> {
+        let contained = self.containment.caps();
+        let deny = |job_id: &str, reason: &str| {
+            Ok(json!({
+                "verified": false,
+                "job_id": job_id,
+                "contained": contained,
+                "reason": reason,
+            }))
+        };
+        let Some(job_id) = request["job_id"].as_str().filter(|s| !s.is_empty()) else {
+            return deny("", "missing job_id");
+        };
+        let Some(running) = self.running.get(job_id) else {
+            return deny(job_id, "job is not running");
+        };
+        if !running.is_compile() {
+            return deny(job_id, "job is not a compile worker");
+        }
+        let Some(target_pid) = running.record["pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+        else {
+            return deny(job_id, "running job has no recorded pid");
+        };
+        let Some(target_birth) = running.record["start_ticks"].as_u64() else {
+            return deny(job_id, "running job has no recorded start_ticks");
+        };
+        if let Some(expected) = running.worker_token.as_deref() {
+            let Some(provided) = request["token"].as_str() else {
+                return deny(job_id, "missing worker token");
+            };
+            if !constant_time_eq(provided, expected) {
+                return deny(job_id, "worker token mismatch");
+            }
+        }
+        let Ok(peer_proc) = peer.process() else {
+            return deny(job_id, "unverified peer process");
+        };
+        if !is_descendant_of(peer_proc, target_pid, target_birth) {
+            return deny(job_id, "peer is not the compile worker or a descendant");
+        }
+        if let Some(root) = self.containment.root() {
+            let Ok(peer_cgroup) = peer_proc.cgroup() else {
+                return deny(job_id, "cannot read peer cgroup");
+            };
+            if !cgroup_inside_cell(root, job_id, &peer_cgroup) {
+                return deny(job_id, "peer outside job memory cgroup");
+            }
+        }
+        Ok(json!({
+            "verified": true,
+            "job_id": job_id,
+            "contained": contained,
+            "peer_pid": peer_proc.pid,
+        }))
     }
     /// Marks or clears remote-offload parking on a running compile job.
     /// While parked (`active: true`), the job releases its pinned local CPU core and settles its
@@ -3282,6 +3416,8 @@ impl Engine {
                 "LISTEN_FDS",
                 "LISTEN_PID",
                 "LISTEN_FDNAMES",
+                "COMPILE_QUEUE_JOB",
+                "COMPILE_QUEUE_TOKEN",
             ] {
                 command.env_remove(name);
             }
@@ -3353,6 +3489,7 @@ impl Engine {
                         awaiting_exit: false,
                         samples: Samples::default(),
                         account: Account::restored(),
+                        worker_token: None,
                     },
                 );
                 Ok(true)
@@ -3572,12 +3709,14 @@ impl Engine {
         ] {
             command.env_remove(name);
         }
+        let worker_token = generate_worker_token()?;
         command
             .env("CUDA_VISIBLE_DEVICES", "")
             .env("OMP_NUM_THREADS", "1")
             .env("MKL_NUM_THREADS", "1")
             .env("OPENBLAS_NUM_THREADS", "1")
             .env("COMPILE_QUEUE_JOB", &id)
+            .env("COMPILE_QUEUE_TOKEN", &worker_token)
             .env("COMPILE_QUEUE_GROUP", &group);
         command
             .env("COMPILE_QUEUE_STATE", &self.config.state)
@@ -3650,6 +3789,7 @@ impl Engine {
                         awaiting_exit: false,
                         samples: Samples::default(),
                         account: Account::launched(launched),
+                        worker_token: Some(worker_token),
                     },
                 );
             }
@@ -5614,7 +5754,7 @@ mod tests {
         assert_eq!(health["host_memory"]["protocol"], 1);
         assert_eq!(
             health["capabilities"],
-            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload", "claim_handoff", "host_tasks", "remote_compile_slots", "live_resize"])
+            json!(["peaks", "purpose", "transfer", "preparation_wait", "result_sink", "oom_protection", "host_exclusivity", "expected_memory", "claim_settle", "compile_offload", "claim_handoff", "host_tasks", "remote_compile_slots", "live_resize", "verify_worker"])
         );
         finish_fixture(engine, sample).await;
     }
@@ -10423,5 +10563,237 @@ mod tests {
         assert!(std::fs::read_to_string(&rw_log).unwrap().contains("RW_STARTED"));
         replays(&engine);
         finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn verify_worker_authenticates_compile_worker_tree_and_rejects_spoofs_and_non_compile_jobs() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        cores(&mut sample, 4);
+        sample.available = 20 * GIB;
+        sample.idle = 3;
+        let state = engine.config.state.clone();
+        let program = std::env::var("PATH")
+            .unwrap()
+            .split(':')
+            .map(|p| PathBuf::from(p).join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let worker_ready = state.join("worker-ready.json");
+        let worker_stop = state.join("worker-stop");
+        let worker_script = r#"import json, os, pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-S', '-c', 'import time\nwhile True: time.sleep(0.05)'])
+try:
+    pathlib.Path(sys.argv[1]).write_text(json.dumps({
+        'pid': os.getpid(),
+        'child_pid': child.pid,
+        'job': os.environ.get('COMPILE_QUEUE_JOB'),
+        'token': os.environ.get('COMPILE_QUEUE_TOKEN'),
+    }))
+    while not pathlib.Path(sys.argv[2]).exists():
+        time.sleep(0.01)
+finally:
+    child.terminate()
+    child.wait(timeout=5)
+"#;
+        let host_ready = state.join("host-ready.json");
+        let host_stop = state.join("host-stop");
+        let host_script = r#"import json, os, pathlib, sys, time
+pathlib.Path(sys.argv[1]).write_text(json.dumps({
+    'pid': os.getpid(),
+    'job': os.environ.get('COMPILE_QUEUE_JOB'),
+    'token': os.environ.get('COMPILE_QUEUE_TOKEN'),
+}))
+while not pathlib.Path(sys.argv[2]).exists():
+    time.sleep(0.01)
+"#;
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "verify-party",
+                "group": {
+                    "group_id": "verify-group",
+                    "jobs": [
+                        {
+                            "job_id": "real-compile",
+                            "argv": [program, "-S", "-c", worker_script, worker_ready, worker_stop],
+                            "cwd": state,
+                            "memory_bytes": GIB,
+                            "expected_runtime_secs": 60
+                        },
+                        {
+                            "job_id": "real-host",
+                            "argv": [program, "-S", "-c", host_script, host_ready, host_stop],
+                            "cwd": state,
+                            "memory_bytes": 256 * MIB,
+                            "execution_class": "host",
+                            "env": {
+                                "COMPILE_QUEUE_JOB": "spoofed-host-job",
+                                "COMPILE_QUEUE_TOKEN": "spoofed-host-token"
+                            }
+                        }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        for _ in 0..300 {
+            if worker_ready.exists() && host_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(worker_ready.exists(), "compile worker should have started");
+        assert!(host_ready.exists(), "host job should have started");
+
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(&worker_ready).unwrap()).unwrap();
+        let worker_pid = info["pid"].as_u64().unwrap() as u32;
+        let child_pid = info["child_pid"].as_u64().unwrap() as u32;
+        let token = info["token"].as_str().unwrap().to_owned();
+        assert_eq!(info["job"].as_str(), Some("real-compile"));
+        assert_eq!(token.len(), 32);
+
+        // Token must never be persisted to disk in running/<job_id>.json.
+        let persisted = std::fs::read_to_string(state.join("running").join("real-compile.json")).unwrap();
+        assert!(!persisted.contains(&token), "worker token must stay in memory only");
+
+        // Host job must have COMPILE_QUEUE_JOB and COMPILE_QUEUE_TOKEN stripped.
+        let host_info: Value = serde_json::from_str(&std::fs::read_to_string(&host_ready).unwrap()).unwrap();
+        let host_pid = host_info["pid"].as_u64().unwrap() as u32;
+        assert!(host_info["job"].is_null(), "host job must not inherit COMPILE_QUEUE_JOB: {host_info}");
+        assert!(host_info["token"].is_null(), "host job must not inherit COMPILE_QUEUE_TOKEN: {host_info}");
+
+        // 1. Genuine compile worker verifies true.
+        let ok_self = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": token}),
+                Peer::opened(worker_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_self["verified"], json!(true), "{ok_self}");
+        assert_eq!(ok_self["peer_pid"], json!(worker_pid), "{ok_self}");
+
+        // 2. Child subprocess of compile worker verifies true.
+        let ok_child = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": token}),
+                Peer::opened(child_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_child["verified"], json!(true), "{ok_child}");
+        assert_eq!(ok_child["peer_pid"], json!(child_pid), "{ok_child}");
+
+        // 3. Spoofed COMPILE_QUEUE_JOB=1 fails.
+        let spoof_job = engine
+            .requested(json!({"protocol": 1, "op": "verify_worker", "job_id": "1"}))
+            .await
+            .unwrap();
+        assert_eq!(spoof_job["verified"], json!(false), "{spoof_job}");
+        assert_eq!(spoof_job["reason"], json!("job is not running"));
+
+        // 4. Genuine worker with missing or wrong token fails without leaking expected token.
+        let missing_tok = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile"}),
+                Peer::opened(worker_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_tok["verified"], json!(false), "{missing_tok}");
+        assert_eq!(missing_tok["reason"], json!("missing worker token"));
+        assert!(!missing_tok.to_string().contains(&token));
+
+        let wrong_tok = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": "00000000000000000000000000000000"}),
+                Peer::opened(worker_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok["verified"], json!(false), "{wrong_tok}");
+        assert_eq!(wrong_tok["reason"], json!("worker token mismatch"));
+        assert!(!wrong_tok.to_string().contains(&token));
+
+        // 5. Unrelated process (the test runner itself) with real job_id + real token fails PID lineage.
+        let stolen_tok = engine
+            .requested(json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": token}))
+            .await
+            .unwrap();
+        assert_eq!(stolen_tok["verified"], json!(false), "{stolen_tok}");
+        assert_eq!(stolen_tok["reason"], json!("peer is not the compile worker or a descendant"));
+
+        // 6. Non-compile Host job fails even from its own peer.
+        let host_denied = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-host"}),
+                Peer::opened(host_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(host_denied["verified"], json!(false), "{host_denied}");
+        assert_eq!(host_denied["reason"], json!("job is not a compile worker"));
+
+        // 7. After daemon restart (worker_token cleared to None), genuine worker still passes via SO_PEERPIDFD lineage,
+        //    while an unrelated process still fails.
+        engine.running.get_mut("real-compile").unwrap().worker_token = None;
+        let post_restart_ok = engine
+            .requested((
+                json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": token}),
+                Peer::opened(worker_pid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(post_restart_ok["verified"], json!(true), "{post_restart_ok}");
+        let post_restart_spoof = engine
+            .requested(json!({"protocol": 1, "op": "verify_worker", "job_id": "real-compile", "token": token}))
+            .await
+            .unwrap();
+        assert_eq!(post_restart_spoof["verified"], json!(false), "{post_restart_spoof}");
+
+        std::fs::write(&worker_stop, b"done").unwrap();
+        std::fs::write(&host_stop, b"done").unwrap();
+        for _ in 0..300 {
+            engine.tick(sample.clone()).await.unwrap();
+            if engine.progress.complete("verify-group") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(engine.progress.complete("verify-group"));
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[test]
+    fn verify_worker_helpers_enforce_cgroup_boundaries_and_constant_time_token_eq() {
+        let root = std::path::Path::new(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/doggy-compile.service",
+        );
+        assert!(cgroup_inside_cell(
+            root,
+            "job1",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/doggy-compile.service/job-job1",
+        ));
+        assert!(cgroup_inside_cell(
+            root,
+            "job1",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/doggy-compile.service/job-job1/sub",
+        ));
+        assert!(!cgroup_inside_cell(
+            root,
+            "job1",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/doggy-compile.service/job-job10",
+        ));
+        assert!(!cgroup_inside_cell(
+            root,
+            "job1",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-agents.slice",
+        ));
+        assert!(constant_time_eq("abcdef0123456789", "abcdef0123456789"));
+        assert!(!constant_time_eq("abcdef0123456789", "abcdef0123456788"));
+        assert!(!constant_time_eq("short", "longer"));
     }
 }

@@ -2112,6 +2112,85 @@ os.execv(mux_bin, [mux_bin, 'serve', '--state-dir', state_dir, '--gpu-socket', g
                 srv.close()
             accept_thread.join(timeout=3)
 
+    def test_verify_compile_worker_authenticates_admitted_workers_and_rejects_spoofs(self):
+        """Admitted compile workers and their children verify true; spoofed env vars and unrelated peers fail closed."""
+        self.assertIn('verify_worker', self.queue.health()['capabilities'])
+        # Spoofed COMPILE_QUEUE_JOB=1 in this non-worker process must fail closed.
+        self.assertFalse(self.api.verify_compile_worker(state_dir=str(self.state), job_id='1'))
+        denied = self.queue.verify_worker('1')
+        self.assertFalse(denied['verified'])
+        self.assertEqual(denied['reason'], 'job is not running')
+        # Unreachable state_dir fails closed without raising.
+        self.assertFalse(self.api.verify_compile_worker(
+            state_dir=str(self.directory / 'no-such-state'), job_id='1', timeout=0.2,
+        ))
+
+        ready_path = self.directory / 'worker-verify-ready.json'
+        done_path = self.directory / 'worker-verify-done'
+        out_path = self.directory / 'worker-verify-out.json'
+        py_root = str(ROOT / 'python')
+        child_code = (
+            BOOTSTRAP
+            + f"import sys; sys.path.insert(0, {py_root!r}); import gpu_queue\n"
+            + "print('CHILD_OK' if gpu_queue.verify_compile_worker() else 'CHILD_NO')\n"
+        )
+        worker_code = (
+            BOOTSTRAP
+            + "import json, os, pathlib, subprocess, sys, time\n"
+            + f"sys.path.insert(0, {py_root!r})\n"
+            + "import gpu_queue\n"
+            + "self_ok = gpu_queue.verify_compile_worker()\n"
+            + "wrong_tok = gpu_queue.verify_compile_worker(token='0' * 32)\n"
+            + "missing_tok = gpu_queue.CompilerQueue(state_dir=os.environ['COMPILE_QUEUE_STATE']).verify_worker("
+            + "os.environ['COMPILE_QUEUE_JOB'])\n"
+            + f"child_script = {child_code!r}\n"
+            + "child = subprocess.run([sys.executable, '-S', '-c', child_script, 'ignored', sys.argv[2]],"
+            + " capture_output=True, text=True, check=True)\n"
+            + f"pathlib.Path({str(ready_path)!r}).write_text(json.dumps({{'job': os.environ['COMPILE_QUEUE_JOB'], "
+            + "'token': os.environ['COMPILE_QUEUE_TOKEN']}))\n"
+            + f"while not pathlib.Path({str(done_path)!r}).exists(): time.sleep(0.01)\n"
+            + f"pathlib.Path({str(out_path)!r}).write_text(json.dumps({{'self_ok': self_ok, 'wrong_tok': wrong_tok, "
+            + "'missing_tok_verified': missing_tok['verified'], 'child_out': child.stdout.strip()}))\n"
+        )
+        job = self.api.CompileJob(
+            'verified-worker',
+            [sys.executable, '-S', '-c', worker_code, 'ignored', str(EXTENSION)],
+            str(self.directory),
+            expected_runtime_secs=60,
+        )
+        self.queue.submit(self.api.CompileGroup('verify-worker-group', [job]))
+        deadline = time.monotonic() + 15
+        while not ready_path.exists():
+            cur = self.queue.status('verify-worker-group')
+            if cur.complete or time.monotonic() > deadline:
+                log_file = self.state / 'logs' / 'verified-worker.log'
+                log_text = log_file.read_text(encoding='utf-8', errors='replace') if log_file.exists() else '<no log>'
+                self.fail(
+                    f'worker never became ready; jobs={[j.to_json() for j in cur.jobs]}; log:\n{log_text}'
+                )
+            time.sleep(0.02)
+        leaked = json.loads(ready_path.read_text(encoding='utf-8'))
+        self.assertEqual(leaked['job'], 'verified-worker')
+        self.assertEqual(len(leaked['token']), 32)
+        # Token must not be persisted in running/<job_id>.json.
+        running_json = (self.state / 'running' / 'verified-worker.json').read_text(encoding='utf-8')
+        self.assertNotIn(leaked['token'], running_json)
+        # Even with the live worker's exact job_id and token, this unrelated process is rejected via SO_PEERPIDFD lineage.
+        self.assertFalse(self.api.verify_compile_worker(
+            state_dir=str(self.state), job_id=leaked['job'], token=leaked['token'],
+        ))
+        stolen = self.queue.verify_worker(leaked['job'], token=leaked['token'])
+        self.assertFalse(stolen['verified'])
+        self.assertEqual(stolen['reason'], 'peer is not the compile worker or a descendant')
+        done_path.write_text('go', encoding='utf-8')
+        status = self.queue.wait('verify-worker-group', self.token())
+        self.assertTrue(status.successful)
+        outcome = json.loads(out_path.read_text(encoding='utf-8'))
+        self.assertTrue(outcome['self_ok'])
+        self.assertFalse(outcome['wrong_tok'])
+        self.assertFalse(outcome['missing_tok_verified'])
+        self.assertEqual(outcome['child_out'], 'CHILD_OK')
+
 
 if __name__ == '__main__':
     unittest.main()

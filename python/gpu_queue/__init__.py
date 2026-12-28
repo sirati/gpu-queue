@@ -8,6 +8,7 @@ from ._native import (
     Lease, Place, PlaceHandover, PlaceLost, PlaceWaiter, acquire_place, cancel_pending_work,
     cancel_restart, card_snapshot, claim_pending_work, defer_work, inherited_place,
     notify_on_complete, pending_work, place_handover, prepare_restart, transfer_place,
+    verify_compile_worker,
 )
 from .restart import (
     CHECKPOINT_DIR_ENV,
@@ -36,5 +37,5 @@ __all__ = [
     'acquire_place', 'cancel_pending_work', 'cancel_restart', 'card_snapshot', 'claim_pending_work',
     'defer_work', 'inherited_place', 'load_torch_restart_checkpoint', 'notify_on_complete',
     'pending_restart_checkpoint', 'pending_work', 'place_handover', 'prepare_restart',
-    'save_torch_restart_checkpoint', 'transfer_place',
+    'save_torch_restart_checkpoint', 'transfer_place', 'verify_compile_worker',
 ]

@@ -825,7 +825,69 @@ impl PythonQueue {
         })?;
         json_object(py, value)
     }
+    /// Verifies with the compile service that this process is an admitted running compile worker
+    /// for `job_id` (authenticated via kernel `SO_PEERPIDFD`, PID lineage, per-attempt token, and cgroup cell).
+    #[pyo3(signature=(job_id, *, token=None))]
+    fn verify_worker(
+        &self,
+        py: Python<'_>,
+        job_id: &str,
+        token: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let rt = runtime()?;
+        let value = py.detach(|| {
+            rt.block_on(answered(
+                self.client.verify_worker(job_id, token, self.deadline()),
+            ))
+        })?;
+        json_object(py, value)
+    }
 }
+
+/// Fail-closed check proving this process is an admitted compile worker of `doggy-compile.service`.
+/// Reads `COMPILE_QUEUE_JOB`, `COMPILE_QUEUE_TOKEN`, and `COMPILE_QUEUE_STATE` when omitted.
+/// Returns `False` if any required variable is missing, the service is unreachable, or the service
+/// rejects the peer's kernel identity, PID lineage, cgroup cell, or per-attempt token.
+#[pyfunction]
+#[pyo3(signature=(*, state_dir=None, job_id=None, token=None, timeout=5.0))]
+fn verify_compile_worker(
+    py: Python<'_>,
+    state_dir: Option<String>,
+    job_id: Option<String>,
+    token: Option<String>,
+    timeout: f64,
+) -> PyResult<bool> {
+    let limit = seconds(timeout)?;
+    let job_id = match job_id.or_else(|| std::env::var("COMPILE_QUEUE_JOB").ok()) {
+        Some(id) if !id.is_empty() => id,
+        _ => return Ok(false),
+    };
+    let token = token.or_else(|| std::env::var("COMPILE_QUEUE_TOKEN").ok());
+    let state = state_dir
+        .or_else(|| {
+            std::env::var("COMPILE_QUEUE_STATE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .map_or_else(super::default_state, std::path::PathBuf::from);
+    let Ok(client) = Client::new(&state) else {
+        return Ok(false);
+    };
+    let rt = runtime()?;
+    let verified = py.detach(|| {
+        rt.block_on(async {
+            match client
+                .verify_worker(&job_id, token.as_deref(), Deadline::after(limit))
+                .await
+            {
+                Ok(value) => value["verified"].as_bool().unwrap_or(false),
+                Err(_) => false,
+            }
+        })
+    });
+    Ok(verified)
+}
+
 pub fn register(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonJob>()?;
     module.add_class::<PythonGroup>()?;
@@ -836,6 +898,7 @@ pub fn register(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonStatus>()?;
     module.add_class::<PythonQueue>()?;
     module.add_class::<PythonCancel>()?;
+    module.add_function(wrap_pyfunction!(verify_compile_worker, module)?)?;
     super::memory_python::register(module)?;
     module.add("CompilationFailed", py.get_type::<CompilationFailed>())?;
     Ok(())

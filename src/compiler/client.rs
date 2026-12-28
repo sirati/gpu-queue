@@ -442,6 +442,20 @@ impl Client {
         request["op"] = json!("compile_resize");
         self.request(request, deadline).await
     }
+    /// Verifies with the compile service that this caller (authenticated by the kernel via `SO_PEERPIDFD`,
+    /// PID lineage, per-attempt token, and cgroup cell) is an admitted running compile worker for `job_id`.
+    pub async fn verify_worker(
+        &self,
+        job_id: &str,
+        token: Option<&str>,
+        deadline: Deadline,
+    ) -> Result<Value, Failure> {
+        self.request(
+            json!({"op": "verify_worker", "job_id": job_id, "token": token}),
+            deadline,
+        )
+        .await
+    }
 }
 
 /// The synchronous facade: runs `work` on a native thread of its own, with a runtime of its own, and returns

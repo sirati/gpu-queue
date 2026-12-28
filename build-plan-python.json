@@ -10,6 +10,7 @@
     "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
     "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
     "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
+    "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0",
     "path+file:///home/sirati/devel/rust/gpu-queue#gpu-arbiter@0.1.0"
   ],
   "workspaceMembers": {
@@ -17,9 +18,9 @@
     "gpu-switch-provider": "path+file:///home/sirati/devel/rust/gpu-queue/crates/gpu-switch-provider#0.1.0"
   },
   "cargoLockHash": "3a2fbf29887f247b63cc95b599ea267ad12333572c2a2c6b2be8a208ec8c1e1c",
-  "inputsHash": "6710286f3c41266d0c1de768084f39e31d43ab4aeb808744c5dd54a376551a6d",
+  "inputsHash": "23d454e9521e704c7359125d1d10631a764880bd004c20df3e802d148097a943",
   "manifestHashes": {
-    "Cargo.toml": "dd0dbf507a9584a7a5e6542efdf4c0972a11a184fd187141cc19d66bc4561770",
+    "Cargo.toml": "e5b5afca9171699e7cbdd680309f9bc7eb2b24898533879375efa581d2bfd177",
     "crates/gpu-switch-provider/Cargo.toml": "7117f06a4e77138dbbf0a60498d107cf4ce5d304f902ed638017bfa4a74ff763",
     "crates/nvml-mock/Cargo.toml": "b575b245569366171106a02b03320b2b4fc47799f5db17695addcf375d669635"
   },
@@ -136,6 +137,10 @@
         {
           "name": "ninfer-relay",
           "path": "src/bin/ninfer-relay.rs"
+        },
+        {
+          "name": "nix-build-tracker",
+          "path": "src/bin/nix-build-tracker.rs"
         }
       ],
       "procMacro": false,

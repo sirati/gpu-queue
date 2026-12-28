@@ -707,6 +707,11 @@ fn lineage(pid: u32) -> Option<(u32, u64)> {
     stat(pid).ok()
 }
 
+/// The parent pid and kernel start ticks of `pid`, read together from `/proc/<pid>/stat`.
+pub fn parent_and_birth(pid: u32) -> Option<(u32, u64)> {
+    lineage(pid)
+}
+
 pub fn parent(pid: u32) -> Option<u32> {
     lineage(pid).map(|(parent, _)| parent)
 }
