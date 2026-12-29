@@ -925,6 +925,17 @@ pub struct LeaseRequest {
     /// See `JobSpec::work_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Optional command to re-run this job via `gpu-run resume` if `prepare-restart` suspends it
+    /// while queued or if it exits `RESTART_EXIT` (77) while running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_cmd: Vec<String>,
+    /// Working directory for `resume_cmd` when saved to durable `pending_work.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// True when `resume_cmd` acquires its own `gpu_queue.Lease` / `PlaceWaiter` and must be
+    /// spawned directly by `gpu-run resume` without an outer `gpu-run submit` runner wrapper.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_leased: bool,
 }
 
 /// Client -> daemon commands inside a `place_mux` session.
@@ -2311,6 +2322,10 @@ pub struct DeferWorkRequest {
     pub resume_meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_thread: Option<String>,
+    /// When true, `gpu-run resume` spawns `cmd` directly detached instead of wrapping it in
+    /// `gpu-run submit`, avoiding self-deadlock for scripts that acquire their own `gpu_queue.Lease`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_leased: bool,
 }
 
 /// Payload for `Request::ReportCheckpoint` / `RunnerReport::Checkpoint`.
@@ -2326,6 +2341,10 @@ pub struct CheckpointReport {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_meta: Option<serde_json::Value>,
+    /// When true, `gpu-run resume` spawns `resume_cmd` directly detached instead of wrapping it in
+    /// `gpu-run submit`, avoiding self-deadlock for scripts that acquire their own `gpu_queue.Lease`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_leased: bool,
 }
 
 /// Viewer-facing representation of one disk-backed pending/deferred/checkpointed work item.
@@ -2355,6 +2374,8 @@ pub struct PendingWorkView {
     pub updated_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_leased: bool,
 }
 
 /// Live status of an active `gpu-run prepare-restart` drain.

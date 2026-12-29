@@ -1124,6 +1124,8 @@ struct NewJob<'a> {
     arrival: Arrival,
     /// A place: it prepares only once told.
     prepares: bool,
+    /// True when `cmd` acquires its own `gpu_queue.Lease` / `PlaceWaiter` on `gpu-run resume`.
+    self_leased: bool,
 }
 
 fn new_job(
@@ -1143,6 +1145,7 @@ fn new_job(
         log_dir,
         arrival,
         prepares,
+        self_leased,
     } = new;
     if !s.sides.contains_key(&side) {
         let prefix = side_prefix(s, side);
@@ -1259,6 +1262,7 @@ fn new_job(
             archived_receipts: 0,
             train_efficiency: Default::default(),
             checkpoint_saved: false,
+            self_leased,
             cached_terminal_json: None,
         },
     );
@@ -1551,9 +1555,12 @@ fn continue_yielded_job(
 ) -> u64 {
     let NewJob {
         spec,
+        cmd,
         label,
         group,
+        cwd,
         prepares,
+        self_leased,
         ..
     } = new;
     let share = spec.share.clone().unwrap_or_else(|| side.pool());
@@ -1588,6 +1595,13 @@ fn continue_yielded_job(
         job.pending_alerts.clear();
     }
     job.spec = spec;
+    if !cmd.is_empty() {
+        job.cmd = cmd;
+    }
+    if !cwd.is_empty() {
+        job.cwd = cwd;
+    }
+    job.self_leased = self_leased;
     job.share = share;
     job.group = group;
     job.lease = lease;
@@ -1835,6 +1849,7 @@ async fn runner_session(
         log_dir: Some(&log_dir),
         arrival: Arrival::Fresh,
         prepares: false,
+        self_leased: false,
     };
     let created = d.update(|s| {
         if resume.is_none() && s.restart_drain.is_some() {
@@ -2043,6 +2058,9 @@ async fn lease_session(
         notify_on_complete,
         notify_message,
         work_id,
+        resume_cmd,
+        cwd,
+        self_leased,
     } = request;
     if let Err(err) = crate::protocol::validate_shutdown_grace(shutdown_grace_secs) {
         let _ = write_lease(&mut w, &Reply::error(err)).await;
@@ -2103,16 +2121,17 @@ async fn lease_session(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let new = NewJob {
         spec,
-        cmd: Vec::new(),
+        cmd: resume_cmd,
         label,
         group,
-        cwd: String::new(),
+        cwd: cwd.unwrap_or_default(),
         log_dir: None,
         arrival: match requeued {
             true => Arrival::Requeued,
             false => Arrival::Fresh,
         },
         prepares,
+        self_leased,
     };
     let lineage = crate::agent_detect::capture_supervisor_lineage(peer_pid);
     let created = d.update(|s| {
@@ -2573,6 +2592,9 @@ async fn place_mux_session(
                                 notify_on_complete,
                                 notify_message,
                                 work_id,
+                                resume_cmd,
+                                cwd,
+                                self_leased,
                             } = request;
                             if let Err(error) =
                                 crate::protocol::validate_shutdown_grace(shutdown_grace_secs)
@@ -2645,16 +2667,17 @@ async fn place_mux_session(
                             });
                             let new = NewJob {
                                 spec,
-                                cmd: Vec::new(),
+                                cmd: resume_cmd,
                                 label,
                                 group,
-                                cwd: String::new(),
+                                cwd: cwd.unwrap_or_default(),
                                 log_dir: None,
                                 arrival: match requeued {
                                     true => Arrival::Requeued,
                                     false => Arrival::Fresh,
                                 },
                                 prepares,
+                                self_leased,
                             };
                             let conn = Conn::MuxClient {
                                 client_id: client_id.clone(),
@@ -3575,6 +3598,7 @@ pub(crate) mod tests {
                     log_dir: None,
                     arrival: Arrival::Fresh,
                     prepares: false,
+                    self_leased: false,
                 },
             )
         });
@@ -3606,6 +3630,7 @@ pub(crate) mod tests {
                     log_dir: None,
                     arrival: Arrival::Fresh,
                     prepares,
+                    self_leased: false,
                 },
             )
         });
@@ -3679,6 +3704,7 @@ pub(crate) mod tests {
             log_dir: None,
             arrival: Arrival::Fresh,
             prepares: true,
+            self_leased: false,
         };
         let conn = || Conn::Client(mpsc::unbounded_channel().0);
         let previous = successor
@@ -3720,6 +3746,7 @@ pub(crate) mod tests {
             log_dir: None,
             arrival: Arrival::Fresh,
             prepares: true,
+            self_leased: false,
         };
         let conn = || Conn::Client(mpsc::unbounded_channel().0);
         let again = successor
@@ -3805,6 +3832,7 @@ pub(crate) mod tests {
                         log_dir: None,
                         arrival: Arrival::Fresh,
                         prepares: false,
+                        self_leased: false,
                     },
                     &resume,
                 )
@@ -4279,6 +4307,7 @@ mod cooperative_continuation_tests {
             log_dir: None,
             arrival: Arrival::Fresh,
             prepares: false,
+            self_leased: false,
         }
     }
 
@@ -4350,6 +4379,7 @@ mod cooperative_continuation_tests {
                     log_dir: None,
                     arrival: Arrival::Fresh,
                     prepares: false,
+                    self_leased: false,
                 },
             );
 
@@ -4471,6 +4501,7 @@ mod cooperative_continuation_tests {
                     log_dir: None,
                     arrival: Arrival::Fresh,
                     prepares: false,
+                    self_leased: false,
                 },
             );
             {
@@ -4493,6 +4524,7 @@ mod cooperative_continuation_tests {
                 log_dir: None,
                 arrival: Arrival::Fresh,
                 prepares: false,
+                self_leased: false,
             };
             assert_eq!(
                 find_yielded_continuation(s, SIDE, &[(4002, 41), (4000, 39)], &sibling_unlabeled, None)

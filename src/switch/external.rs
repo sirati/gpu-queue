@@ -2909,6 +2909,37 @@ pub fn notify_job_signal(
             handle: handle.to_string(),
             signal,
             reason: reason.to_string(),
+            restart: false,
+            grace_secs: None,
+            deadline_unix: None,
+            checkpoint_dir: None,
+        });
+    }
+}
+
+/// Pushes a host `prepare-restart` signal to an external GPU provider with explicit wire-additive
+/// restart metadata (`restart: true`, `grace_secs`, `deadline_unix`, `checkpoint_dir`) while keeping
+/// `signal: ExternalJobSignal::Yield` + `"prepare-restart: ..."` for backward compatibility with
+/// un-updated providers.
+pub fn notify_job_restart_signal(
+    s: &mut State,
+    gpu_id: &str,
+    handle: &str,
+    reason: &str,
+    grace_secs: f64,
+    deadline_unix: f64,
+    checkpoint_dir: Option<String>,
+) {
+    if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
+        gpu.send_or_buffer(ProviderEvent::JobSignal {
+            gpu_id: gpu_id.to_string(),
+            handle: handle.to_string(),
+            signal: ExternalJobSignal::Yield,
+            reason: format!("prepare-restart: {reason}"),
+            restart: true,
+            grace_secs: Some(grace_secs),
+            deadline_unix: Some(deadline_unix),
+            checkpoint_dir,
         });
     }
 }
@@ -3483,6 +3514,7 @@ mod tests {
             archived_receipts: 0,
             train_efficiency: Default::default(),
             checkpoint_saved: false,
+            self_leased: false,
             cached_terminal_json: None,
             conn: Conn::Detached {
                 until: std::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -3666,6 +3698,7 @@ mod tests {
             archived_receipts: 0,
             train_efficiency: Default::default(),
             checkpoint_saved: false,
+            self_leased: false,
             cached_terminal_json: None,
             conn: Conn::Detached {
                 until: t_now + Duration::from_secs(60),
@@ -4946,6 +4979,10 @@ mod tests {
                     handle: running_handle.clone(),
                     signal: ExternalJobSignal::Cancel,
                     reason: "cancelled while detached".into(),
+                    restart: false,
+                    grace_secs: None,
+                    deadline_unix: None,
+                    checkpoint_dir: None,
                 }
             );
             assert_eq!(
@@ -5500,6 +5537,7 @@ mod tests {
             archived_receipts: 0,
             train_efficiency: Default::default(),
             checkpoint_saved: false,
+            self_leased: false,
             cached_terminal_json: None,
             conn: Conn::Detached {
                 until: Instant::now() + Duration::from_secs(60),

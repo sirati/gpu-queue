@@ -244,6 +244,9 @@ pub struct Job {
     pub train_efficiency: super::poller::TrainEfficiencyWindow,
     /// True once this job recorded a durable checkpoint to disk (`ReportCheckpoint` / restart suspend).
     pub checkpoint_saved: bool,
+    /// True when this job's `cmd` acquires its own `gpu_queue.Lease` / `PlaceWaiter` and must be
+    /// spawned directly on `gpu-run resume` without an outer `gpu-run submit` wrapper.
+    pub self_leased: bool,
     /// Cached serialized `OwnJob` JSON once terminal (ephemeral; invalidated on state/title change).
     pub cached_terminal_json: Option<TerminalJsonCache>,
 }

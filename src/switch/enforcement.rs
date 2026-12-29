@@ -88,7 +88,13 @@ pub fn signal_restart(
     reason: &str,
     checkpoint_dir: Option<String>,
 ) {
-    let tail = secs(d.config.sigterm_to_sigkill_secs);
+    // Give SIGTERM-only checkpoint handlers at least 30s in production while keeping fast test configs intact.
+    let tail_secs = if d.config.sigterm_to_sigkill_secs >= 1.0 {
+        d.config.sigterm_to_sigkill_secs.max(30.0)
+    } else {
+        d.config.sigterm_to_sigkill_secs
+    };
+    let tail = secs(tail_secs);
     let deadline = now_unix() + grace.as_secs_f64();
     job.end_reason.get_or_insert((
         JobState::Yielded,

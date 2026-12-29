@@ -319,6 +319,9 @@ fn place_mux_transfers_resumes_fd_neg_one_and_cancels_untransferred_on_disconnec
         notify_on_complete: false,
         notify_message: None,
         work_id: None,
+        resume_cmd: Vec::new(),
+        cwd: None,
+        self_leased: false,
     };
 
     let added1 = mux.add("p1".into(), req("mux-p1")).unwrap();
@@ -649,6 +652,9 @@ fn place_mux_fd_stays_registered_in_caller_epoll_across_gpu_switch_restart() {
                 notify_on_complete: false,
                 notify_message: None,
                 work_id: None,
+                resume_cmd: Vec::new(),
+                cwd: None,
+                self_leased: false,
             },
         )
         .unwrap();

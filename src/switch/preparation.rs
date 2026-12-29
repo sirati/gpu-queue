@@ -3231,6 +3231,7 @@ mod tests {
             archived_receipts: 0,
             train_efficiency: Default::default(),
             checkpoint_saved: false,
+            self_leased: false,
             cached_terminal_json: None,
             conn: Conn::Detached {
                 until: Instant::now() + Duration::from_secs(60),

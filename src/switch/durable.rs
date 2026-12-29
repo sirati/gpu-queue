@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::agent_detect::t3_thread_id;
 use crate::protocol::{
-    now_unix, CheckpointReport, DeferWorkRequest, ExternalJobSignal, JobSpec, JobState,
+    now_unix, CheckpointReport, DeferWorkRequest, JobSpec, JobState,
     NotifyWatchView, PendingWorkOrigin, PendingWorkStatus, PendingWorkView, RestartDrainView,
     RunnerEvent, RESTART_EXIT,
 };
@@ -59,6 +59,8 @@ pub struct PendingWork {
     pub updated_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_leased: bool,
 }
 
 impl PendingWork {
@@ -80,6 +82,7 @@ impl PendingWork {
             saved_at: self.saved_at,
             updated_at: self.updated_at,
             reason: self.reason.clone(),
+            self_leased: self.self_leased,
         }
     }
 
@@ -412,6 +415,7 @@ pub fn defer_work(
         saved_at: now_ts,
         updated_at: now_ts,
         reason: None,
+        self_leased: req.self_leased,
     };
     let view = item.to_view();
     s.durable.items.push(item);
@@ -876,14 +880,14 @@ pub fn on_job_finished(d: &Daemon, s: &mut State, side: Side, job_id: u64) {
     let Some(job_snapshot) = s.job(side, job_id).map(|j| {
         (
             j.handle.clone(),
+            j.label.clone(),
+            j.cmd.clone(),
+            j.cwd.clone(),
+            j.spec.clone(),
             j.state,
             j.exit_code,
-            j.spec.work_id.clone(),
-            j.spec.cluster.clone(),
-            j.spec.notify_on_complete,
-            j.spec.notify_message.clone(),
-            j.spec.agent_id.clone(),
             j.checkpoint_saved,
+            j.self_leased,
             format_job_completion_line(j),
         )
     }) else {
@@ -891,21 +895,26 @@ pub fn on_job_finished(d: &Daemon, s: &mut State, side: Side, job_id: u64) {
     };
     let (
         handle,
+        label,
+        cmd,
+        cwd,
+        mut spec,
         state,
         exit_code,
-        work_id,
-        cluster,
-        notify_on_complete,
-        notify_message,
-        agent_id,
         checkpoint_saved,
+        self_leased,
         summary_line,
     ) = job_snapshot;
+    let work_id = spec.work_id.clone();
+    let cluster = spec.cluster.clone();
+    let notify_on_complete = spec.notify_on_complete;
+    let notify_message = spec.notify_message.clone();
+    let agent_id = spec.agent_id.clone();
 
     let mut durable_changed = false;
     let is_restart_suspend = checkpoint_saved
         || exit_code == Some(RESTART_EXIT)
-        || (s.restart_drain.is_some() && state == JobState::Yielded);
+        || (s.restart_drain.is_some() && state == JobState::Yielded && exit_code != Some(0));
 
     if let Some(ref wid) = work_id {
         if is_restart_suspend {
@@ -932,6 +941,53 @@ pub fn on_job_finished(d: &Daemon, s: &mut State, side: Side, job_id: u64) {
                 durable_changed = true;
             }
         }
+    } else if (checkpoint_saved || exit_code == Some(RESTART_EXIT)) && !cmd.is_empty() {
+        // Auto-persist jobs that saved state to their own checkpoint store and exited RESTART_EXIT (77)
+        // without explicitly writing GPU_QUEUE_RESTART_SAVED_FILE / ReportCheckpoint.
+        let wid = next_work_id(s);
+        let now_ts = now_unix();
+        spec.work_id = Some(wid.clone());
+        let notify_tid = agent_id
+            .as_deref()
+            .and_then(t3_thread_id)
+            .map(str::to_string);
+        let reason = s
+            .restart_drain
+            .as_ref()
+            .map(|r| r.reason.clone())
+            .or_else(|| Some("exited with RESTART_EXIT (77)".into()));
+        s.durable.items.push(PendingWork {
+            work_id: wid.clone(),
+            side,
+            origin: PendingWorkOrigin::RestartSuspended,
+            status: PendingWorkStatus::Saved,
+            label,
+            cmd,
+            cwd,
+            spec,
+            checkpoint_path: None,
+            resume_meta: None,
+            notify_thread: notify_tid,
+            original_handle: Some(handle.clone()),
+            active_job_id: None,
+            ready_gpu: None,
+            notified_ready: false,
+            saved_at: now_ts,
+            updated_at: now_ts,
+            reason,
+            self_leased,
+        });
+        if let Some(job) = s.job_mut(side, job_id) {
+            job.spec.work_id = Some(wid.clone());
+            job.checkpoint_saved = true;
+        }
+        if let Some(drain) = &mut s.restart_drain {
+            if !drain.checkpointed_work_ids.contains(&wid) {
+                drain.checkpointed_work_ids.push(wid.clone());
+            }
+        }
+        eprintln!("gpu-switch: job {handle} exited RESTART_EXIT (77); auto-saved as {wid} for post-restart resume");
+        durable_changed = true;
     }
 
     // Track which `(thread_id)` already got notified by an explicit `NotifyWatch` for this job.
@@ -1030,9 +1086,11 @@ pub fn report_checkpoint(
             job.cmd.clone(),
             job.cwd.clone(),
             job.spec.clone(),
+            job.self_leased,
         )
     };
-    let (handle, label, job_cmd, job_cwd, mut spec) = job_info;
+    let (handle, label, job_cmd, job_cwd, mut spec, job_self_leased) = job_info;
+    let self_leased = report.self_leased || job_self_leased;
     let cmd = if report.resume_cmd.is_empty() {
         job_cmd
     } else {
@@ -1065,6 +1123,7 @@ pub fn report_checkpoint(
             if report.resume_meta.is_some() {
                 existing.resume_meta = report.resume_meta.clone();
             }
+            existing.self_leased = existing.self_leased || self_leased;
             existing.original_handle = Some(handle.clone());
             existing.updated_at = now_ts;
             existing.reason = s
@@ -1099,6 +1158,7 @@ pub fn report_checkpoint(
                     .as_ref()
                     .map(|r| r.reason.clone())
                     .or_else(|| Some("checkpoint saved".into())),
+                self_leased,
             });
             wid
         }
@@ -1128,6 +1188,7 @@ pub fn report_checkpoint(
                 .as_ref()
                 .map(|r| r.reason.clone())
                 .or_else(|| Some("checkpoint saved".into())),
+            self_leased,
         });
         wid
     };
@@ -1203,6 +1264,9 @@ pub fn prepare_restart(
     }
 
     let mut saved_queued_jobs = 0usize;
+    // Per owning T3 thread: (active_handles, saved_queued_summaries, revoked_queued_handles)
+    let mut thread_warnings: BTreeMap<String, (Vec<String>, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
     let queued_keys: Vec<(Side, u64)> = s
         .jobs()
         .filter(|j| j.state == JobState::Queued)
@@ -1210,7 +1274,7 @@ pub fn prepare_restart(
         .collect();
 
     for (side, id) in queued_keys {
-        let Some((handle, label, cmd, cwd, spec, is_lease)) = s.job(side, id).map(|j| {
+        let Some((handle, label, cmd, cwd, spec, is_lease, self_leased)) = s.job(side, id).map(|j| {
             (
                 j.handle.clone(),
                 j.label.clone(),
@@ -1218,6 +1282,7 @@ pub fn prepare_restart(
                 j.cwd.clone(),
                 j.spec.clone(),
                 j.is_lease(),
+                j.self_leased,
             )
         }) else {
             continue;
@@ -1258,6 +1323,7 @@ pub fn prepare_restart(
                     saved_at: now_ts,
                     updated_at: now_ts,
                     reason: Some(reason.clone()),
+                    self_leased,
                 });
             }
             saved_queued_jobs += 1;
@@ -1265,6 +1331,15 @@ pub fn prepare_restart(
         } else {
             None
         };
+
+        if let Some(tid) = spec.agent_id.as_deref().and_then(t3_thread_id) {
+            let entry = thread_warnings.entry(tid.to_string()).or_default();
+            if let Some(ref wid) = saved_wid {
+                entry.1.push(format!("{handle}->{wid}"));
+            } else {
+                entry.2.push(handle.clone());
+            }
+        }
 
         if let Some(job) = s.job_mut(side, id) {
             if let Some(ref wid) = saved_wid {
@@ -1310,16 +1385,30 @@ pub fn prepare_restart(
         .collect();
     let grace_dur = Duration::from_secs_f64(grace);
     for (side, id) in active_keys {
+        if let Some((handle, agent_id)) = s
+            .job(side, id)
+            .map(|j| (j.handle.clone(), j.spec.agent_id.clone()))
+        {
+            if let Some(tid) = agent_id.as_deref().and_then(t3_thread_id) {
+                thread_warnings
+                    .entry(tid.to_string())
+                    .or_default()
+                    .0
+                    .push(handle);
+            }
+        }
         let external = s
             .job(side, id)
             .and_then(|j| j.assigned_gpu.clone().map(|g| (g, j.handle.clone())));
         if let Some((gpu_id, handle)) = external {
-            super::external::notify_job_signal(
+            super::external::notify_job_restart_signal(
                 s,
                 &gpu_id,
                 &handle,
-                ExternalJobSignal::Yield,
-                &format!("prepare-restart: {reason}"),
+                &reason,
+                grace,
+                deadline,
+                checkpoint_dir.clone(),
             );
         }
         if let Some(job) = s.job_mut(side, id) {
@@ -1330,6 +1419,52 @@ pub fn prepare_restart(
                 &reason,
                 checkpoint_dir.clone(),
             );
+        }
+    }
+
+    // Drain/release all registered paid/untrusted external rentals (idle ones tear down immediately
+    // instead of leaking across reboot; busy ones drain once active jobs finish checkpointing).
+    let released_ext_slots = super::rental_gov::release_all_rentals_for_restart(
+        d,
+        s,
+        &reason,
+        grace.ceil().max(1.0) as u64,
+        now_ts,
+    );
+    if released_ext_slots > 0 {
+        eprintln!(
+            "gpu-switch: prepare-restart emitted graceful ReleaseRental across {released_ext_slots} external GPU slot(s)"
+        );
+    }
+
+    // Send one advance-warning T3 notice per owning thread with affected active or queued jobs.
+    for (tid, (active, saved, revoked)) in thread_warnings {
+        let mut parts = Vec::new();
+        if !active.is_empty() {
+            parts.push(format!(
+                "active job(s) signaled to save checkpoints within {grace:.0}s: [{}]",
+                active.join(", ")
+            ));
+        }
+        if !saved.is_empty() {
+            parts.push(format!(
+                "queued job(s) saved to pending_work.json: [{}]",
+                saved.join(", ")
+            ));
+        }
+        if !revoked.is_empty() {
+            parts.push(format!(
+                "queued lease(s) revoked without resume_cmd (re-submit after reboot): [{}]",
+                revoked.join(", ")
+            ));
+        }
+        if !parts.is_empty() {
+            let req_id = format!("gpu-switch:prepare-restart:{}:{tid}", now_ts as u64);
+            let msg = format!(
+                "gpu-switch: host restart drain started ({reason}). {}.",
+                parts.join("; ")
+            );
+            d.t3.send_direct(&tid, req_id, msg);
         }
     }
 

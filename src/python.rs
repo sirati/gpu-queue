@@ -301,7 +301,7 @@ impl PythonLease {
     }
 
     #[new]
-    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
+    #[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, idle_only=false, idle_dwell_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, shutdown_handler=None, independent=false, runtime_dir="", daemon_executable="gpu-switch", nvml="libnvidia-ml.so.1", watchdog="standard", yields="interrupt", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None, resume_cmd=None, cwd=None, self_leased=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -349,6 +349,9 @@ impl PythonLease {
         notify_on_complete: bool,
         notify_message: Option<String>,
         work_id: Option<String>,
+        resume_cmd: Option<Vec<String>>,
+        cwd: Option<String>,
+        self_leased: bool,
     ) -> PyResult<Py<Self>> {
         let (priority, max_priority) = parse_py_priority(priority)?;
         let continue_job = parse_py_continue_job(continue_job)?;
@@ -434,6 +437,15 @@ impl PythonLease {
                     notify_on_complete: notify_on_complete || notify_message.is_some(),
                     notify_message,
                     work_id: default_work_id(work_id),
+                    cwd: cwd.or_else(|| {
+                        resume_cmd.as_ref().filter(|c| !c.is_empty()).and_then(|_| {
+                            std::env::current_dir()
+                                .ok()
+                                .map(|d| d.display().to_string())
+                        })
+                    }),
+                    resume_cmd: resume_cmd.unwrap_or_default(),
+                    self_leased,
                 },
                 native: None,
                 notices: Default::default(),
@@ -778,7 +790,7 @@ impl PythonLease {
 
     /// Report that this active lease wrote a durable restart checkpoint to `checkpoint_path` so
     /// `gpu-switch` records it in `state_dir/pending_work.json` for post-restart resume.
-    #[pyo3(signature = (checkpoint_path, *, resume_cmd=None, cwd=None, metadata=None))]
+    #[pyo3(signature = (checkpoint_path, *, resume_cmd=None, cwd=None, metadata=None, self_leased=false))]
     fn report_checkpoint<'py>(
         &self,
         py: Python<'py>,
@@ -786,6 +798,7 @@ impl PythonLease {
         resume_cmd: Option<Vec<String>>,
         cwd: Option<String>,
         metadata: Option<&Bound<'py, PyAny>>,
+        self_leased: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let native = self
             .native
@@ -816,6 +829,7 @@ impl PythonLease {
             resume_cmd: resume_cmd.unwrap_or_default(),
             cwd,
             resume_meta,
+            self_leased,
         };
         let view = py
             .detach(|| native.report_checkpoint(report))
@@ -1038,7 +1052,7 @@ fn inherited_place(py: Python<'_>, handover: &PythonHandover) -> PyResult<Py<Pyt
 /// Python signals). Intended for multi-wave workers that release host memory between waves and re-enter the GPU
 /// line (e.g. with `requeued=True`) at zero host-memory cost until told to prepare again.
 #[pyfunction]
-#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
+#[pyo3(signature = (*, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, socket="/run/gpu-switch/host.sock", label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None, resume_cmd=None, cwd=None, self_leased=false))]
 #[allow(clippy::too_many_arguments)]
 fn acquire_place(
     py: Python<'_>,
@@ -1082,6 +1096,9 @@ fn acquire_place(
     notify_on_complete: bool,
     notify_message: Option<String>,
     work_id: Option<String>,
+    resume_cmd: Option<Vec<String>>,
+    cwd: Option<String>,
+    self_leased: bool,
 ) -> PyResult<Py<PythonPlace>> {
     let (priority, max_priority) = parse_py_priority(priority)?;
     let continue_job = parse_py_continue_job(continue_job)?;
@@ -1166,6 +1183,15 @@ fn acquire_place(
         notify_on_complete: notify_on_complete || notify_message.is_some(),
         notify_message,
         work_id: default_work_id(work_id),
+        cwd: cwd.or_else(|| {
+            resume_cmd.as_ref().filter(|c| !c.is_empty()).and_then(|_| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|d| d.display().to_string())
+            })
+        }),
+        resume_cmd: resume_cmd.unwrap_or_default(),
+        self_leased,
     };
     let path = PathBuf::from(socket);
     let interruption = Arc::new(Mutex::new(None));
@@ -1381,7 +1407,7 @@ impl PythonPlaceWaiter {
         Ok(waiter)
     }
 
-    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None))]
+    #[pyo3(signature = (client_id, *, mode="exclusive", vram=0, category="other", expected_runtime_secs=None, max_runtime_secs=None, label="", priority=None, group=None, requeued=false, cooperative=false, turn_secs=None, share=None, idle_only=false, idle_dwell_secs=None, prepare_lead_secs=None, host_memory_bytes=None, startup_secs=None, startup_vram=None, exclusive_vram=None, shutdown_grace_secs=30.0, watchdog="standard", agent=None, kernel_name=None, measurement_cell=None, experiment_name=None, iteration_name=None, model_name=None, purpose=None, git_version=None, git_branch=None, cluster=None, mean_power_alert_watts=None, mean_usage_alert_percent=None, continue_job=None, execution_target=None, opsec=None, notify_on_complete=false, notify_message=None, work_id=None, resume_cmd=None, cwd=None, self_leased=false))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -1426,6 +1452,9 @@ impl PythonPlaceWaiter {
         notify_on_complete: bool,
         notify_message: Option<String>,
         work_id: Option<String>,
+        resume_cmd: Option<Vec<String>>,
+        cwd: Option<String>,
+        self_leased: bool,
     ) -> PyResult<Py<PyAny>> {
         if client_id.is_empty() {
             return Err(PyValueError::new_err("client_id must not be empty"));
@@ -1510,6 +1539,15 @@ impl PythonPlaceWaiter {
             notify_on_complete: notify_on_complete || notify_message.is_some(),
             notify_message,
             work_id: default_work_id(work_id),
+            cwd: cwd.or_else(|| {
+                resume_cmd.as_ref().filter(|c| !c.is_empty()).and_then(|_| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.display().to_string())
+                })
+            }),
+            resume_cmd: resume_cmd.unwrap_or_default(),
+            self_leased,
         };
         let Some(mux) = self.mux.as_mut() else {
             return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
@@ -2057,7 +2095,7 @@ fn cancel_restart(py: Python<'_>, socket: &str) -> PyResult<String> {
 
 /// Save deferred GPU work to durable disk (`state_dir/pending_work.json`) with zero live process.
 #[pyfunction]
-#[pyo3(signature = (cmd, *, mode="exclusive", vram=0, category="other", priority=None, label="", expected_runtime_secs=None, cwd=None, checkpoint_path=None, metadata=None, notify_on_complete=true, notify_message=None, notify_thread=None, cluster=None, agent=None, execution_target=None, opsec=None, socket="/run/gpu-switch/host.sock"))]
+#[pyo3(signature = (cmd, *, mode="exclusive", vram=0, category="other", priority=None, label="", expected_runtime_secs=None, cwd=None, checkpoint_path=None, metadata=None, notify_on_complete=true, notify_message=None, notify_thread=None, cluster=None, agent=None, execution_target=None, opsec=None, self_leased=false, socket="/run/gpu-switch/host.sock"))]
 #[allow(clippy::too_many_arguments)]
 fn defer_work<'py>(
     py: Python<'py>,
@@ -2078,6 +2116,7 @@ fn defer_work<'py>(
     agent: Option<String>,
     execution_target: Option<&Bound<'py, PyAny>>,
     opsec: Option<bool>,
+    self_leased: bool,
     socket: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (priority, max_priority) = parse_py_priority(priority)?;
@@ -2146,6 +2185,7 @@ fn defer_work<'py>(
         checkpoint_path,
         resume_meta,
         notify_thread,
+        self_leased,
     });
     let path = PathBuf::from(socket);
     let reply = py

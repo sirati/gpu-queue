@@ -56,10 +56,11 @@ usage: gpu-run [--socket PATH] COMMAND
                                  (default: gpu-switch's idle_only_dwell_secs)
                                  --notify-t3: send a direct T3 message when the job finishes
                                  (zero waiter process needed)
-  defer [submit-flags...] [--checkpoint PATH] [--thread T3-UUID] [--] CMD...
+  defer [submit-flags...] [--checkpoint PATH] [--thread T3-UUID] [--self-leased] [--] CMD...
                                  save work to durable disk (state_dir/pending_work.json) with
                                  zero live process while waiting; survives reboots and wakes
-                                 the owning T3 thread when a matching GPU is ready
+                                 the owning T3 thread when a matching GPU is ready. Pass
+                                 --self-leased when CMD acquires its own gpu_queue.Lease
   pending [--json] | pending cancel WORK_ID
                                  list or cancel saved/deferred/checkpointed work on disk
   resume [WORK_ID... | --all | --watch] [--dry-run]
@@ -1056,6 +1057,9 @@ fn parse_place(args: &[OsString]) -> Result<PlaceArguments, String> {
             notify_on_complete: spec.notify_on_complete,
             notify_message: spec.notify_message,
             work_id: spec.work_id,
+            resume_cmd: Vec::new(),
+            cwd: None,
+            self_leased: false,
         },
         cancel: CancelFile::new(cancel),
         argv,
@@ -1121,6 +1125,7 @@ fn defer_cmd(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
     let mut max_runtime_secs: Option<u64> = None;
     let mut checkpoint_path: Option<String> = None;
     let mut notify_thread: Option<String> = None;
+    let mut self_leased = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -1139,6 +1144,7 @@ fn defer_cmd(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
             cli::NAME => name = Some(value()?),
             cli::CHECKPOINT => checkpoint_path = Some(value()?),
             cli::NOTIFY_THREAD => notify_thread = Some(value()?),
+            cli::SELF_LEASED => self_leased = true,
             flag if flags.take(flag, &mut value)? => {}
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => break,
@@ -1164,6 +1170,7 @@ fn defer_cmd(socket: &Path, args: &[OsString]) -> Result<ExitCode, String> {
         checkpoint_path,
         resume_meta: None,
         notify_thread,
+        self_leased,
     };
     let reply = checked(request(socket, &Request::DeferWork(req))?)?;
     let item = reply
@@ -1223,8 +1230,15 @@ fn pending_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
             .unwrap_or("-");
         let ckpt = item.checkpoint_path.as_deref().unwrap_or("-");
         let ready = item.ready_gpu.as_deref().unwrap_or("-");
+        let launch_tag = if item.self_leased {
+            "[self-leased] "
+        } else if item.cmd.is_empty() {
+            "[manual] "
+        } else {
+            ""
+        };
         println!(
-            "{}\t{}\t{}\tgpu={}\tlabel={}\tckpt={}\tcmd={}",
+            "{}\t{}\t{}\tgpu={}\tlabel={}\tckpt={}\tcmd={launch_tag}{}",
             item.work_id,
             item.status.as_str(),
             item.origin.as_str(),
@@ -1260,8 +1274,9 @@ fn launch_claimed_work(
         ));
     }
     if dry_run {
+        let mode = if item.self_leased { " [self-leased]" } else { "" };
         println!(
-            "[dry-run] resume {} (cwd={}) ckpt={:?}: {}",
+            "[dry-run] resume {}{mode} (cwd={}) ckpt={:?}: {}",
             item.work_id,
             item.cwd,
             item.checkpoint_path,
@@ -1277,10 +1292,55 @@ fn launch_claimed_work(
     )?)?
     .claimed_work
     .ok_or("claim_pending_work reply missing item")?;
+    let cwd_path = (!claimed.cwd.is_empty()).then(|| PathBuf::from(&claimed.cwd));
+    if claimed.self_leased {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let log_dir = gpu_arbiter::runner::state_home().join("gpu-run");
+        std::fs::create_dir_all(&log_dir)
+            .map_err(|e| format!("create {}: {e}", log_dir.display()))?;
+        let log_path = log_dir.join(format!("resume-{}.log", claimed.work_id));
+        let log_out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+        let log_err = log_out
+            .try_clone()
+            .map_err(|e| format!("clone {}: {e}", log_path.display()))?;
+        let mut child_cmd = Command::new(&claimed.cmd[0]);
+        child_cmd
+            .args(&claimed.cmd[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .env("GPU_SWITCH_SOCKET", socket)
+            .env("GPU_QUEUE_SOCKET", socket);
+        for (k, v) in &env_owned {
+            child_cmd.env(k, v);
+        }
+        if let Some(dir) = cwd_path.as_deref() {
+            child_cmd.current_dir(dir);
+        }
+        child_cmd.process_group(0);
+        let child = child_cmd.spawn().map_err(|e| {
+            format!(
+                "spawn self-leased work {} ({}): {e}",
+                claimed.work_id, claimed.cmd[0]
+            )
+        })?;
+        println!(
+            "resumed {} (self-leased) -> pid {} (log: {})",
+            claimed.work_id,
+            child.id(),
+            log_path.display()
+        );
+        return Ok(());
+    }
     let mut spec = claimed.spec.clone();
     spec.work_id = Some(claimed.work_id.clone());
     let cmd_os: Vec<OsString> = claimed.cmd.iter().map(OsString::from).collect();
-    let cwd_path = (!claimed.cwd.is_empty()).then(|| PathBuf::from(&claimed.cwd));
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1336,13 +1396,25 @@ fn resume_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
                 if let Ok(reply) = serde_json::from_str::<gpu_arbiter::protocol::Reply>(&buf) {
                     if let Some(items) = reply.pending_work {
                         for item in items {
+                            if item.cmd.is_empty() {
+                                eprintln!(
+                                    "gpu-run resume --watch: skipping {} (manual resume required; checkpoint={:?})",
+                                    item.work_id, item.checkpoint_path
+                                );
+                                continue;
+                            }
                             if let Err(e) = launch_claimed_work(socket, &item, dry_run) {
                                 eprintln!("gpu-run resume --watch: {}: {e}", item.work_id);
                             }
                         }
                     }
                     if let Some(item) = reply.claimed_work {
-                        if let Err(e) = launch_claimed_work(socket, &item, dry_run) {
+                        if item.cmd.is_empty() {
+                            eprintln!(
+                                "gpu-run resume --watch: skipping {} (manual resume required; checkpoint={:?})",
+                                item.work_id, item.checkpoint_path
+                            );
+                        } else if let Err(e) = launch_claimed_work(socket, &item, dry_run) {
                             eprintln!("gpu-run resume --watch: {}: {e}", item.work_id);
                         }
                     }
@@ -1381,6 +1453,15 @@ fn resume_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     }
     let mut any_err = false;
     for item in &targets {
+        if all && item.cmd.is_empty() {
+            println!(
+                "skipping {} (manual resume required; label={}, checkpoint={:?})",
+                item.work_id,
+                item.label.as_deref().unwrap_or("-"),
+                item.checkpoint_path
+            );
+            continue;
+        }
         if let Err(e) = launch_claimed_work(socket, item, dry_run) {
             eprintln!("gpu-run resume: {}: {e}", item.work_id);
             any_err = true;
@@ -1499,9 +1580,12 @@ fn prepare_restart_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, Strin
         .ok_or("prepare_restart reply missing restart_drain")?;
     if wait_ready && !drain.ready {
         eprintln!(
-            "gpu-run: draining {} active job(s) for host restart (saved {} queued)...",
-            drain.active_jobs_remaining, drain.saved_queued_jobs
+            "gpu-run: draining {} active job(s) [{}] for host restart (saved {} queued)...",
+            drain.active_jobs_remaining,
+            drain.pending_handles.join(", "),
+            drain.saved_queued_jobs
         );
+        let mut last_seen = (drain.active_jobs_remaining, drain.checkpointed_jobs);
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let st = get_status(socket)?;
@@ -1509,6 +1593,16 @@ fn prepare_restart_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, Strin
                 return Err("restart drain was cancelled while waiting".into());
             };
             drain = cur;
+            let now_seen = (drain.active_jobs_remaining, drain.checkpointed_jobs);
+            if now_seen != last_seen && !drain.ready {
+                eprintln!(
+                    "gpu-run: draining... {} active remaining [{}], {} checkpointed",
+                    drain.active_jobs_remaining,
+                    drain.pending_handles.join(", "),
+                    drain.checkpointed_jobs
+                );
+                last_seen = now_seen;
+            }
             if drain.ready {
                 break;
             }

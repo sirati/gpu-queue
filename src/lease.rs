@@ -2352,6 +2352,9 @@ mod place_tests {
             notify_on_complete: false,
             notify_message: None,
             work_id: None,
+            resume_cmd: Vec::new(),
+            cwd: None,
+            self_leased: false,
         }
     }
 

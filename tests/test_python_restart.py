@@ -560,6 +560,321 @@ class PythonRestartAndNotifyTests(unittest.TestCase):
         self.assertEqual(len(items), 1, items)
         self.assertEqual(items[0]['checkpoint_path'], str(ckpt_dir / 'manifest.json'))
 
+    def test_restart_exit_77_auto_saves_runner_and_queued_lease_resume_cmd_and_t3_advance_warning(self):
+        active_ready = self.directory / 'exit77_ready'
+        active_saved = self.directory / 'exit77_own_ckpt.json'
+        active_done = self.directory / 'exit77_resumed_done'
+        queued_lease_done = self.directory / 'queued_lease_resumed_done'
+
+        # 1. Active `gpu-run submit` job that flushes its own checkpoint and exits 77 WITHOUT writing
+        #    GPU_QUEUE_RESTART_SAVED_FILE must still be auto-saved to pending_work.json.
+        active_script = self.directory / 'self_ckpt_worker.py'
+        active_script.write_text(textwrap.dedent(f'''
+            import json, os, sys, time
+            from pathlib import Path
+
+            saved = Path({str(active_saved)!r})
+            done = Path({str(active_done)!r})
+            if saved.is_file():
+                done.write_text("resumed:" + saved.read_text())
+                sys.exit(0)
+
+            Path({str(active_ready)!r}).write_text("ready")
+            rf = Path(os.environ["GPU_QUEUE_RESTART_FILE"])
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if rf.is_file():
+                    saved.write_text(json.dumps({{"step": 123}}))
+                    sys.exit(77)
+                time.sleep(0.02)
+            sys.exit(1)
+        '''), encoding='utf-8')
+
+        sub = subprocess.run(
+            [
+                str(BINS / 'gpu-run'), '--socket', str(self.socket),
+                'submit', '--exclusive', '--expected-secs', '30', '--watchdog', 'lenient',
+                '--agent', 'T3-active-owner',
+                '--', sys.executable, str(active_script),
+            ],
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(sub.returncode, 0, sub.stderr)
+        self.wait_for(active_ready.exists)
+
+        # 2. Queued Python `Lease` carrying `resume_cmd` must be auto-saved to pending_work.json on prepare-restart.
+        queued_resume_script = self.directory / 'queued_lease_resume.py'
+        queued_resume_script.write_text(
+            f'from pathlib import Path\nPath({str(queued_lease_done)!r}).write_text("queued-ok")\n',
+            encoding='utf-8',
+        )
+        queued_proc = subprocess.Popen(
+            [
+                sys.executable, '-c', textwrap.dedent(f'''
+                    import sys, gpu_queue
+                    try:
+                        with gpu_queue.Lease(
+                            socket={str(self.socket)!r},
+                            mode="exclusive",
+                            expected_runtime_secs=30,
+                            watchdog="lenient",
+                            label="queued-lease-with-resume",
+                            agent="T3-queued-owner",
+                            resume_cmd=[sys.executable, {str(queued_resume_script)!r}],
+                            cwd={str(self.directory)!r},
+                        ):
+                            pass
+                    except gpu_queue.PlaceLost:
+                        sys.exit(77)
+                '''),
+            ],
+            env=self.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.wait_for(lambda: any(
+                j.get('label') == 'queued-lease-with-resume' and j.get('state') == 'queued'
+                for j in json.loads(subprocess.run(
+                    [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'status', '--json'],
+                    env=self.environment, capture_output=True, text=True, timeout=5,
+                ).stdout).get('jobs', [])
+            ))
+
+            prep = subprocess.run(
+                [
+                    str(BINS / 'gpu-run'), '--socket', str(self.socket),
+                    'prepare-restart', '--grace', '10', '--reason', 'kernel-upgrade', '--wait',
+                ],
+                env=self.environment,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            self.assertIn('READY FOR RESTART', prep.stdout)
+            _, qerr = queued_proc.communicate(timeout=5)
+            self.assertEqual(queued_proc.returncode, 77, qerr)
+        finally:
+            if queued_proc.poll() is None:
+                queued_proc.kill()
+                queued_proc.wait(timeout=5)
+
+        # Verify both owning threads received immediate advance-warning T3 notices.
+        self.wait_for(lambda: any(
+            '/threads/active-owner/messages' in path and 'host restart drain started' in body.get('message', '')
+            for path, body in self.t3.snapshot()
+        ))
+        self.wait_for(lambda: any(
+            '/threads/queued-owner/messages' in path and 'host restart drain started' in body.get('message', '')
+            for path, body in self.t3.snapshot()
+        ))
+
+        # Verify both the auto-saved exit-77 active job and queued Lease with resume_cmd are in pending_work.json.
+        pending = json.loads(subprocess.run(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'pending', '--json'],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        ).stdout)
+        self.assertEqual(len(pending), 2, pending)
+
+        # Simulate reboot and verify `gpu-run resume --all` runs both cleanly to completion.
+        self.stop_daemon()
+        (self.state / 'state.json').unlink(missing_ok=True)
+        self.start_daemon()
+        res = subprocess.run(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'resume', '--all'],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.wait_for(lambda: active_done.is_file() and queued_lease_done.is_file())
+        self.assertIn('"step": 123', active_done.read_text())
+        self.assertEqual(queued_lease_done.read_text(), 'queued-ok')
+
+    def test_self_leased_resume_avoids_deadlock_and_resume_all_skips_manual_empty_cmd(self):
+        ready_file = self.directory / 'self_leased_ready'
+        done_file = self.directory / 'self_leased_done.json'
+        ckpt_file = self.directory / 'self_leased_ckpt.json'
+        manual_ckpt = self.directory / 'manual_ckpt.json'
+        manual_ckpt.write_text('{"manual": true}', encoding='utf-8')
+        worker_script = self.directory / 'self_leased_worker.py'
+        worker_script.write_text(textwrap.dedent(f'''
+            import json, os, sys, time
+            from pathlib import Path
+            import gpu_queue
+
+            socket = {str(self.socket)!r}
+            ckpt_file = Path({str(ckpt_file)!r})
+            done_file = Path({str(done_file)!r})
+            ready_file = Path({str(ready_file)!r})
+
+            with gpu_queue.Lease(
+                socket=socket,
+                mode="exclusive",
+                category="train",
+                expected_runtime_secs=30,
+                watchdog="lenient",
+                yields="boundary",
+                label="self-leased-worker",
+                agent="T3-self-leased-owner",
+                resume_cmd=[sys.executable, str(Path(__file__).resolve())],
+                cwd={str(self.directory)!r},
+                self_leased=True,
+            ) as lease:
+                resumed_ckpt = os.environ.get("GPU_QUEUE_CHECKPOINT_PATH")
+                if resumed_ckpt:
+                    # Must have acquired our OWN exclusive Lease without deadlocking!
+                    assert os.environ.get("GPU_SWITCH_GRANTED") is None
+                    assert lease.job_id is not None
+                    done_file.write_text(json.dumps({{
+                        "ckpt": resumed_ckpt,
+                        "work_id": os.environ.get("GPU_QUEUE_WORK_ID"),
+                        "job_id": lease.job_id,
+                    }}))
+                    sys.exit(0)
+
+                ready_file.write_text("ready")
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if lease.restart_requested:
+                        ckpt_file.write_text('{{"step": 55}}')
+                        lease.report_checkpoint(
+                            str(ckpt_file),
+                            resume_cmd=[sys.executable, str(Path(__file__).resolve())],
+                            cwd={str(self.directory)!r},
+                            metadata={{"step": 55}},
+                            self_leased=True,
+                        )
+                        sys.exit(77)
+                    time.sleep(0.02)
+                raise RuntimeError("never received restart request")
+        '''), encoding='utf-8')
+
+        # Also start a second job that reports a manual-resume checkpoint with cmd=[]
+        # (e.g. a campaign worker whose parent handles re-entry manually).
+        manual_script = self.directory / 'manual_worker.py'
+        manual_ready = self.directory / 'manual_ready'
+        manual_script.write_text(textwrap.dedent(f'''
+            import sys, time
+            from pathlib import Path
+            import gpu_queue
+
+            with gpu_queue.Lease(
+                socket={str(self.socket)!r},
+                mode="shared",
+                vram=1 << 20,
+                category="test",
+                expected_runtime_secs=30,
+                watchdog="lenient",
+                yields="boundary",
+                label="manual-ckpt-worker",
+                agent="T3-manual-owner",
+            ) as lease:
+                Path({str(manual_ready)!r}).write_text("ready")
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if lease.restart_requested:
+                        lease.report_checkpoint(
+                            {str(manual_ckpt)!r},
+                            resume_cmd=[],
+                            metadata={{"manual": True}},
+                        )
+                        sys.exit(77)
+                    time.sleep(0.02)
+                raise RuntimeError("never received restart")
+        '''), encoding='utf-8')
+
+        # Run manual worker first, trigger prepare-restart -> saves cmd=[] item w1, then cancel-restart.
+        mproc = subprocess.Popen(
+            [sys.executable, str(manual_script)],
+            env=self.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.wait_for(manual_ready.exists)
+            prep1 = subprocess.run(
+                [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'prepare-restart', '--grace', '10', '--wait'],
+                env=self.environment, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(prep1.returncode, 0, prep1.stderr)
+            _, merr = mproc.communicate(timeout=5)
+            self.assertEqual(mproc.returncode, 77, merr)
+        finally:
+            if mproc.poll() is None:
+                mproc.kill()
+                mproc.wait(timeout=5)
+
+        subprocess.run(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'cancel-restart'],
+            env=self.environment, check=True, capture_output=True, text=True, timeout=10,
+        )
+
+        # Now run self-leased exclusive worker and trigger prepare-restart -> saves self_leased=True item w2.
+        wproc = subprocess.Popen(
+            [sys.executable, str(worker_script)],
+            env=self.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.wait_for(ready_file.exists)
+            prep2 = subprocess.run(
+                [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'prepare-restart', '--grace', '10', '--wait'],
+                env=self.environment, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(prep2.returncode, 0, prep2.stderr)
+            _, werr = wproc.communicate(timeout=5)
+            self.assertEqual(wproc.returncode, 77, werr)
+        finally:
+            if wproc.poll() is None:
+                wproc.kill()
+                wproc.wait(timeout=5)
+
+        # Reboot simulation: wipe state.json, restart daemon.
+        self.stop_daemon()
+        (self.state / 'state.json').unlink(missing_ok=True)
+        self.start_daemon()
+
+        pending = json.loads(subprocess.run(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'pending', '--json'],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        ).stdout)
+        self.assertEqual(len(pending), 2, pending)
+        manual_item = next(p for p in pending if p['label'] == 'manual-ckpt-worker')
+        self_leased_item = next(p for p in pending if p['label'] == 'self-leased-worker')
+        self.assertEqual(manual_item['cmd'], [])
+        self.assertTrue(self_leased_item['self_leased'])
+
+        # `gpu-run resume --all` must exit 0, skip manual cmd=[] cleanly, and launch self-leased worker
+        # directly without deadlocking on its inner exclusive gpu_queue.Lease!
+        res = subprocess.run(
+            [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'resume', '--all'],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, f'stdout={res.stdout!r}\nstderr={res.stderr!r}')
+        self.assertIn('skipping ' + manual_item['work_id'], res.stdout)
+        self.assertIn('(self-leased)', res.stdout)
+
+        self.wait_for(done_file.exists, timeout=10.0)
+        done = json.loads(done_file.read_text())
+        self.assertEqual(done['ckpt'], str(ckpt_file))
+        self.assertEqual(done['work_id'], self_leased_item['work_id'])
+
+        # Self-leased item must be cleared from pending_work after its inner Lease completes;
+        # manual item remains saved until cancelled or handled manually.
+        self.wait_for(lambda: [
+            p['work_id'] for p in json.loads(subprocess.run(
+                [str(BINS / 'gpu-run'), '--socket', str(self.socket), 'pending', '--json'],
+                env=self.environment, capture_output=True, text=True, timeout=5,
+            ).stdout)
+        ] == [manual_item['work_id']])
+
 
 if __name__ == '__main__':
     unittest.main()

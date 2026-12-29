@@ -138,6 +138,9 @@ fn lease_req(target: Option<ExecutionTarget>, prepares: bool) -> LeaseRequest {
         notify_on_complete: false,
         notify_message: None,
         work_id: None,
+        resume_cmd: Vec::new(),
+        cwd: None,
+        self_leased: false,
     }
 }
 
@@ -2585,7 +2588,13 @@ fn external_lookahead_depth_scaling_and_prepare_target_hint_with_restart_replay(
     use gpu_arbiter::lease::{PlaceMux, Told};
     use gpu_arbiter::protocol::PlaceMuxEvent;
 
-    let mut h = Harness::start("ext-lookahead-target", Opts::default());
+    let mut h = Harness::start(
+        "ext-lookahead-target",
+        Opts {
+            switch: json!({ "preparation_host_reserve_bytes": 0 }),
+            ..Opts::default()
+        },
+    );
     let (mut p, reply) = ProviderSession::open(&h, Who::Host);
     assert_eq!(reply["ok"], true);
 
@@ -2845,7 +2854,13 @@ fn provisioning_external_gpu_lookahead_and_observe_only_exclusion() {
     use gpu_arbiter::lease::PlaceMux;
     use gpu_arbiter::protocol::{PlaceMuxEvent, ReadyFigures};
 
-    let h = Harness::start("ext-prov-lookahead", Opts::default());
+    let h = Harness::start(
+        "ext-prov-lookahead",
+        Opts {
+            switch: json!({ "preparation_host_reserve_bytes": 0 }),
+            ..Opts::default()
+        },
+    );
     let (mut p, reply) = ProviderSession::open(&h, Who::Host);
     assert_eq!(reply["ok"], true);
 

@@ -36,12 +36,20 @@ pub struct JobReleasedEvent {
 }
 
 /// Delivered when `gpu-switch` relays a primary -> secondary control signal for an active job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobSignalEvent {
     pub gpu_id: String,
     pub handle: String,
     pub signal: ExternalJobSignal,
     pub reason: String,
+    /// True when triggered by host `prepare-restart` rather than short priority preemption.
+    pub restart: bool,
+    /// Explicit checkpoint grace window (seconds) for this signal, if supplied.
+    pub grace_secs: Option<f64>,
+    /// Explicit Unix timestamp deadline by which the worker should checkpoint and exit.
+    pub deadline_unix: Option<f64>,
+    /// Optional checkpoint directory hint from `prepare-restart --checkpoint-dir`.
+    pub checkpoint_dir: Option<String>,
 }
 
 /// Delivered when `gpu-switch` instructs a provider to stop or release a rented machine.

@@ -120,6 +120,9 @@ fn run() -> Result<i32, String> {
             notify_on_complete: false,
             notify_message: None,
             work_id: None,
+            resume_cmd: Vec::new(),
+            cwd: None,
+            self_leased: false,
         },
         |reason| eprintln!("gpu-queue: {}", reason.reason),
     )?;

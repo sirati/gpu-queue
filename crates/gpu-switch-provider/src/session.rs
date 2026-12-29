@@ -248,6 +248,10 @@ impl ProviderSession {
                                 handle,
                                 signal,
                                 reason,
+                                restart,
+                                grace_secs,
+                                deadline_unix,
+                                checkpoint_dir,
                             } => {
                                 let _ = event_tx.send(ProviderPushEvent::JobSignal(
                                     JobSignalEvent {
@@ -255,6 +259,10 @@ impl ProviderSession {
                                         handle,
                                         signal,
                                         reason,
+                                        restart,
+                                        grace_secs,
+                                        deadline_unix,
+                                        checkpoint_dir,
                                     },
                                 ));
                             }

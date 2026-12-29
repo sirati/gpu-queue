@@ -140,6 +140,7 @@ pub const WAIT_FLAG: &str = "--wait";
 pub const ALL: &str = "--all";
 pub const WATCH: &str = "--watch";
 pub const DRY_RUN: &str = "--dry-run";
+pub const SELF_LEASED: &str = "--self-leased";
 pub const WORK_ID: &str = "--work-id";
 pub const END: &str = "--";
 pub const MODES: &[&str] = &[EXCLUSIVE, SHARED];
@@ -412,7 +413,7 @@ pub fn complete(
                         .map(|f| f.to_string())
                         .collect();
                     if sub == DEFER {
-                        for extra in [CHECKPOINT, NOTIFY_THREAD] {
+                        for extra in [CHECKPOINT, NOTIFY_THREAD, SELF_LEASED] {
                             if !before.iter().any(|w| w == extra) {
                                 flags.push(extra.to_string());
                             }

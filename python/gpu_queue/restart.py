@@ -281,6 +281,7 @@ def save_torch_restart_checkpoint(
     resume_cmd: Sequence[str] | None = None,
     cwd: str | Path | None = None,
     metadata: Mapping[str, Any] | None = None,
+    self_leased: bool = False,
     release_vram: bool = True,
     report_to_switch: bool = True,
     saved_report_path: str | Path | None = None,
@@ -380,6 +381,7 @@ def save_torch_restart_checkpoint(
             "scalers": sorted(named_scalers.keys()),
         },
         "has_rng": include_rng,
+        "self_leased": bool(self_leased),
         "metadata": meta_json,
     }
     _atomic_write_bytes(
@@ -396,6 +398,7 @@ def save_torch_restart_checkpoint(
                 resume_cmd=cmd_list,
                 cwd=cwd_str,
                 metadata=meta_json or None,
+                self_leased=bool(self_leased),
             )
             if isinstance(pending_work, Mapping) and pending_work.get("work_id"):
                 work_id = str(pending_work["work_id"])
@@ -415,6 +418,7 @@ def save_torch_restart_checkpoint(
                     "resume_cmd": cmd_list,
                     "cwd": cwd_str,
                     "resume_meta": meta_json or None,
+                    "self_leased": bool(self_leased),
                 }
                 _atomic_write_bytes(
                     report_file,
@@ -619,6 +623,7 @@ class TorchRestartCheckpoint:
         resume_cmd: Sequence[str] | None = None,
         cwd: str | Path | None = None,
         metadata: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
+        self_leased: bool = False,
         release_vram: bool = True,
         exit_on_restart: bool = True,
     ) -> None:
@@ -633,6 +638,7 @@ class TorchRestartCheckpoint:
         self.resume_cmd = list(resume_cmd) if resume_cmd is not None else None
         self.cwd = cwd
         self.metadata = metadata
+        self.self_leased = bool(self_leased)
         self.release_vram = release_vram
         self.exit_on_restart = exit_on_restart
         self.saved: SavedCheckpoint | None = None
@@ -724,6 +730,7 @@ class TorchRestartCheckpoint:
             resume_cmd=self.resume_cmd,
             cwd=self.cwd,
             metadata=self._resolve_metadata(metadata),
+            self_leased=self.self_leased,
             release_vram=self.release_vram,
             saved_report_path=notice.saved_report_path if notice else None,
         )

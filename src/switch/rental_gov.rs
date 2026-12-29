@@ -527,6 +527,47 @@ fn emit_machine_release(
     gpu_ids.len()
 }
 
+/// Emits one deduplicated non-force `ProviderEvent::ReleaseRental` per registered paid/untrusted
+/// external machine (`!observe_only && (!trusted || billing.is_some())`) during `prepare-restart`,
+/// so idle paid rentals tear down immediately instead of leaking across reboot and busy rentals
+/// drain cleanly after active jobs finish checkpointing within `grace_secs`.
+pub fn release_all_rentals_for_restart(
+    d: &Daemon,
+    s: &mut State,
+    reason: &str,
+    grace_secs: u64,
+    now_ts: f64,
+) -> usize {
+    let mut machines: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for g in s.external_gpus.values() {
+        if g.observe_only || (g.trusted && g.billing.is_none()) {
+            continue;
+        }
+        let key = (g.provider.clone(), g.instance_id.clone());
+        if seen.insert(key.clone()) {
+            machines.push(key);
+        }
+    }
+    machines.sort();
+    let mut released_slots = 0usize;
+    let release_reason = format!("host restart drain: {reason}");
+    for (provider, instance_id) in machines {
+        released_slots += emit_machine_release(
+            d,
+            s,
+            &provider,
+            &instance_id,
+            ReleaseReason::ManualStop,
+            release_reason.clone(),
+            false,
+            Some(grace_secs),
+            now_ts,
+        );
+    }
+    released_slots
+}
+
 fn format_duration_compact(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     if total >= 3600 {
@@ -1916,5 +1957,77 @@ mod tests {
                 Some("T3-99999999-9999-4999-8999-999999999999")
             );
         });
+    }
+
+    #[test]
+    fn prepare_restart_releases_idle_paid_rentals_and_skips_observe_only_and_trusted_lan() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx_vast, mut rx_vast) = mpsc::unbounded_channel();
+        let (tx_obs, mut rx_obs) = mpsc::unbounded_channel();
+        let (tx_lan, mut rx_lan) = mpsc::unbounded_channel();
+        let t0 = 1_700_000_000.0;
+
+        // 1. Multi-GPU paid Vast VM (2 idle slots on one instance -> ONE deduplicated ReleaseRental).
+        let mut vast0 = b200_slot("vm1", 0, ExternalGpuState::Ready, Some(600), Some(120), None, None);
+        vast0.gpu_id = "vast-vm1:0".into();
+        vast0.provider = "vast".into();
+        vast0.rented_since = Some(t0);
+        let mut vast1 = b200_slot("vm1", 1, ExternalGpuState::Ready, Some(600), Some(120), None, None);
+        vast1.gpu_id = "vast-vm1:1".into();
+        vast1.provider = "vast".into();
+        vast1.rented_since = Some(t0);
+
+        // 2. Observe-only external GPU (must NOT receive ReleaseRental).
+        let mut obs = b200_slot("obs1", 0, ExternalGpuState::Ready, None, None, None, None);
+        obs.gpu_id = "colab-obs:0".into();
+        obs.provider = "colab".into();
+        obs.observe_only = true;
+        obs.rented_since = Some(t0);
+
+        // 3. Trusted unbilled LAN GPU (must NOT receive ReleaseRental).
+        let mut lan = b200_slot("box1", 0, ExternalGpuState::Ready, None, None, None, None);
+        lan.gpu_id = "lan-box:0".into();
+        lan.provider = "lan".into();
+        lan.trusted = true;
+        lan.billing = None;
+        lan.rented_since = Some(t0);
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx_vast.clone(), vast0).unwrap();
+            register_gpu(&d, s, 1, 1000, tx_vast, vast1).unwrap();
+            register_gpu(&d, s, 2, 1000, tx_obs, obs).unwrap();
+            register_gpu(&d, s, 3, 1000, tx_lan, lan).unwrap();
+
+            let released = release_all_rentals_for_restart(&d, s, "kernel upgrade", 120, t0 + 10.0);
+            assert_eq!(released, 2, "only the 2 paid Vast slots should be marked draining/released");
+            assert_eq!(s.external_gpus["vast-vm1:0"].state, ExternalGpuState::Draining);
+            assert_eq!(s.external_gpus["vast-vm1:1"].state, ExternalGpuState::Draining);
+            assert_eq!(s.external_gpus["colab-obs:0"].state, ExternalGpuState::Ready);
+            assert_eq!(s.external_gpus["lan-box:0"].state, ExternalGpuState::Ready);
+        });
+
+        let ev = rx_vast.try_recv().expect("vast received ReleaseRental");
+        assert!(rx_vast.try_recv().is_err(), "multi-GPU machine gets ONE deduplicated ReleaseRental");
+        assert!(rx_obs.try_recv().is_err(), "observe_only must not receive ReleaseRental");
+        assert!(rx_lan.try_recv().is_err(), "trusted unbilled LAN host must not receive ReleaseRental");
+        match ev {
+            ProviderEvent::ReleaseRental {
+                instance_id,
+                gpu_ids,
+                reason_kind,
+                reason,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(instance_id, "vm1");
+                assert_eq!(gpu_ids, vec!["vast-vm1:0", "vast-vm1:1"]);
+                assert_eq!(reason_kind, ReleaseReason::ManualStop);
+                assert!(!force, "restart release must be graceful (non-force)");
+                assert_eq!(grace_secs, Some(120));
+                assert!(reason.contains("host restart drain: kernel upgrade"), "{reason}");
+            }
+            other => panic!("expected ReleaseRental, got {other:?}"),
+        }
     }
 }

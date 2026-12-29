@@ -162,6 +162,9 @@ fn lease_req(label: &str, grace: f64) -> LeaseRequest {
         notify_on_complete: false,
         notify_message: None,
         work_id: None,
+        resume_cmd: Vec::new(),
+        cwd: None,
+        self_leased: false,
     }
 }
 
@@ -607,6 +610,7 @@ fn prepare_restart_checkpoints_active_lease_saves_queued_and_recovers_post_reboo
             ],
             cwd: Some(h.dir.display().to_string()),
             resume_meta: Some(json!({"step": 1234})),
+            self_leased: false,
         })
         .expect("report_checkpoint succeeds");
     assert_eq!(

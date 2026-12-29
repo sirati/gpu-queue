@@ -218,6 +218,8 @@ struct SavedJob {
     train_efficiency: super::poller::TrainEfficiencyWindow,
     #[serde(default)]
     checkpoint_saved: bool,
+    #[serde(default)]
+    self_leased: bool,
 }
 
 /// CLOCK_MONOTONIC instants: the same clock across a restart of this process.
@@ -352,6 +354,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
                         archived_receipts: j.archived_receipts,
                         train_efficiency: j.train_efficiency.clone(),
                         checkpoint_saved: j.checkpoint_saved,
+                        self_leased: j.self_leased,
                         police: SavedPolice {
                             compute_watchdog: j.police.compute_watchdog.clone(),
                             shared_spent: j.police.shared_spent,
@@ -971,6 +974,7 @@ fn apply(
                     archived_receipts: j.archived_receipts,
                     train_efficiency: j.train_efficiency,
                     checkpoint_saved: j.checkpoint_saved,
+                    self_leased: j.self_leased,
                     cached_terminal_json: None,
                 };
                 (job.id, job)

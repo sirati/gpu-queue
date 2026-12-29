@@ -1879,6 +1879,18 @@ pub enum ProviderEvent {
         handle: String,
         signal: ExternalJobSignal,
         reason: String,
+        /// True when triggered by host `prepare-restart` rather than short priority preemption.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart: bool,
+        /// Explicit checkpoint grace window (seconds) for this signal (e.g. `prepare-restart --grace`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_secs: Option<f64>,
+        /// Explicit Unix timestamp deadline by which the worker should checkpoint and exit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_unix: Option<f64>,
+        /// Optional checkpoint directory hint from `prepare-restart --checkpoint-dir`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_dir: Option<String>,
     },
     /// Push demand summary for the provider's own side (`Side::Host(peer_uid)`) and `watch_runners`,
     /// sent once after handshake and thereafter only when the summary tuple changes.
@@ -2491,5 +2503,50 @@ mod tests {
         let dec_remove: ProviderCmd =
             serde_json::from_value(serde_json::to_value(&remove).unwrap()).unwrap();
         assert_eq!(dec_remove, remove);
+    }
+
+    #[test]
+    fn job_signal_restart_fields_are_wire_additive_and_backward_compatible() {
+        let legacy = serde_json::json!({
+            "event": "job_signal",
+            "gpu_id": "vast-1:0",
+            "handle": "s42",
+            "signal": "yield",
+            "reason": "preempted",
+        });
+        let dec_legacy: ProviderEvent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            dec_legacy,
+            ProviderEvent::JobSignal {
+                gpu_id: "vast-1:0".into(),
+                handle: "s42".into(),
+                signal: ExternalJobSignal::Yield,
+                reason: "preempted".into(),
+                restart: false,
+                grace_secs: None,
+                deadline_unix: None,
+                checkpoint_dir: None,
+            }
+        );
+        // Normal non-restart signals omit the optional restart fields cleanly.
+        let enc_legacy = serde_json::to_value(&dec_legacy).unwrap();
+        assert!(enc_legacy.get("restart").is_none());
+        assert!(enc_legacy.get("grace_secs").is_none());
+        assert!(enc_legacy.get("deadline_unix").is_none());
+        assert!(enc_legacy.get("checkpoint_dir").is_none());
+
+        let restart_ev = ProviderEvent::JobSignal {
+            gpu_id: "vast-1:0".into(),
+            handle: "s42".into(),
+            signal: ExternalJobSignal::Yield,
+            reason: "prepare-restart: kernel upgrade".into(),
+            restart: true,
+            grace_secs: Some(120.0),
+            deadline_unix: Some(1_700_000_120.0),
+            checkpoint_dir: Some("/var/tmp/ckpts".into()),
+        };
+        let dec_restart: ProviderEvent =
+            serde_json::from_value(serde_json::to_value(&restart_ev).unwrap()).unwrap();
+        assert_eq!(dec_restart, restart_ev);
     }
 }
