@@ -1577,6 +1577,41 @@ impl PythonPlaceWaiter {
             .map_err(|error| place_raised(error, None))
     }
 
+    /// Report why a told multiplexed place's preparation waits; an empty reason clears the wait (and any stall flag).
+    ///
+    /// If interrupted by a Python signal after the command has been written to the socket, the
+    /// daemon's `PreparationWaitAck` may remain in flight for `client_id`; close the waiter or drain
+    /// events via `next_event()` rather than retrying `preparation_wait` for the same `client_id`.
+    #[pyo3(signature = (client_id, reason, *, parked=false))]
+    fn preparation_wait(
+        &mut self,
+        py: Python<'_>,
+        client_id: &str,
+        reason: &str,
+        parked: bool,
+    ) -> PyResult<()> {
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(PyRuntimeError::new_err("PlaceWaiter is closed"));
+        };
+        let client_id = client_id.to_owned();
+        let reason = reason.to_owned();
+        let interruption = Arc::new(Mutex::new(None));
+        let caught = interruption.clone();
+        let check = move || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *caught.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    Err("Python interrupted while reporting preparation wait".into())
+                }
+            })
+        };
+        let result =
+            py.detach(|| mux.preparation_wait_checked(&client_id, &reason, parked, &check));
+        let interrupted = interruption.lock().unwrap_or_else(|e| e.into_inner()).take();
+        result.map_err(|error| place_raised(error, interrupted))
+    }
+
     #[pyo3(signature = (*, timeout=None))]
     fn next_event(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
         let limit = match timeout {
@@ -1662,6 +1697,10 @@ impl PythonPlaceWaiter {
                 dict.set_item("client_id", client_id)?;
                 dict.set_item("job_id", job.id)?;
                 dict.set_item("handle", job.handle)?;
+            }
+            PlaceMuxEvent::PreparationWaitAck { client_id } => {
+                dict.set_item("event", "preparation_wait_ack")?;
+                dict.set_item("client_id", client_id)?;
             }
         }
         Ok(Some(dict.into_any().unbind()))

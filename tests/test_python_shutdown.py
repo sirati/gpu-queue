@@ -1753,6 +1753,152 @@ print(json.dumps(claim.release()), flush=True)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_place_waiter_preparation_wait_parks_unblocks_peer_unparks_and_transfers(self):
+        config = self.directory / 'config.json'
+        settings = json.loads(config.read_text())
+        settings['preparation_places'] = 1
+        settings['preparation_places_per_share'] = 1
+        settings['preparation_max_jobs'] = 1
+        settings['preparation_lead_secs'] = 0.0
+        config.write_text(json.dumps(settings))
+        self.restart_daemon()
+
+        child_script = textwrap.dedent(r'''
+            import json, os, sys
+            from pathlib import Path
+            import gpu_queue
+
+            gpu_dir = Path(sys.argv[1])
+            handover_json = sys.stdin.readline().strip()
+            place = gpu_queue.inherited_place(gpu_queue.PlaceHandover.from_json(handover_json))
+            with place.lease(vram=0, expected_runtime_secs=30, shutdown_grace_secs=5):
+                claim = gpu_dir / str(os.getpid())
+                claim.write_text('mem=1 sm=50 type=C')
+                print(json.dumps({'pid': os.getpid(), 'granted': True}), flush=True)
+                sys.stdin.readline()
+                claim.unlink(missing_ok=True)
+        ''')
+        driver_script = textwrap.dedent(r'''
+            import json, socket, subprocess, sys, time
+            import gpu_queue
+
+            sock, gpu_dir, child_code = sys.argv[1], sys.argv[2], sys.argv[3]
+
+            def status_jobs():
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.connect(sock)
+                    conn.sendall(b'{"op":"status"}\n')
+                    return json.loads(conn.makefile().readline())['status']['jobs']
+
+            def wait_for_job(job_id, predicate, timeout=5.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    job = next((j for j in status_jobs() if j['id'] == job_id), None)
+                    if job is not None and predicate(job):
+                        return job
+                    time.sleep(0.02)
+                raise AssertionError(f'timed out waiting for job {job_id}: {status_jobs()}')
+
+            def wait_for_prepare(waiter, client_id, timeout=5.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    ev = waiter.next_event(timeout=max(0.05, deadline - time.monotonic()))
+                    assert ev is not None, f'timed out waiting for prepare event for {client_id}'
+                    if ev['event'] == 'prepare' and ev['client_id'] == client_id:
+                        return ev
+                    assert ev['event'] == 'waiting', ev
+                raise AssertionError(f'timed out waiting for prepare for {client_id}')
+
+            child = None
+            with gpu_queue.PlaceWaiter(socket=sock) as waiter:
+                try:
+                    # Unknown client_id must raise RuntimeError.
+                    try:
+                        waiter.preparation_wait('unknown-client', 'waiting', parked=True)
+                    except RuntimeError as err:
+                        assert 'unknown' in str(err).lower(), err
+                    else:
+                        raise AssertionError('expected RuntimeError for unknown client_id')
+
+                    added1 = waiter.add(
+                        'p1', mode='exclusive', expected_runtime_secs=30, share='mux-park'
+                    )
+                    if not added1['told']:
+                        wait_for_prepare(waiter, 'p1')
+
+                    added2 = waiter.add(
+                        'p2', mode='exclusive', expected_runtime_secs=30, share='mux-park'
+                    )
+                    assert added2['told'] is False, added2
+
+                    # Untold place must raise RuntimeError on preparation_wait.
+                    try:
+                        waiter.preparation_wait('p2', 'waiting', parked=True)
+                    except RuntimeError as err:
+                        assert 'told' in str(err).lower() or 'place' in str(err).lower(), err
+                    else:
+                        raise AssertionError('expected RuntimeError for untold place')
+
+                    # Default parked=False reports wait without freeing slot.
+                    waiter.preparation_wait('p1', 'checking compile cache')
+                    wait_for_job(
+                        added1['job_id'],
+                        lambda j: j['preparation']['waiting'] == 'checking compile cache'
+                        and j['preparation']['parked'] is False,
+                    )
+
+                    # Parking p1 frees the preparation slot so p2 wakes up.
+                    waiter.preparation_wait('p1', 'waiting for compile-service: 12 GiB', parked=True)
+                    wait_for_job(
+                        added1['job_id'],
+                        lambda j: j['preparation']['waiting'] == 'waiting for compile-service: 12 GiB'
+                        and j['preparation']['parked'] is True,
+                    )
+                    prep2 = wait_for_prepare(waiter, 'p2')
+                    assert prep2['job_id'] == added2['job_id'], prep2
+
+                    # Clearing wait unparks p1 while keeping it transferable ahead of p2.
+                    waiter.preparation_wait('p1', '', parked=False)
+                    wait_for_job(
+                        added1['job_id'],
+                        lambda j: j['preparation'].get('waiting') is None
+                        and j['preparation']['parked'] is False,
+                    )
+
+                    child = subprocess.Popen(
+                        [sys.executable, '-c', child_code, gpu_dir],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, pass_fds=(),
+                    )
+                    handover_json = waiter.transfer('p1', child.pid)
+                    child.stdin.write(handover_json + '\n')
+                    child.stdin.flush()
+                    line = child.stdout.readline()
+                    assert line, f'child failed before grant: {child.stderr.read()}'
+                    granted = json.loads(line)
+                    assert granted == {'pid': child.pid, 'granted': True}, granted
+
+                    _, child_err = child.communicate('release\n', timeout=10)
+                    assert child.returncode == 0, child_err
+                    wait_for_job(added1['job_id'], lambda j: j['state'] == 'done')
+
+                    waiter.cancel('p2', reason='done')
+                    wait_for_job(added2['job_id'], lambda j: j['state'] == 'cancelled')
+                finally:
+                    if child is not None:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=5)
+                        for stream in (child.stdin, child.stdout, child.stderr):
+                            if stream is not None:
+                                stream.close()
+        ''')
+        proc = subprocess.run(
+            [sys.executable, '-c', driver_script, str(self.socket), str(self.gpu), child_script],
+            env=self.environment, capture_output=True, text=True, timeout=25,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'worker':

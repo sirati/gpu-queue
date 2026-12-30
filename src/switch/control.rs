@@ -2468,6 +2468,7 @@ async fn place_mux_session(
     let hello = serde_json::json!({
         "ok": true,
         "place_mux_protocol": 1,
+        "place_mux_wait_protocol": 1,
         "place_lead_time_protocol": 1,
         "preparation_protocol": 1,
     });
@@ -2853,6 +2854,35 @@ async fn place_mux_session(
                                     super::persist::durable(&d).await;
                                     PlaceMuxEvent::Transferred { client_id, to, job }
                                 }
+                                Err(error) => PlaceMuxEvent::Error { client_id, error },
+                            };
+                            if write_line(&mut w, &ev).await.is_err() {
+                                break;
+                            }
+                        }
+                        PlaceMuxCmd::PreparationWait {
+                            client_id,
+                            reason,
+                            parked,
+                        } => {
+                            let Some(&id) = active.get(&client_id) else {
+                                let ev = PlaceMuxEvent::Error {
+                                    client_id,
+                                    error: "unknown place_mux client_id".into(),
+                                };
+                                if write_line(&mut w, &ev).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let result = d.update(|s| {
+                                let job = s
+                                    .job_mut(side, id)
+                                    .ok_or_else(|| format!("no job {id}"))?;
+                                super::preparation::wait(job, reason, parked)
+                            });
+                            let ev = match result {
+                                Ok(()) => PlaceMuxEvent::PreparationWaitAck { client_id },
                                 Err(error) => PlaceMuxEvent::Error { client_id, error },
                             };
                             if write_line(&mut w, &ev).await.is_err() {
@@ -4723,5 +4753,332 @@ mod cooperative_continuation_tests {
         });
         assert!(crate::protocol::validate_shutdown_grace(Some(120.0)).is_ok());
         assert!(crate::protocol::validate_shutdown_grace(Some(121.0)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod place_mux_wait_tests {
+    use super::*;
+    use crate::protocol::{GpuLocation, ProcessIdentity};
+
+    async fn read_event(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> PlaceMuxEvent {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timed out reading place_mux event")
+            .expect("io error reading place_mux event")
+            .expect("place_mux stream closed unexpectedly");
+        serde_json::from_str(&line).expect("valid PlaceMuxEvent")
+    }
+
+    async fn read_until_added(
+        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        want_client_id: &str,
+    ) -> (u64, bool) {
+        loop {
+            match read_event(lines).await {
+                PlaceMuxEvent::Added {
+                    client_id,
+                    job,
+                    preparation,
+                    ..
+                } if client_id == want_client_id => {
+                    let told = preparation
+                        .as_ref()
+                        .and_then(|p| p["told"].as_bool())
+                        .unwrap_or(false);
+                    return (job.id, told);
+                }
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("expected Added for {want_client_id}, got {other:?}"),
+            }
+        }
+    }
+
+    async fn read_until_prepare(
+        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        want_client_id: &str,
+    ) -> u64 {
+        loop {
+            match read_event(lines).await {
+                PlaceMuxEvent::Prepare {
+                    client_id, job_id, ..
+                } if client_id == want_client_id => return job_id,
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("expected Prepare for {want_client_id}, got {other:?}"),
+            }
+        }
+    }
+
+    fn mux_place_request(share: &str) -> LeaseRequest {
+        serde_json::from_value(serde_json::json!({
+            "mode": "exclusive",
+            "vram": 0,
+            "expected_runtime_secs": 60,
+            "share": share,
+            "prepares": true,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn place_mux_preparation_wait_parks_clears_target_unblocks_peer_unparks_and_transfers() {
+        let (d, dir) = tests::daemon(serde_json::json!({
+            "preparation_places": 1,
+            "preparation_places_per_share": 1,
+            "preparation_max_jobs": 1,
+            "preparation_lead_secs": 0.0,
+        }));
+        let sock_path = dir.path().join("host.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let serve_task = tokio::spawn(serve(d.clone(), listener, Role::Host));
+        let daemon_task = tokio::spawn(crate::switch::daemon::run(d.clone()));
+        let persist_task = tokio::spawn(crate::switch::persist::run(d.clone(), stop_rx));
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+
+        write_line(&mut w, &Request::PlaceMux).await.unwrap();
+        let hello_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let hello: serde_json::Value = serde_json::from_str(&hello_line).unwrap();
+        assert_eq!(hello["ok"], true);
+        assert_eq!(hello["place_mux_protocol"], 1);
+        assert_eq!(hello["place_mux_wait_protocol"], 1);
+
+        // Unknown client_id is refused.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::PreparationWait {
+                client_id: "missing".into(),
+                reason: "waiting".into(),
+                parked: true,
+            },
+        )
+        .await
+        .unwrap();
+        match read_event(&mut lines).await {
+            PlaceMuxEvent::Error { client_id, error } => {
+                assert_eq!(client_id, "missing");
+                assert_eq!(error, "unknown place_mux client_id");
+            }
+            other => panic!("expected unknown client_id error, got {other:?}"),
+        }
+
+        // Add p1 and wait until it is told.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::Add {
+                client_id: "p1".into(),
+                request: mux_place_request("park-mux"),
+            },
+        )
+        .await
+        .unwrap();
+        let (p1_id, p1_told_immediately) = read_until_added(&mut lines, "p1").await;
+        if !p1_told_immediately {
+            assert_eq!(read_until_prepare(&mut lines, "p1").await, p1_id);
+        }
+
+        // Add p2 while preparation_places == 1: p2 stays untold.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::Add {
+                client_id: "p2".into(),
+                request: mux_place_request("park-mux"),
+            },
+        )
+        .await
+        .unwrap();
+        let (p2_id, p2_told_immediately) = read_until_added(&mut lines, "p2").await;
+        assert!(!p2_told_immediately, "p2 must stay untold while p1 holds the sole slot");
+
+        // Untold place p2 refuses PreparationWait.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::PreparationWait {
+                client_id: "p2".into(),
+                reason: "waiting".into(),
+                parked: true,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_event(&mut lines).await {
+                PlaceMuxEvent::Waiting { .. } => continue,
+                PlaceMuxEvent::Error { client_id, error } => {
+                    assert_eq!(client_id, "p2");
+                    assert!(error.contains("told") || error.contains("place"), "{error}");
+                    break;
+                }
+                other => panic!("expected untold Error for p2, got {other:?}"),
+            }
+        }
+
+        // Record p1's queue key before parking (keep p1 local so p2 stays untold until p1 parks).
+        let side = Side::Host(unsafe { libc::geteuid() });
+        let p1_key_before = d.with(|s| {
+            let job = s.job(side, p1_id).unwrap();
+            assert!(job.counted());
+            assert!(
+                !s.job(side, p2_id).unwrap().place.as_ref().unwrap().told(),
+                "p2 must still be untold before p1 parks"
+            );
+            job.key
+        });
+
+        // Park p1: acks, drops counted(), and wakes p2.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::PreparationWait {
+                client_id: "p1".into(),
+                reason: "waiting for host memory: 12 GiB".into(),
+                parked: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut p1_acked = false;
+        let mut p2_prepared = false;
+        while !(p1_acked && p2_prepared) {
+            match read_event(&mut lines).await {
+                PlaceMuxEvent::PreparationWaitAck { client_id } if client_id == "p1" => {
+                    p1_acked = true;
+                }
+                PlaceMuxEvent::Prepare {
+                    client_id, job_id, ..
+                } if client_id == "p2" => {
+                    assert_eq!(job_id, p2_id);
+                    p2_prepared = true;
+                }
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("unexpected event while parking p1: {other:?}"),
+            }
+        }
+
+        d.with(|s| {
+            let job = s.job(side, p1_id).unwrap();
+            assert!(!job.counted(), "parked place must not count against cap");
+            let place = job.place.as_ref().unwrap();
+            assert!(place.parked);
+            assert_eq!(
+                place.waiting.as_deref(),
+                Some("waiting for host memory: 12 GiB")
+            );
+            assert_eq!(job.key, p1_key_before);
+        });
+
+        // Attach a prepared external target on now-told p2 and park it: parking clears target.
+        d.with(|s| {
+            let place = s.job_mut(side, p2_id).unwrap().place.as_mut().unwrap();
+            place.set_prepared_target(Some(GpuAssignment {
+                gpu_id: "vast-9:0".into(),
+                location: GpuLocation::External,
+                provider: Some("vast".into()),
+                instance_id: Some("inst-9".into()),
+                device_ordinal: Some(0),
+                endpoint: None,
+            }));
+            assert!(place.target.is_some());
+        });
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::PreparationWait {
+                client_id: "p2".into(),
+                reason: "waiting for remote staging".into(),
+                parked: true,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_event(&mut lines).await {
+                PlaceMuxEvent::PreparationWaitAck { client_id } if client_id == "p2" => break,
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("expected PreparationWaitAck for p2 park, got {other:?}"),
+            }
+        }
+        d.with(|s| {
+            let place = s.job(side, p2_id).unwrap().place.as_ref().unwrap();
+            assert!(place.parked);
+            assert!(place.target.is_none(), "parking must clear prepared target");
+            assert!(place.prepared_gpu_id.is_none());
+        });
+
+        // Unpark p1 with empty reason: restores counted(), keeps queue position ahead of p2.
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::PreparationWait {
+                client_id: "p1".into(),
+                reason: String::new(),
+                parked: false,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_event(&mut lines).await {
+                PlaceMuxEvent::PreparationWaitAck { client_id } if client_id == "p1" => break,
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("expected PreparationWaitAck for unpark, got {other:?}"),
+            }
+        }
+
+        d.with(|s| {
+            let p1 = s.job(side, p1_id).unwrap();
+            let p2 = s.job(side, p2_id).unwrap();
+            assert!(p1.counted(), "unparked place counts again");
+            let place = p1.place.as_ref().unwrap();
+            assert!(!place.parked);
+            assert!(place.waiting.is_none());
+            assert_eq!(p1.key, p1_key_before, "unparking must preserve queue position");
+            assert!(p1.key < p2.key, "p1 stays ahead of p2");
+        });
+
+        // Transfer unparked p1 to a live child process.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let to = ProcessIdentity {
+            pid: child.id(),
+            birth: crate::procs::started(child.id()).unwrap(),
+        };
+        write_line(
+            &mut w,
+            &PlaceMuxCmd::Transfer {
+                client_id: "p1".into(),
+                to,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_event(&mut lines).await {
+                PlaceMuxEvent::Transferred {
+                    client_id,
+                    to: got_to,
+                    job,
+                } if client_id == "p1" => {
+                    assert_eq!(got_to, to);
+                    assert_eq!(job.id, p1_id);
+                    break;
+                }
+                PlaceMuxEvent::Waiting { .. } => continue,
+                other => panic!("expected Transferred for p1, got {other:?}"),
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stop_tx.send(());
+        let _ = persist_task.await;
+        serve_task.abort();
+        daemon_task.abort();
     }
 }

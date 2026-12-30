@@ -1445,6 +1445,7 @@ struct TrackedPlace {
     request: LeaseRequest,
     told: bool,
     target: Option<crate::protocol::GpuAssignment>,
+    waiting: Option<(String, bool)>,
 }
 
 enum MuxOpenError {
@@ -1475,7 +1476,7 @@ fn send_mux(mut stream: &UnixStream, cmd: &PlaceMuxCmd) -> Result<(), String> {
 fn open_mux(
     socket: &Path,
     check: &impl Fn() -> Result<(), String>,
-) -> Result<(Arc<UnixStream>, BufReader<ReadStream>), MuxOpenError> {
+) -> Result<(Arc<UnixStream>, BufReader<ReadStream>, bool), MuxOpenError> {
     check().map_err(MuxOpenError::Interrupted)?;
     let io = |error: std::io::Error| MuxOpenError::Retry(error.to_string());
     let stream = Arc::new(UnixStream::connect(socket).map_err(io)?);
@@ -1521,7 +1522,8 @@ fn open_mux(
                 .into(),
         ));
     }
-    Ok((stream, reader))
+    let supports_preparation_wait = reply["place_mux_wait_protocol"] == 1;
+    Ok((stream, reader, supports_preparation_wait))
 }
 
 fn mux_event_client_id(event: &PlaceMuxEvent) -> &str {
@@ -1529,6 +1531,7 @@ fn mux_event_client_id(event: &PlaceMuxEvent) -> &str {
         PlaceMuxEvent::Added { client_id, .. }
         | PlaceMuxEvent::Cancelled { client_id }
         | PlaceMuxEvent::Transferred { client_id, .. }
+        | PlaceMuxEvent::PreparationWaitAck { client_id }
         | PlaceMuxEvent::Error { client_id, .. }
         | PlaceMuxEvent::Prepare { client_id, .. }
         | PlaceMuxEvent::Revoked { client_id, .. }
@@ -1637,19 +1640,21 @@ pub struct PlaceMux {
     stream: Arc<UnixStream>,
     reader: BufReader<ReadStream>,
     ready: ReadyFd,
+    supports_preparation_wait: bool,
     tracked: HashMap<String, TrackedPlace>,
     pending_events: VecDeque<PlaceMuxEvent>,
 }
 
 impl PlaceMux {
     pub fn connect(socket: &Path) -> Result<Self, PlaceError> {
-        let (stream, reader) = open_mux(socket, &|| Ok(()))?;
+        let (stream, reader, supports_preparation_wait) = open_mux(socket, &|| Ok(()))?;
         let ready = ReadyFd::new(stream.as_raw_fd()).map_err(PlaceError::Unavailable)?;
         let mut mux = Self {
             socket: socket.to_owned(),
             stream,
             reader,
             ready,
+            supports_preparation_wait,
             tracked: HashMap::new(),
             pending_events: VecDeque::new(),
         };
@@ -1675,7 +1680,9 @@ impl PlaceMux {
             } => {
                 if let Some(entry) = self.tracked.get_mut(client_id) {
                     entry.told = true;
-                    if target.is_some() {
+                    if target.is_some()
+                        && !entry.waiting.as_ref().is_some_and(|(_, parked)| *parked)
+                    {
                         entry.target = target.clone();
                     }
                 }
@@ -1685,6 +1692,36 @@ impl PlaceMux {
             }
             _ => {}
         }
+    }
+
+    fn note_restored_event(
+        restored: &mut HashMap<String, TrackedPlace>,
+        pending_events: &mut VecDeque<PlaceMuxEvent>,
+        active_cid: &str,
+        active_told: bool,
+        event: PlaceMuxEvent,
+    ) {
+        let other_cid = mux_event_client_id(&event);
+        match &event {
+            PlaceMuxEvent::Prepare { target, .. } => {
+                if restored.get(other_cid).is_some_and(|e| e.told)
+                    || (other_cid == active_cid && active_told)
+                {
+                    return;
+                }
+                if let Some(e) = restored.get_mut(other_cid) {
+                    e.told = true;
+                    if target.is_some() && !e.waiting.as_ref().is_some_and(|(_, parked)| *parked) {
+                        e.target = target.clone();
+                    }
+                }
+            }
+            PlaceMuxEvent::Revoked { .. } | PlaceMuxEvent::Closed { .. } => {
+                restored.remove(other_cid);
+            }
+            _ => {}
+        }
+        pending_events.push_back(event);
     }
 
     fn note_and_buffer(&mut self, event: PlaceMuxEvent) {
@@ -1712,6 +1749,14 @@ impl PlaceMux {
     }
 
     fn reconnect_all(&mut self, check: &impl Fn() -> Result<(), String>) -> Result<(), PlaceError> {
+        self.reconnect_all_skip(check, None)
+    }
+
+    fn reconnect_all_skip(
+        &mut self,
+        check: &impl Fn() -> Result<(), String>,
+        skip_wait_replay_for: Option<&str>,
+    ) -> Result<(), PlaceError> {
         let deadline = Instant::now() + RESUME_PATIENCE;
         let mut wait = Duration::from_millis(50);
         'outer: loop {
@@ -1724,7 +1769,7 @@ impl PlaceMux {
                     Ok(())
                 }
             };
-            let (next, next_reader) = match open_mux(&self.socket, &bounded) {
+            let (next, next_reader, supports_preparation_wait) = match open_mux(&self.socket, &bounded) {
                 Ok(opened) => opened,
                 Err(MuxOpenError::Retry(error)) => {
                     if Instant::now() >= deadline {
@@ -1741,6 +1786,7 @@ impl PlaceMux {
             self.ready
                 .watch(self.stream.as_raw_fd())
                 .map_err(PlaceError::Unavailable)?;
+            self.supports_preparation_wait = supports_preparation_wait;
 
             let mut entries: Vec<(String, TrackedPlace)> = self.tracked.drain().collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1758,6 +1804,7 @@ impl PlaceMux {
                     retry_reconnect = true;
                     break;
                 }
+                let mut added_entry: Option<TrackedPlace> = None;
                 loop {
                     match self.read_event(&bounded) {
                         Ok(PlaceMuxEvent::Added {
@@ -1768,6 +1815,7 @@ impl PlaceMux {
                         }) if cid == client_id => {
                             let was_told = entry.told;
                             entry.request.resume = Some(job.resume.clone());
+                            entries[idx].1.request.resume = Some(job.resume.clone());
                             if was_told && reregistered {
                                 let _ = send_mux(
                                     &self.stream,
@@ -1785,18 +1833,24 @@ impl PlaceMux {
                                         }
                                         Ok(other) => {
                                             if mux_event_client_id(&other) != client_id {
-                                                self.pending_events.push_back(other);
+                                                Self::note_restored_event(
+                                                    &mut restored,
+                                                    &mut self.pending_events,
+                                                    &client_id,
+                                                    entry.told,
+                                                    other,
+                                                );
                                             }
                                         }
                                         Err(_) => break,
                                     }
                                 }
                                 self.pending_events.push_back(PlaceMuxEvent::Revoked {
-                                    client_id,
+                                    client_id: client_id.clone(),
                                     reason: PlaceError::Lost.reason(),
                                 });
                             } else {
-                                restored.insert(client_id, entry);
+                                added_entry = Some(entry);
                             }
                             break;
                         }
@@ -1805,7 +1859,7 @@ impl PlaceMux {
                             reason,
                         }) if cid == client_id => {
                             self.pending_events.push_back(PlaceMuxEvent::Revoked {
-                                client_id,
+                                client_id: client_id.clone(),
                                 reason,
                             });
                             break;
@@ -1815,33 +1869,19 @@ impl PlaceMux {
                             error,
                         }) if cid == client_id => {
                             self.pending_events.push_back(PlaceMuxEvent::Closed {
-                                client_id,
+                                client_id: client_id.clone(),
                                 reason: error,
                             });
                             break;
                         }
                         Ok(other) => {
-                            let other_cid = mux_event_client_id(&other);
-                            match &other {
-                                PlaceMuxEvent::Prepare { target, .. } => {
-                                    if restored.get(other_cid).is_some_and(|e| e.told)
-                                        || (other_cid == client_id && entry.told)
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(e) = restored.get_mut(other_cid) {
-                                        e.told = true;
-                                        if target.is_some() {
-                                            e.target = target.clone();
-                                        }
-                                    }
-                                }
-                                PlaceMuxEvent::Revoked { .. } | PlaceMuxEvent::Closed { .. } => {
-                                    restored.remove(other_cid);
-                                }
-                                _ => {}
-                            }
-                            self.pending_events.push_back(other);
+                            Self::note_restored_event(
+                                &mut restored,
+                                &mut self.pending_events,
+                                &client_id,
+                                entry.told,
+                                other,
+                            );
                         }
                         Err(SessionError::Retry(_)) => {
                             self.tracked.extend(restored.drain());
@@ -1858,6 +1898,110 @@ impl PlaceMux {
                 }
                 if retry_reconnect {
                     break;
+                }
+                if let Some(mut entry) = added_entry {
+                    if entry.told
+                        && self.supports_preparation_wait
+                        && skip_wait_replay_for != Some(client_id.as_str())
+                    {
+                        if let Some((reason, parked)) = entry.waiting.clone() {
+                            let wait_cmd = PlaceMuxCmd::PreparationWait {
+                                client_id: client_id.clone(),
+                                reason,
+                                parked,
+                            };
+                            if send_mux(&self.stream, &wait_cmd).is_err() {
+                                self.tracked.extend(restored.drain());
+                                self.tracked.extend(entries.drain(idx..));
+                                retry_reconnect = true;
+                                break;
+                            }
+                            let mut keep_entry = true;
+                            loop {
+                                match self.read_event(&bounded) {
+                                    Ok(PlaceMuxEvent::PreparationWaitAck { client_id: cid })
+                                        if cid == client_id =>
+                                    {
+                                        break;
+                                    }
+                                    Ok(PlaceMuxEvent::Revoked {
+                                        client_id: cid,
+                                        reason,
+                                    }) if cid == client_id => {
+                                        self.pending_events.push_back(PlaceMuxEvent::Revoked {
+                                            client_id: cid,
+                                            reason,
+                                        });
+                                        self.drain_restored_wait_reply(
+                                            &client_id,
+                                            &mut restored,
+                                            &bounded,
+                                        );
+                                        keep_entry = false;
+                                        break;
+                                    }
+                                    Ok(PlaceMuxEvent::Closed {
+                                        client_id: cid,
+                                        reason,
+                                    }) if cid == client_id => {
+                                        self.pending_events.push_back(PlaceMuxEvent::Closed {
+                                            client_id: cid,
+                                            reason,
+                                        });
+                                        self.drain_restored_wait_reply(
+                                            &client_id,
+                                            &mut restored,
+                                            &bounded,
+                                        );
+                                        keep_entry = false;
+                                        break;
+                                    }
+                                    Ok(PlaceMuxEvent::Error {
+                                        client_id: cid,
+                                        error,
+                                    }) if cid == client_id || cid.is_empty() => {
+                                        entry.waiting = None;
+                                        self.pending_events.push_back(PlaceMuxEvent::Error {
+                                            client_id: cid,
+                                            error,
+                                        });
+                                        break;
+                                    }
+                                    Ok(other) => {
+                                        Self::note_restored_event(
+                                            &mut restored,
+                                            &mut self.pending_events,
+                                            &client_id,
+                                            entry.told,
+                                            other,
+                                        );
+                                    }
+                                    Err(SessionError::Retry(_)) => {
+                                        self.tracked.extend(restored.drain());
+                                        self.tracked.extend(entries.drain(idx..));
+                                        retry_reconnect = true;
+                                        keep_entry = false;
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        self.tracked.extend(restored.drain());
+                                        self.tracked.extend(entries.drain(idx..));
+                                        return Err(error.into());
+                                    }
+                                }
+                            }
+                            if retry_reconnect {
+                                break;
+                            }
+                            if keep_entry {
+                                restored.insert(client_id, entry);
+                            }
+                        } else {
+                            restored.insert(client_id, entry);
+                        }
+                    } else {
+                        restored.insert(client_id, entry);
+                    }
                 }
             }
             if retry_reconnect {
@@ -1944,6 +2088,7 @@ impl PlaceMux {
                             request,
                             told,
                             target: target.clone(),
+                            waiting: None,
                         },
                     );
                     return Ok(PlaceMuxAdded {
@@ -2107,6 +2252,209 @@ impl PlaceMux {
         }
     }
 
+    pub fn preparation_wait(
+        &mut self,
+        client_id: &str,
+        reason: &str,
+        parked: bool,
+    ) -> Result<(), PlaceError> {
+        self.preparation_wait_checked(client_id, reason, parked, &|| Ok(()))
+    }
+
+    /// Report why a told multiplexed place's preparation waits; an empty reason clears the wait.
+    ///
+    /// Note: if `check` interrupts this call after the command has been written to the mux stream,
+    /// the daemon's `PreparationWaitAck` may remain in flight for `client_id` (harmless to
+    /// `next_event()`, or close the `PlaceMux` session rather than issuing a second wait call for
+    /// the same `client_id` on an interrupted stream).
+    pub fn preparation_wait_checked(
+        &mut self,
+        client_id: &str,
+        reason: &str,
+        parked: bool,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), PlaceError> {
+        let res = self.preparation_wait_inner(client_id, reason, parked, check);
+        self.sync_ready();
+        res
+    }
+
+    fn drain_post_revoke_wait_reply(
+        &mut self,
+        client_id: &str,
+        check: &impl Fn() -> Result<(), String>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let bounded = || {
+            check()?;
+            if Instant::now() >= deadline {
+                Err("post-revoke wait reply drain timed out".into())
+            } else {
+                Ok(())
+            }
+        };
+        loop {
+            match self.read_event(&bounded) {
+                Ok(
+                    PlaceMuxEvent::Error { client_id: cid, .. }
+                    | PlaceMuxEvent::PreparationWaitAck { client_id: cid },
+                ) if cid == client_id => break,
+                Ok(other) => self.note_and_buffer(other),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn drain_restored_wait_reply(
+        &mut self,
+        client_id: &str,
+        restored: &mut HashMap<String, TrackedPlace>,
+        check: &impl Fn() -> Result<(), String>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let bounded = || {
+            check()?;
+            if Instant::now() >= deadline {
+                Err("post-revoke wait reply drain timed out".into())
+            } else {
+                Ok(())
+            }
+        };
+        loop {
+            match self.read_event(&bounded) {
+                Ok(
+                    PlaceMuxEvent::Error { client_id: cid, .. }
+                    | PlaceMuxEvent::PreparationWaitAck { client_id: cid },
+                ) if cid == client_id => break,
+                Ok(other) => Self::note_restored_event(
+                    restored,
+                    &mut self.pending_events,
+                    client_id,
+                    true,
+                    other,
+                ),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn ensure_tracked_after_reconnect(&mut self, client_id: &str) -> Result<(), PlaceError> {
+        if self.tracked.contains_key(client_id) {
+            return Ok(());
+        }
+        if let Some(pos) = self.pending_events.iter().position(|ev| {
+            mux_event_client_id(ev) == client_id
+                && matches!(
+                    ev,
+                    PlaceMuxEvent::Revoked { .. } | PlaceMuxEvent::Closed { .. }
+                )
+        }) {
+            let lost_reason = PlaceError::Lost.reason();
+            match self.pending_events.remove(pos) {
+                Some(PlaceMuxEvent::Revoked { reason, .. }) if reason == lost_reason => {
+                    return Err(PlaceError::Lost);
+                }
+                Some(PlaceMuxEvent::Revoked { reason, .. }) => {
+                    return Err(PlaceError::Revoked(reason));
+                }
+                Some(PlaceMuxEvent::Closed { reason, .. }) => {
+                    return Err(PlaceError::Refused(reason));
+                }
+                _ => {}
+            }
+        }
+        Err(PlaceError::Lost)
+    }
+
+    fn preparation_wait_inner(
+        &mut self,
+        client_id: &str,
+        reason: &str,
+        parked: bool,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), PlaceError> {
+        const UNSUPPORTED: &str =
+            "gpu-switch does not support place_mux preparation_wait (place_mux_wait_protocol); upgrade the service";
+        if !self.tracked.contains_key(client_id) {
+            return Err(PlaceError::Refused(format!(
+                "unknown place_mux client_id {client_id:?}"
+            )));
+        }
+        if !self.supports_preparation_wait {
+            return Err(PlaceError::Unavailable(UNSUPPORTED.into()));
+        }
+        // Mirror `switch::preparation::wait` normalization so `entry.waiting` and `entry.target`
+        // agree with daemon state on empty or leading-newline reasons.
+        let norm_reason: String = reason.lines().next().unwrap_or("").chars().take(200).collect();
+        let norm_parked = parked && !norm_reason.is_empty();
+        let cmd = PlaceMuxCmd::PreparationWait {
+            client_id: client_id.to_owned(),
+            reason: norm_reason.clone(),
+            parked: norm_parked,
+        };
+        'send: loop {
+            check().map_err(PlaceError::Interrupted)?;
+            if send_mux(&self.stream, &cmd).is_err() {
+                self.reconnect_all_skip(check, Some(client_id))?;
+                self.ensure_tracked_after_reconnect(client_id)?;
+                if !self.supports_preparation_wait {
+                    return Err(PlaceError::Unavailable(UNSUPPORTED.into()));
+                }
+                continue 'send;
+            }
+            loop {
+                match self.read_event(check) {
+                    Ok(PlaceMuxEvent::PreparationWaitAck { client_id: cid })
+                        if cid == client_id =>
+                    {
+                        if let Some(entry) = self.tracked.get_mut(client_id) {
+                            // Keep `Some(("", false))` on unpark so reconnect replays it and
+                            // clears any stale persisted `parked: true` if the daemon crashes
+                            // before flushing the debounced state save.
+                            entry.waiting = Some((norm_reason.clone(), norm_parked));
+                            if norm_parked {
+                                entry.target = None;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Ok(PlaceMuxEvent::Error {
+                        client_id: cid,
+                        error,
+                    }) if cid == client_id || cid.is_empty() => {
+                        return Err(PlaceError::Refused(error));
+                    }
+                    Ok(PlaceMuxEvent::Revoked {
+                        client_id: cid,
+                        reason,
+                    }) if cid == client_id => {
+                        self.tracked.remove(client_id);
+                        self.drain_post_revoke_wait_reply(client_id, check);
+                        return Err(PlaceError::Revoked(reason));
+                    }
+                    Ok(PlaceMuxEvent::Closed {
+                        client_id: cid,
+                        reason,
+                    }) if cid == client_id => {
+                        self.tracked.remove(client_id);
+                        self.drain_post_revoke_wait_reply(client_id, check);
+                        return Err(PlaceError::Refused(reason));
+                    }
+                    Ok(other) => self.note_and_buffer(other),
+                    Err(SessionError::Retry(_)) => {
+                        self.reconnect_all_skip(check, Some(client_id))?;
+                        self.ensure_tracked_after_reconnect(client_id)?;
+                        if !self.supports_preparation_wait {
+                            return Err(PlaceError::Unavailable(UNSUPPORTED.into()));
+                        }
+                        continue 'send;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+
     pub fn next_event(
         &mut self,
         timeout: Option<Duration>,
@@ -2126,7 +2474,6 @@ impl PlaceMux {
         loop {
             check().map_err(PlaceError::Interrupted)?;
             if let Some(event) = self.pending_events.pop_front() {
-                self.note_event(&event);
                 return Ok(Some(event));
             }
             if !self.has_buffered() {
@@ -2719,5 +3066,434 @@ mod place_tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(told2.revoked(), None);
         serving.join().unwrap();
+    }
+
+    #[test]
+    fn place_mux_preparation_wait_checks_protocol_buffers_events_and_replays_across_reconnect() {
+        let mux_job = |id: u64, handle: &str| {
+            json!({
+                "id": id,
+                "handle": handle,
+                "resume": {"id": id, "token": "tok", "key": {"class": 1, "ns": id}, "running": false},
+            })
+        };
+        let ext_target = json!({
+            "gpu_id": "vast-7:0",
+            "location": "external",
+            "provider": "vast",
+            "instance_id": "inst-7",
+            "device_ordinal": 0,
+        });
+
+        // 1) Old daemon without place_mux_wait_protocol: connect succeeds, preparation_wait returns Unavailable.
+        let (old_socket, old_serving) = fake(
+            "mux-wait-old",
+            vec![Box::new(move |reader, stream| {
+                assert_eq!(heard(reader)["op"], "place_mux");
+                write(stream, &[json!({"ok": true, "place_mux_protocol": 1})]);
+                let add = heard(reader);
+                assert_eq!(add["op"], "add");
+                write(
+                    stream,
+                    &[json!({
+                        "event": "added",
+                        "client_id": "p1",
+                        "job": mux_job(1, "s1"),
+                        "preparation": {"told": true, "ready": false, "parked": false},
+                    })],
+                );
+                // Client must not send preparation_wait to an old daemon; it closes cleanly.
+                assert_eq!(heard(reader), Value::Null);
+            })],
+        );
+        let mut old_mux = PlaceMux::connect(&old_socket).unwrap();
+        old_mux.add("p1".into(), request(true)).unwrap();
+        let err = old_mux
+            .preparation_wait("p1", "waiting", true)
+            .unwrap_err();
+        assert!(matches!(err, PlaceError::Unavailable(ref m) if m.contains("place_mux_wait_protocol")), "{err:?}");
+        old_mux.close();
+        old_serving.join().unwrap();
+
+        // 2) Full flow: buffers sibling Prepare, clears target on park, replays wait across reconnect, detects Lost.
+        let ext_target_conn1 = ext_target.clone();
+        let (socket, serving) = fake(
+            "mux-wait-full",
+            vec![
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({
+                            "ok": true,
+                            "place_mux_protocol": 1,
+                            "place_mux_wait_protocol": 1,
+                        })],
+                    );
+                    assert_eq!(heard(reader)["op"], "add");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p1",
+                            "job": mux_job(1, "s1"),
+                            "preparation": {
+                                "told": true,
+                                "ready": false,
+                                "parked": false,
+                                "target": ext_target_conn1,
+                            },
+                        })],
+                    );
+                    assert_eq!(heard(reader)["op"], "add");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p2",
+                            "job": mux_job(2, "s2"),
+                            "preparation": {"told": false, "ready": false, "parked": false},
+                        })],
+                    );
+                    let wait1 = heard(reader);
+                    assert_eq!(wait1["op"], "preparation_wait");
+                    assert_eq!(wait1["client_id"], "p1");
+                    assert_eq!(wait1["parked"], true);
+                    // Emit sibling Prepare before PreparationWaitAck to verify buffering + ReadyFd wakeup.
+                    write(
+                        stream,
+                        &[
+                            json!({"event": "prepare", "client_id": "p2", "job_id": 2, "handle": "s2"}),
+                            json!({"event": "preparation_wait_ack", "client_id": "p1"}),
+                        ],
+                    );
+                    // Next command triggers disconnect before ack so reconnect_all runs.
+                    let wait2 = heard(reader);
+                    assert_eq!(wait2["op"], "preparation_wait");
+                    assert_eq!(wait2["reason"], "");
+                    assert_eq!(wait2["parked"], false);
+                }),
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({
+                            "ok": true,
+                            "place_mux_protocol": 1,
+                            "place_mux_wait_protocol": 1,
+                        })],
+                    );
+                    // reconnect_all_skip restores p1 WITHOUT replaying its stale parked wait
+                    // (since preparation_wait_inner will immediately resend the authoritative unpark),
+                    // then restores p2.
+                    let add1 = heard(reader);
+                    assert_eq!(add1["op"], "add");
+                    assert_eq!(add1["client_id"], "p1");
+                    write(
+                        stream,
+                        &[
+                            json!({
+                                "event": "added",
+                                "client_id": "p1",
+                                "job": mux_job(1, "s1"),
+                                "preparation": {"told": true, "ready": false, "parked": true},
+                            }),
+                            json!({"event": "prepare", "client_id": "p1", "job_id": 1, "handle": "s1"}),
+                        ],
+                    );
+                    let add2 = heard(reader);
+                    assert_eq!(add2["op"], "add");
+                    assert_eq!(add2["client_id"], "p2");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p2",
+                            "job": mux_job(2, "s2"),
+                            "preparation": {"told": true, "ready": false, "parked": false},
+                        })],
+                    );
+                    // Retried unpark command arrives directly after reconnect completes (no stale parked replay).
+                    let retried = heard(reader);
+                    assert_eq!(retried["op"], "preparation_wait");
+                    assert_eq!(retried["client_id"], "p1");
+                    assert_eq!(retried["reason"], "");
+                    assert_eq!(retried["parked"], false);
+                    write(
+                        stream,
+                        &[json!({"event": "preparation_wait_ack", "client_id": "p1"})],
+                    );
+                    // Next command disconnects and reconnect loses p1 via reregistered: true.
+                    let wait3 = heard(reader);
+                    assert_eq!(wait3["op"], "preparation_wait");
+                }),
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({
+                            "ok": true,
+                            "place_mux_protocol": 1,
+                            "place_mux_wait_protocol": 1,
+                        })],
+                    );
+                    let add1 = heard(reader);
+                    assert_eq!(add1["client_id"], "p1");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p1",
+                            "job": mux_job(1, "s1"),
+                            "reregistered": true,
+                        })],
+                    );
+                    let cancel1 = heard(reader);
+                    assert_eq!(cancel1["op"], "cancel");
+                    assert_eq!(cancel1["client_id"], "p1");
+                    write(stream, &[json!({"event": "cancelled", "client_id": "p1"})]);
+                    let add2 = heard(reader);
+                    assert_eq!(add2["client_id"], "p2");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p2",
+                            "job": mux_job(2, "s2"),
+                            "preparation": {"told": true, "ready": false, "parked": false},
+                        })],
+                    );
+                }),
+            ],
+        );
+        let mut mux = PlaceMux::connect(&socket).unwrap();
+        let unknown_err = mux.preparation_wait("missing", "w", true).unwrap_err();
+        assert!(matches!(unknown_err, PlaceError::Refused(_)), "{unknown_err:?}");
+
+        let added1 = mux.add("p1".into(), request(true)).unwrap();
+        assert!(added1.told);
+        assert!(added1.target.is_some());
+        mux.add("p2".into(), request(true)).unwrap();
+
+        mux.preparation_wait("p1", "waiting for host memory", true).unwrap();
+        assert!(mux.tracked.get("p1").unwrap().target.is_none());
+        assert_eq!(
+            mux.tracked.get("p1").unwrap().waiting,
+            Some(("waiting for host memory".into(), true))
+        );
+
+        // ReadyFd must be signaled for the buffered Prepare event of p2.
+        let mut pfd = libc::pollfd {
+            fd: mux.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut pfd, 1, 50) } > 0);
+        let ev = mux.next_event(Some(Duration::from_millis(50)), &|| Ok(())).unwrap();
+        assert!(matches!(ev, Some(PlaceMuxEvent::Prepare { ref client_id, .. }) if client_id == "p2"), "{ev:?}");
+
+        // Unpark across disconnect: skips stale parked replay and sends only the authoritative unpark.
+        mux.preparation_wait("p1", "", false).unwrap();
+        assert_eq!(
+            mux.tracked.get("p1").unwrap().waiting,
+            Some((String::new(), false))
+        );
+
+        // Lost told place across disconnect returns PlaceError::Lost.
+        let lost = mux.preparation_wait("p1", "again", false).unwrap_err();
+        assert!(matches!(lost, PlaceError::Lost), "{lost:?}");
+
+        mux.close();
+        serving.join().unwrap();
+
+        // 3) Post-ack unpark replay across disconnect (plus second disconnect mid-wait-replay),
+        //    buffered Prepare target-resurrection immunity, newline normalization, and concurrent
+        //    Revoked stray-Error draining.
+        let ext_target_buf = ext_target.clone();
+        let (edge_socket, edge_serving) = fake(
+            "mux-wait-edges",
+            vec![
+                // Conn 1: add p1 (untold), add p2 (told) -> p1 receives Prepare(ext) buffered while
+                // p2 is added -> p1 parks (clearing target) -> p1 unparks with "\nignored" (normalized
+                // to ("", false)) -> disconnect triggers reconnect_all via next_event().
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({"ok": true, "place_mux_protocol": 1, "place_mux_wait_protocol": 1})],
+                    );
+                    assert_eq!(heard(reader)["client_id"], "p1");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p1",
+                            "job": mux_job(1, "s1"),
+                            "preparation": {"told": false, "ready": false, "parked": false},
+                        })],
+                    );
+                    assert_eq!(heard(reader)["client_id"], "p2");
+                    write(
+                        stream,
+                        &[
+                            json!({
+                                "event": "prepare",
+                                "client_id": "p1",
+                                "job_id": 1,
+                                "handle": "s1",
+                                "target": ext_target_buf,
+                            }),
+                            json!({
+                                "event": "added",
+                                "client_id": "p2",
+                                "job": mux_job(2, "s2"),
+                                "preparation": {"told": true, "ready": false, "parked": false},
+                            }),
+                        ],
+                    );
+                    let park = heard(reader);
+                    assert_eq!(park["op"], "preparation_wait");
+                    assert_eq!(park["client_id"], "p1");
+                    assert_eq!(park["reason"], "waiting");
+                    assert_eq!(park["parked"], true);
+                    write(stream, &[json!({"event": "preparation_wait_ack", "client_id": "p1"})]);
+
+                    let norm_unpark = heard(reader);
+                    assert_eq!(norm_unpark["op"], "preparation_wait");
+                    assert_eq!(norm_unpark["client_id"], "p1");
+                    assert_eq!(norm_unpark["reason"], "");
+                    assert_eq!(norm_unpark["parked"], false);
+                    write(stream, &[json!({"event": "preparation_wait_ack", "client_id": "p1"})]);
+
+                    // Disconnect before next_event reads anything -> triggers reconnect_all!
+                }),
+                // Conn 2: reconnect_all restores p1, sends replayed unpark ("", false), then
+                // drops mid-wait-replay to test retry inside reconnect_all!
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({"ok": true, "place_mux_protocol": 1, "place_mux_wait_protocol": 1})],
+                    );
+                    assert_eq!(heard(reader)["client_id"], "p1");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p1",
+                            "job": mux_job(1, "s1"),
+                            "preparation": {"told": true, "ready": false, "parked": true},
+                        })],
+                    );
+                    let replay = heard(reader);
+                    assert_eq!(replay["op"], "preparation_wait");
+                    assert_eq!(replay["client_id"], "p1");
+                    assert_eq!(replay["reason"], "");
+                    assert_eq!(replay["parked"], false);
+                    // Drop connection right before sending ack!
+                }),
+                // Conn 3: reconnect_all retries, replays unpark ("", false) for p1, restores p2,
+                // then tests concurrent Revoked + stray Error drain + client_id reuse.
+                Box::new(move |reader, stream| {
+                    assert_eq!(heard(reader)["op"], "place_mux");
+                    write(
+                        stream,
+                        &[json!({"ok": true, "place_mux_protocol": 1, "place_mux_wait_protocol": 1})],
+                    );
+                    assert_eq!(heard(reader)["client_id"], "p1");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p1",
+                            "job": mux_job(1, "s1"),
+                            "preparation": {"told": true, "ready": false, "parked": true},
+                        })],
+                    );
+                    let replay = heard(reader);
+                    assert_eq!(replay["op"], "preparation_wait");
+                    assert_eq!(replay["client_id"], "p1");
+                    assert_eq!(replay["reason"], "");
+                    assert_eq!(replay["parked"], false);
+                    write(stream, &[json!({"event": "preparation_wait_ack", "client_id": "p1"})]);
+
+                    assert_eq!(heard(reader)["client_id"], "p2");
+                    write(
+                        stream,
+                        &[
+                            json!({
+                                "event": "added",
+                                "client_id": "p2",
+                                "job": mux_job(2, "s2"),
+                                "preparation": {"told": true, "ready": false, "parked": false},
+                            }),
+                            json!({"event": "waiting", "client_id": "p2", "waiting": "ok"}),
+                        ],
+                    );
+
+                    // Concurrent Revoked arrives right before daemon replies Error to p2's PreparationWait.
+                    let w_rev = heard(reader);
+                    assert_eq!(w_rev["op"], "preparation_wait");
+                    assert_eq!(w_rev["client_id"], "p2");
+                    write(
+                        stream,
+                        &[
+                            json!({"event": "revoked", "client_id": "p2", "reason": "host restart"}),
+                            json!({"event": "error", "client_id": "p2", "error": "unknown place_mux client_id"}),
+                        ],
+                    );
+
+                    // Reusing client_id "p2" in add() must succeed without matching the drained Error.
+                    let readd = heard(reader);
+                    assert_eq!(readd["op"], "add");
+                    assert_eq!(readd["client_id"], "p2");
+                    write(
+                        stream,
+                        &[json!({
+                            "event": "added",
+                            "client_id": "p2",
+                            "job": mux_job(3, "s3"),
+                            "preparation": {"told": false, "ready": false, "parked": false},
+                        })],
+                    );
+                }),
+            ],
+        );
+
+        let mut edge = PlaceMux::connect(&edge_socket).unwrap();
+        edge.add("p1".into(), request(true)).unwrap();
+        edge.add("p2".into(), request(true)).unwrap();
+        // Prepare(ext) for p1 was buffered while adding p2, setting told=true and target=Some(ext).
+        assert!(edge.tracked.get("p1").unwrap().target.is_some());
+
+        edge.preparation_wait("p1", "waiting\nsecond line", true).unwrap();
+        assert!(edge.tracked.get("p1").unwrap().target.is_none());
+        // Popping the buffered Prepare event must NOT resurrect the cleared external target.
+        let popped = edge.next_event(Some(Duration::from_millis(50)), &|| Ok(())).unwrap();
+        assert!(matches!(popped, Some(PlaceMuxEvent::Prepare { ref client_id, .. }) if client_id == "p1"));
+        assert!(
+            edge.tracked.get("p1").unwrap().target.is_none(),
+            "popping buffered Prepare must not resurrect cleared target after park"
+        );
+
+        // Leading-newline reason normalizes to ("", false), unparking p1 cleanly.
+        edge.preparation_wait("p1", "\nignored", true).unwrap();
+        assert_eq!(
+            edge.tracked.get("p1").unwrap().waiting,
+            Some((String::new(), false))
+        );
+
+        // next_event hits EOF on Conn 1, drops mid-unpark-replay on Conn 2, succeeds on Conn 3.
+        let ev = edge.next_event(Some(Duration::from_secs(2)), &|| Ok(())).unwrap();
+        assert!(matches!(ev, Some(PlaceMuxEvent::Waiting { ref client_id, .. }) if client_id == "p2"), "{ev:?}");
+
+        // Concurrent Revoked drains the daemon's stray Error reply so reusing "p2" in add() works.
+        let rev = edge.preparation_wait("p2", "waiting", true).unwrap_err();
+        assert!(matches!(rev, PlaceError::Revoked(ref r) if r == "host restart"), "{rev:?}");
+        let readded = edge.add("p2".into(), request(true)).unwrap();
+        assert_eq!(readded.job.id, 3);
+
+        edge.close();
+        edge_serving.join().unwrap();
     }
 }

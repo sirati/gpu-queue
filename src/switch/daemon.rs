@@ -1879,7 +1879,12 @@ fn schedule_at(d: &Daemon, s: &mut State, now: Instant) {
     admit_external_pass(d, s, now, true);
     // Pass 2: normal local GPU admission for allow_local jobs.
     if admit_pass(d, s, now, &untold, true) {
-        admit_pass(d, s, now, &untold, false);
+        if s.running().next().is_none() {
+            let untold = super::preparation::tell(d, s, now);
+            admit_pass(d, s, now, &untold, false);
+        } else {
+            admit_pass(d, s, now, &untold, false);
+        }
     }
     // Pass 3: spill any remaining allow_external jobs onto still-free matching external GPUs.
     admit_external_pass(d, s, now, false);
@@ -1939,6 +1944,8 @@ fn admit_pass(
     let mut prep_blocking_exclusives: Vec<(Side, u64)> = Vec::new();
     let mut prep_blocking_shared_vram: Vec<(Side, u64)> = Vec::new();
     let mut prep_blocking_shared_overflow: Vec<(Side, u64)> = Vec::new();
+    let mut prep_empty_gpu_local: Vec<(Side, u64)> = Vec::new();
+    let mut has_untold_local_waiter = false;
     let mut actively_blocking: HashSet<(Side, u64)> = HashSet::new();
     let mut preparing_shared_vram = 0u64;
     let mut preparing_shared_blocker: Option<Blocker> = None;
@@ -2020,6 +2027,18 @@ fn admit_pass(
                         };
                         reasons.push((*entry, reason, blocker));
                         continue;
+                    }
+                    if !job.spec.idle_only {
+                        if !place.told() {
+                            if job.detached().is_none() {
+                                has_untold_local_waiter = true;
+                            }
+                        } else if !place.parked
+                            && !place.stalled
+                            && !place.is_external_prepared()
+                        {
+                            prep_empty_gpu_local.push((side, id));
+                        }
                     }
                     if place.stalled {
                         stalled_ahead = true;
@@ -2377,6 +2396,22 @@ fn admit_pass(
             }
         }
     }
+    if stall_tick == StallTick::Evaluate
+        && fixed.is_none()
+        && !s.switch_to_ninfer
+        && !s.ninfer_owns()
+        && holders.count == 0
+        && has_untold_local_waiter
+        && !prep_empty_gpu_local.is_empty()
+    {
+        if let super::card::Usable::Card(card) = super::card::usable(d, s) {
+            if foreign_busy(s, card, &HashSet::new()) == 0
+                && departing_vram_wait(d, s, card).is_none()
+            {
+                actively_blocking.extend(prep_empty_gpu_local.iter().copied());
+            }
+        }
+    }
     let mut newly_stalled = false;
     match stall_tick {
         StallTick::Preserve => {}
@@ -2412,7 +2447,7 @@ fn admit_pass(
                             place.blocking_since = None;
                             newly_stalled = true;
                             eprintln!(
-                                "gpu-switch: place {} auto-parked after stalling ready waiters for {:.1}s",
+                                "gpu-switch: place {} auto-parked after stalling queued waiters for {:.1}s",
                                 job.handle,
                                 elapsed.as_secs_f64()
                             );
@@ -6195,6 +6230,391 @@ mod tests {
             assert_eq!(line.state(pos1_direct), JobState::Running);
             assert!(line.told(pos2_heavy), "heavy job wakes immediately once it reaches POS 1");
             assert!(!line.told(pos3_small_excl), "POS 3 waits while POS 2 consumes the 24 GiB ceiling");
+        }
+
+        #[test]
+        fn empty_gpu_stall_auto_parks_unparked_heads_and_wakes_single_replacement_on_same_tick() {
+            const GIB: u64 = 1 << 30;
+            const GIB_KIB: u64 = 1024 * 1024;
+            let mock = crate::roles::nvml_mock();
+            let head1_bytes = (123 * GIB) / 10; // 12.3 GiB
+            let head2_bytes = (101 * GIB) / 10; // 10.1 GiB
+            let max1_head = |host_bytes: u64| JobSpec {
+                expected_runtime_secs: Some(600),
+                host_memory_bytes: Some(host_bytes),
+                max_priority: Some(1),
+                ..exclusive("uid-1000")
+            };
+            let small_job = || JobSpec {
+                expected_runtime_secs: Some(30),
+                host_memory_bytes: Some(2 * GIB),
+                ..exclusive("uid-1000")
+            };
+
+            // Case 1: 91 GiB host, 19 GiB MemAvailable (16 GiB reserve), two max1 unparked heads
+            // with 0M RSS and explicit waiting reasons. At t=5s, one 2 GiB job wakes (19 - 0 >= 16 + 2)
+            // while the second stays asleep (19 - 2 < 16 + 2).
+            let t0 = Instant::now();
+            let mut case1 = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *case1.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 19 * GIB_KIB));
+            let obs1 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            case1.d.observe(|s| crate::switch::card::observe(&case1.d, s, obs1));
+
+            let c1_h1 = case1.enter(max1_head(head1_bytes), true);
+            let c1_h2 = case1.enter(max1_head(head2_bytes), true);
+            let c1_r1 = case1.enter(small_job(), true);
+            let c1_r2 = case1.enter(small_job(), true);
+            case1.d.with(|s| {
+                for id in [c1_h1, c1_h2] {
+                    let j = s.job_mut(SIDE, id).unwrap();
+                    j.host_memory_used_bytes = Some(0);
+                    let p = j.place.as_mut().unwrap();
+                    p.told_at = Some(now_unix());
+                    p.told_instant = Some(t0);
+                    p.waiting = Some("waiting for host memory".into());
+                }
+                schedule_at(&case1.d, s, t0 + Duration::from_secs(5));
+            });
+            assert!(case1.told(c1_r1), "first 2 GiB backup wakes at t=5s against waiting heads");
+            assert!(!case1.told(c1_r2), "second 2 GiB backup stays asleep to honor 16 GiB reserve");
+            case1.ready(c1_r1).unwrap();
+            case1.d.with(|s| schedule_at(&case1.d, s, t0 + Duration::from_secs(6)));
+            assert_eq!(case1.state(c1_r1), JobState::Running);
+
+            // Case 2: 91 GiB host, 13 GiB MemAvailable (< 16 GiB reserve), two max1 unparked heads
+            // with 0M RSS and waiting == None that never park. At t=5s nothing wakes; at t=60s
+            // (preparation_stall_secs) both heads auto-park (stalled == true, keeping POS 1-2, NOT
+            // cancelled) and ONE 2 GiB replacement wakes immediately on the same tick (eff_counted == 0),
+            // becomes Ready, and takes the empty GPU. Once a head sends Ready (or clears wait), it
+            // clears stalled and reclaims POS 1 after the replacement finishes.
+            let mut case2 = Line::new(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *case2.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 13 * GIB_KIB));
+            let obs2 = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            case2.d.observe(|s| crate::switch::card::observe(&case2.d, s, obs2));
+
+            let h1 = case2.enter(max1_head(head1_bytes), true);
+            let h2 = case2.enter(max1_head(head2_bytes), true);
+            let r1 = case2.enter(small_job(), true);
+            let r2 = case2.enter(small_job(), true);
+            case2.d.with(|s| {
+                for id in [h1, h2] {
+                    let j = s.job_mut(SIDE, id).unwrap();
+                    j.host_memory_used_bytes = Some(0);
+                    let p = j.place.as_mut().unwrap();
+                    p.told_at = Some(now_unix());
+                    p.told_instant = Some(t0);
+                    p.waiting = None;
+                }
+                schedule_at(&case2.d, s, t0);
+            });
+            assert!(!case2.told(r1));
+            assert!(!case2.told(r2));
+
+            // At t=5s and t=59s: MemAvailable < reserve_bytes and stall timer has not elapsed.
+            case2.d.with(|s| schedule_at(&case2.d, s, t0 + Duration::from_secs(5)));
+            assert!(!case2.told(r1), "must not breach 16 GiB reserve at t=5s");
+            assert!(!case2.told(r2));
+            case2.d.with(|s| schedule_at(&case2.d, s, t0 + Duration::from_secs(59)));
+            assert!(!case2.job(h1, |j| j.place.as_ref().unwrap().stalled));
+            assert!(!case2.job(h2, |j| j.place.as_ref().unwrap().stalled));
+            assert!(!case2.told(r1));
+
+            // At t=60s: BOTH heads auto-park without cancellation, keeping POS 1-2, and ONE 2 GiB
+            // replacement wakes on the same tick via eff_counted == 0.
+            case2.d.with(|s| schedule_at(&case2.d, s, t0 + Duration::from_secs(60)));
+            for id in [h1, h2] {
+                assert!(case2.job(id, |j| j.place.as_ref().unwrap().stalled), "head {id} must auto-park at 60s");
+                assert_eq!(case2.state(id), JobState::Queued, "auto-parked head must never be cancelled");
+                assert_eq!(
+                    case2.job(id, |j| j.reason.clone()),
+                    Some("stalled: preparation timed out blocking queued jobs".into())
+                );
+            }
+            assert_eq!(case2.order(), vec![h1, h2, r1, r2], "stalled heads keep POS 1-2");
+            assert!(case2.told(r1), "one 2 GiB replacement must wake immediately on the same tick");
+            assert!(!case2.told(r2), "second 2 GiB job stays asleep below 16 GiB reserve");
+
+            // Replacement becomes Ready and takes the empty GPU immediately.
+            case2.ready(r1).unwrap();
+            case2.d.with(|s| schedule_at(&case2.d, s, t0 + Duration::from_secs(61)));
+            assert_eq!(case2.state(r1), JobState::Running);
+            assert_eq!(case2.state(h1), JobState::Queued);
+            assert_eq!(case2.state(h2), JobState::Queued);
+
+            // h1 sends Ready and h2 clears its wait: both clear stalled; once r1 finishes, h1
+            // reclaims POS 1 and runs immediately.
+            case2.ready(h1).unwrap();
+            assert!(!case2.job(h1, |j| j.place.as_ref().unwrap().stalled));
+            case2.wait(h2, "", false).unwrap();
+            assert!(!case2.job(h2, |j| j.place.as_ref().unwrap().stalled));
+
+            case2.d.with(|s| finish_run(&case2.d, s, SIDE, r1, Some(0), None));
+            let obs_after = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_millis(1),
+            );
+            case2.d.observe(|s| crate::switch::card::observe(&case2.d, s, obs_after));
+            case2.d.with(|s| schedule_at(&case2.d, s, t0 + Duration::from_secs(65)));
+            assert_eq!(case2.state(h1), JobState::Running, "h1 must reclaim POS 1 once Ready");
+            assert_eq!(case2.state(h2), JobState::Queued);
+        }
+
+        #[test]
+        fn empty_gpu_stall_guardrails_respect_no_waiters_foreign_departing_ninfer_and_external() {
+            const GIB: u64 = 1 << 30;
+            const GIB_KIB: u64 = 1024 * 1024;
+            let mock = crate::roles::nvml_mock();
+            let t0 = Instant::now();
+            let head_spec = || JobSpec {
+                expected_runtime_secs: Some(600),
+                host_memory_bytes: Some((123 * GIB) / 10),
+                max_priority: Some(1),
+                ..exclusive("uid-1000")
+            };
+            let small_spec = || JobSpec {
+                expected_runtime_secs: Some(30),
+                host_memory_bytes: Some(2 * GIB),
+                ..exclusive("uid-1000")
+            };
+            let setup_line = |cfg: serde_json::Value, sample: crate::gpu::Sample, at: Instant| {
+                let line = Line::new(cfg);
+                *line.d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 13 * GIB_KIB));
+                let obs = crate::switch::card::tests::sampled(sample, at);
+                line.d.observe(|s| crate::switch::card::observe(&line.d, s, obs));
+                line
+            };
+            let base_cfg = || {
+                serde_json::json!({
+                    "nvml": mock,
+                    "preparation_lead_secs": 45.0,
+                    "preparation_stall_secs": 60.0,
+                    "preparation_memory_throttle": true
+                })
+            };
+            let mark_told = |line: &Line, id: u64| {
+                line.d.with(|s| {
+                    let j = s.job_mut(SIDE, id).unwrap();
+                    j.host_memory_used_bytes = Some(0);
+                    let p = j.place.as_mut().unwrap();
+                    p.told_at = Some(now_unix());
+                    p.told_instant = Some(t0);
+                });
+            };
+
+            // 1) No untold local job waits (only told heads, plus idle-only and detached untold jobs):
+            //    must NOT auto-park.
+            let mut no_waiter = setup_line(
+                base_cfg(),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            let nw_h1 = no_waiter.enter(head_spec(), true);
+            let nw_h2 = no_waiter.enter(head_spec(), true);
+            let nw_idle = no_waiter.enter(
+                JobSpec {
+                    idle_only: true,
+                    ..small_spec()
+                },
+                true,
+            );
+            let nw_detached = no_waiter.enter(small_spec(), true);
+            mark_told(&no_waiter, nw_h1);
+            mark_told(&no_waiter, nw_h2);
+            no_waiter.d.with(|s| {
+                s.job_mut(SIDE, nw_detached).unwrap().conn = Conn::Detached {
+                    until: t0 + Duration::from_secs(300),
+                };
+                schedule_at(&no_waiter.d, s, t0);
+                schedule_at(&no_waiter.d, s, t0 + Duration::from_secs(65));
+            });
+            assert!(!no_waiter.told(nw_idle));
+            assert!(!no_waiter.told(nw_detached));
+            assert!(
+                !no_waiter.job(nw_h1, |j| j.place.as_ref().unwrap().stalled),
+                "head must not auto-park without a non-idle non-detached untold local waiter"
+            );
+            assert!(!no_waiter.job(nw_h2, |j| j.place.as_ref().unwrap().stalled));
+
+            // 2) Foreign GPU process holds the card: must NOT auto-park.
+            let mut foreign = setup_line(
+                base_cfg(),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 28 * GIB)),
+                    compute: vec![(999_999, Some(4 * GIB))],
+                    ..Default::default()
+                },
+                t0,
+            );
+            let fg_h1 = foreign.enter(head_spec(), true);
+            let fg_u1 = foreign.enter(small_spec(), true);
+            mark_told(&foreign, fg_h1);
+            foreign.d.with(|s| {
+                schedule_at(&foreign.d, s, t0);
+                schedule_at(&foreign.d, s, t0 + Duration::from_secs(65));
+            });
+            assert!(!foreign.told(fg_u1));
+            assert!(
+                !foreign.job(fg_h1, |j| j.place.as_ref().unwrap().stalled),
+                "head must not auto-park while a foreign GPU process occupies the card"
+            );
+
+            // 3) Departing VRAM wait active on the card: must NOT auto-park.
+            let mut dep = setup_line(
+                serde_json::json!({
+                    "nvml": mock,
+                    "preparation_lead_secs": 45.0,
+                    "preparation_stall_secs": 60.0,
+                    "preparation_memory_throttle": true,
+                    "departing_vram_drain_timeout_secs": 120.0,
+                    "departing_vram_post_exit_timeout_secs": 120.0
+                }),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 24 * GIB)),
+                    ..Default::default()
+                },
+                t0 + Duration::from_millis(10),
+            );
+            let dep_h1 = dep.enter(head_spec(), true);
+            let dep_u1 = dep.enter(small_spec(), true);
+            mark_told(&dep, dep_h1);
+            dep.d.with(|s| {
+                s.view.births.insert(999_998, 42);
+                s.departing_vram = Some(DepartingVram {
+                    handle: "j0".into(),
+                    departed_at: t0,
+                    identities: HashMap::from([(999_998, 42)]),
+                    all_exited_at: None,
+                    baseline_bytes: 0,
+                });
+                schedule_at(&dep.d, s, t0 + Duration::from_millis(20));
+                schedule_at(&dep.d, s, t0 + Duration::from_secs(65));
+            });
+            assert!(!dep.told(dep_u1));
+            assert!(
+                !dep.job(dep_h1, |j| j.place.as_ref().unwrap().stalled),
+                "head must not auto-park while departing unattributed VRAM is draining"
+            );
+
+            // 4) NInfer holds the card: must NOT auto-park.
+            let mut ninfer = setup_line(
+                base_cfg(),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            let nf_h1 = ninfer.enter(head_spec(), true);
+            let nf_u1 = ninfer.enter(small_spec(), true);
+            mark_told(&ninfer, nf_h1);
+            ninfer.d.with(|s| {
+                s.ninfer.phase = NPhase::Serving;
+                schedule_at(&ninfer.d, s, t0);
+                schedule_at(&ninfer.d, s, t0 + Duration::from_secs(65));
+            });
+            assert!(!ninfer.told(nf_u1));
+            assert!(
+                !ninfer.job(nf_h1, |j| j.place.as_ref().unwrap().stalled),
+                "head must not auto-park while NInfer holds the card"
+            );
+
+            // 4b) `switch_to_ninfer` requested even while `ninfer.phase == NPhase::Idle`:
+            //     `tell()` refuses local wakeups while switching, so empty-GPU stall must NOT auto-park.
+            let mut sw_nf = setup_line(
+                base_cfg(),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            let swn_h1 = sw_nf.enter(head_spec(), true);
+            let swn_u1 = sw_nf.enter(small_spec(), true);
+            mark_told(&sw_nf, swn_h1);
+            sw_nf.d.with(|s| {
+                s.ninfer.phase = NPhase::Idle;
+                s.switch_to_ninfer = true;
+                schedule_at(&sw_nf.d, s, t0);
+                schedule_at(&sw_nf.d, s, t0 + Duration::from_secs(65));
+            });
+            assert!(!sw_nf.told(swn_u1));
+            assert!(
+                !sw_nf.job(swn_h1, |j| j.place.as_ref().unwrap().stalled),
+                "head must not auto-park while switch_to_ninfer is pending in NPhase::Idle"
+            );
+
+            // 5) Externally-prepared place must NOT auto-park even when the local empty-GPU stall
+            //    fires on the same tick for a local preparing head blocking an untold local job.
+            let mut ext = setup_line(
+                base_cfg(),
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            let ext_place = ext.enter(head_spec(), true);
+            let local_head = ext.enter(head_spec(), true);
+            let local_untold = ext.enter(small_spec(), true);
+            mark_told(&ext, ext_place);
+            mark_told(&ext, local_head);
+            ext.d.with(|s| {
+                s.job_mut(SIDE, ext_place)
+                    .unwrap()
+                    .place
+                    .as_mut()
+                    .unwrap()
+                    .set_prepared_target(Some(crate::protocol::GpuAssignment {
+                        gpu_id: "vast-1:0".into(),
+                        location: crate::protocol::GpuLocation::External,
+                        provider: Some("vast".into()),
+                        instance_id: Some("inst-1".into()),
+                        device_ordinal: Some(0),
+                        endpoint: Some("tcp://127.0.0.1:9000".into()),
+                    }));
+                schedule_at(&ext.d, s, t0);
+                schedule_at(&ext.d, s, t0 + Duration::from_secs(60));
+            });
+            assert!(
+                !ext.job(ext_place, |j| j.place.as_ref().unwrap().stalled),
+                "externally-prepared place must never be auto-parked by empty-GPU local stall"
+            );
+            assert!(
+                ext.job(local_head, |j| j.place.as_ref().unwrap().stalled),
+                "local preparing head on the same tick must still auto-park"
+            );
+            assert!(
+                ext.told(local_untold),
+                "untold local waiter wakes immediately once local_head auto-parks"
+            );
         }
     }
 

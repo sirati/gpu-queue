@@ -197,7 +197,7 @@ impl Place {
             (true, Some(waiting), true, _) => format!("parked: {waiting}"),
             (true, Some(waiting), false, true) => format!("stalled: {waiting}"),
             (true, None, _, true) => {
-                "stalled: preparation timed out blocking ready jobs".into()
+                "stalled: preparation timed out blocking queued jobs".into()
             }
             (true, Some(waiting), false, false) => format!("preparing: waiting: {waiting}"),
             (true, None, _, false) => "preparing".into(),
@@ -1679,6 +1679,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let line = s.line();
     let mut total_told_host_bytes = 0u64;
     let mut total_preparing_host_bytes = 0u64;
+    let mut total_active_preparing_host_bytes = 0u64;
     let mut total_ready_local = 0usize;
     let mut preparing_local_count = 0usize;
     let mut min_preparing_age_secs = f64::INFINITY;
@@ -1715,6 +1716,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                     let remaining_prep = hb.saturating_sub(j.host_memory_used_bytes.unwrap_or(0));
                     total_preparing_host_bytes =
                         total_preparing_host_bytes.saturating_add(remaining_prep);
+                    total_active_preparing_host_bytes =
+                        total_active_preparing_host_bytes.saturating_add(remaining_prep);
                 }
             } else {
                 let used = j.host_memory_used_bytes.unwrap_or(0);
@@ -1732,6 +1735,10 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 if !j.admissible() {
                     total_preparing_host_bytes =
                         total_preparing_host_bytes.saturating_add(remaining_prep);
+                    if j.place.as_ref().is_none_or(|p| p.waiting.is_none()) {
+                        total_active_preparing_host_bytes =
+                            total_active_preparing_host_bytes.saturating_add(remaining_prep);
+                    }
                     if let Some(age) = j.place.as_ref().and_then(|p| p.told_age_secs(now, now_ts)) {
                         preparing_local_count += 1;
                         min_preparing_age_secs = min_preparing_age_secs.min(age);
@@ -2055,6 +2062,7 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     // Pass 1 (external-priority lookahead): mirror `schedule_at`'s Pass 1 by waking external-only
     // places and `prefer_external` places matching `prefer_busy` external GPUs with `target` hints
     // before local lookahead runs, keeping paid external capacity fed with 0 ms pre-staging.
+    let ext_prep_before = total_preparing_host_bytes;
     run_external_pass(
         true,
         &mut told,
@@ -2064,6 +2072,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
         &mut machine_used,
         &mut total_preparing_host_bytes,
     );
+    total_active_preparing_host_bytes = total_active_preparing_host_bytes
+        .saturating_add(total_preparing_host_bytes.saturating_sub(ext_prep_before));
 
     // Pass 2 (local GPU wave lookahead): skips external-only and already external-targeted places
     // so external pre-staging never trips local `max_host_bytes` or `max_ready_jobs`.
@@ -2461,7 +2471,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 && cap_ok
                 && !stalled_drain_hold
                 && (empty_gpu_backup_remaining > 0 || backup_wave == Some(wave_index))
-                && host_budget.allows_reserve_only(next_host_bytes, total_preparing_host_bytes);
+                && host_budget
+                    .allows_reserve_only(next_host_bytes, total_active_preparing_host_bytes);
             if backup_eligible && empty_gpu_backup_remaining > 0 {
                 empty_gpu_backup_remaining -= 1;
                 if job.mode() == Mode::Shared {
@@ -2475,6 +2486,8 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
                 total_told_host_bytes = total_told_host_bytes.saturating_add(next_host_bytes);
                 total_preparing_host_bytes =
                     total_preparing_host_bytes.saturating_add(next_host_bytes);
+                total_active_preparing_host_bytes =
+                    total_active_preparing_host_bytes.saturating_add(next_host_bytes);
             }
             let shadow_wait_secs = if job.spec.idle_only {
                 None
@@ -2858,6 +2871,7 @@ pub fn transferred_from(job: &Job, peer: u32) -> Option<ProcessIdentity> {
 /// Why a told place's preparation waits; an empty reason ends the wait.
 pub fn wait(job: &mut Job, reason: String, parked: bool) -> Result<(), String> {
     let place = told(job)?;
+    let was_inactive = place.parked || place.stalled;
     let reason: String = reason.lines().next().unwrap_or("").chars().take(200).collect();
     place.parked = parked && !reason.is_empty();
     if place.parked {
@@ -2866,6 +2880,10 @@ pub fn wait(job: &mut Job, reason: String, parked: bool) -> Result<(), String> {
     if reason.is_empty() {
         place.stalled = false;
         place.blocking_since = None;
+    }
+    if was_inactive && !place.parked && !place.stalled {
+        // Refresh monotonic backup clock on unpark while leaving `told_at` untouched for prep telemetry.
+        place.told_instant = Some(Instant::now());
     }
     place.waiting = (!reason.is_empty()).then_some(reason);
     Ok(())
@@ -4070,6 +4088,155 @@ mod tests {
             assert!(
                 s.job(side, untold_next).unwrap().place.as_ref().unwrap().told(),
                 "stalled_drain_hold must release once total_ready_local < 2 so the ready buffer never drains to 0"
+            );
+        });
+    }
+
+    #[test]
+    fn empty_gpu_backup_discounts_waiting_headroom_but_charges_active_heads_and_reserve() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let head1_bytes = (123 * GIB) / 10; // 12.3 GiB
+        let head2_bytes = (101 * GIB) / 10; // 10.1 GiB
+        let mk_head = |host_bytes: u64| JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(600),
+            host_memory_bytes: Some(host_bytes),
+            max_priority: Some(1),
+            ..spec(Some("uid-1000"))
+        };
+        let mk_small = || JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Test,
+            expected_runtime_secs: Some(30),
+            host_memory_bytes: Some(2 * GIB),
+            ..spec(Some("uid-1000"))
+        };
+
+        let stalled_place = Place {
+            told_at: Some(1.0),
+            stalled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            stalled_place.reason(1),
+            "stalled: preparation timed out blocking queued jobs"
+        );
+
+        // Case 1a: 91 GiB host, 19 GiB MemAvailable (16 GiB reserve), two unparked max1 heads
+        // declaring 12.3 GiB + 10.1 GiB with 0M RSS and explicit waiting reasons.
+        let t0 = Instant::now();
+        let (d_wait, _dir_wait) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": true
+        }));
+        *d_wait.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 19 * GIB_KIB));
+        let obs_wait = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            t0,
+        );
+        d_wait.observe(|s| crate::switch::card::observe(&d_wait, s, obs_wait));
+
+        let h1 = enter(&d_wait, side, mk_head(head1_bytes), true, None).0;
+        let h2 = enter(&d_wait, side, mk_head(head2_bytes), true, None).0;
+        let s1 = enter(&d_wait, side, mk_small(), true, None).0;
+        let s2 = enter(&d_wait, side, mk_small(), true, None).0;
+
+        d_wait.with(|s| {
+            for id in [h1, h2] {
+                let j = s.job_mut(side, id).unwrap();
+                j.host_memory_used_bytes = Some(0);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(now_unix());
+                p.told_instant = Some(t0);
+                p.waiting = Some("waiting for host memory".into());
+            }
+            // Before 5s backup threshold, normal allows() still charges total_preparing_host_bytes.
+            tell(&d_wait, s, t0 + Duration::from_secs(4));
+            assert!(!s.job(side, s1).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, s2).unwrap().place.as_ref().unwrap().told());
+
+            // At t=5s, empty-GPU backup discounts explicitly-waiting unallocated headroom:
+            // s1 fits (19 - 0 >= 16 + 2), while s2 stays asleep (19 - 2 < 16 + 2).
+            tell(&d_wait, s, t0 + Duration::from_secs(5));
+            assert!(
+                s.job(side, s1).unwrap().place.as_ref().unwrap().told(),
+                "one 2 GiB backup must wake at t=5s when waiting heads have not allocated headroom"
+            );
+            assert!(
+                !s.job(side, s2).unwrap().place.as_ref().unwrap().told(),
+                "second 2 GiB backup must stay asleep to protect the 16 GiB host-RAM reserve"
+            );
+        });
+
+        // Case 1b: if a preparing head has waiting == None (actively allocating), it still charges
+        // its full 12.3 GiB remaining headroom at t=5s so reserve_bytes is not breached prematurely.
+        let (d_active, _dir_active) = daemon(serde_json::json!({
+            "nvml": mock,
+            "preparation_lead_secs": 45.0,
+            "preparation_stall_secs": 60.0,
+            "preparation_memory_throttle": true
+        }));
+        *d_active.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 19 * GIB_KIB));
+        let obs_active = crate::switch::card::tests::sampled(
+            crate::gpu::Sample {
+                memory: Some((32 * GIB, 32 * GIB)),
+                ..Default::default()
+            },
+            t0,
+        );
+        d_active.observe(|s| crate::switch::card::observe(&d_active, s, obs_active));
+
+        let a1 = enter(&d_active, side, mk_head(head1_bytes), true, None).0;
+        let a2 = enter(&d_active, side, mk_head(head2_bytes), true, None).0;
+        let b1 = enter(&d_active, side, mk_small(), true, None).0;
+        let b2 = enter(&d_active, side, mk_small(), true, None).0;
+
+        d_active.with(|s| {
+            for (id, waiting) in [(a1, None), (a2, Some("waiting for host memory".into()))] {
+                let j = s.job_mut(side, id).unwrap();
+                j.host_memory_used_bytes = Some(0);
+                let p = j.place.as_mut().unwrap();
+                p.told_at = Some(now_unix());
+                p.told_instant = Some(t0);
+                p.waiting = waiting;
+            }
+            tell(&d_active, s, t0 + Duration::from_secs(5));
+            assert!(
+                !s.job(side, b1).unwrap().place.as_ref().unwrap().told(),
+                "active head with waiting == None must still charge 12.3 GiB at t=5s"
+            );
+            assert!(!s.job(side, b2).unwrap().place.as_ref().unwrap().told());
+        });
+
+        // Case 1c: unparking a long-parked place refreshes told_instant (fresh 5s empty-GPU backup
+        // grace) without altering told_at telemetry.
+        d_wait.with(|s| {
+            let j = s.job_mut(side, h1).unwrap();
+            let old_told_at = 1234.5;
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(old_told_at);
+            p.told_instant = Some(t0 - Duration::from_secs(300));
+            wait(j, "waiting for host memory".into(), true).unwrap();
+            assert!(j.place.as_ref().unwrap().parked);
+            wait(j, String::new(), false).unwrap();
+            let p = j.place.as_ref().unwrap();
+            assert!(!p.parked);
+            assert_eq!(p.told_at, Some(old_told_at), "unpark must preserve told_at telemetry");
+            assert!(
+                p.told_instant.unwrap().elapsed() < Duration::from_secs(5),
+                "unpark must refresh told_instant so empty-GPU backup does not fire at 0 ms"
             );
         });
     }

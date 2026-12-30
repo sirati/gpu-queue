@@ -955,6 +955,12 @@ pub enum PlaceMuxCmd {
         client_id: String,
         to: ProcessIdentity,
     },
+    PreparationWait {
+        client_id: String,
+        reason: String,
+        #[serde(default)]
+        parked: bool,
+    },
 }
 
 /// Daemon -> client events inside a `place_mux` session.
@@ -978,6 +984,9 @@ pub enum PlaceMuxEvent {
         client_id: String,
         to: ProcessIdentity,
         job: LeaseJob,
+    },
+    PreparationWaitAck {
+        client_id: String,
     },
     Error {
         client_id: String,
@@ -2970,6 +2979,71 @@ mod device_loss_tests {
             assert_eq!(json, format!("\"{wire}\""));
             let roundtrip: AlertKind = serde_json::from_str(&json).unwrap();
             assert_eq!(roundtrip, kind);
+        }
+    }
+
+    #[test]
+    fn place_mux_preparation_wait_roundtrips_and_defaults_parked_false() {
+        let cmd = PlaceMuxCmd::PreparationWait {
+            client_id: "p1".into(),
+            reason: "waiting for host memory: 12 GiB".into(),
+            parked: true,
+        };
+        let encoded = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "op": "preparation_wait",
+                "client_id": "p1",
+                "reason": "waiting for host memory: 12 GiB",
+                "parked": true,
+            })
+        );
+        match serde_json::from_value::<PlaceMuxCmd>(encoded).unwrap() {
+            PlaceMuxCmd::PreparationWait {
+                client_id,
+                reason,
+                parked,
+            } => {
+                assert_eq!(client_id, "p1");
+                assert_eq!(reason, "waiting for host memory: 12 GiB");
+                assert!(parked);
+            }
+            other => panic!("unexpected PlaceMuxCmd decode: {other:?}"),
+        }
+
+        let without_parked = serde_json::json!({
+            "op": "preparation_wait",
+            "client_id": "p2",
+            "reason": "",
+        });
+        match serde_json::from_value::<PlaceMuxCmd>(without_parked).unwrap() {
+            PlaceMuxCmd::PreparationWait {
+                client_id,
+                reason,
+                parked,
+            } => {
+                assert_eq!(client_id, "p2");
+                assert_eq!(reason, "");
+                assert!(!parked);
+            }
+            other => panic!("unexpected default-parked PlaceMuxCmd decode: {other:?}"),
+        }
+
+        let ack = PlaceMuxEvent::PreparationWaitAck {
+            client_id: "p1".into(),
+        };
+        let ack_encoded = serde_json::to_value(&ack).unwrap();
+        assert_eq!(
+            ack_encoded,
+            serde_json::json!({
+                "event": "preparation_wait_ack",
+                "client_id": "p1",
+            })
+        );
+        match serde_json::from_value::<PlaceMuxEvent>(ack_encoded).unwrap() {
+            PlaceMuxEvent::PreparationWaitAck { client_id } => assert_eq!(client_id, "p1"),
+            other => panic!("unexpected PlaceMuxEvent decode: {other:?}"),
         }
     }
 }
