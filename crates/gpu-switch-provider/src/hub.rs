@@ -523,6 +523,28 @@ impl ProviderHubHandle {
         session.remove_disk(disk_id, reason, final_spent).await
     }
 
+    /// Attaches settled post-release teardown duration and/or final invoice spend to an active or
+    /// already-closed rental in `gpu-switch`.
+    ///
+    /// `extra_teardown_secs` is the cumulative post-release teardown duration in seconds and is
+    /// applied idempotently via `max` (safe to retry without double-counting). `final_spent` is
+    /// the authoritative settled spend for the rental.
+    pub async fn reconcile_rental(
+        &self,
+        gpu_id: impl Into<String>,
+        extra_teardown_secs: Option<f64>,
+        final_spent: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        let Some((_, session)) = self.current_session() else {
+            return Err(ProviderError::Disconnected(
+                "hub not currently connected".into(),
+            ));
+        };
+        session
+            .reconcile_rental(gpu_id, extra_teardown_secs, final_spent)
+            .await
+    }
+
     /// Requests a graceful hot-swap reload from `gpu-switch`, transitioning all GPUs owned by the
     /// active session into `Detached` state for `grace_secs` (`1..=120` s, default `30` s).
     ///

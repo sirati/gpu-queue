@@ -98,6 +98,8 @@ pub struct RentalRegistration {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
 }
 
 impl RentalRegistration {
@@ -126,6 +128,7 @@ impl RentalRegistration {
             state: reg.state,
             note: reg.note.clone(),
             owner_agent_id: reg.owner_agent_id.clone(),
+            owner_uid: None,
         }
     }
 }
@@ -268,6 +271,8 @@ pub struct RentalRecord {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
 
     // Internal live-tick bookkeeping (serialized so smooth daemon restarts resume seamlessly)
     pub(crate) last_tick_at: f64,
@@ -772,6 +777,9 @@ impl RentalLedger {
             if let Some(owner) = reg.owner_agent_id.filter(|s| !s.trim().is_empty()) {
                 rec.owner_agent_id = Some(owner.trim().to_string());
             }
+            if let Some(uid) = reg.owner_uid {
+                rec.owner_uid = Some(uid);
+            }
             apply_state_transition(rec, reg.state, now_ts);
             rec.refresh_derived(now_ts);
             return &self.active[idx];
@@ -854,6 +862,7 @@ impl RentalLedger {
                     let t = s.trim();
                     (!t.is_empty()).then(|| t.to_string())
                 }),
+            owner_uid: reg.owner_uid,
             last_tick_at: now_ts,
             ..Default::default()
         };
@@ -937,7 +946,11 @@ impl RentalLedger {
         }
 
         if let Some(spent) = total_spent.filter(|v| v.is_finite() && *v >= 0.0) {
-            rec.total_spent = Some(spent);
+            let next = match (rec.total_spent, rec.spend_estimated) {
+                (Some(prev), false) => prev.max(spent),
+                _ => spent,
+            };
+            rec.total_spent = Some(next);
             rec.spend_estimated = false;
         }
 
@@ -991,11 +1004,20 @@ impl RentalLedger {
         let now_ts = sanitize_ts(now_ts);
         let (rec, is_active) = match self.active.iter_mut().find(|r| r.wire_gpu_id == wire_gpu_id) {
             Some(r) => (r, true),
-            None => match self.history.iter_mut().rev().find(|r| {
-                r.wire_gpu_id == wire_gpu_id
-                    && r.ended_at
-                        .is_some_and(|end| (now_ts - end).abs() <= 120.0)
-            }) {
+            None => match self
+                .history
+                .iter_mut()
+                .filter(|r| {
+                    r.wire_gpu_id == wire_gpu_id
+                        && r.ended_at
+                            .is_some_and(|end| (now_ts - end).abs() <= 120.0)
+                })
+                .max_by(|a, b| {
+                    a.ended_at
+                        .unwrap_or(a.rented_at)
+                        .total_cmp(&b.ended_at.unwrap_or(b.rented_at))
+                        .then_with(|| a.rented_at.total_cmp(&b.rented_at))
+                }) {
                 Some(r) => (r, false),
                 None => return false,
             },
@@ -1087,7 +1109,11 @@ impl RentalLedger {
         rec.state = "released".into();
 
         if let Some(spent) = final_spent.filter(|v| v.is_finite() && *v >= 0.0) {
-            rec.total_spent = Some(spent);
+            let next = match (rec.total_spent, rec.spend_estimated) {
+                (Some(prev), false) => prev.max(spent),
+                _ => spent,
+            };
+            rec.total_spent = Some(next);
             rec.spend_estimated = false;
         } else if rec.total_spent.is_none() {
             if let Some((est, is_est)) = rec.effective_spent(now_ts) {
@@ -1105,36 +1131,119 @@ impl RentalLedger {
         Some(closed)
     }
 
-    /// Attaches post-release provider teardown time or settled final spend to an active or
-    /// already-closed rental (lookup by `rental_id` or `wire_gpu_id`, preferring newest match).
+    /// Attaches post-release provider teardown time (additive) or settled final spend to an
+    /// active or already-closed rental (lookup by `rental_id` or `wire_gpu_id`, preferring
+    /// active then the most recently ended closed rental).
     pub fn record_provider_teardown(
         &mut self,
         id_or_wire_gpu_id: &str,
         extra_teardown_secs: f64,
         final_spent: Option<f64>,
     ) -> bool {
-        let extra = sanitize_nonneg(extra_teardown_secs);
-        let rec = self
+        self.record_provider_teardown_authorized(
+            id_or_wire_gpu_id,
+            0,
+            extra_teardown_secs,
+            final_spent,
+        )
+        .unwrap_or(false)
+    }
+
+    /// Authorized variant of [`Self::record_provider_teardown`]: enforces fail-closed that
+    /// non-root `peer_uid` matches `rec.owner_uid` before mutating an active or closed rental.
+    pub fn record_provider_teardown_authorized(
+        &mut self,
+        id_or_wire_gpu_id: &str,
+        peer_uid: u32,
+        extra_teardown_secs: f64,
+        final_spent: Option<f64>,
+    ) -> Result<bool, String> {
+        self.apply_provider_teardown_authorized(
+            id_or_wire_gpu_id,
+            peer_uid,
+            Some(extra_teardown_secs),
+            final_spent,
+            false,
+        )
+    }
+
+    /// Idempotent reconciliation variant used by `ProviderCmd::ReconcileRental`: enforces
+    /// fail-closed that non-root `peer_uid` matches `rec.owner_uid`, applies
+    /// `extra_teardown_secs` as cumulative post-release teardown via `max` (safe to retry
+    /// without double-counting), and updates `total_spent` when `final_spent` is supplied.
+    pub fn reconcile_provider_teardown_authorized(
+        &mut self,
+        id_or_wire_gpu_id: &str,
+        peer_uid: u32,
+        extra_teardown_secs: Option<f64>,
+        final_spent: Option<f64>,
+    ) -> Result<bool, String> {
+        self.apply_provider_teardown_authorized(
+            id_or_wire_gpu_id,
+            peer_uid,
+            extra_teardown_secs,
+            final_spent,
+            true,
+        )
+    }
+
+    fn find_reconcile_target_mut(&mut self, id_or_wire_gpu_id: &str) -> Option<&mut RentalRecord> {
+        if let Some(rec) = self
             .active
             .iter_mut()
             .rev()
             .find(|r| r.rental_id == id_or_wire_gpu_id || r.wire_gpu_id == id_or_wire_gpu_id)
-            .or_else(|| {
-                self.history.iter_mut().rev().find(|r| {
-                    r.rental_id == id_or_wire_gpu_id || r.wire_gpu_id == id_or_wire_gpu_id
-                })
-            });
-        let Some(rec) = rec else {
-            return false;
+        {
+            return Some(rec);
+        }
+        self.history
+            .iter_mut()
+            .filter(|r| r.rental_id == id_or_wire_gpu_id || r.wire_gpu_id == id_or_wire_gpu_id)
+            .max_by(|a, b| {
+                a.ended_at
+                    .unwrap_or(a.rented_at)
+                    .total_cmp(&b.ended_at.unwrap_or(b.rented_at))
+                    .then_with(|| a.rented_at.total_cmp(&b.rented_at))
+            })
+    }
+
+    fn apply_provider_teardown_authorized(
+        &mut self,
+        id_or_wire_gpu_id: &str,
+        peer_uid: u32,
+        extra_teardown_secs: Option<f64>,
+        final_spent: Option<f64>,
+        idempotent_teardown: bool,
+    ) -> Result<bool, String> {
+        let Some(rec) = self.find_reconcile_target_mut(id_or_wire_gpu_id) else {
+            return Ok(false);
         };
-        rec.provider_teardown_secs += extra;
+        if peer_uid != 0 && rec.owner_uid != Some(peer_uid) {
+            return Err(match rec.owner_uid {
+                Some(owner) => format!(
+                    "rental {:?} belongs to uid {owner} and cannot be reconciled by uid {peer_uid}",
+                    rec.rental_id
+                ),
+                None => format!(
+                    "rental {:?} has no recorded owner_uid and cannot be reconciled by non-root uid {peer_uid}",
+                    rec.rental_id
+                ),
+            });
+        }
+        if let Some(extra) = extra_teardown_secs.map(sanitize_nonneg) {
+            if idempotent_teardown {
+                rec.provider_teardown_secs = rec.provider_teardown_secs.max(extra);
+            } else {
+                rec.provider_teardown_secs += extra;
+            }
+        }
         if let Some(spent) = final_spent.filter(|v| v.is_finite() && *v >= 0.0) {
             rec.total_spent = Some(spent);
             rec.spend_estimated = false;
         }
         let ref_ts = rec.ended_at.unwrap_or(rec.last_tick_at);
         rec.refresh_derived(ref_ts);
-        true
+        Ok(true)
     }
 
     /// Records a historical (already-ended) GPU rental directly into permanent history.
@@ -1586,22 +1695,35 @@ fn apply_billing(rec: &mut RentalRecord, billing: Option<&MachineBilling>) {
     let Some(b) = billing else {
         return;
     };
+    let prev_unit = rec.billing_unit.clone();
     if !b.account.trim().is_empty() {
         rec.account = Some(b.account.trim().to_string());
     }
-    if !b.unit.trim().is_empty() {
-        rec.billing_unit = Some(normalize_billing_unit(Some(&b.unit)));
-    }
+    let next_unit = if !b.unit.trim().is_empty() {
+        let u = normalize_billing_unit(Some(&b.unit));
+        rec.billing_unit = Some(u.clone());
+        Some(u)
+    } else {
+        rec.billing_unit.clone()
+    };
     if b.cost_per_hour.is_finite() && b.cost_per_hour >= 0.0 {
         rec.cost_per_hour = Some(b.cost_per_hour);
     }
     if let Some(spent) = b.spent.filter(|v| v.is_finite() && *v >= 0.0) {
-        rec.total_spent = Some(spent);
+        let same_unit = match (&prev_unit, &next_unit) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+        let next = match (rec.total_spent, rec.spend_estimated, same_unit) {
+            (Some(prev), false, true) => prev.max(spent),
+            _ => spent,
+        };
+        rec.total_spent = Some(next);
         rec.spend_estimated = false;
     }
 }
 
-fn normalize_billing_unit(raw: Option<&str>) -> String {
+pub(crate) fn normalize_billing_unit(raw: Option<&str>) -> String {
     let trimmed = raw.unwrap_or("USD").trim();
     if trimmed.is_empty() {
         return "USD".into();
@@ -1742,6 +1864,7 @@ mod tests {
             state,
             note: None,
             owner_agent_id: None,
+            owner_uid: None,
         }
     }
 
@@ -2391,5 +2514,355 @@ mod tests {
         approx(rec2.active_job_secs, 60.0, 1e-9);
         approx(rec2.job_prep_secs, 3.0, 1e-9);
         approx(rec2.effective_compute_secs, 57.0, 1e-9);
+    }
+
+    #[test]
+    fn monotonic_total_spent_guard_blocks_regression_but_allows_estimates_and_settled_invoices() {
+        let t0 = 1_700_090_000.0;
+        let mut ledger = RentalLedger::new();
+        let mut reg = sample_reg(
+            "vast",
+            "mono-1",
+            0,
+            ExternalGpuState::Ready,
+            Some(MachineBilling {
+                account: "vast-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.8,
+                remaining_budget: Some(50.0),
+                spent: None,
+            }),
+        );
+        reg.owner_uid = Some(1000);
+        let wire_id = reg.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg.clone(), t0);
+
+        // Estimated spend ($0.80) CAN be replaced downward by authoritative telemetry ($0.50).
+        {
+            let rec = ledger.active.iter_mut().find(|r| r.wire_gpu_id == wire_id).unwrap();
+            rec.total_spent = Some(0.80);
+            rec.spend_estimated = true;
+        }
+        assert!(ledger.on_gpu_telemetry(
+            &wire_id,
+            Some(90),
+            Some(300.0),
+            Some(0.50),
+            1,
+            false,
+            t0 + 60.0,
+        ));
+        let rec = ledger.get_active(&wire_id).unwrap();
+        approx(rec.total_spent.unwrap(), 0.50, 1e-9);
+        assert!(!rec.spend_estimated);
+
+        // Authoritative telemetry advances to $1.50.
+        assert!(ledger.on_gpu_telemetry(
+            &wire_id,
+            Some(90),
+            Some(300.0),
+            Some(1.50),
+            1,
+            false,
+            t0 + 120.0,
+        ));
+        approx(ledger.get_active(&wire_id).unwrap().total_spent.unwrap(), 1.50, 1e-9);
+
+        // Frozen boot-time telemetry ($0.0031) MUST NOT regress authoritative $1.50 downward.
+        assert!(ledger.on_gpu_telemetry(
+            &wire_id,
+            Some(90),
+            Some(300.0),
+            Some(0.0031),
+            1,
+            false,
+            t0 + 180.0,
+        ));
+        approx(ledger.get_active(&wire_id).unwrap().total_spent.unwrap(), 1.50, 1e-9);
+
+        // Re-registration `apply_billing` with regressed spent ($0.0031) MUST NOT regress $1.50.
+        let mut rereg = reg;
+        rereg.billing = Some(MachineBilling {
+            account: "vast-main".into(),
+            unit: "USD".into(),
+            cost_per_hour: 1.8,
+            remaining_budget: Some(48.5),
+            spent: Some(0.0031),
+        });
+        ledger.on_gpu_registered(rereg, t0 + 190.0);
+        approx(ledger.get_active(&wire_id).unwrap().total_spent.unwrap(), 1.50, 1e-9);
+
+        // Settled invoice via `record_provider_teardown_authorized` CAN authoritatively adjust
+        // spend downward (e.g. $1.42) or upward.
+        assert_eq!(
+            ledger.record_provider_teardown_authorized(&wire_id, 1000, 4.5, Some(1.42)),
+            Ok(true)
+        );
+        let rec = ledger.get_active(&wire_id).unwrap();
+        approx(rec.total_spent.unwrap(), 1.42, 1e-9);
+        assert!(!rec.spend_estimated);
+        approx(rec.provider_teardown_secs, 4.5, 1e-9);
+    }
+
+    #[test]
+    fn record_provider_teardown_authorized_enforces_owner_uid_on_closed_rental() {
+        let t0 = 1_700_095_000.0;
+        let mut ledger = RentalLedger::new();
+        let mut reg = sample_reg("vast", "auth-closed-1", 0, ExternalGpuState::Ready, None);
+        reg.owner_uid = Some(1000);
+        let wire_id = reg.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg.clone(), t0);
+
+        // Re-registering without owner_uid preserves existing owner_uid = Some(1000).
+        let mut rereg = reg;
+        rereg.owner_uid = None;
+        ledger.on_gpu_registered(rereg, t0 + 5.0);
+        assert_eq!(ledger.get_active(&wire_id).unwrap().owner_uid, Some(1000));
+
+        ledger.on_gpu_unregistered(&wire_id, Some(1.00), t0 + 60.0);
+        assert!(ledger.active_rentals().is_empty());
+        assert_eq!(ledger.past_rentals().len(), 1);
+
+        // Different non-root UID is rejected without mutating the closed record.
+        let err = ledger
+            .record_provider_teardown_authorized(&wire_id, 2000, 10.0, Some(9.99))
+            .unwrap_err();
+        assert!(err.contains("belongs to uid 1000"), "{err}");
+        assert!(err.contains("uid 2000"), "{err}");
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 1.00, 1e-9);
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 0.0, 1e-9);
+
+        // Owning UID succeeds on closed historical rental.
+        assert_eq!(
+            ledger.record_provider_teardown_authorized(&wire_id, 1000, 6.5, Some(1.37)),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 1.37, 1e-9);
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 6.5, 1e-9);
+        approx(ledger.past_rentals()[0].teardown_secs, 6.5, 1e-9);
+
+        // Root (uid 0) is also authorized.
+        assert_eq!(
+            ledger.record_provider_teardown_authorized(&wire_id, 0, 1.5, Some(1.40)),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 1.40, 1e-9);
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 8.0, 1e-9);
+
+        // Unknown ID returns Ok(false).
+        assert_eq!(
+            ledger.record_provider_teardown_authorized("vast-missing:0", 1000, 1.0, Some(1.0)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn on_gpu_unregistered_preserves_monotonic_authoritative_spend_and_replaces_estimates() {
+        let t0 = 1_700_096_000.0;
+        let mut ledger = RentalLedger::new();
+
+        // Authoritative telemetry at $1.50 cannot be regressed by stale $0.05 on unregister.
+        let reg1 = sample_reg(
+            "vast",
+            "mono-unreg-1",
+            0,
+            ExternalGpuState::Ready,
+            Some(MachineBilling {
+                account: "vast-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.8,
+                remaining_budget: Some(50.0),
+                spent: Some(1.50),
+            }),
+        );
+        let id1 = reg1.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg1, t0);
+        let closed1 = ledger
+            .on_gpu_unregistered_with_details(&id1, Some(0.05), None, Some("stale close"), t0 + 60.0)
+            .unwrap();
+        approx(closed1.total_spent.unwrap(), 1.50, 1e-9);
+        assert!(!closed1.spend_estimated);
+
+        // Estimated spend ($0.80) CAN be replaced downward by authoritative $0.45 on unregister.
+        let reg2 = sample_reg(
+            "vast",
+            "mono-unreg-2",
+            0,
+            ExternalGpuState::Ready,
+            Some(MachineBilling {
+                account: "vast-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.8,
+                remaining_budget: Some(50.0),
+                spent: None,
+            }),
+        );
+        let id2 = reg2.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg2, t0 + 100.0);
+        {
+            let rec = ledger.active.iter_mut().find(|r| r.wire_gpu_id == id2).unwrap();
+            rec.total_spent = Some(0.80);
+            rec.spend_estimated = true;
+        }
+        let closed2 = ledger
+            .on_gpu_unregistered_with_details(&id2, Some(0.45), None, Some("settled"), t0 + 160.0)
+            .unwrap();
+        approx(closed2.total_spent.unwrap(), 0.45, 1e-9);
+        assert!(!closed2.spend_estimated);
+    }
+
+    #[test]
+    fn reconcile_fail_closed_when_owner_uid_is_none_and_allows_root() {
+        let t0 = 1_700_097_000.0;
+        let mut ledger = RentalLedger::new();
+        let rec = RentalRecord {
+            provider: "vast".into(),
+            raw_instance_id: "legacy-no-uid".into(),
+            wire_gpu_id: "vast-legacy-no-uid:0".into(),
+            gpu_name: "NVIDIA RTX 5090".into(),
+            rented_at: t0,
+            ended_at: Some(t0 + 120.0),
+            total_spent: Some(0.50),
+            owner_uid: None,
+            ..Default::default()
+        };
+        let saved = ledger.record_historical(rec, false).unwrap();
+        assert_eq!(saved.owner_uid, None);
+
+        // Non-root UID must be rejected fail-closed on owner_uid: None without mutating history.
+        let err = ledger
+            .reconcile_provider_teardown_authorized(
+                "vast-legacy-no-uid:0",
+                1000,
+                Some(5.0),
+                Some(9.99),
+            )
+            .unwrap_err();
+        assert!(err.contains("no recorded owner_uid"), "{err}");
+        assert!(err.contains("non-root uid 1000"), "{err}");
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 0.50, 1e-9);
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 0.0, 1e-9);
+
+        // Additive helper is equally fail-closed for non-root.
+        assert!(ledger
+            .record_provider_teardown_authorized("vast-legacy-no-uid:0", 1000, 5.0, Some(9.99))
+            .is_err());
+
+        // Root (uid 0) is allowed to reconcile legacy owner_uid: None records.
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(
+                "vast-legacy-no-uid:0",
+                0,
+                Some(6.0),
+                Some(0.72),
+            ),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 0.72, 1e-9);
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 6.0, 1e-9);
+    }
+
+    #[test]
+    fn reconcile_provider_teardown_is_idempotent_via_max() {
+        let t0 = 1_700_098_000.0;
+        let mut ledger = RentalLedger::new();
+        let mut reg = sample_reg("vast", "idem-1", 0, ExternalGpuState::Ready, None);
+        reg.owner_uid = Some(1000);
+        let wire_id = reg.wire_gpu_id.clone();
+        ledger.on_gpu_registered(reg, t0);
+        ledger.on_gpu_unregistered(&wire_id, Some(1.00), t0 + 60.0);
+
+        // First reconcile sets provider_teardown_secs = 8.5.
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(&wire_id, 1000, Some(8.5), Some(1.40)),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 8.5, 1e-9);
+        approx(ledger.past_rentals()[0].teardown_secs, 8.5, 1e-9);
+
+        // Retrying the exact same ReconcileRental does NOT double-count (stays 8.5, not 17.0).
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(&wire_id, 1000, Some(8.5), Some(1.40)),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 8.5, 1e-9);
+
+        // Smaller value does not regress teardown; larger cumulative value advances it.
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(&wire_id, 1000, Some(4.0), Some(1.42)),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 8.5, 1e-9);
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 1.42, 1e-9);
+
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(&wire_id, 1000, Some(11.2), None),
+            Ok(true)
+        );
+        approx(ledger.past_rentals()[0].provider_teardown_secs, 11.2, 1e-9);
+        approx(ledger.past_rentals()[0].teardown_secs, 11.2, 1e-9);
+        approx(ledger.past_rentals()[0].total_spent.unwrap(), 1.42, 1e-9);
+    }
+
+    #[test]
+    fn backfilled_older_historical_rental_does_not_shadow_newer_closed_rental() {
+        let t0 = 1_700_099_000.0;
+        let mut ledger = RentalLedger::new();
+        let wire_id = "vast-reused:0";
+
+        // Newer closed rental happened at [t0 + 5000, t0 + 5600].
+        let mut reg = sample_reg("vast", "reused", 0, ExternalGpuState::Ready, None);
+        reg.owner_uid = Some(1000);
+        ledger.on_gpu_registered(reg, t0 + 5000.0);
+        let newer = ledger
+            .on_gpu_unregistered(wire_id, Some(2.00), t0 + 5600.0)
+            .unwrap();
+
+        // Older historical rental with the SAME wire_gpu_id is backfilled AFTER the newer one.
+        let older = ledger
+            .record_historical(
+                RentalRecord {
+                    provider: "vast".into(),
+                    raw_instance_id: "reused".into(),
+                    wire_gpu_id: wire_id.into(),
+                    gpu_name: "NVIDIA RTX 5090".into(),
+                    rented_at: t0,
+                    ended_at: Some(t0 + 600.0),
+                    total_spent: Some(0.50),
+                    owner_uid: Some(1000),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(ledger.past_rentals().len(), 2);
+        // Backfilled older record sits at the back of `self.history`.
+        assert_eq!(ledger.past_rentals()[1].rental_id, older.rental_id);
+
+        // Reconciling by wire_gpu_id MUST update the NEWER closed rental, not the backfilled older one!
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(wire_id, 1000, Some(9.0), Some(2.35)),
+            Ok(true)
+        );
+        let newer_after = ledger.find_by_rental_id(&newer.rental_id).unwrap();
+        let older_after = ledger.find_by_rental_id(&older.rental_id).unwrap();
+        approx(newer_after.total_spent.unwrap(), 2.35, 1e-9);
+        approx(newer_after.provider_teardown_secs, 9.0, 1e-9);
+        approx(older_after.total_spent.unwrap(), 0.50, 1e-9);
+        approx(older_after.provider_teardown_secs, 0.0, 1e-9);
+
+        // Targeting the older backfilled record by its exact rental_id still works.
+        assert_eq!(
+            ledger.reconcile_provider_teardown_authorized(
+                &older.rental_id,
+                1000,
+                Some(3.0),
+                Some(0.60),
+            ),
+            Ok(true)
+        );
+        let older_reconciled = ledger.find_by_rental_id(&older.rental_id).unwrap();
+        approx(older_reconciled.total_spent.unwrap(), 0.60, 1e-9);
+        approx(older_reconciled.provider_teardown_secs, 3.0, 1e-9);
     }
 }

@@ -38,7 +38,7 @@ pub fn duration(seconds: Option<f64>) -> Option<String> {
 }
 
 pub fn duration_short(seconds: Option<f64>) -> Option<String> {
-    seconds.map(|s| format!("{:.0}s", s.max(0.0)))
+    seconds.map(crate::duration_fmt::compact_5)
 }
 
 pub fn size(bytes: u64) -> Option<String> {
@@ -290,6 +290,10 @@ pub fn queued_time(unix: f64) -> Option<String> {
         .map(|local| format!("{:02}:{:02}:{:02}", local.hour, local.minute, local.second))
 }
 
+pub fn queued_time_hm(unix: f64) -> Option<String> {
+    crate::local_time::at(unix).map(|local| format!("{:02}:{:02}", local.hour, local.minute))
+}
+
 pub fn queued_time_short(unix: f64) -> Option<String> {
     crate::local_time::at(unix).map(|local| format!("{:02}{:02}", local.hour, local.minute))
 }
@@ -412,6 +416,7 @@ fn own_cell(
     col: &ColumnPref,
     show_command: bool,
     ctx: &GpuDisplayContext,
+    live_compact_time: bool,
 ) -> Option<String> {
     let timing = j.timing.as_ref();
     let short = col.short;
@@ -420,6 +425,8 @@ fn own_cell(
         ColId::Queued => {
             if short {
                 queued_time_short(j.submitted_at)
+            } else if live_compact_time {
+                queued_time_hm(j.submitted_at)
             } else {
                 queued_time(j.submitted_at)
             }
@@ -473,7 +480,7 @@ fn own_cell(
         }),
         ColId::Expect => {
             let secs = j.expected_runtime_secs.map(|n| n as f64);
-            if short {
+            if live_compact_time || short {
                 duration_short(secs)
             } else {
                 duration(secs)
@@ -481,7 +488,7 @@ fn own_cell(
         }
         ColId::Prep => {
             let secs = prep_seconds(j);
-            if short {
+            if live_compact_time || short {
                 duration_short(secs)
             } else {
                 duration(secs)
@@ -489,7 +496,7 @@ fn own_cell(
         }
         ColId::Gpu => {
             let secs = timing.map(|t| t.gpu_seconds);
-            if short {
+            if live_compact_time || short {
                 duration_short(secs)
             } else {
                 duration(secs)
@@ -497,7 +504,7 @@ fn own_cell(
         }
         ColId::NoVram => {
             let secs = timing.map(|t| t.no_vram_seconds);
-            if short {
+            if live_compact_time || short {
                 duration_short(secs)
             } else {
                 duration(secs)
@@ -505,7 +512,7 @@ fn own_cell(
         }
         ColId::NoUtil => {
             let secs = timing.map(|t| t.no_utilisation_seconds);
-            if short {
+            if live_compact_time || short {
                 duration_short(secs)
             } else {
                 duration(secs)
@@ -590,8 +597,8 @@ fn own_cell(
         ColId::HeatLimited => throttle_cell(j, ThrottleCause::Heat, short),
         ColId::HwSlowdown => throttle_cell(j, ThrottleCause::Hardware, short),
         ColId::Shared => j.telemetry.as_ref().map(|t| {
-            if short {
-                format!("{:.0}s", t.shared_seconds)
+            if live_compact_time || short {
+                crate::duration_fmt::compact_5(t.shared_seconds)
             } else {
                 format!("{:.0} s", t.shared_seconds)
             }
@@ -891,7 +898,7 @@ fn build_jobs_table(
     prefs: &LivePrefs,
 ) -> (Vec<String>, Vec<(ColId, usize, usize)>, usize, Vec<RowKey>) {
     let (lines, _, spans, running_count, row_keys) =
-        build_jobs_table_styled(s, show_command, listing, prefs);
+        build_jobs_table_styled(s, show_command, listing, prefs, false);
     (lines, spans, running_count, row_keys)
 }
 
@@ -924,7 +931,7 @@ fn job_cell_style(
                 if theme::is_zero_metric(trimmed) {
                     theme::dim(bg)
                 } else {
-                    match theme::parse_first_f64(trimmed) {
+                    match crate::duration_fmt::parse_compact_secs(trimmed) {
                         Some(v) if v >= 30.0 => theme::style(theme::fg_red(), bg),
                         Some(v) if v >= 5.0 => theme::style(theme::fg_amber(), bg),
                         _ => theme::muted(bg),
@@ -995,7 +1002,7 @@ fn job_cell_style(
             if theme::is_zero_metric(trimmed) {
                 theme::dim(bg)
             } else {
-                match theme::parse_first_f64(trimmed) {
+                match crate::duration_fmt::parse_compact_secs(trimmed) {
                     Some(v) if v >= 30.0 => theme::bold(theme::fg_red(), bg),
                     Some(v) if v >= 5.0 => theme::style(theme::fg_amber(), bg),
                     _ => theme::muted(bg),
@@ -1053,6 +1060,7 @@ fn build_jobs_table_styled(
     show_command: bool,
     listing: Listing,
     prefs: &LivePrefs,
+    live_compact_time: bool,
 ) -> (
     Vec<String>,
     Vec<Line<'static>>,
@@ -1073,7 +1081,7 @@ fn build_jobs_table_styled(
             OwnRow::Job(j) => {
                 let cells = cols
                     .iter()
-                    .map(|c| own_cell(j, c, show_command, &ctx))
+                    .map(|c| own_cell(j, c, show_command, &ctx, live_compact_time))
                     .collect();
                 (own_place(j), RowKey::Own(j.id), cells)
             }
@@ -1081,7 +1089,7 @@ fn build_jobs_table_styled(
                 let projected = receipt_own_job(j, r);
                 let cells = cols
                     .iter()
-                    .map(|c| own_cell(&projected, c, show_command, &ctx))
+                    .map(|c| own_cell(&projected, c, show_command, &ctx, live_compact_time))
                     .collect();
                 (
                     Place::Finished(r.finished_at, j.id, r.run),
@@ -1238,7 +1246,7 @@ pub fn history(jobs: &[OwnJob], show_command: bool) -> Vec<String> {
     for job in jobs {
         table.row(
             cols.iter()
-                .map(|c| own_cell(job, c, show_command, &ctx))
+                .map(|c| own_cell(job, c, show_command, &ctx, false))
                 .collect(),
         );
     }
@@ -1388,7 +1396,9 @@ fn style_plugin_panel_line(line: &str, idx: usize, in_device_table: &mut bool) -
                 } else {
                     theme::style(theme::fg_text(), bg)
                 }
-            } else if slice.ends_with('s') {
+            } else if slice.ends_with('s')
+                || crate::duration_fmt::parse_compact_secs(slice).is_some()
+            {
                 theme::muted(bg)
             } else {
                 theme::style(theme::fg_text(), bg)
@@ -1653,6 +1663,7 @@ pub fn plugin_tab_frame(tab: &PluginTabView) -> LiveFrame {
     LiveFrame {
         panel,
         panel_styled,
+        panel_tooltips: Vec::new(),
         header,
         header_styled,
         column_spans: Vec::new(),
@@ -1796,6 +1807,8 @@ pub struct LiveFrame {
     pub panel: Vec<String>,
     /// Rich styled lines matching `panel` 1:1 when populated for `status --live`.
     pub panel_styled: Vec<Line<'static>>,
+    /// Optional per-row hover tooltips matching `panel` 1:1 when populated for `status --live`.
+    pub panel_tooltips: Vec<Option<Tooltip>>,
     /// Table header line (scrolls horizontally with the table).
     pub header: String,
     /// Rich styled header line matching `header` column layout.
@@ -1864,7 +1877,13 @@ impl LiveFrame {
 /// Builds styled top panel lines for `status --live` (serving banner when active, grouped
 /// per-machine GPU cards + active jobs, abnormal plugin banners, restart drain, pending).
 pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
+    live_panel_styled_with_tooltips(s).0
+}
+
+/// Builds styled top panel lines alongside 1:1 hover [`Tooltip`]s for `status --live`.
+pub fn live_panel_styled_with_tooltips(s: &Status) -> (Vec<Line<'static>>, Vec<Option<Tooltip>>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut tooltips: Vec<Option<Tooltip>> = Vec::new();
     if s.serve_wanted {
         let bg = theme::bg_card();
         lines.push(
@@ -1874,6 +1893,7 @@ pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
             ))
             .style(theme::bg_fill(bg)),
         );
+        tooltips.push(None);
         lines.push(
             Line::from(Span::styled(
                 printable(&serving(s)),
@@ -1881,9 +1901,12 @@ pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
             ))
             .style(theme::bg_fill(bg)),
         );
+        tooltips.push(None);
     }
     let ctx = GpuDisplayContext::from_status(s, s.local_machine_alias.as_deref());
-    lines.extend(ctx.render_live_panel(s));
+    let (gpu_lines, gpu_tooltips) = ctx.render_live_panel_with_tooltips(s);
+    lines.extend(gpu_lines);
+    tooltips.extend(gpu_tooltips);
     if let Some(drain) = &s.restart_drain {
         let status_word = if drain.ready {
             "READY TO RESTART"
@@ -1899,10 +1922,31 @@ pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
             drain.saved_queued_jobs
         );
         if !drain.ready {
-            msg.push_str(&format!(", deadline in {left:.0}s"));
+            msg.push_str(&format!(
+                ", deadline in {}",
+                crate::duration_fmt::compact_5(left)
+            ));
         }
         msg.push(')');
         lines.push(theme::warn_banner("DRAIN", &msg));
+        let mut tip_lines = vec![
+            format!("status:       {status_word}"),
+            format!("reason:       {}", printable(&drain.reason)),
+            format!("active jobs:  {}", drain.active_jobs_remaining),
+            format!("checkpointed: {}", drain.checkpointed_jobs),
+            format!("saved queued: {}", drain.saved_queued_jobs),
+        ];
+        if !drain.ready {
+            tip_lines.push(format!(
+                "deadline in:  {}",
+                crate::duration_fmt::detailed(left)
+            ));
+        }
+        tooltips.push(Some(Tooltip {
+            title: Some("RESTART DRAIN".into()),
+            lines: tip_lines,
+            wrap: false,
+        }));
     }
     if !s.pending_work.is_empty() {
         let total = s.pending_work.len();
@@ -1920,16 +1964,18 @@ pub fn live_panel_styled(s: &Status) -> Vec<Line<'static>> {
             "{total} item(s) ({ready} ready, {ckpts} checkpointed) - run `gpu-run pending` or `gpu-run resume --all`"
         );
         lines.push(theme::warn_banner("PENDING", &msg));
+        tooltips.push(None);
     }
-    lines
+    debug_assert_eq!(lines.len(), tooltips.len());
+    (lines, tooltips)
 }
 
 /// Builds a `LiveFrame` for `gpu-run status --live` using `prefs`.
 pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFrame {
-    let panel_styled = live_panel_styled(s);
+    let (panel_styled, panel_tooltips) = live_panel_styled_with_tooltips(s);
     let panel_lines: Vec<String> = panel_styled.iter().map(theme::line_plain_text).collect();
     let (mut table_lines, mut table_styled, column_spans, running_count, mut row_keys) =
-        build_jobs_table_styled(s, show_command, Listing::Whole, prefs);
+        build_jobs_table_styled(s, show_command, Listing::Whole, prefs, true);
     let header = if table_lines.is_empty() {
         String::new()
     } else {
@@ -1969,6 +2015,7 @@ pub fn live_frame(s: &Status, show_command: bool, prefs: &LivePrefs) -> LiveFram
     LiveFrame {
         panel: panel_lines,
         panel_styled,
+        panel_tooltips,
         header,
         header_styled,
         column_spans,
@@ -2113,19 +2160,30 @@ pub fn cell_tooltip(
                     })
                 }
                 ColId::Gpu => {
-                    let mut lines = vec![format!("turn {}:      {:.2} s", r.run, r.gpu_seconds)];
+                    let mut lines = vec![format!(
+                        "turn {}:      {}",
+                        r.run,
+                        crate::duration_fmt::detailed(r.gpu_seconds)
+                    )];
                     if let Some(cum) = r.cumulative_gpu_seconds {
-                        lines.push(format!("cumulative:  {cum:.2} s"));
+                        lines.push(format!(
+                            "cumulative:  {}",
+                            crate::duration_fmt::detailed(cum)
+                        ));
                     }
                     if let Some(t) = &r.timing {
                         if t.contended_seconds > 0.0 {
-                            lines.push(format!("contended:   {:.2} s", t.contended_seconds));
+                            lines.push(format!(
+                                "contended:   {}",
+                                crate::duration_fmt::detailed(t.contended_seconds)
+                            ));
                         }
                     }
                     if let Some(tel) = &r.telemetry {
                         lines.push(format!(
-                            "sampled:     {:.1} s ({} samples)",
-                            tel.seconds, tel.samples
+                            "sampled:     {} ({} samples)",
+                            crate::duration_fmt::detailed(tel.seconds),
+                            tel.samples
                         ));
                     }
                     Some(Tooltip {
@@ -2188,7 +2246,7 @@ fn own_cell_tooltip(
             wrap: false,
         });
     }
-    let displayed = own_cell(j, col, show_command, ctx)?;
+    let displayed = own_cell(j, col, show_command, ctx, true)?;
     match col.id {
         ColId::Name => {
             let base = j
@@ -2360,10 +2418,10 @@ fn own_cell_tooltip(
             }],
             wrap: false,
         }),
-        ColId::Coop if short => Some(Tooltip {
+        ColId::Coop if short || (j.cooperative && j.turn_secs.is_some()) => Some(Tooltip {
             title: Some("COOPERATIVE".into()),
             lines: vec![match (j.cooperative, j.turn_secs) {
-                (true, Some(t)) => format!("yes (turn: {t:.0} s)"),
+                (true, Some(t)) => format!("yes (turn: {})", crate::duration_fmt::detailed(t)),
                 (true, None) => "yes (cooperative)".into(),
                 (false, _) => "no".into(),
             }],
@@ -2377,9 +2435,9 @@ fn own_cell_tooltip(
                 wrap: false,
             })
         }
-        ColId::Queued if short => queued_time(j.submitted_at).map(|full| Tooltip {
+        ColId::Queued => crate::local_time::at(j.submitted_at).map(|local| Tooltip {
             title: Some("QUEUED".into()),
-            lines: vec![full],
+            lines: vec![local.to_string()],
             wrap: false,
         }),
         ColId::Vram => {
@@ -2414,14 +2472,17 @@ fn own_cell_tooltip(
                 wrap: false,
             })
         }
-        ColId::Expect if short => j.expected_runtime_secs.map(|s| Tooltip {
+        ColId::Expect => j.expected_runtime_secs.map(|s| Tooltip {
             title: Some("EXPECTED RUNTIME".into()),
-            lines: vec![format!("{s} s")],
+            lines: vec![crate::duration_fmt::detailed(s as f64)],
             wrap: false,
         }),
         ColId::Prep => {
             let total = prep_seconds(j)?;
-            let mut lines = vec![format!("total prep: {total:.2} s")];
+            let mut lines = vec![format!(
+                "total prep: {}",
+                crate::duration_fmt::detailed(total)
+            )];
             if let Some(machine) = &j.prepared_machine {
                 lines.push(format!("machine:    {machine}"));
             }
@@ -2431,15 +2492,21 @@ fn own_cell_tooltip(
                         .ready_at
                         .or(j.finished_at)
                         .unwrap_or_else(crate::protocol::now_unix);
-                    lines.push(format!("host prep:  {:.2} s", (end - told).max(0.0)));
+                    lines.push(format!(
+                        "host prep:  {}",
+                        crate::duration_fmt::detailed((end - told).max(0.0))
+                    ));
                 }
             }
             if let Some(t) = &j.timing {
                 if t.preparation_seconds > 0.0 {
-                    lines.push(format!("gpu init:   {:.2} s", t.preparation_seconds));
+                    lines.push(format!(
+                        "gpu init:   {}",
+                        crate::duration_fmt::detailed(t.preparation_seconds)
+                    ));
                 }
             }
-            (short || lines.len() > 1).then(|| Tooltip {
+            Some(Tooltip {
                 title: Some("PREPARATION".into()),
                 lines,
                 wrap: false,
@@ -2447,30 +2514,43 @@ fn own_cell_tooltip(
         }
         ColId::Gpu => {
             let t = j.timing.as_ref()?;
-            let mut lines = vec![format!("gpu grant:   {:.2} s", t.gpu_seconds)];
+            let mut lines = vec![format!(
+                "gpu grant:   {}",
+                crate::duration_fmt::detailed(t.gpu_seconds)
+            )];
             if t.contended_seconds > 0.0 {
-                lines.push(format!("contended:   {:.2} s", t.contended_seconds));
+                lines.push(format!(
+                    "contended:   {}",
+                    crate::duration_fmt::detailed(t.contended_seconds)
+                ));
             }
             if let Some(tel) = &j.telemetry {
                 lines.push(format!(
-                    "sampled:     {:.1} s ({} samples)",
-                    tel.seconds, tel.samples
+                    "sampled:     {} ({} samples)",
+                    crate::duration_fmt::detailed(tel.seconds),
+                    tel.samples
                 ));
             }
-            (short || lines.len() > 1).then(|| Tooltip {
+            Some(Tooltip {
                 title: Some("GPU TIME".into()),
                 lines,
                 wrap: false,
             })
         }
-        ColId::NoVram if short => j.timing.as_ref().map(|t| Tooltip {
+        ColId::NoVram => j.timing.as_ref().map(|t| Tooltip {
             title: Some("NO-VRAM".into()),
-            lines: vec![format!("{:.2} s without VRAM", t.no_vram_seconds)],
+            lines: vec![format!(
+                "{} without VRAM",
+                crate::duration_fmt::detailed(t.no_vram_seconds)
+            )],
             wrap: false,
         }),
-        ColId::NoUtil if short => j.timing.as_ref().map(|t| Tooltip {
+        ColId::NoUtil => j.timing.as_ref().map(|t| Tooltip {
             title: Some("NO-UTIL".into()),
-            lines: vec![format!("{:.2} s without utilisation", t.no_utilisation_seconds)],
+            lines: vec![format!(
+                "{} without utilisation",
+                crate::duration_fmt::detailed(t.no_utilisation_seconds)
+            )],
             wrap: false,
         }),
         ColId::Util => {
@@ -2484,8 +2564,9 @@ fn own_cell_tooltip(
                 lines.push(format!("SM clock:     {clk:.0} MHz"));
             }
             lines.push(format!(
-                "samples:      {} ({:.1} s)",
-                tel.samples, tel.seconds
+                "samples:      {} ({})",
+                tel.samples,
+                crate::duration_fmt::detailed(tel.seconds)
             ));
             Some(Tooltip {
                 title: Some("SM UTILISATION".into()),
@@ -2540,7 +2621,11 @@ fn own_cell_tooltip(
             Some(Tooltip {
                 title: Some("SHARED TIME".into()),
                 lines: vec![
-                    format!("shared: {:.1} s / {:.1} s ({pct:.1} %)", tel.shared_seconds, tel.seconds),
+                    format!(
+                        "shared: {} / {} ({pct:.1} %)",
+                        crate::duration_fmt::detailed(tel.shared_seconds),
+                        crate::duration_fmt::detailed(tel.seconds)
+                    ),
                     "time another GPU process computed alongside this job".into(),
                 ],
                 wrap: false,
@@ -2557,7 +2642,11 @@ fn throttle_tooltip(j: &OwnJob, cause: ThrottleCause, title: &str) -> Option<Too
     }
     let secs = tel.throttled(cause);
     let pct = 100.0 * secs / tel.seconds;
-    let mut lines = vec![format!("{pct:.1} % ({secs:.1} s / {:.1} s)", tel.seconds)];
+    let mut lines = vec![format!(
+        "{pct:.1} % ({} / {})",
+        crate::duration_fmt::detailed(secs),
+        crate::duration_fmt::detailed(tel.seconds)
+    )];
     if cause == ThrottleCause::Heat {
         if let Some(temp) = tel.temperature_celsius {
             if let Some(m) = temp.mean {
@@ -2567,7 +2656,10 @@ fn throttle_tooltip(j: &OwnJob, cause: ThrottleCause, title: &str) -> Option<Too
     }
     for (reason, r_secs) in &tel.throttle_seconds {
         if *r_secs > 0.0 {
-            lines.push(format!("{reason}: {r_secs:.1} s"));
+            lines.push(format!(
+                "{reason}: {}",
+                crate::duration_fmt::detailed(*r_secs)
+            ));
         }
     }
     Some(Tooltip {
@@ -3183,7 +3275,7 @@ mod tests {
         assert!(row.contains("max10"), "{row}");
         assert!(row.contains("accur"), "{row}");
         assert!(row.contains(" Y "), "{row}");
-        assert!(row.contains("60s"), "{row}");
+        assert!(row.contains("1m00s"), "{row}");
         assert!(row.contains("13s"), "{row}");
         assert!(row.contains("92/99%"), "{row}");
         assert!(row.contains("487/561W"), "{row}");
@@ -3420,6 +3512,7 @@ mod tests {
             last_telemetry_at: Some(rented_at + 5.0),
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             deadline_at: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
@@ -3478,6 +3571,7 @@ mod tests {
             last_telemetry_at: Some(rented_at + 5.0),
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             deadline_at: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
@@ -3497,7 +3591,7 @@ mod tests {
         let p = panel(&s).join("\n");
         assert!(!p.contains("PLUGIN"), "healthy plugins must not render PLUGIN table:\n{p}");
         assert!(p.contains("MACHINE") && p.contains("ACCOUNT") && p.contains("BUDGET") && p.contains("LEFT"), "{p}");
-        assert!(p.contains("colab-1") && p.contains("Google Colab") && p.contains("sirati_taiwan") && p.contains("13.08 CU/hr") && p.contains("142.50 CU") && p.contains("10h53m") && p.contains("16.35 CU") && p.contains("1h15m"), "{p}");
+        assert!(p.contains("colab-1") && p.contains("Google Colab") && p.contains("sirati_taiwan") && p.contains("13.08 CU/hr") && p.contains("142.50 CU") && p.contains("10h53") && p.contains("16.35 CU") && p.contains("1h15m"), "{p}");
         assert!(p.contains("spot untrusted"), "{p}");
         assert!(p.contains("fixed trusted"), "{p}");
         assert!(p.contains("colab-1:0") && p.contains("RTX PRO 6000"), "{p}");
@@ -3617,8 +3711,8 @@ mod tests {
                 RowKey::TurnReceipt(42, 1),
             ]
         );
-        assert!(frame.body_rows[1].contains("preem") && frame.body_rows[1].contains("120s"), "{}", frame.body_rows[1]);
-        assert!(frame.body_rows[2].contains("yield") && frame.body_rows[2].contains("540s"), "{}", frame.body_rows[2]);
+        assert!(frame.body_rows[1].contains("preem") && frame.body_rows[1].contains("2m00s"), "{}", frame.body_rows[1]);
+        assert!(frame.body_rows[2].contains("yield") && frame.body_rows[2].contains("9m00s"), "{}", frame.body_rows[2]);
         assert_eq!(state_short("preempted"), "preem");
 
         let state_tip = cell_tooltip(&s, false, &short_prefs, &RowKey::TurnReceipt(42, 2), ColId::State).unwrap();
@@ -3626,7 +3720,7 @@ mod tests {
         assert!(state_tip.lines.join("\n").contains("spot reclaimed"), "{:?}", state_tip.lines);
         let gpu_tip = cell_tooltip(&s, false, &short_prefs, &RowKey::TurnReceipt(42, 2), ColId::Gpu).unwrap();
         let gpu_text = gpu_tip.lines.join("\n");
-        assert!(gpu_text.contains("turn 2:") && gpu_text.contains("120.00 s") && gpu_text.contains("cumulative:  660.00 s"), "{gpu_text}");
+        assert!(gpu_text.contains("turn 2:") && gpu_text.contains("2m00s") && gpu_text.contains("cumulative:  11m00s"), "{gpu_text}");
 
         // While job 42 is still in terminal Preempted for run 2 (before rerun), run 2 is NOT duplicated.
         let mut still_preempted = coop;
@@ -3977,5 +4071,134 @@ mod tests {
         )
         .expect("unpinned scrolled body row 0 tooltip");
         assert_eq!(unpinned_body0.title.as_deref(), Some("queued-a"));
+    }
+
+    #[test]
+    fn live_table_formats_all_time_columns_within_five_symbols_and_returns_detailed_tooltips_when_not_short() {
+        let mut job = own(99, JobState::Running);
+        job.submitted_at = 1_700_000_000.0;
+        job.expected_runtime_secs = Some(91_381); // 1d 1h23m01s -> compact 1d01h
+        job.cooperative = true;
+        job.turn_secs = Some(601.0); // 10m01s
+        job.timing = Some(JobTiming {
+            preparation_seconds: 61.0,      // 1m01s
+            gpu_seconds: 36_601.0,          // 10h10m01s -> compact 10h10
+            no_vram_seconds: 61.0,          // 1m01s (>= 30s -> red!)
+            no_utilisation_seconds: 601.0,  // 10m01 -> compact 10m01 (>= 30s -> red!)
+            contended_seconds: 125.0,       // 2m05s
+        });
+        job.telemetry = Some(JobTelemetry {
+            seconds: 91_381.0,
+            samples: 91_381,
+            shared_seconds: 605.0, // 10m05s -> compact 10m05
+            ..JobTelemetry::default()
+        });
+        let s = with_card(status(vec![job], Vec::new()));
+
+        // Default prefs have `short == false` on all columns.
+        let mut prefs = LivePrefs::default();
+        for c in &mut prefs.columns {
+            if matches!(
+                c.id,
+                ColId::Queued
+                    | ColId::Expect
+                    | ColId::Prep
+                    | ColId::Gpu
+                    | ColId::NoVram
+                    | ColId::NoUtil
+                    | ColId::Shared
+            ) {
+                c.enabled = true;
+                assert!(!c.short);
+            }
+        }
+        let frame = live_frame(&s, false, &prefs);
+        let cell = |id: ColId| -> String {
+            let (_, start, end) = frame
+                .column_spans
+                .iter()
+                .copied()
+                .find(|(cid, _, _)| *cid == id)
+                .unwrap();
+            frame.running_rows[0]
+                .get(start..end.min(frame.running_rows[0].len()))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+
+        // Every time & duration cell in live mode is <= 5 ASCII symbols even when short == false.
+        let when_cell = cell(ColId::Queued);
+        assert_eq!(when_cell.len(), 5, "WHEN in live non-short must be HH:MM: {when_cell:?}");
+        assert_eq!(cell(ColId::Expect), "1d01h");
+        assert_eq!(cell(ColId::Prep), "1m01s");
+        assert_eq!(cell(ColId::Gpu), "10h10");
+        assert_eq!(cell(ColId::NoVram), "1m01s");
+        assert_eq!(cell(ColId::NoUtil), "10m01");
+        assert_eq!(cell(ColId::Shared), "10m05");
+
+        // NoVram / NoUtil color thresholds recognize `1m01s` (61s >= 30s) as red, not muted 1.0!
+        theme::with_colors_enabled(true, || {
+            let bg = theme::bg_canvas();
+            assert_eq!(
+                job_cell_style(ColId::NoVram, "1m01s", bg, false, true, false),
+                theme::bold(theme::fg_red(), bg)
+            );
+            assert_eq!(
+                job_cell_style(ColId::NoUtil, "10m01", bg, true, false, false),
+                theme::style(theme::fg_red(), bg)
+            );
+            assert_eq!(
+                job_cell_style(ColId::NoVram, "12s", bg, false, true, false),
+                theme::style(theme::fg_amber(), bg)
+            );
+            assert_eq!(
+                job_cell_style(ColId::NoVram, "2s", bg, false, true, false),
+                theme::muted(bg)
+            );
+        });
+
+        // Tooltips are ALWAYS returned (even when short == false) with detailed durations.
+        let queued_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Queued)
+            .expect("WHEN tooltip when !short");
+        assert!(
+            queued_tip.lines[0].contains(&queued_time(1_700_000_000.0).unwrap()),
+            "{:?}",
+            queued_tip.lines
+        );
+        let expect_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Expect)
+            .expect("EXPECT tooltip when !short");
+        assert_eq!(expect_tip.lines, vec!["1d 1h23m01s"]);
+
+        let prep_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Prep)
+            .expect("PREP tooltip when !short");
+        assert!(prep_tip.lines.join("\n").contains("total prep: 1m01s"), "{:?}", prep_tip.lines);
+
+        let gpu_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Gpu)
+            .expect("GPU tooltip when !short");
+        let gpu_text = gpu_tip.lines.join("\n");
+        assert!(gpu_text.contains("gpu grant:   10h10m01s"), "{gpu_text}");
+        assert!(gpu_text.contains("contended:   2m05s"), "{gpu_text}");
+        assert!(gpu_text.contains("sampled:     1d 1h23m01s"), "{gpu_text}");
+
+        let novram_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::NoVram)
+            .expect("NO-VRAM tooltip when !short");
+        assert_eq!(novram_tip.lines, vec!["1m01s without VRAM"]);
+
+        let noutil_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::NoUtil)
+            .expect("NO-UTIL tooltip when !short");
+        assert_eq!(noutil_tip.lines, vec!["10m01s without utilisation"]);
+
+        let shared_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Shared)
+            .expect("SHARED tooltip when !short");
+        assert!(
+            shared_tip.lines[0].contains("shared: 10m05s / 1d 1h23m01s"),
+            "{:?}",
+            shared_tip.lines
+        );
+
+        let coop_tip = cell_tooltip(&s, false, &prefs, &RowKey::Own(99), ColId::Coop)
+            .expect("COOP turn tooltip");
+        assert_eq!(coop_tip.lines, vec!["yes (turn: 10m01s)"]);
     }
 }

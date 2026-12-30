@@ -551,6 +551,7 @@ pub fn render_live_frame(snapshot: &DisksSnapshot) -> DisksFrame {
         live: LiveFrame {
             panel,
             panel_styled,
+            panel_tooltips: Vec::new(),
             header,
             header_styled,
             column_spans: Vec::new(),
@@ -738,11 +739,15 @@ fn disk_record_tooltip(d: &DiskRecord, now_ts: f64) -> Tooltip {
         "created_at:    {}",
         format_timestamp_exact(d.created_at)
     ));
+    lines.push(format!(
+        "duration:      {}",
+        crate::duration_fmt::detailed(d.total_wall_secs(now_ts))
+    ));
     if let Some(det) = d.detached_since {
         lines.push(format!(
             "idle_since:    {} ({})",
             format_timestamp_exact(det),
-            format_duration((now_ts - det).max(0.0))
+            crate::duration_fmt::detailed((now_ts - det).max(0.0))
         ));
     }
     if let Some(del) = d.deleted_at {
@@ -750,7 +755,10 @@ fn disk_record_tooltip(d: &DiskRecord, now_ts: f64) -> Tooltip {
     } else {
         let stale = (now_ts - d.last_seen_at).max(0.0);
         let stale_warn = if stale > 300.0 {
-            format!(" [STALE: provider last synced {} ago]", format_duration(stale))
+            format!(
+                " [STALE: provider last synced {} ago]",
+                crate::duration_fmt::detailed(stale)
+            )
         } else {
             String::new()
         };
@@ -761,9 +769,9 @@ fn disk_record_tooltip(d: &DiskRecord, now_ts: f64) -> Tooltip {
     }
     lines.push(format!(
         "time breakdown: attached {} | stopped {} | detached {}",
-        format_duration(d.attached_secs),
-        format_duration(d.stopped_instance_secs),
-        format_duration(d.detached_secs),
+        crate::duration_fmt::detailed(d.attached_secs),
+        crate::duration_fmt::detailed(d.stopped_instance_secs),
+        crate::duration_fmt::detailed(d.detached_secs),
     ));
     if let Some(reason) = d.delete_reason.as_deref() {
         lines.push(format!("delete_reason: {}", printable(reason)));
@@ -875,8 +883,70 @@ mod tests {
         .expect("hovering active disk row must return tooltip");
         assert!(tip.lines.iter().any(|l| l.contains("raw_disk_id:   111")));
         assert!(tip.lines.iter().any(|l| l.contains("auto_delete:   NO")));
+        assert!(
+            tip.lines.iter().any(|l| l.contains("duration:      2h00m00s")),
+            "{:?}",
+            tip.lines
+        );
+        assert!(
+            tip.lines
+                .iter()
+                .any(|l| l.contains("time breakdown: attached 0s | stopped 2h00m00s | detached 0s")),
+            "{:?}",
+            tip.lines
+        );
+        // Active table row renders compact `<= 5` symbol duration (`2h00m`).
+        assert!(frame.live.running_rows[0].contains("2h00m"), "{}", frame.live.running_rows[0]);
 
         let cli = render_cli(&snap);
         assert!(cli.iter().any(|l| l.contains("Total disk spend:")));
+    }
+
+    #[test]
+    fn disk_tooltip_uses_detailed_durations_for_long_idle_and_stale_windows() {
+        let mut ledger = DiskLedger::new();
+        let t0 = 1_700_000_000.0;
+        let t_seen = t0 + 91_381.0; // 1d 1h23m01s
+        ledger.upsert_disk(
+            ExternalDiskInfo {
+                disk_id: "vast:222:disk".into(),
+                provider: "vast".into(),
+                raw_disk_id: "222".into(),
+                name: "long-idle-disk".into(),
+                kind: ExternalDiskKind::Volume,
+                state: ExternalDiskState::Detached,
+                size_bytes: 50u64 << 30,
+                used_bytes: None,
+                attached_instance_id: None,
+                attached_machine_alias: None,
+                region: None,
+                zone: None,
+                account: None,
+                owner_agent_id: None,
+                billing: None,
+                created_at: Some(t0),
+                auto_delete: Some(false),
+                note: None,
+                authorized_sides: vec!["self".into()],
+            },
+            None,
+            t0,
+        );
+        // Advance snapshot time by 1d 1h23m01s without re-sync so both duration and stale use detailed format.
+        let snap = ledger.snapshot(t_seen);
+        let frame = render_live_frame(&snap);
+        assert!(frame.live.running_rows[0].contains("1d01h"), "{}", frame.live.running_rows[0]);
+        let tip = row_tooltip(&snap, &DiskRowRef::ActiveDisk("vast:222:disk".into())).unwrap();
+        let joined = tip.lines.join("\n");
+        assert!(joined.contains("duration:      1d 1h23m01s"), "{joined}");
+        assert!(joined.contains("idle_since:") && joined.contains("(1d 1h23m01s)"), "{joined}");
+        assert!(
+            joined.contains("[STALE: provider last synced 1d 1h23m01s ago]"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("time breakdown: attached 0s | stopped 0s | detached 1d 1h23m01s"),
+            "{joined}"
+        );
     }
 }

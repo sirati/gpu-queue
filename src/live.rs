@@ -2855,16 +2855,23 @@ pub fn resolve_hover_tooltip_with_tabs(
     row: u16,
 ) -> Option<Tooltip> {
     let layout = LiveLayout::compute_with_tabs(frame, rows, tab_bar_rows);
+    let y = usize::from(row);
+    let usable_end = rows.saturating_sub(1);
+    if y >= usable_end || y < tab_bar_rows {
+        return None;
+    }
+    let panel_end = tab_bar_rows + layout.panel_rows;
+    if y < panel_end {
+        return frame
+            .panel_tooltips
+            .get(y - tab_bar_rows)
+            .and_then(Clone::clone);
+    }
     let x = usize::from(col) + window.left;
     let col_id = frame.strict_column_at(x)?;
-    let y = usize::from(row);
     if layout.header_rows > 0 && y == layout.header_y {
         let col_pref = prefs.columns.iter().find(|c| c.id == col_id)?;
         return status_view::header_tooltip(col_pref);
-    }
-    let usable_end = rows.saturating_sub(1);
-    if y >= usable_end {
-        return None;
     }
     let table_start = layout.header_y + layout.header_rows;
     if y < table_start {
@@ -4585,5 +4592,162 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn resolve_hover_tooltip_resolves_tab1_panel_machine_and_job_rows_regardless_of_table_columns() {
+        use crate::fixtures::{own, status};
+        use crate::protocol::{
+            now_unix, Card, ExternalGpuState, ExternalGpuView, GpuProcess, HostMemory, JobState,
+            JobTiming, MachineBilling, Telemetry,
+        };
+
+        let now = now_unix();
+        let mut local_job = own(77, JobState::Running);
+        local_job.label = Some("panel-hover-job".into());
+        local_job.expected_runtime_secs = Some(91_381); // 1d 1h23m01s
+        local_job.timing = Some(JobTiming {
+            gpu_seconds: 601.0, // 10m01s
+            ..Default::default()
+        });
+        local_job.gpu_processes = vec![GpuProcess {
+            pid: 4242,
+            memory_mib: Some(4096),
+            ram_mib: Some(2048),
+            cpu_cores: Some(2.0),
+        }];
+
+        let mut s = status(vec![local_job], Vec::new());
+        s.local_machine_alias = Some("papa".into());
+        s.host_memory = Some(HostMemory {
+            used_mib: 32_768,
+            total_mib: 96_000,
+        });
+        s.card = Telemetry::Read(Card {
+            name: "NVIDIA GeForce RTX 5090".into(),
+            power_draw: 400.0,
+            power_limit: 600.0,
+            temperature: 65,
+            utilization: 95,
+            memory_used_mib: 4096,
+            memory_total_mib: 32768,
+            ..Default::default()
+        });
+        s.external_gpus.push(ExternalGpuView {
+            gpu_id: "colab-inst1:0".into(),
+            provider: "colab".into(),
+            instance_id: "inst1".into(),
+            machine_alias: None,
+            device_ordinal: 0,
+            name: "NVIDIA RTX PRO 6000 Blackwell".into(),
+            gpu_class: "rtx_pro_6000".into(),
+            compute_cap: [12, 0],
+            sm_count: Some(188),
+            vram_total_bytes: 96 << 30,
+            vram_reserved_bytes: 0,
+            pcie_bw_gbps: None,
+            pci_gen: None,
+            gpu_lanes: None,
+            country_code: None,
+            region: None,
+            billing: Some(MachineBilling {
+                account: "acc_test".into(),
+                unit: "CU".into(),
+                cost_per_hour: 10.0,
+                remaining_budget: Some(100.0),
+                spent: Some(2.5),
+            }),
+            max_runtime_remaining_secs: Some(91_381.0), // 1d 1h23m01s
+            host_ram_total_bytes: Some(64 << 30),
+            host_ram_used_bytes: Some(8 << 30),
+            host_cpu_cores: None,
+            rented_since: Some(now - 3_661.0), // 1h01m01s
+            trusted: false,
+            interruptible: true,
+            prefer_busy: true,
+            verify_on_release: true,
+            allowed_runners: vec!["opsec".into()],
+            allowed_categories: None,
+            state: ExternalGpuState::Ready,
+            active_jobs: 0,
+            active_handles: Vec::new(),
+            active_job_details: Vec::new(),
+            gpu_util_pct: Some(0),
+            mem_util_pct: Some(0),
+            vram_used_bytes: Some(0),
+            power_watts: Some(30.0),
+            power_limit_watts: Some(600.0),
+            temp_c: Some(35),
+            sm_clock_mhz: Some(300),
+            throttle_reasons: Some(0),
+            energy_mj: None,
+            process_count: Some(0),
+            processes: Vec::new(),
+            note: None,
+            registered_at: now - 3_661.0,
+            last_telemetry_at: None,
+            owner_agent_id: None,
+            max_runtime_secs: None,
+            max_runtime_grace_secs: None,
+            deadline_at: None,
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            idle_since: None,
+            idle_extended_until: None,
+            extension_count: 0,
+            observe_only: false,
+        });
+
+        let prefs = LivePrefs::default();
+        let frame = status_view::live_frame(&s, false, &prefs);
+        // Panel has 6 rows: 0=papa hdr, 1=papa gpu, 2=job #77, 3=colab-1 hdr, 4=colab-1 gpu, 5=idle
+        assert_eq!(frame.panel.len(), 6, "{:?}", frame.panel);
+        assert_eq!(frame.panel_tooltips.len(), 6);
+
+        let rows = 30;
+        let tab_bar_rows = 1;
+        // Hover even when horizontally scrolled far right past all table column spans!
+        let scrolled = Window { top: 0, left: 500 };
+
+        // Row 0 is tab bar -> None.
+        assert!(resolve_hover_tooltip_with_tabs(
+            &s, false, &prefs, &frame, scrolled, rows, tab_bar_rows, 5, 0
+        )
+        .is_none());
+
+        // Row 1 (panel row 0: papa machine header) -> tooltip with machine alias & host RAM.
+        let papa_tip = resolve_hover_tooltip_with_tabs(
+            &s, false, &prefs, &frame, scrolled, rows, tab_bar_rows, 90, 1,
+        )
+        .expect("papa machine header hover tooltip");
+        assert!(papa_tip.lines.join("\n").contains("machine:  papa"), "{:?}", papa_tip.lines);
+
+        // Row 2 (panel row 1: GPU hardware row) -> None.
+        assert!(resolve_hover_tooltip_with_tabs(
+            &s, false, &prefs, &frame, scrolled, rows, tab_bar_rows, 5, 2
+        )
+        .is_none());
+
+        // Row 3 (panel row 2: active job #77) -> tooltip with detailed gpu time & expected.
+        let job_tip = resolve_hover_tooltip_with_tabs(
+            &s, false, &prefs, &frame, scrolled, rows, tab_bar_rows, 110, 3,
+        )
+        .expect("active GPU job panel hover tooltip");
+        let job_text = job_tip.lines.join("\n");
+        assert!(job_text.contains("handle:   s77"), "{job_text}");
+        assert!(job_text.contains("name:     panel-hover-job"), "{job_text}");
+        assert!(job_text.contains("gpu time: 10m01s"), "{job_text}");
+        assert!(job_text.contains("expected: 1d 1h23m01s"), "{job_text}");
+        assert!(job_text.contains("PID:      4242"), "{job_text}");
+
+        // Row 4 (panel row 3: colab-1 machine header) -> tooltip with detailed rented & left.
+        let colab_tip = resolve_hover_tooltip_with_tabs(
+            &s, false, &prefs, &frame, scrolled, rows, tab_bar_rows, 80, 4,
+        )
+        .expect("colab machine header hover tooltip");
+        let colab_text = colab_tip.lines.join("\n");
+        assert!(colab_text.contains("machine:  colab-1"), "{colab_text}");
+        assert!(colab_text.contains("rented:   1h01m"), "{colab_text}");
+        assert!(colab_text.contains("left:     1d 1h23m01s"), "{colab_text}");
     }
 }

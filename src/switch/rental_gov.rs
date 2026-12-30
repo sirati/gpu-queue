@@ -25,8 +25,15 @@ pub const DEFAULT_IDLE_WARN_SECS: u64 = 120;
 pub const MAX_IDLE_EXTENSION_SECS: u64 = 600;
 /// Default acknowledgment timeout sent to T3's Emergency Worker API.
 pub const DEFAULT_ACK_TIMEOUT_SECS: u64 = 90;
-/// Graceful shutdown window on max-runtime expiry before issuing a forced `ReleaseRental`.
+/// Graceful shutdown window on max-runtime expiry before issuing a forced `ReleaseRental`
+/// for short rentals (`max_runtime_secs < LONG_RENTAL_MAX_RUNTIME_THRESHOLD_SECS`).
 pub const MAX_RUNTIME_RELEASE_GRACE_SECS: u64 = 60;
+/// `max_runtime_secs` threshold (1 hour) at or above which rentals default to
+/// [`LONG_RENTAL_MAX_RUNTIME_GRACE_SECS`] unless `max_runtime_grace_secs` is explicitly set.
+pub const LONG_RENTAL_MAX_RUNTIME_THRESHOLD_SECS: u64 = 3600;
+/// Default graceful shutdown window on max-runtime expiry for long-lived rentals (10 minutes),
+/// giving active jobs time to finish a shard and flush checkpoints or throttled rsync.
+pub const LONG_RENTAL_MAX_RUNTIME_GRACE_SECS: u64 = 600;
 /// Default graceful shutdown window on manual `gpu-run rental stop` without `--force`.
 pub const MANUAL_STOP_DEFAULT_GRACE_SECS: u64 = 30;
 
@@ -44,6 +51,8 @@ pub struct MachineGovernance {
     pub launch_at: f64,
     #[serde(default)]
     pub max_runtime_secs: Option<u64>,
+    #[serde(default)]
+    pub max_runtime_grace_secs: Option<u64>,
     #[serde(default)]
     pub deadline_at: Option<f64>,
     /// Effective idle auto-teardown timeout (`None` disables idle timeout).
@@ -108,6 +117,24 @@ impl MachineGovernance {
             .unwrap_or(default_warn)
             .min(timeout.saturating_sub(1));
         Some(clamped)
+    }
+
+    /// Computes the effective graceful shutdown window (seconds) on `max_runtime_secs` expiry:
+    /// explicit `max_runtime_grace_secs` (when > 0), else `LONG_RENTAL_MAX_RUNTIME_GRACE_SECS`
+    /// (`600`s) when `max_runtime_secs >= LONG_RENTAL_MAX_RUNTIME_THRESHOLD_SECS` (`3600`s),
+    /// else `MAX_RUNTIME_RELEASE_GRACE_SECS` (`60`s).
+    pub fn effective_max_runtime_grace_secs(&self) -> u64 {
+        if let Some(secs) = self.max_runtime_grace_secs.filter(|&s| s > 0) {
+            return secs.min(crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS);
+        }
+        if self
+            .max_runtime_secs
+            .is_some_and(|s| s >= LONG_RENTAL_MAX_RUNTIME_THRESHOLD_SECS)
+        {
+            LONG_RENTAL_MAX_RUNTIME_GRACE_SECS
+        } else {
+            MAX_RUNTIME_RELEASE_GRACE_SECS
+        }
     }
 
     /// Computes the warning lead time (seconds) before `deadline_at`.
@@ -191,6 +218,7 @@ pub fn on_gpu_registered(
                     owner_agent_id: owner,
                     launch_at: cand_launch,
                     max_runtime_secs: reg.max_runtime_secs,
+                    max_runtime_grace_secs: reg.max_runtime_grace_secs,
                     deadline_at,
                     idle_timeout_secs: resolved_idle,
                     idle_warn_secs: reg.idle_warn_secs,
@@ -230,11 +258,14 @@ pub fn on_gpu_registered(
             }
             if reg.max_runtime_secs != gov.max_runtime_secs {
                 gov.max_runtime_secs = reg.max_runtime_secs;
+                gov.max_runtime_grace_secs = reg.max_runtime_grace_secs;
                 gov.deadline_at = reg.max_runtime_secs.map(|secs| gov.launch_at + secs as f64);
                 gov.deadline_warned = false;
                 gov.deadline_release_sent = false;
                 gov.deadline_release_at = None;
                 gov.deadline_force_sent = false;
+            } else if is_reregistration || reg.max_runtime_grace_secs.is_some() {
+                gov.max_runtime_grace_secs = reg.max_runtime_grace_secs;
             }
             gov.idle_timeout_secs = resolved_idle;
             gov.idle_warn_secs = reg.idle_warn_secs;
@@ -299,6 +330,9 @@ fn ensure_entries_for_active_machines(s: &mut State) {
                     gov.launch_at = launch_at;
                     gov.deadline_at = gov.max_runtime_secs.map(|secs| gov.launch_at + secs as f64);
                 }
+                if gov.max_runtime_grace_secs.is_none() {
+                    gov.max_runtime_grace_secs = g.max_runtime_grace_secs;
+                }
                 if g.state == ExternalGpuState::Ready {
                     gov.ready_observed = true;
                 }
@@ -309,6 +343,7 @@ fn ensure_entries_for_active_machines(s: &mut State) {
                 owner_agent_id: normalized_owner_agent(g.owner_agent_id.as_deref()),
                 launch_at,
                 max_runtime_secs: g.max_runtime_secs,
+                max_runtime_grace_secs: g.max_runtime_grace_secs,
                 deadline_at: g.max_runtime_secs.map(|secs| launch_at + secs as f64),
                 idle_timeout_secs: resolved_idle,
                 idle_warn_secs: g.idle_warn_secs,
@@ -457,8 +492,96 @@ fn machine_is_busy(s: &State, provider: &str, instance_id: &str) -> bool {
     })
 }
 
-/// Marks all sibling slots of `(provider, instance_id)` as `Draining` and emits ONE deduplicated
-/// `ProviderEvent::ReleaseRental` on the owning provider channel.
+/// Signals every active job (`Running | Stopping`) assigned to any slot on
+/// `(provider, instance_id)` when the machine is releasing.
+/// - When `!force`: emits `ProviderEvent::JobSignal { signal: Yield, grace_secs, deadline_unix }`
+///   and calls `enforcement::signal_rental_drain` on the local lease/runner client.
+/// - When `force`: emits `ProviderEvent::JobSignal { signal: Kill }` and calls
+///   `enforcement::signal_rental_force_kill` so local clients do not hang after VM teardown.
+#[allow(clippy::too_many_arguments)]
+fn signal_machine_jobs_for_release(
+    d: &Daemon,
+    s: &mut State,
+    provider: &str,
+    instance_id: &str,
+    reason: &str,
+    force: bool,
+    grace_secs: Option<u64>,
+    now_ts: f64,
+) {
+    let machine_gpu_ids: HashSet<String> = s
+        .external_gpus
+        .values()
+        .filter(|g| g.provider == provider && g.instance_id == instance_id)
+        .map(|g| g.gpu_id.clone())
+        .collect();
+    if machine_gpu_ids.is_empty() {
+        return;
+    }
+    let active: Vec<(Side, u64, String, String)> = s
+        .jobs()
+        .filter(|j| matches!(j.state, JobState::Running | JobState::Stopping))
+        .filter_map(|j| {
+            let gpu_id = j.assigned_gpu.as_ref()?;
+            machine_gpu_ids
+                .contains(gpu_id)
+                .then(|| (j.side, j.id, gpu_id.clone(), j.handle.clone()))
+        })
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    if force {
+        for (side, id, gpu_id, handle) in active {
+            super::external::notify_job_signal(
+                s,
+                &gpu_id,
+                &handle,
+                crate::protocol::ExternalJobSignal::Kill,
+                reason,
+            );
+            if let Some(job) = s.job_mut(side, id) {
+                super::enforcement::signal_rental_force_kill(d, job, reason);
+            }
+        }
+    } else {
+        if s.restart_drain.is_some() {
+            return;
+        }
+        let grace = grace_secs
+            .unwrap_or(MAX_RUNTIME_RELEASE_GRACE_SECS)
+            .clamp(1, crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS);
+        let grace_f64 = grace as f64;
+        let deadline_unix = now_ts + grace_f64;
+        let grace_dur = Duration::from_secs(grace);
+        for (side, id, gpu_id, handle) in active {
+            let already_restarting = s.job(side, id).is_some_and(|j| {
+                j.shutdown
+                    .as_ref()
+                    .is_some_and(|req| req.kind == crate::protocol::ShutdownKind::Restart)
+            });
+            if already_restarting {
+                continue;
+            }
+            super::external::notify_job_yield_with_grace(
+                s,
+                &gpu_id,
+                &handle,
+                reason,
+                grace_f64,
+                deadline_unix,
+            );
+            if let Some(job) = s.job_mut(side, id) {
+                super::enforcement::signal_rental_drain(d, job, grace_dur, reason);
+            }
+        }
+    }
+}
+
+/// Marks all sibling slots of `(provider, instance_id)` as `Draining`, optionally signals active
+/// jobs running on those slots, and emits ONE deduplicated `ProviderEvent::ReleaseRental` on the
+/// owning provider channel.
+#[allow(clippy::too_many_arguments)]
 fn emit_machine_release(
     d: &Daemon,
     s: &mut State,
@@ -469,7 +592,20 @@ fn emit_machine_release(
     force: bool,
     grace_secs: Option<u64>,
     now_ts: f64,
+    signal_active_jobs: bool,
 ) -> usize {
+    if signal_active_jobs {
+        signal_machine_jobs_for_release(
+            d,
+            s,
+            provider,
+            instance_id,
+            &reason,
+            force,
+            grace_secs,
+            now_ts,
+        );
+    }
     let mut slot_keys: Vec<(u32, String)> = s
         .external_gpus
         .values()
@@ -563,6 +699,7 @@ pub fn release_all_rentals_for_restart(
             false,
             Some(grace_secs),
             now_ts,
+            false,
         );
     }
     released_slots
@@ -1085,6 +1222,7 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
                 }
             }
 
+            let grace_secs = gov.effective_max_runtime_grace_secs();
             if !gov.deadline_release_sent && now_ts >= deadline_at {
                 gov.deadline_release_sent = true;
                 gov.deadline_release_at = Some(now_ts);
@@ -1092,17 +1230,14 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
                     provider.clone(),
                     instance_id.clone(),
                     ReleaseReason::MaxRuntime,
-                    format!(
-                        "max runtime deadline reached (grace {}s)",
-                        MAX_RUNTIME_RELEASE_GRACE_SECS
-                    ),
+                    format!("max runtime deadline reached (grace {grace_secs}s)"),
                     false,
-                    Some(MAX_RUNTIME_RELEASE_GRACE_SECS),
+                    Some(grace_secs),
                 ));
                 dirty = true;
             }
 
-            let force_at = deadline_at + MAX_RUNTIME_RELEASE_GRACE_SECS as f64;
+            let force_at = gov.deadline_release_at.unwrap_or(deadline_at) + grace_secs as f64;
             if gov.deadline_release_sent && !gov.deadline_force_sent && now_ts >= force_at {
                 gov.deadline_force_sent = true;
                 releases_to_emit.push((
@@ -1129,6 +1264,7 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
             force,
             grace_secs,
             now_ts,
+            true,
         );
     }
     if dirty {
@@ -1187,7 +1323,8 @@ pub fn next_deadline(s: &State, now_ts: f64) -> Option<Duration> {
             if !gov.deadline_release_sent {
                 consider(deadline_at);
             } else if !gov.deadline_force_sent {
-                consider(deadline_at + MAX_RUNTIME_RELEASE_GRACE_SECS as f64);
+                let grace_secs = gov.effective_max_runtime_grace_secs();
+                consider(gov.deadline_release_at.unwrap_or(deadline_at) + grace_secs as f64);
             }
         }
     }
@@ -1295,6 +1432,7 @@ pub fn stop_machine(
         force,
         eff_grace,
         now_ts,
+        true,
     );
     let verb = if obs {
         "detaching observe-only rental"
@@ -1432,8 +1570,11 @@ pub fn extend_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ExecutionTarget, JobSpec, MachineBilling, Mode};
-    use crate::switch::control::tests::{daemon, enter, spec};
+    use crate::protocol::{
+        ClientMsg, ExecutionTarget, ExternalJobSignal, JobSpec, MachineBilling, Mode, RunnerEvent,
+        ShutdownKind, Sig,
+    };
+    use crate::switch::control::tests::{daemon, enter, spec, submit};
     use crate::switch::external::{register_gpu, update_telemetry_at};
     use crate::protocol::ExternalGpuTelemetryUpdate;
     use tokio::sync::mpsc;
@@ -2029,5 +2170,902 @@ mod tests {
             }
             other => panic!("expected ReleaseRental, got {other:?}"),
         }
+    }
+
+    fn opsec_spec(cooperative: bool) -> JobSpec {
+        JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            cooperative,
+            execution_target: Some(ExecutionTarget {
+                runner: Some("opsec".into()),
+                allow_local: false,
+                allow_external: true,
+                opsec: Some(true),
+                ..Default::default()
+            }),
+            ..spec(Some("uid-1000"))
+        }
+    }
+
+    #[test]
+    fn max_runtime_grace_defaults_to_60s_short_600s_long_and_respects_override_across_rereg() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // 1. Short rental (< 3600s) -> 60s default grace.
+        let short_reg = b200_slot(
+            "short-vm",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(600),
+            Some(t0),
+        );
+        // 2. Long rental (>= 3600s, e.g. 23h30m Colab = 84_600s) -> 600s default grace.
+        let long_reg = b200_slot(
+            "colab-23h30m",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        );
+        // 3. Explicit override max_runtime_grace_secs = Some(900) overrides both.
+        let custom_reg = b200_slot(
+            "custom-grace",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        )
+        .with_max_runtime_grace_secs(Some(900));
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), short_reg).unwrap();
+            register_gpu(&d, s, 1, 1000, tx.clone(), long_reg).unwrap();
+            register_gpu(&d, s, 1, 1000, tx.clone(), custom_reg.clone()).unwrap();
+
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "short-vm".into())]
+                    .effective_max_runtime_grace_secs(),
+                MAX_RUNTIME_RELEASE_GRACE_SECS
+            );
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "colab-23h30m".into())]
+                    .effective_max_runtime_grace_secs(),
+                LONG_RENTAL_MAX_RUNTIME_GRACE_SECS
+            );
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "custom-grace".into())]
+                    .effective_max_runtime_grace_secs(),
+                900
+            );
+            let view = s.external_gpus["nebius-custom-grace:0"].view(s, SIDE);
+            assert_eq!(view.max_runtime_grace_secs, Some(900));
+
+            // Re-registering preserves explicit override.
+            register_gpu(&d, s, 1, 1000, tx.clone(), custom_reg.clone()).unwrap();
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "custom-grace".into())]
+                    .effective_max_runtime_grace_secs(),
+                900
+            );
+
+            // Sibling slot joining with max_runtime_grace_secs = None does NOT clear existing override.
+            let sibling_reg = b200_slot(
+                "custom-grace",
+                1,
+                ExternalGpuState::Ready,
+                Some(0),
+                None,
+                Some(84_600),
+                Some(t0),
+            );
+            register_gpu(&d, s, 1, 1000, tx.clone(), sibling_reg).unwrap();
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "custom-grace".into())]
+                    .max_runtime_grace_secs,
+                Some(900)
+            );
+
+            // Re-registering existing slot with max_runtime_grace_secs = None reverts to default (600s).
+            let revert_reg = custom_reg.with_max_runtime_grace_secs(None);
+            register_gpu(&d, s, 1, 1000, tx, revert_reg).unwrap();
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "custom-grace".into())]
+                    .max_runtime_grace_secs,
+                None
+            );
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "custom-grace".into())]
+                    .effective_max_runtime_grace_secs(),
+                LONG_RENTAL_MAX_RUNTIME_GRACE_SECS
+            );
+            let reverted_view = s.external_gpus["nebius-custom-grace:0"].view(s, SIDE);
+            assert_eq!(reverted_view.max_runtime_grace_secs, None);
+        });
+
+        // Late tick (+15s after short deadline): force_at anchors at deadline_release_at + 60s.
+        d.with(|s| tick(&d, s, t0 + 615.0));
+        match rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                instance_id,
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(instance_id, "short-vm");
+                assert_eq!(reason_kind, ReleaseReason::MaxRuntime);
+                assert!(!force);
+                assert_eq!(grace_secs, Some(60));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // At t0 + 660 (deadline + 60s), only 45s elapsed since release_at (t0 + 615) -> NO force yet!
+        d.with(|s| {
+            tick(&d, s, t0 + 660.0);
+            assert_eq!(
+                next_deadline(s, t0 + 660.0),
+                Some(Duration::from_secs(15)),
+                "next_deadline must anchor force_at to deadline_release_at + grace_secs"
+            );
+        });
+        assert!(rx.try_recv().is_err());
+
+        // At t0 + 675 (deadline_release_at + 60s) -> force=true fires.
+        d.with(|s| tick(&d, s, t0 + 675.0));
+        match rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                instance_id,
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(instance_id, "short-vm");
+                assert_eq!(reason_kind, ReleaseReason::MaxRuntime);
+                assert!(force);
+                assert_eq!(grace_secs, Some(0));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_runtime_signals_active_lease_with_yield_600s_grace_then_force_kills() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "colab-lease",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        let (job_id, mut client_rx) = enter(&d, SIDE, opsec_spec(true), false, None);
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("nebius-colab-lease:0".into());
+            j.shutdown_grace_secs = Some(30.0);
+        });
+
+        // Hit deadline at t0 + 84_600.0 (23h30m).
+        let deadline_ts = t0 + 84_600.0;
+        let before = std::time::Instant::now();
+        let now_before = crate::protocol::now_unix();
+        d.with(|s| tick(&d, s, deadline_ts));
+
+        // 1. Lease client receives ShutdownRequest { kind: Yield, permanent: false, deadline }.
+        //    `deadline` equals `now_unix() + term_delay_secs` (~415s, matching when SIGTERM fires),
+        //    so `term_tail` (~180s) serves as the post-deadline escalation window inside 600s grace.
+        match client_rx.try_recv().unwrap() {
+            ClientMsg::Shutdown { shutdown } => {
+                assert_eq!(shutdown.kind, ShutdownKind::Yield);
+                assert!(!shutdown.permanent);
+                assert!(
+                    shutdown.reason.contains("max runtime deadline reached (grace 600s)"),
+                    "{}",
+                    shutdown.reason
+                );
+                let delta = shutdown.deadline - now_before;
+                assert!(
+                    (413.0..=417.0).contains(&delta),
+                    "lease deadline should match SIGTERM delay (~415s), got delta={delta}"
+                );
+            }
+            other => panic!("expected ClientMsg::Shutdown, got {other:?}"),
+        }
+        assert!(client_rx.try_recv().is_err());
+
+        // 2. Kill schedule gives ~415s yield window, ~180s SIGTERM flush tail, SIGKILL at ~595s.
+        d.with(|s| {
+            let j = s.job(SIDE, job_id).unwrap();
+            assert!(j.yield_sent);
+            assert_eq!(j.end_reason.as_ref().map(|(st, _)| *st), Some(JobState::Yielded));
+            let steps: Vec<_> = j.kill.as_ref().expect("kill scheduled").steps.iter().collect();
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[0].1, Sig::Term);
+            assert_eq!(steps[1].1, Sig::Kill);
+            let term_delay = steps[0].0.saturating_duration_since(before).as_secs_f64();
+            let kill_delay = steps[1].0.saturating_duration_since(before).as_secs_f64();
+            assert!((414.0..=417.0).contains(&term_delay), "term_delay={term_delay}");
+            assert!((594.0..=597.0).contains(&kill_delay), "kill_delay={kill_delay}");
+        });
+
+        // 3. Provider receives JobSignal::Yield (grace_secs=600) AND ReleaseRental (force=false, grace_secs=600).
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::JobSignal {
+                gpu_id,
+                signal,
+                restart,
+                grace_secs,
+                deadline_unix,
+                checkpoint_dir,
+                ..
+            } => {
+                assert_eq!(gpu_id, "nebius-colab-lease:0");
+                assert_eq!(signal, ExternalJobSignal::Yield);
+                assert!(!restart);
+                assert_eq!(grace_secs, Some(600.0));
+                assert_eq!(deadline_unix, Some(deadline_ts + 600.0));
+                assert_eq!(checkpoint_dir, None);
+            }
+            other => panic!("expected ProviderEvent::JobSignal(Yield), got {other:?}"),
+        }
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(reason_kind, ReleaseReason::MaxRuntime);
+                assert!(!force);
+                assert_eq!(grace_secs, Some(600));
+            }
+            other => panic!("expected ProviderEvent::ReleaseRental(force=false), got {other:?}"),
+        }
+        assert!(prov_rx.try_recv().is_err());
+
+        // 4. Before deadline_release_at + 600s, force=true does NOT fire.
+        d.with(|s| tick(&d, s, deadline_ts + 599.0));
+        assert!(prov_rx.try_recv().is_err());
+        assert!(client_rx.try_recv().is_err());
+
+        // 5. At deadline_release_at + 600s, remaining active job receives Sig::Kill + ExternalJobSignal::Kill + ReleaseRental(force=true).
+        d.with(|s| tick(&d, s, deadline_ts + 600.0));
+        match client_rx.try_recv().unwrap() {
+            ClientMsg::Signal { signal } => assert_eq!(signal, Sig::Kill),
+            other => panic!("expected ClientMsg::Signal(Kill), got {other:?}"),
+        }
+        d.with(|s| {
+            let j = s.job(SIDE, job_id).unwrap();
+            assert_eq!(j.end_reason.as_ref().map(|(st, _)| *st), Some(JobState::Killed));
+            assert!(j.kill.is_none());
+        });
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::JobSignal { signal, .. } => {
+                assert_eq!(signal, ExternalJobSignal::Kill);
+            }
+            other => panic!("expected ProviderEvent::JobSignal(Kill), got {other:?}"),
+        }
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(reason_kind, ReleaseReason::MaxRuntime);
+                assert!(force);
+                assert_eq!(grace_secs, Some(0));
+            }
+            other => panic!("expected ProviderEvent::ReleaseRental(force=true), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_runtime_signals_cooperative_runner_with_yield_and_sigterm_flush_tail() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "colab-coop",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        let (job_id, mut runner_rx) = submit(&d, SIDE, opsec_spec(true));
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("nebius-colab-coop:0".into());
+            // Ensure runner with shutdown_grace_secs set is NOT swallowed by lease-only branch.
+            j.shutdown_grace_secs = Some(30.0);
+        });
+
+        let before = std::time::Instant::now();
+        d.with(|s| tick(&d, s, t0 + 84_600.0));
+
+        // Runner immediately gets Yield (no immediate SIGTERM yet).
+        match runner_rx.try_recv().unwrap() {
+            RunnerEvent::Yield => {}
+            other => panic!("expected RunnerEvent::Yield, got {other:?}"),
+        }
+        assert!(runner_rx.try_recv().is_err());
+
+        // Scheduled SIGTERM at ~415s (180s flush tail) and SIGKILL at ~595s (5s before force=true).
+        // `end_reason` stays None so exit 76 re-queues cleanly via `finish_run`.
+        d.with(|s| {
+            let j = s.job(SIDE, job_id).unwrap();
+            assert!(j.yield_sent);
+            assert!(j.shutdown.is_none());
+            assert!(
+                j.end_reason.is_none(),
+                "cooperative runner must leave end_reason unset during grace so exit 76 re-queues"
+            );
+            let steps: Vec<_> = j.kill.as_ref().expect("kill scheduled").steps.iter().collect();
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[0].1, Sig::Term);
+            assert_eq!(steps[1].1, Sig::Kill);
+            let term_delay = steps[0].0.saturating_duration_since(before).as_secs_f64();
+            let kill_delay = steps[1].0.saturating_duration_since(before).as_secs_f64();
+            assert!((414.0..=417.0).contains(&term_delay), "term_delay={term_delay}");
+            assert!((594.0..=597.0).contains(&kill_delay), "kill_delay={kill_delay}");
+        });
+
+        // Drain initial provider events (Yield + ReleaseRental force=false), then verify force=true delivers Sig::Kill.
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::JobSignal {
+                signal: ExternalJobSignal::Yield,
+                grace_secs: Some(g),
+                ..
+            } if (g - 600.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::ReleaseRental { force: false, grace_secs: Some(600), .. }
+        ));
+
+        d.with(|s| tick(&d, s, t0 + 84_600.0 + 600.0));
+        match runner_rx.try_recv().unwrap() {
+            RunnerEvent::Signal { sig } => assert_eq!(sig, Sig::Kill),
+            other => panic!("expected RunnerEvent::Signal(Kill), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_runtime_signals_non_cooperative_runner_with_immediate_sigterm_and_full_grace() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "colab-noncoop",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        let (job_id, mut runner_rx) = submit(&d, SIDE, opsec_spec(false));
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("nebius-colab-noncoop:0".into());
+            // Verify non-lease runner with shutdown_grace_secs still receives immediate SIGTERM!
+            j.shutdown_grace_secs = Some(30.0);
+        });
+
+        let before = std::time::Instant::now();
+        d.with(|s| tick(&d, s, t0 + 84_600.0));
+
+        // Synchronously inside tick(): Yield followed immediately by Signal(Term).
+        match runner_rx.try_recv().unwrap() {
+            RunnerEvent::Yield => {}
+            other => panic!("expected RunnerEvent::Yield, got {other:?}"),
+        }
+        match runner_rx.try_recv().unwrap() {
+            RunnerEvent::Signal { sig } => assert_eq!(sig, Sig::Term),
+            other => panic!("expected immediate RunnerEvent::Signal(Term), got {other:?}"),
+        }
+        assert!(runner_rx.try_recv().is_err());
+
+        // end_reason remains None during SIGTERM grace (clean exit 0 -> Done, uncaught SIGTERM -> Failed,
+        // SIGKILL -> Killed), and SIGKILL is scheduled at ~595s (full flush window).
+        d.with(|s| {
+            let j = s.job(SIDE, job_id).unwrap();
+            assert!(j.yield_sent);
+            assert!(j.shutdown.is_none());
+            assert!(j.end_reason.is_none());
+            let steps: Vec<_> = j.kill.as_ref().expect("kill scheduled").steps.iter().collect();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].1, Sig::Kill);
+            let kill_delay = steps[0].0.saturating_duration_since(before).as_secs_f64();
+            assert!((594.0..=597.0).contains(&kill_delay), "kill_delay={kill_delay}");
+        });
+
+        // Provider gets Yield (grace=600) + ReleaseRental(force=false, grace=600), NO duplicate Kill!
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::JobSignal {
+                signal: ExternalJobSignal::Yield,
+                grace_secs: Some(g),
+                ..
+            } if (g - 600.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::ReleaseRental { force: false, grace_secs: Some(600), .. }
+        ));
+        assert!(prov_rx.try_recv().is_err());
+
+        // At grace expiry (force=true): Runner gets Sig::Kill, end_reason becomes Killed, provider gets Kill + ReleaseRental(force=true).
+        d.with(|s| tick(&d, s, t0 + 84_600.0 + 600.0));
+        match runner_rx.try_recv().unwrap() {
+            RunnerEvent::Signal { sig } => assert_eq!(sig, Sig::Kill),
+            other => panic!("expected RunnerEvent::Signal(Kill), got {other:?}"),
+        }
+        d.with(|s| {
+            let j = s.job(SIDE, job_id).unwrap();
+            assert_eq!(j.end_reason.as_ref().map(|(st, _)| *st), Some(JobState::Killed));
+        });
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::JobSignal {
+                signal: ExternalJobSignal::Kill,
+                ..
+            }
+        ));
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::ReleaseRental { force: true, grace_secs: Some(0), .. }
+        ));
+    }
+
+    #[test]
+    fn prepare_restart_does_not_double_signal_or_overwrite_shutdown_kind_restart() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "restart-vm",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(600),
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        let (job_id, mut client_rx) = enter(&d, SIDE, opsec_spec(true), false, None);
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("nebius-restart-vm:0".into());
+        });
+
+        d.with(|s| {
+            crate::switch::durable::prepare_restart(
+                &d,
+                s,
+                Some(120.0),
+                Some("kernel upgrade".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        });
+
+        // Lease client gets exactly ONE ShutdownRequest with ShutdownKind::Restart.
+        match client_rx.try_recv().unwrap() {
+            ClientMsg::Shutdown { shutdown } => {
+                assert_eq!(shutdown.kind, ShutdownKind::Restart);
+            }
+            other => panic!("expected ShutdownKind::Restart, got {other:?}"),
+        }
+        assert!(
+            client_rx.try_recv().is_err(),
+            "prepare_restart must not double-signal active lease"
+        );
+
+        // Provider gets ONE restart JobSignal + ONE ReleaseRental (no duplicate Yield signal).
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::JobSignal {
+                signal, restart, ..
+            } => {
+                assert_eq!(signal, ExternalJobSignal::Yield);
+                assert!(restart);
+            }
+            other => panic!("expected restart JobSignal, got {other:?}"),
+        }
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(reason_kind, ReleaseReason::ManualStop);
+                assert!(!force);
+                assert_eq!(grace_secs, Some(120));
+            }
+            other => panic!("expected ReleaseRental, got {other:?}"),
+        }
+        assert!(prov_rx.try_recv().is_err());
+
+        // Even if MaxRuntime deadline ticks while restart_drain is active, ShutdownKind::Restart is NOT overwritten!
+        d.with(|s| {
+            tick(&d, s, t0 + 600.0);
+            let j = s.job(SIDE, job_id).unwrap();
+            assert_eq!(
+                j.shutdown.as_ref().map(|req| req.kind),
+                Some(ShutdownKind::Restart)
+            );
+        });
+        assert!(
+            client_rx.try_recv().is_err(),
+            "MaxRuntime drain must not send second shutdown notice over active ShutdownKind::Restart"
+        );
+    }
+
+    #[test]
+    fn manual_stop_and_force_stop_signal_active_jobs_cleanly() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "manual-vm",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            None,
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        let (lease_id, mut lease_rx) = enter(&d, SIDE, opsec_spec(true), false, None);
+        d.with(|s| {
+            let j = s.job_mut(SIDE, lease_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("nebius-manual-vm:0".into());
+            j.shutdown_grace_secs = Some(30.0);
+        });
+
+        // Graceful ManualStop with 90s grace signals active lease + emits JobSignal::Yield + ReleaseRental.
+        d.with(|s| {
+            stop_machine(
+                &d,
+                s,
+                SIDE,
+                "nebius-1",
+                Some("rotating host".into()),
+                false,
+                Some(90),
+                t0 + 10.0,
+            )
+            .unwrap();
+        });
+        match lease_rx.try_recv().unwrap() {
+            ClientMsg::Shutdown { shutdown } => {
+                assert_eq!(shutdown.kind, ShutdownKind::Yield);
+                assert!(!shutdown.permanent);
+                assert_eq!(shutdown.reason, "rotating host");
+            }
+            other => panic!("expected ClientMsg::Shutdown, got {other:?}"),
+        }
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::JobSignal {
+                signal,
+                grace_secs,
+                deadline_unix,
+                ..
+            } => {
+                assert_eq!(signal, ExternalJobSignal::Yield);
+                assert_eq!(grace_secs, Some(90.0));
+                assert_eq!(deadline_unix, Some(t0 + 100.0));
+            }
+            other => panic!("expected JobSignal(Yield), got {other:?}"),
+        }
+        match prov_rx.try_recv().unwrap() {
+            ProviderEvent::ReleaseRental {
+                reason_kind,
+                force,
+                grace_secs,
+                ..
+            } => {
+                assert_eq!(reason_kind, ReleaseReason::ManualStop);
+                assert!(!force);
+                assert_eq!(grace_secs, Some(90));
+            }
+            other => panic!("expected ReleaseRental(ManualStop), got {other:?}"),
+        }
+
+        // Direct ForceStop on a fresh lease with shutdown_grace_secs immediately sends Sig::Kill (never swallowed!).
+        let (lease2_id, mut lease2_rx) = enter(&d, SIDE, opsec_spec(true), false, None);
+        d.with(|s| {
+            s.job_mut(SIDE, lease_id).unwrap().state = JobState::Done;
+            let j2 = s.job_mut(SIDE, lease2_id).unwrap();
+            j2.state = JobState::Running;
+            j2.assigned_gpu = Some("nebius-manual-vm:0".into());
+            j2.shutdown_grace_secs = Some(30.0);
+            stop_machine(
+                &d,
+                s,
+                SIDE,
+                "nebius-1",
+                Some("emergency kill".into()),
+                true,
+                None,
+                t0 + 20.0,
+            )
+            .unwrap();
+        });
+        match lease2_rx.try_recv().unwrap() {
+            ClientMsg::Signal { signal } => assert_eq!(signal, Sig::Kill),
+            other => panic!("expected immediate ClientMsg::Signal(Kill) on ForceStop, got {other:?}"),
+        }
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::JobSignal {
+                signal: ExternalJobSignal::Kill,
+                ..
+            }
+        ));
+        assert!(matches!(
+            prov_rx.try_recv().unwrap(),
+            ProviderEvent::ReleaseRental {
+                reason_kind: ReleaseReason::ForceStop,
+                force: true,
+                grace_secs: Some(0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cooperative_runner_exit_76_requeues_during_max_runtime_grace_and_sigkill_records_killed() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (prov_tx, _prov_rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = b200_slot(
+            "colab-requeue",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            Some(84_600),
+            Some(t0),
+        );
+        d.with(|s| register_gpu(&d, s, 1, 1000, prov_tx, reg).unwrap());
+
+        // 1. Cooperative runner exits 76 during MaxRuntime grace -> re-queues cleanly in `finish_run`.
+        let (coop_id, mut coop_rx) = submit(&d, SIDE, opsec_spec(true));
+        d.with(|s| {
+            let j = s.job_mut(SIDE, coop_id).unwrap();
+            j.state = JobState::Running;
+            j.runs = 1;
+            j.assigned_gpu = Some("nebius-colab-requeue:0".into());
+        });
+        d.with(|s| tick(&d, s, t0 + 84_600.0));
+        assert!(matches!(coop_rx.try_recv().unwrap(), RunnerEvent::Yield));
+
+        // Second `signal_rental_drain` call is idempotent (does not reset kill timer or emit duplicate Yield).
+        d.with(|s| {
+            let first_deadline = s.job(SIDE, coop_id).unwrap().kill.as_ref().unwrap().steps[0].0;
+            let j = s.job_mut(SIDE, coop_id).unwrap();
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j,
+                Duration::from_secs(60),
+                "duplicate drain",
+            );
+            assert_eq!(j.kill.as_ref().unwrap().steps[0].0, first_deadline);
+        });
+        assert!(coop_rx.try_recv().is_err());
+
+        // Exit 76 triggers cooperative yield re-queue onto another GPU!
+        d.with(|s| {
+            crate::switch::daemon::finish_run(&d, s, SIDE, coop_id, Some(76), None);
+            let j = s.job(SIDE, coop_id).unwrap();
+            assert_eq!(j.state, JobState::Queued, "cooperative exit 76 must re-queue");
+            assert_eq!(j.assigned_gpu, None);
+            assert!(j.kill.is_none());
+            assert_eq!(j.turn_receipts.last().unwrap().state, JobState::Yielded);
+        });
+
+        // 2. Cooperative runner finishing cleanly with exit 0 during grace records `JobState::Done`.
+        let (done_id, _done_rx) = submit(&d, SIDE, opsec_spec(true));
+        d.with(|s| {
+            let j = s.job_mut(SIDE, done_id).unwrap();
+            j.state = JobState::Running;
+            j.runs = 1;
+            j.assigned_gpu = Some("nebius-colab-requeue:0".into());
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j,
+                Duration::from_secs(600),
+                "max runtime deadline reached",
+            );
+            crate::switch::daemon::finish_run(&d, s, SIDE, done_id, Some(0), None);
+            let j = s.job(SIDE, done_id).unwrap();
+            assert_eq!(j.state, JobState::Done);
+            assert!(j.error.is_none());
+        });
+
+        // 2b. Non-cooperative runner exiting 0 after SIGTERM completes as `Done`, while uncaught
+        //     SIGTERM death (`exit=None, sig=Some(15)`) records `Failed` (never `Yielded`).
+        let (nc_done_id, _nc_done_rx) = submit(&d, SIDE, opsec_spec(false));
+        let (nc_term_id, _nc_term_rx) = submit(&d, SIDE, opsec_spec(false));
+        d.with(|s| {
+            let j_done = s.job_mut(SIDE, nc_done_id).unwrap();
+            j_done.state = JobState::Running;
+            j_done.runs = 1;
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j_done,
+                Duration::from_secs(600),
+                "max runtime deadline reached",
+            );
+            crate::switch::daemon::finish_run(&d, s, SIDE, nc_done_id, Some(0), None);
+            assert_eq!(s.job(SIDE, nc_done_id).unwrap().state, JobState::Done);
+
+            let j_term = s.job_mut(SIDE, nc_term_id).unwrap();
+            j_term.state = JobState::Running;
+            j_term.runs = 1;
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j_term,
+                Duration::from_secs(600),
+                "max runtime deadline reached",
+            );
+            crate::switch::daemon::finish_run(&d, s, SIDE, nc_term_id, None, Some(15));
+            assert_eq!(s.job(SIDE, nc_term_id).unwrap().state, JobState::Failed);
+        });
+
+        // 3. Runner hitting scheduled `Sig::Kill` (even with `job.shutdown == None` and/or prior
+        //    `end_reason == Yielded`) MUST end as `JobState::Killed`, never `JobState::Yielded`.
+        let (kill_none_id, mut kill_none_rx) = submit(&d, SIDE, opsec_spec(true));
+        let (kill_yielded_id, mut kill_yielded_rx) = submit(&d, SIDE, opsec_spec(false));
+        d.with(|s| {
+            let j1 = s.job_mut(SIDE, kill_none_id).unwrap();
+            j1.state = JobState::Running;
+            j1.runs = 1;
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j1,
+                Duration::from_secs(60),
+                "max runtime",
+            );
+            assert!(j1.shutdown.is_none());
+            assert!(j1.end_reason.is_none());
+            crate::switch::enforcement::signal(&d, j1, Sig::Kill);
+            assert_eq!(j1.end_reason.as_ref().map(|(st, _)| *st), Some(JobState::Killed));
+            crate::switch::daemon::finish_run(&d, s, SIDE, kill_none_id, None, Some(9));
+            assert_eq!(s.job(SIDE, kill_none_id).unwrap().state, JobState::Killed);
+
+            // Runner with prior `Yielded` end_reason (e.g. `signal_restart`) upgraded to `Killed` on `Sig::Kill`.
+            let j2 = s.job_mut(SIDE, kill_yielded_id).unwrap();
+            j2.state = JobState::Running;
+            j2.runs = 1;
+            j2.end_reason = Some((JobState::Yielded, "host restart checkpoint: reboot".into()));
+            assert!(j2.shutdown.is_none());
+            crate::switch::enforcement::signal(&d, j2, Sig::Kill);
+            assert_eq!(j2.end_reason.as_ref().map(|(st, _)| *st), Some(JobState::Killed));
+            assert!(j2
+                .end_reason
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("host restart checkpoint: reboot"));
+            crate::switch::daemon::finish_run(&d, s, SIDE, kill_yielded_id, None, Some(9));
+            assert_eq!(s.job(SIDE, kill_yielded_id).unwrap().state, JobState::Killed);
+        });
+        // Verify signals were delivered to both runners.
+        let mut saw_kill_1 = false;
+        while let Ok(ev) = kill_none_rx.try_recv() {
+            if matches!(ev, RunnerEvent::Signal { sig: Sig::Kill }) {
+                saw_kill_1 = true;
+            }
+        }
+        assert!(saw_kill_1);
+        assert!(matches!(
+            kill_yielded_rx.try_recv().unwrap(),
+            RunnerEvent::Signal { sig: Sig::Kill }
+        ));
+    }
+
+    #[test]
+    fn huge_max_runtime_grace_is_clamped_without_panicking() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (job_id, _rx) = enter(&d, SIDE, opsec_spec(true), false, None);
+        let before = std::time::Instant::now();
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            // Crafted / corrupted huge Duration must clamp cleanly to MAX_RUNTIME_GRACE_CAP_SECS (86_400s).
+            crate::switch::enforcement::signal_rental_drain(
+                &d,
+                j,
+                Duration::from_secs(u64::MAX),
+                "corrupted grace",
+            );
+            let steps: Vec<_> = j.kill.as_ref().expect("kill scheduled").steps.iter().collect();
+            assert_eq!(steps.len(), 2);
+            let kill_delay = steps[1].0.saturating_duration_since(before).as_secs_f64();
+            assert!(
+                kill_delay <= crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS as f64 + 2.0,
+                "kill_delay must be clamped to <= 86400s, got {kill_delay}"
+            );
+            assert!(
+                kill_delay >= (crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS as f64 - 10.0),
+                "kill_delay should be near 86395s, got {kill_delay}"
+            );
+        });
+
+        let gov = MachineGovernance {
+            provider: "vast".into(),
+            instance_id: "huge".into(),
+            owner_agent_id: None,
+            launch_at: 1000.0,
+            max_runtime_secs: Some(3600),
+            max_runtime_grace_secs: Some(u64::MAX),
+            deadline_at: Some(4600.0),
+            idle_timeout_secs: None,
+            idle_warn_secs: None,
+            observe_only: false,
+            ready_observed: true,
+            idle_since: None,
+            idle_warned: false,
+            idle_extended_until: None,
+            post_ext_release_at: None,
+            extension_count: 0,
+            ext_window_start: None,
+            ext_window_secs: 0.0,
+            ext_window_busy_secs: 0.0,
+            ext_window_idle_secs: 0.0,
+            ext_realerted: false,
+            idle_release_sent: false,
+            deadline_warned: false,
+            deadline_release_sent: false,
+            deadline_release_at: None,
+            deadline_force_sent: false,
+            last_tick_ts: None,
+            emergency_seq: 0,
+            message_variant_idx: 0,
+        };
+        assert_eq!(
+            gov.effective_max_runtime_grace_secs(),
+            crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS
+        );
     }
 }

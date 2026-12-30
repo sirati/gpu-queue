@@ -18,6 +18,9 @@ pub const DEFAULT_RELOAD_GRACE_SECS: u64 = 30;
 /// Maximum accepted grace period (seconds) for `ProviderCmd::PrepareReload`.
 pub const MAX_RELOAD_GRACE_SECS: u64 = 120;
 
+/// Maximum accepted graceful shutdown window (seconds) for `max_runtime_grace_secs` (24 hours).
+pub const MAX_RUNTIME_GRACE_CAP_SECS: u64 = 86_400;
+
 /// First-class runner name for OpSec remote execution jobs.
 pub const OPSEC_RUNNER: &str = "opsec";
 
@@ -1085,6 +1088,12 @@ pub struct ExternalGpuRegistration {
     /// Optional hard maximum runtime limit (seconds) anchored at machine launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runtime_secs: Option<u64>,
+    /// Optional graceful shutdown window (seconds, `1..=MAX_RUNTIME_GRACE_CAP_SECS`) on
+    /// `max_runtime_secs` expiry before issuing a forced `ReleaseRental`. When omitted,
+    /// `gpu-switch` defaults to `600`s for rentals with `max_runtime_secs >= 3600` and `60`s
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_grace_secs: Option<u64>,
     /// Optional idle timeout override (seconds). Flexible rentals default to `600`s in
     /// `gpu-switch`; `Some(0)` explicitly disables auto-idle timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1160,6 +1169,7 @@ impl ExternalGpuRegistration {
             provision_started_at: None,
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
             observe_only: false,
@@ -1214,6 +1224,7 @@ impl ExternalGpuRegistration {
             provision_started_at: None,
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
             observe_only: false,
@@ -1308,6 +1319,11 @@ impl ExternalGpuRegistration {
         self
     }
 
+    pub fn with_max_runtime_grace_secs(mut self, max_runtime_grace_secs: Option<u64>) -> Self {
+        self.max_runtime_grace_secs = max_runtime_grace_secs;
+        self
+    }
+
     pub fn with_idle_timeout_secs(mut self, idle_timeout_secs: Option<u64>) -> Self {
         self.idle_timeout_secs = idle_timeout_secs;
         self
@@ -1392,6 +1408,14 @@ impl ExternalGpuRegistration {
                 "max_runtime_secs for GPU {} must be >= 1 second (or omitted)",
                 self.gpu_id
             ));
+        }
+        if let Some(grace) = self.max_runtime_grace_secs {
+            if grace == 0 || grace > MAX_RUNTIME_GRACE_CAP_SECS {
+                return Err(format!(
+                    "max_runtime_grace_secs for GPU {} must be in 1..={MAX_RUNTIME_GRACE_CAP_SECS} seconds (or omitted)",
+                    self.gpu_id
+                ));
+            }
         }
         if let (Some(warn), Some(timeout)) = (self.idle_warn_secs, self.idle_timeout_secs) {
             if timeout > 0 && warn >= timeout {
@@ -1674,6 +1698,20 @@ pub enum ProviderCmd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         final_spent: Option<f64>,
     },
+    /// Attaches settled post-release teardown duration and/or final invoice spend to an
+    /// active or already-closed rental owned by this provider (`peer_uid`-authorized).
+    ///
+    /// `extra_teardown_secs` is the cumulative post-release teardown duration in seconds and is
+    /// applied idempotently via `max`, so retrying `ReconcileRental` after a dropped socket or
+    /// sending an updated cumulative value never double-counts `provider_teardown_secs`.
+    /// `final_spent` is the authoritative settled spend for the rental.
+    ReconcileRental {
+        gpu_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_teardown_secs: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_spent: Option<f64>,
+    },
 }
 
 impl ProviderCmd {
@@ -1690,6 +1728,7 @@ impl ProviderCmd {
             Self::SyncDisks { .. } => "sync_disks",
             Self::UpsertDisk(_) => "upsert_disk",
             Self::RemoveDisk { .. } => "remove_disk",
+            Self::ReconcileRental { .. } => "reconcile_rental",
         }
     }
 }
@@ -2058,6 +2097,8 @@ pub struct ExternalGpuView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runtime_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_grace_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
@@ -2143,6 +2184,20 @@ mod tests {
         reg = reg.with_max_runtime_secs(Some(0));
         assert!(reg.validate_untrusted_opsec().is_err());
         reg = reg.with_max_runtime_secs(Some(3600));
+        assert!(reg.validate_untrusted_opsec().is_ok());
+
+        // max_runtime_grace_secs == Some(0) or > MAX_RUNTIME_GRACE_CAP_SECS is rejected; valid values pass.
+        reg = reg.with_max_runtime_grace_secs(Some(0));
+        let err = reg.validate_untrusted_opsec().unwrap_err();
+        assert!(err.contains("max_runtime_grace_secs"), "{err}");
+        reg = reg.with_max_runtime_grace_secs(Some(MAX_RUNTIME_GRACE_CAP_SECS + 1));
+        let err = reg.validate_untrusted_opsec().unwrap_err();
+        assert!(err.contains("max_runtime_grace_secs"), "{err}");
+        reg = reg.with_max_runtime_grace_secs(Some(u64::MAX));
+        assert!(reg.validate_untrusted_opsec().is_err());
+        reg = reg.with_max_runtime_grace_secs(Some(MAX_RUNTIME_GRACE_CAP_SECS));
+        assert!(reg.validate_untrusted_opsec().is_ok());
+        reg = reg.with_max_runtime_grace_secs(Some(900));
         assert!(reg.validate_untrusted_opsec().is_ok());
 
         // idle_warn_secs >= idle_timeout_secs is rejected when idle_timeout_secs > 0.
@@ -2548,5 +2603,103 @@ mod tests {
         let dec_restart: ProviderEvent =
             serde_json::from_value(serde_json::to_value(&restart_ev).unwrap()).unwrap();
         assert_eq!(dec_restart, restart_ev);
+    }
+
+    #[test]
+    fn max_runtime_grace_secs_round_trips_and_defaults_when_omitted() {
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            format_gpu_id("colab", "g4-long", 0),
+            "colab",
+            "g4-long",
+            0,
+            "NVIDIA RTX PRO 6000",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": "10.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001")
+        .with_max_runtime_secs(Some(84_600))
+        .with_max_runtime_grace_secs(Some(900));
+        reg.validate_untrusted_opsec().unwrap();
+
+        let encoded = serde_json::to_value(&reg).unwrap();
+        assert_eq!(encoded["max_runtime_grace_secs"], 900);
+        let decoded: ExternalGpuRegistration = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.max_runtime_grace_secs, Some(900));
+
+        // Omitting max_runtime_grace_secs in JSON decodes cleanly as None and omits the key on re-encode.
+        let mut without_grace = serde_json::to_value(&reg).unwrap();
+        without_grace
+            .as_object_mut()
+            .unwrap()
+            .remove("max_runtime_grace_secs");
+        let legacy: ExternalGpuRegistration = serde_json::from_value(without_grace).unwrap();
+        assert_eq!(legacy.max_runtime_grace_secs, None);
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("max_runtime_grace_secs")
+            .is_none());
+
+        // ExternalGpuView round-trips max_runtime_grace_secs additively.
+        let view_json = serde_json::json!({
+            "gpu_id": "colab-g4-long:0",
+            "provider": "colab",
+            "instance_id": "g4-long",
+            "device_ordinal": 0,
+            "name": "NVIDIA RTX PRO 6000",
+            "gpu_class": "rtx_pro_6000",
+            "compute_cap": [12, 0],
+            "vram_total_bytes": 96u64 << 30,
+            "allowed_runners": ["opsec"],
+            "state": "ready",
+            "active_jobs": 0,
+            "registered_at": 1_700_000_000.0,
+            "max_runtime_secs": 84_600,
+            "max_runtime_grace_secs": 900
+        });
+        let view: ExternalGpuView = serde_json::from_value(view_json).unwrap();
+        assert_eq!(view.max_runtime_grace_secs, Some(900));
+        let reenc = serde_json::to_value(&view).unwrap();
+        assert_eq!(reenc["max_runtime_grace_secs"], 900);
+    }
+
+    #[test]
+    fn reconcile_rental_wire_round_trip() {
+        let full = ProviderCmd::ReconcileRental {
+            gpu_id: "vast-12345:0".into(),
+            extra_teardown_secs: Some(12.5),
+            final_spent: Some(1.87),
+        };
+        assert_eq!(full.op_name(), "reconcile_rental");
+        let enc_full = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            enc_full,
+            serde_json::json!({
+                "op": "reconcile_rental",
+                "gpu_id": "vast-12345:0",
+                "extra_teardown_secs": 12.5,
+                "final_spent": 1.87,
+            })
+        );
+        let dec_full: ProviderCmd = serde_json::from_value(enc_full).unwrap();
+        assert_eq!(dec_full, full);
+
+        let spend_only = ProviderCmd::ReconcileRental {
+            gpu_id: "vast-12345:0".into(),
+            extra_teardown_secs: None,
+            final_spent: Some(0.95),
+        };
+        assert_eq!(spend_only.op_name(), "reconcile_rental");
+        let enc_spend = serde_json::to_value(&spend_only).unwrap();
+        assert_eq!(
+            enc_spend,
+            serde_json::json!({
+                "op": "reconcile_rental",
+                "gpu_id": "vast-12345:0",
+                "final_spent": 0.95,
+            })
+        );
+        let dec_spend: ProviderCmd = serde_json::from_value(enc_spend).unwrap();
+        assert_eq!(dec_spend, spend_only);
     }
 }

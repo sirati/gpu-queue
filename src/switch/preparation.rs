@@ -3002,6 +3002,7 @@ mod tests {
             provision_started_at: None,
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
             observe_only: false,

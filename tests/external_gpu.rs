@@ -3692,8 +3692,10 @@ fn rental_governance_cli_provider_hub_release_demand_agents_and_emergency_ninfer
             assert_eq!(g.state, ExternalGpuState::Draining);
         }
 
-        h.run_ok(Who::Host, &["cancel", &q_b200.to_string()]);
-        h.run_ok(Who::Host, &["cancel", &q_any.to_string()]);
+        // ForceStop immediately force-kills active jobs running on the stopped machine so local
+        // gpu-run clients do not hang after VM teardown.
+        h.wait_job_state(Who::Host, q_b200, "killed");
+        h.wait_job_state(Who::Host, q_any, "killed");
         shutdown.shutdown();
         hub_task.await.unwrap().unwrap();
     });

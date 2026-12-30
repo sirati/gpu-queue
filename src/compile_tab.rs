@@ -211,16 +211,11 @@ fn fmt_bytes(bytes: u64) -> String {
 }
 
 fn fmt_secs(secs: f64) -> String {
-    let s = secs.max(0.0);
-    if s >= 3600.0 {
-        let total = s.round() as u64;
-        format!("{}h{:02}m", total / 3600, (total % 3600) / 60)
-    } else if s >= 60.0 {
-        let total = s.round() as u64;
-        format!("{}m{:02}s", total / 60, total % 60)
-    } else {
-        format!("{s:.1}s")
-    }
+    crate::duration_fmt::compact_5(secs)
+}
+
+fn fmt_secs_detailed(secs: f64) -> String {
+    crate::duration_fmt::detailed(secs)
 }
 
 fn short_id(id: &str) -> String {
@@ -610,11 +605,13 @@ fn collect_nix_rows(
             } else {
                 "-".into()
             };
-            let elapsed = j["elapsed_secs"]
+            let elapsed_secs = j["elapsed_secs"]
                 .as_f64()
                 .or_else(|| j["started_at"].as_f64().map(|s| (now_secs - s).max(0.0)))
-                .or_else(|| matched.map(|b| (now_secs - b.started_at).max(0.0)))
-                .map(fmt_secs)
+                .or_else(|| matched.map(|b| (now_secs - b.started_at).max(0.0)));
+            let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+            let elapsed_detail = elapsed_secs
+                .map(fmt_secs_detailed)
                 .unwrap_or_else(|| "-".into());
 
             let (drv_path, drv_hash, drv_name) = extract_drv_identity(j, matched);
@@ -676,7 +673,7 @@ fn collect_nix_rows(
                 procs,
                 runnable,
                 pid,
-                &elapsed,
+                &elapsed_detail,
             );
 
             let entry = NixRowEntry {
@@ -733,7 +730,9 @@ fn collect_nix_rows(
         } else {
             "build".into()
         };
-        let elapsed = fmt_secs((now_secs - b.started_at).max(0.0));
+        let elapsed_secs = (now_secs - b.started_at).max(0.0);
+        let elapsed = fmt_secs(elapsed_secs);
+        let elapsed_detail = fmt_secs_detailed(elapsed_secs);
         let clean_name = {
             let n = clean_drv_name(&b.drv_name);
             if n.is_empty() {
@@ -763,7 +762,7 @@ fn collect_nix_rows(
             None,
             None,
             Some(b.pid),
-            &elapsed,
+            &elapsed_detail,
         );
         let entry = NixRowEntry {
             row: vec![
@@ -827,11 +826,13 @@ fn collect_nix_rows(
             let backend = non_empty_str(&j["backend"])
                 .unwrap_or("-")
                 .to_string();
-            let elapsed = j["elapsed_secs"]
+            let elapsed_secs = j["elapsed_secs"]
                 .as_f64()
                 .or_else(|| j["started_at"].as_f64().map(|s| (now_secs - s).max(0.0)))
-                .or_else(|| matched.map(|b| (now_secs - b.started_at).max(0.0)))
-                .map(fmt_secs)
+                .or_else(|| matched.map(|b| (now_secs - b.started_at).max(0.0)));
+            let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+            let elapsed_detail = elapsed_secs
+                .map(fmt_secs_detailed)
                 .unwrap_or_else(|| "-".into());
 
             let step_label = non_empty_str(&j["step_label"]).map(nix_builds::strip_nix_hashes_in_text);
@@ -885,7 +886,7 @@ fn collect_nix_rows(
                 None,
                 None,
                 pid,
-                &elapsed,
+                &elapsed_detail,
             );
 
             queued_entries.push(NixRowEntry {
@@ -931,7 +932,9 @@ fn collect_nix_rows(
         };
         let phase = b.phase.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let state_cell = phase.unwrap_or(raw_state).to_string();
-        let elapsed = fmt_secs((now_secs - b.started_at).max(0.0));
+        let elapsed_secs = (now_secs - b.started_at).max(0.0);
+        let elapsed = fmt_secs(elapsed_secs);
+        let elapsed_detail = fmt_secs_detailed(elapsed_secs);
         let clean_name = {
             let n = clean_drv_name(&b.drv_name);
             if n.is_empty() {
@@ -961,7 +964,7 @@ fn collect_nix_rows(
             None,
             None,
             Some(b.pid),
-            &elapsed,
+            &elapsed_detail,
         );
         queued_entries.push(NixRowEntry {
             row: vec![
@@ -1164,7 +1167,7 @@ pub fn build_compile_tab_with_nix(
                     let avg = b["avg_compile_secs"]
                         .as_f64()
                         .filter(|v| *v > 0.0)
-                        .map(|s| format!("{s:.1}s"))
+                        .map(fmt_secs)
                         .unwrap_or_else(|| "-".into());
                     let done = format!(
                         "{}/{}",
@@ -1253,9 +1256,10 @@ pub fn build_compile_tab_with_nix(
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "0".into());
                 let ram = fmt_bytes(j["memory_bytes"].as_u64().unwrap_or(0));
-                let elapsed = j["elapsed_seconds"]
-                    .as_f64()
-                    .map(fmt_secs)
+                let elapsed_secs = j["elapsed_seconds"].as_f64();
+                let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+                let elapsed_detail = elapsed_secs
+                    .map(fmt_secs_detailed)
                     .unwrap_or_else(|| "-".into());
                 let party = j["party"].as_str().unwrap_or("");
                 let grp = j["group_id"].as_str().unwrap_or("");
@@ -1282,7 +1286,7 @@ pub fn build_compile_tab_with_nix(
                 if !grp.is_empty() {
                     tip_lines.push(format!("Group: {grp}"));
                 }
-                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed}"));
+                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed_detail}"));
                 if let Some(lbl) = non_empty_str(&j["label"]) {
                     tip_lines.push(format!("Label: {lbl}"));
                 }
@@ -1364,9 +1368,10 @@ pub fn build_compile_tab_with_nix(
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "0".into());
                 let ram = fmt_bytes(j["memory_bytes"].as_u64().unwrap_or(0));
-                let elapsed = j["pending_seconds"]
-                    .as_f64()
-                    .map(fmt_secs)
+                let elapsed_secs = j["pending_seconds"].as_f64();
+                let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+                let elapsed_detail = elapsed_secs
+                    .map(fmt_secs_detailed)
                     .unwrap_or_else(|| "-".into());
                 let party = j["party"].as_str().unwrap_or("");
                 let grp = j["group_id"].as_str().unwrap_or("");
@@ -1393,7 +1398,7 @@ pub fn build_compile_tab_with_nix(
                 if !grp.is_empty() {
                     tip_lines.push(format!("Group: {grp}"));
                 }
-                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed}"));
+                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed_detail}"));
                 if let Some(lbl) = non_empty_str(&j["label"]) {
                     tip_lines.push(format!("Label: {lbl}"));
                 }
@@ -1437,9 +1442,10 @@ pub fn build_compile_tab_with_nix(
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "0".into());
                 let ram = fmt_bytes(c["memory_bytes"].as_u64().unwrap_or(0));
-                let elapsed = c["pending_seconds"]
-                    .as_f64()
-                    .map(fmt_secs)
+                let elapsed_secs = c["pending_seconds"].as_f64();
+                let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+                let elapsed_detail = elapsed_secs
+                    .map(fmt_secs_detailed)
                     .unwrap_or_else(|| "-".into());
                 let party = c["party"].as_str().unwrap_or("");
                 let label = c["label"]
@@ -1457,7 +1463,7 @@ pub fn build_compile_tab_with_nix(
                 if !party.is_empty() {
                     tip_lines.push(format!("Party: {party}"));
                 }
-                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed}"));
+                tip_lines.push(format!("RAM: {ram}, elapsed {elapsed_detail}"));
                 if let Some(lbl) = non_empty_str(&c["label"]) {
                     tip_lines.push(format!("Label: {lbl}"));
                 }
@@ -1514,18 +1520,22 @@ pub fn build_compile_tab_with_nix(
             let ram = cpus
                 .map(|c| format!("{c}c"))
                 .unwrap_or_else(|| "-".into());
-            let elapsed = if let Some(ms) =
+            let elapsed_secs = if let Some(ms) =
                 j["compile_ms"].as_f64().or_else(|| j["elapsed_ms"].as_f64())
             {
-                fmt_secs(ms / 1000.0)
+                Some(ms / 1000.0)
             } else if let Some(started) = j["started_at"].as_f64() {
                 let end = j["finished_at"].as_f64().unwrap_or(now_secs);
-                fmt_secs((end - started).max(0.0))
+                Some((end - started).max(0.0))
             } else if let Some(created) = j["created_at"].as_f64() {
-                fmt_secs((now_secs - created).max(0.0))
+                Some((now_secs - created).max(0.0))
             } else {
-                "-".into()
+                None
             };
+            let elapsed = elapsed_secs.map(fmt_secs).unwrap_or_else(|| "-".into());
+            let elapsed_detail = elapsed_secs
+                .map(fmt_secs_detailed)
+                .unwrap_or_else(|| "-".into());
             let out_path = non_empty_str(&j["out_path"]);
             let raw_label = non_empty_str(&j["label"]);
             let err_msg = non_empty_str(&j["error"]);
@@ -1550,7 +1560,7 @@ pub fn build_compile_tab_with_nix(
             if prio != "-" {
                 tip_lines.push(format!("Priority: {prio}"));
             }
-            tip_lines.push(format!("RAM: {ram}, elapsed {elapsed}"));
+            tip_lines.push(format!("RAM: {ram}, elapsed {elapsed_detail}"));
             if let Some(op) = out_path {
                 tip_lines.push(format!("Output: {op}"));
             }
@@ -2334,5 +2344,185 @@ mod tests {
     #[test]
     fn returns_none_when_no_compile_services_reachable() {
         assert!(build_compile_tab(None, None, None, None, 100.0).is_none());
+    }
+
+    #[test]
+    fn compile_tab_table_elapsed_stays_at_most_five_symbols_and_tooltips_are_detailed() {
+        let local = json!({
+            "running": 1,
+            "queued_total": 1,
+            "draining": false,
+            "resources": {
+                "cores": [0, 1],
+                "assigned_cores": [0],
+                "idle_slots": 1,
+                "available_memory_bytes": 16u64 << 30,
+                "memory_capacity_bytes": 32u64 << 30,
+                "reserved_memory_bytes": 2u64 << 30
+            },
+            "running_jobs": [
+                {
+                    "job_id": "local-long",
+                    "group_id": "g",
+                    "party": "p",
+                    "priority": 0,
+                    "execution_class": "compile",
+                    "memory_bytes": 1u64 << 30,
+                    "elapsed_seconds": 91_381.0,
+                    "cpu": 0,
+                    "label": "long-local-build"
+                }
+            ],
+            "queued_jobs": [
+                {
+                    "job_id": "local-q",
+                    "group_id": "g",
+                    "party": "p",
+                    "priority": 0,
+                    "execution_class": "compile",
+                    "memory_bytes": 1u64 << 30,
+                    "pending_seconds": 601.0,
+                    "label": "queued-local-build"
+                }
+            ],
+            "host_memory": {
+                "reserved_bytes": 1u64 << 30,
+                "claims": [
+                    {
+                        "id": "claim-1",
+                        "party": "train",
+                        "priority": 0,
+                        "purpose": "host_only",
+                        "memory_bytes": 1u64 << 30,
+                        "granted": true,
+                        "pending_seconds": 61.0,
+                        "label": "claim-lbl"
+                    }
+                ]
+            }
+        });
+        let broker_status = json!({
+            "async_running": 1,
+            "async_queued": 0,
+            "exec_running": 0,
+            "exec_queued": 0,
+            "nix_running": 1,
+            "nix_cpu_cores": 4.0,
+            "backends": [
+                {
+                    "name": "hetzner1",
+                    "tier": "remote",
+                    "healthy": true,
+                    "in_flight": 1,
+                    "max_workers": 12,
+                    "avg_compile_secs": 601.0,
+                    "completed": 10,
+                    "exec_completed": 1,
+                    "errors": 0,
+                    "exec_errors": 0
+                }
+            ],
+            "nix_jobs": [
+                {
+                    "job_id": "nix-long",
+                    "backend": "hetzner1",
+                    "state": "running",
+                    "phase": "building",
+                    "cpus": 4.0,
+                    "slots": 4,
+                    "elapsed_secs": 1091.0,
+                    "drv_name": "big-drv"
+                }
+            ]
+        });
+        let broker_jobs = json!({
+            "jobs": [
+                {
+                    "job_id": "rem-long",
+                    "backend": "hetzner1",
+                    "state": "running",
+                    "started_at": 1_000.0,
+                    "out_path": "/tmp/k.so"
+                }
+            ]
+        });
+
+        let tab = build_compile_tab(
+            Some(&local),
+            Some(&broker_status),
+            Some(&broker_jobs),
+            None,
+            1_000.0 + 36_601.0,
+        )
+        .expect("tab built");
+
+        // Panel AVG COMPILE cell uses compact_5 (`10m01`).
+        assert!(tab.panel.join("\n").contains("10m01"), "{:?}", tab.panel);
+
+        // Every ELAPSED cell across running_rows and body_rows is <= 5 ASCII symbols.
+        for row in tab.running_rows.iter().chain(&tab.body_rows) {
+            let elapsed = &row[7];
+            assert!(
+                elapsed.is_ascii() && elapsed.len() <= 5,
+                "ELAPSED cell exceeded 5 symbols: {elapsed:?} in {row:?}"
+            );
+        }
+
+        // Verify compact table values & exact detailed tooltip durations.
+        assert_eq!(tab.running_rows[0][7], "1d01h");
+        assert!(
+            tab.running_tooltips[0]
+                .as_ref()
+                .unwrap()
+                .lines
+                .join("\n")
+                .contains("elapsed 1d 1h23m01s"),
+            "{:?}",
+            tab.running_tooltips[0]
+        );
+        assert_eq!(tab.running_rows[1][7], "1m01s");
+        assert!(
+            tab.running_tooltips[1]
+                .as_ref()
+                .unwrap()
+                .lines
+                .join("\n")
+                .contains("elapsed 1m01s"),
+            "{:?}",
+            tab.running_tooltips[1]
+        );
+        assert_eq!(tab.running_rows[2][7], "10h10");
+        assert!(
+            tab.running_tooltips[2]
+                .as_ref()
+                .unwrap()
+                .lines
+                .join("\n")
+                .contains("elapsed 10h10m01s"),
+            "{:?}",
+            tab.running_tooltips[2]
+        );
+        assert_eq!(tab.running_rows[3][7], "18m11");
+        assert!(
+            tab.running_tooltips[3]
+                .as_ref()
+                .unwrap()
+                .lines
+                .join("\n")
+                .contains("elapsed 18m11s"),
+            "{:?}",
+            tab.running_tooltips[3]
+        );
+        assert_eq!(tab.body_rows[0][7], "10m01");
+        assert!(
+            tab.body_tooltips[0]
+                .as_ref()
+                .unwrap()
+                .lines
+                .join("\n")
+                .contains("elapsed 10m01s"),
+            "{:?}",
+            tab.body_tooltips[0]
+        );
     }
 }

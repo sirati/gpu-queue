@@ -32,6 +32,7 @@ pub const GPUS_TAB_TITLE: &str = "GPUs";
 /// Identifies which row of a rendered [`RentalsFrame`] was hovered for lazy tooltip lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RentalRowRef {
+    Summary,
     Local(usize),
     ActiveRental(String),
     PastRental(String),
@@ -82,33 +83,14 @@ pub fn short_gpu_model(gpu_name: &str, gpu_class: &str) -> String {
     crate::gpu_display::short_gpu_model(trimmed_name)
 }
 
-/// Compact human duration (`42s`, `3m04s`, `1h20m`, `2d03h`).
+/// Compact human duration with at most 5 symbols (`42s`, `3m04s`, `10m01`, `1h20m`, `10h05`, `2d03h`).
 pub fn format_duration(secs: f64) -> String {
-    if !secs.is_finite() || secs <= 0.0 {
-        return "0s".into();
-    }
-    let total = secs.round() as u64;
-    if total >= 86_400 {
-        format!("{}d{:02}h", total / 86_400, (total % 86_400) / 3_600)
-    } else if total >= 3_600 {
-        format!("{}h{:02}m", total / 3_600, (total % 3_600) / 60)
-    } else if total >= 60 {
-        format!("{}m{:02}s", total / 60, total % 60)
-    } else {
-        format!("{total}s")
-    }
+    crate::duration_fmt::compact_5(secs)
 }
 
-/// Exact duration with 0.1s precision for hover tooltips.
+/// Detailed duration (`#M #d Xh#Xm#Xs`, omitting leading zero prefixes) for hover tooltips.
 fn format_duration_exact(secs: f64) -> String {
-    if !secs.is_finite() || secs <= 0.0 {
-        return "0.0s".into();
-    }
-    if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else {
-        format!("{} ({secs:.1}s)", format_duration(secs))
-    }
+    crate::duration_fmt::detailed(secs)
 }
 
 /// Formats a billing amount with unit (`"$12.40"`, `"€9.10"`, `"142.50 CU"`), prefixing `~` when estimated.
@@ -652,7 +634,7 @@ fn rentals_cell_style(title: &str, cell: &str, bg: Color) -> Style {
         "BRINGUP" | "JOB-PREP" | "TEARDOWN" | "IDLE" => {
             if theme::is_zero_metric(t) {
                 theme::dim(bg)
-            } else if t.contains('h') || t.contains('d') || (t.contains('m') && !t.starts_with("0m")) {
+            } else if crate::duration_fmt::parse_compact_secs(t).is_some_and(|s| s >= 60.0) {
                 theme::style(theme::fg_amber(), bg)
             } else {
                 theme::muted(bg)
@@ -681,7 +663,10 @@ pub fn render_live_frame(snapshot: &RentalsSnapshot) -> RentalsFrame {
         .map(|l| theme::styled_summary_banner_line(l))
         .collect();
     panel_styled.push(theme::section_title_line("Currently Available GPUs"));
-    let panel_rows = vec![None; panel.len()];
+    let mut panel_rows = vec![None; panel.len()];
+    if panel_rows.len() > 1 {
+        panel_rows[1] = Some(RentalRowRef::Summary);
+    }
 
     // Section 1: Currently Available GPUs (plain + styled from identical rows).
     let avail_specs = [
@@ -891,6 +876,7 @@ pub fn render_live_frame(snapshot: &RentalsSnapshot) -> RentalsFrame {
         live: LiveFrame {
             panel,
             panel_styled,
+            panel_tooltips: Vec::new(),
             header,
             header_styled,
             column_spans: Vec::new(),
@@ -993,6 +979,7 @@ pub fn to_plugin_tab_view(snapshot: &RentalsSnapshot) -> PluginTabView {
 /// counts, and waste percentages.
 pub fn row_tooltip(snapshot: &RentalsSnapshot, row: &RentalRowRef) -> Option<Tooltip> {
     match row {
+        RentalRowRef::Summary => Some(summary_tooltip(snapshot)),
         RentalRowRef::Local(idx) => {
             let g = snapshot.local_gpus.get(*idx)?;
             Some(local_gpu_tooltip(g))
@@ -1071,6 +1058,39 @@ pub fn hover_tooltip(
     row_tooltip(snapshot, row_ref)
 }
 
+fn summary_tooltip(snapshot: &RentalsSnapshot) -> Tooltip {
+    let s = &snapshot.summary;
+    let wall = s.total_wall_secs;
+    let lines = vec![
+        format!("total wall:    {}", format_duration_exact(wall)),
+        format!(
+            "bringup waste: {} ({})",
+            format_duration_exact(s.total_bringup_secs),
+            format_waste_pct(s.total_bringup_secs, wall),
+        ),
+        format!(
+            "job-prep:      {} ({})",
+            format_duration_exact(s.total_job_prep_secs),
+            format_waste_pct(s.total_job_prep_secs, wall),
+        ),
+        format!(
+            "teardown:      {} ({})",
+            format_duration_exact(s.total_teardown_secs),
+            format_waste_pct(s.total_teardown_secs, wall),
+        ),
+        format!(
+            "duty / util:   {} / {}",
+            format_pct_opt(s.overall_duty_pct),
+            format_pct_opt(s.overall_util_pct),
+        ),
+    ];
+    Tooltip {
+        title: Some("RENTALS SUMMARY".into()),
+        lines,
+        wrap: false,
+    }
+}
+
 fn local_gpu_tooltip(g: &LocalGpuSummary) -> Tooltip {
     let mut lines = vec![
         format!(
@@ -1090,6 +1110,9 @@ fn local_gpu_tooltip(g: &LocalGpuSummary) -> Tooltip {
             g.active_jobs
         ),
     ];
+    if let Some(u) = g.uptime_secs {
+        lines.push(format!("uptime:        {}", format_duration_exact(u)));
+    }
     if let (Some(used), Some(total)) = (g.vram_used_bytes, g.vram_total_bytes) {
         lines.push(format!(
             "vram:          {:.1} / {:.1} GiB",
@@ -1485,11 +1508,51 @@ mod tests {
         assert!(past_text.contains("owner:         T3-past-owner-uuid"), "{past_text}");
         assert!(past_text.contains("1 preempted"), "{past_text}");
         assert!(past_text.contains("0 cancelled"), "{past_text}");
-        assert!(past_text.contains("bringup waste: 35.0s"), "{past_text}");
-        assert!(past_text.contains("job-prep:      15.0s"), "{past_text}");
-        assert!(past_text.contains("teardown:      14.0s"), "{past_text}");
+        assert!(past_text.contains("duration:      3m04s"), "{past_text}");
+        assert!(past_text.contains("bringup waste: 35s"), "{past_text}");
+        assert!(past_text.contains("job-prep:      15s"), "{past_text}");
+        assert!(past_text.contains("teardown:      14s"), "{past_text}");
         assert!(past_text.contains("rented_at:"), "{past_text}");
         assert!(past_text.contains("ended_at:"), "{past_text}");
+    }
+
+    #[test]
+    fn compact_table_durations_and_detailed_tooltips_cover_local_uptime_and_long_rentals() {
+        assert_eq!(format_duration(61.0), "1m01s");
+        assert_eq!(format_duration(601.0), "10m01");
+        assert_eq!(format_duration(36_600.0), "10h10");
+        assert_eq!(format_duration(91_381.0), "1d01h");
+        assert_eq!(format_duration(26_006_400.0), "10M01");
+
+        let local = LocalGpuSummary {
+            machine_alias: "papa".into(),
+            device_alias: "papa:0".into(),
+            gpu_name: "NVIDIA GeForce RTX 5090".into(),
+            gpu_class: "rtx_5090".into(),
+            state: "ready".into(),
+            uptime_secs: Some(91_381.0),
+            ..Default::default()
+        };
+        let tip = local_gpu_tooltip(&local);
+        let text = tip.lines.join("\n");
+        assert!(text.contains("uptime:        1d 1h23m01s"), "{text}");
+
+        // Long waste cells including months (`1M00d`, `10M01`) style amber (>= 60s).
+        theme::with_colors_enabled(true, || {
+            let bg = theme::bg_canvas();
+            assert_eq!(
+                rentals_cell_style("IDLE", "1M00d", bg),
+                theme::style(theme::fg_amber(), bg)
+            );
+            assert_eq!(
+                rentals_cell_style("BRINGUP", "10m00", bg),
+                theme::style(theme::fg_amber(), bg)
+            );
+            assert_eq!(
+                rentals_cell_style("TEARDOWN", "45s", bg),
+                theme::muted(bg)
+            );
+        });
     }
 
     #[test]

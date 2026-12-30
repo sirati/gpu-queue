@@ -744,6 +744,16 @@ fn restore_rentals(d: &Daemon, same_boot: bool) -> Result<(), String> {
                 need_save = true;
             }
         }
+        // Backfill `owner_uid` for active rentals loaded from pre-`owner_uid` ledgers using the
+        // restored `ExternalGpu` owner UID so non-root providers can still reconcile them.
+        for rec in &mut ledger.active {
+            if rec.owner_uid.is_none() {
+                if let Some(gpu) = s.external_gpus.get(&rec.wire_gpu_id) {
+                    rec.owner_uid = Some(gpu.peer_uid());
+                    need_save = true;
+                }
+            }
+        }
         // Seed lifetime local GPU job counters once from persistent on-disk history (and any
         // unarchived in-memory local jobs) so local totals survive reboots and `finished_kept`.
         if !ledger.local_counters().seeded_from_history {
@@ -1739,6 +1749,7 @@ mod tests {
         )
         .with_owner_agent_id("T3-aaaa1111-2222-4333-8444-555555555555")
         .with_max_runtime_secs(Some(1800))
+        .with_max_runtime_grace_secs(Some(900))
         .with_idle_timeout_secs(Some(120))
         .with_idle_warn_secs(Some(60))
         .with_provision_started_at(Some(t0))
@@ -1783,11 +1794,90 @@ mod tests {
             );
             assert_eq!(gov.launch_at, t0);
             assert_eq!(gov.deadline_at, Some(t0 + 2400.0));
+            assert_eq!(gov.max_runtime_grace_secs, Some(900));
+            assert_eq!(gov.effective_max_runtime_grace_secs(), 900);
+            assert_eq!(
+                s.external_gpus
+                    .get("nebius-pers:0")
+                    .and_then(|g| g.max_runtime_grace_secs),
+                Some(900)
+            );
             assert_eq!(gov.idle_timeout_secs, Some(120));
             assert_eq!(gov.idle_warn_secs, Some(60));
             assert_eq!(gov.idle_extended_until, Some(t0 + 400.0));
             assert_eq!(gov.extension_count, 1);
             assert!(gov.ready_observed);
+        });
+    }
+
+    #[test]
+    fn restore_rentals_backfills_missing_owner_uid_for_active_rentals_from_external_gpus() {
+        use crate::protocol::{ExternalGpuRegistration, ExternalGpuState};
+        use tokio::sync::mpsc;
+
+        let (d, dir) = daemon(json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let gpu_id = "vast-legacy-uid:0";
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "vast",
+            "legacy-uid",
+            0,
+            "NVIDIA GeForce RTX 5090",
+            [12, 0],
+            32u64 << 30,
+            json!({"host": "10.0.0.2"}),
+        )
+        .with_owner_agent_id("T3-backfill-uid")
+        .with_state(ExternalGpuState::Ready);
+
+        d.with(|s| {
+            crate::switch::external::register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            // Simulate a pre-`owner_uid` rentals.json where active record lacks `owner_uid`.
+            let rec = s
+                .rentals
+                .active
+                .iter_mut()
+                .find(|r| r.wire_gpu_id == gpu_id)
+                .unwrap();
+            rec.owner_uid = None;
+            save_rentals(&d, s);
+        });
+        save(&d);
+
+        let (successor, _u) = daemon(json!({ "state_dir": dir.path() }));
+        assert_eq!(restore(&successor), Ok(()));
+        successor.with(|s| {
+            let rec = s
+                .rentals
+                .get_active(gpu_id)
+                .expect("active rental survives same-boot restore");
+            assert_eq!(
+                rec.owner_uid,
+                Some(1000),
+                "restore_rentals must backfill owner_uid from restored ExternalGpu"
+            );
+            // Non-root owner (uid 1000) can reconcile cleanly; other non-root uid (2000) is rejected.
+            assert!(crate::switch::external::reconcile_rental(
+                &successor,
+                s,
+                2000,
+                gpu_id,
+                Some(2.0),
+                Some(0.50),
+            )
+            .is_err());
+            assert_eq!(
+                crate::switch::external::reconcile_rental(
+                    &successor,
+                    s,
+                    1000,
+                    gpu_id,
+                    Some(2.0),
+                    Some(0.50),
+                ),
+                Ok(true)
+            );
         });
     }
 }

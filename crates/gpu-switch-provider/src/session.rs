@@ -550,6 +550,26 @@ impl ProviderSession {
         })
         .await
     }
+
+    /// Attaches settled post-release teardown duration and/or final invoice spend to an active or
+    /// already-closed rental in `gpu-switch`.
+    ///
+    /// `extra_teardown_secs` is the cumulative post-release teardown duration in seconds and is
+    /// applied idempotently via `max` (safe to retry without double-counting). `final_spent` is
+    /// the authoritative settled spend for the rental.
+    pub async fn reconcile_rental(
+        &self,
+        gpu_id: impl Into<String>,
+        extra_teardown_secs: Option<f64>,
+        final_spent: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        self.send_cmd(&ProviderCmd::ReconcileRental {
+            gpu_id: gpu_id.into(),
+            extra_teardown_secs,
+            final_spent,
+        })
+        .await
+    }
 }
 
 impl Drop for ProviderSession {

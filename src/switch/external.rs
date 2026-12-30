@@ -174,6 +174,7 @@ pub struct ExternalGpu {
     pub provision_started_at: Option<f64>,
     pub owner_agent_id: Option<String>,
     pub max_runtime_secs: Option<u64>,
+    pub max_runtime_grace_secs: Option<u64>,
     pub idle_timeout_secs: Option<u64>,
     pub idle_warn_secs: Option<u64>,
     pub observe_only: bool,
@@ -230,6 +231,8 @@ pub struct SavedExternalGpu {
     pub owner_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runtime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_grace_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +650,7 @@ impl ExternalGpu {
             provision_started_at: self.provision_started_at,
             owner_agent_id: self.owner_agent_id.clone(),
             max_runtime_secs: self.max_runtime_secs,
+            max_runtime_grace_secs: self.max_runtime_grace_secs,
             idle_timeout_secs: self.idle_timeout_secs,
             idle_warn_secs: self.idle_warn_secs,
             observe_only: self.observe_only,
@@ -696,6 +700,7 @@ impl ExternalGpu {
             provision_started_at: saved.provision_started_at,
             owner_agent_id: saved.owner_agent_id,
             max_runtime_secs: saved.max_runtime_secs,
+            max_runtime_grace_secs: saved.max_runtime_grace_secs,
             idle_timeout_secs: saved.idle_timeout_secs,
             idle_warn_secs: saved.idle_warn_secs,
             observe_only: saved.observe_only,
@@ -1030,6 +1035,11 @@ impl ExternalGpu {
                 .get(&(self.provider.clone(), self.instance_id.clone()))
                 .and_then(|g| g.max_runtime_secs)
                 .or(self.max_runtime_secs),
+            max_runtime_grace_secs: s
+                .rental_gov
+                .get(&(self.provider.clone(), self.instance_id.clone()))
+                .and_then(|g| g.max_runtime_grace_secs)
+                .or(self.max_runtime_grace_secs),
             deadline_at: s
                 .rental_gov
                 .get(&(self.provider.clone(), self.instance_id.clone()))
@@ -1657,6 +1667,29 @@ fn validate_registration(
     parse_authorized_sides(peer_uid, &reg.authorized_sides)
 }
 
+/// Merges incoming billing metadata with a previous snapshot while preserving a monotonic
+/// spend floor whenever both share the same normalized billing unit (never clearing `prev.spent`
+/// on `spent: None` or regressing downward on stale telemetry / re-registration).
+fn merge_billing_monotonic(
+    prev: Option<&MachineBilling>,
+    incoming: Option<MachineBilling>,
+) -> Option<MachineBilling> {
+    let mut incoming = incoming?;
+    if let Some(prev) = prev {
+        let prev_unit = super::rentals::normalize_billing_unit(Some(&prev.unit));
+        let inc_unit = super::rentals::normalize_billing_unit(Some(&incoming.unit));
+        if prev_unit.eq_ignore_ascii_case(&inc_unit) {
+            if let Some(p) = prev.spent.filter(|v| v.is_finite() && *v >= 0.0) {
+                incoming.spent = match incoming.spent.filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(n) => Some(p.max(n)),
+                    None => Some(p),
+                };
+            }
+        }
+    }
+    Some(incoming)
+}
+
 /// Registers or updates an external GPU slot owned by `conn_id`.
 pub fn register_gpu(
     d: &Daemon,
@@ -1692,6 +1725,7 @@ pub fn register_gpu(
         registered_at,
         rented_since,
         provision_started_at,
+        prev_billing,
         mut telemetry,
         pending_events,
         entered_cleaning,
@@ -1715,6 +1749,7 @@ pub fn register_gpu(
                 prev.registered_at,
                 prev.rented_since.or(reg.rented_since),
                 prev.provision_started_at.or(reg.provision_started_at),
+                prev.billing.clone(),
                 prev.telemetry.clone(),
                 pending_events,
                 entered_cleaning,
@@ -1725,12 +1760,14 @@ pub fn register_gpu(
             now_ts,
             reg.rented_since,
             reg.provision_started_at,
+            None,
             ExternalTelemetry::default(),
             Vec::new(),
             false,
             false,
         ),
     };
+    reg.billing = merge_billing_monotonic(prev_billing.as_ref(), reg.billing);
     // Preserve `Cleaning` / `Draining` transitions that occurred while detached so a restarted
     // provider registering stale `Ready`/`Provisioning` cannot bypass post-job cleanup or revive
     // a releasing rental before processing the replayed events.
@@ -1767,6 +1804,7 @@ pub fn register_gpu(
         super::rentals::RentalRegistration::from_external_registration(&reg, now_ts);
     rental_reg.machine_alias = Some(alias.clone());
     rental_reg.device_alias = Some(format!("{alias}:{}", reg.device_ordinal));
+    rental_reg.owner_uid = Some(peer_uid);
     let gpu_id = reg.gpu_id.clone();
     let owner_agent_id = reg
         .owner_agent_id
@@ -1819,6 +1857,7 @@ pub fn register_gpu(
         provision_started_at,
         owner_agent_id,
         max_runtime_secs: reg.max_runtime_secs,
+        max_runtime_grace_secs: reg.max_runtime_grace_secs,
         idle_timeout_secs: reg.idle_timeout_secs,
         idle_warn_secs: reg.idle_warn_secs,
         observe_only: reg.observe_only,
@@ -1965,13 +2004,18 @@ pub(crate) fn update_telemetry_at_with_now(
             persist = true;
         }
     }
-    let upd_spent = upd.billing.as_ref().and_then(|b| b.spent);
-    if let Some(billing) = upd.billing {
-        if gpu.billing.as_ref() != Some(&billing) {
-            gpu.billing = Some(billing);
+    let upd_spent = if let Some(incoming) = upd.billing {
+        let merged = merge_billing_monotonic(gpu.billing.as_ref(), Some(incoming))
+            .expect("Some incoming billing merges to Some");
+        let spent = merged.spent;
+        if gpu.billing.as_ref() != Some(&merged) {
+            gpu.billing = Some(merged);
             persist = true;
         }
-    }
+        spent
+    } else {
+        None
+    };
     if let Some(total) = upd.host_ram_total_bytes {
         gpu.host_ram_total_bytes = Some(total);
     }
@@ -2608,6 +2652,68 @@ pub fn remove_disk(
     Ok(removed)
 }
 
+/// Attaches settled post-release teardown duration and/or final invoice spend to an active or
+/// already-closed rental in `state_dir/rentals.json`, enforcing `peer_uid` ownership fail-closed.
+pub fn reconcile_rental(
+    d: &Daemon,
+    s: &mut State,
+    peer_uid: u32,
+    gpu_id: &str,
+    extra_teardown_secs: Option<f64>,
+    final_spent: Option<f64>,
+) -> Result<bool, String> {
+    let trimmed = gpu_id.trim();
+    if trimmed.is_empty() || gpu_id.len() > 256 {
+        return Err("gpu_id must be 1..=256 bytes".into());
+    }
+    if let Some(secs) = extra_teardown_secs {
+        if !secs.is_finite() || secs < 0.0 {
+            return Err("extra_teardown_secs must be a non-negative finite number".into());
+        }
+    }
+    if let Some(spent) = final_spent {
+        if !spent.is_finite() || spent < 0.0 {
+            return Err("final_spent must be a non-negative finite number".into());
+        }
+    }
+    if extra_teardown_secs.is_none() && final_spent.is_none() {
+        return Err("reconcile_rental requires extra_teardown_secs and/or final_spent".into());
+    }
+    if let Some(gpu) = s.external_gpus.get(trimmed) {
+        if peer_uid != 0 && gpu.peer_uid() != peer_uid {
+            return Err(format!(
+                "external gpu_id {trimmed:?} belongs to uid {} and cannot be reconciled by uid {peer_uid}",
+                gpu.peer_uid()
+            ));
+        }
+    }
+    let active_wire_id = s
+        .rentals
+        .active_rentals()
+        .iter()
+        .rev()
+        .find(|r| r.rental_id == trimmed || r.wire_gpu_id == trimmed)
+        .map(|r| r.wire_gpu_id.clone());
+    let updated = s.rentals.reconcile_provider_teardown_authorized(
+        trimmed,
+        peer_uid,
+        extra_teardown_secs,
+        final_spent,
+    )?;
+    if updated {
+        if let (Some(spent), Some(wire_id)) = (final_spent, active_wire_id) {
+            if let Some(gpu) = s.external_gpus.get_mut(&wire_id) {
+                if let Some(ref mut billing) = gpu.billing {
+                    billing.spent = Some(spent);
+                }
+            }
+        }
+        super::persist::save_rentals(d, s);
+        d.keep();
+    }
+    Ok(updated)
+}
+
 /// Prepares a graceful external provider hot-swap by moving every GPU currently owned by
 /// `conn_id` into `ProviderOwner::Detached` for `grace_secs` (`1..=120` s, default `30` s).
 /// Preserves GPU state, active jobs, prepared places, telemetry, billing, rental ledger entries,
@@ -2912,6 +3018,31 @@ pub fn notify_job_signal(
             restart: false,
             grace_secs: None,
             deadline_unix: None,
+            checkpoint_dir: None,
+        });
+    }
+}
+
+/// Pushes a graceful yield signal with explicit grace window and deadline (e.g. rental
+/// `MaxRuntime` or `ManualStop` drain) to the provider owning `gpu_id`, or buffers it if
+/// `gpu_id` is temporarily `Detached`.
+pub fn notify_job_yield_with_grace(
+    s: &mut State,
+    gpu_id: &str,
+    handle: &str,
+    reason: &str,
+    grace_secs: f64,
+    deadline_unix: f64,
+) {
+    if let Some(gpu) = s.external_gpus.get_mut(gpu_id) {
+        gpu.send_or_buffer(ProviderEvent::JobSignal {
+            gpu_id: gpu_id.to_string(),
+            handle: handle.to_string(),
+            signal: ExternalJobSignal::Yield,
+            reason: reason.to_string(),
+            restart: false,
+            grace_secs: Some(grace_secs),
+            deadline_unix: Some(deadline_unix),
             checkpoint_dir: None,
         });
     }
@@ -5640,5 +5771,182 @@ mod tests {
         for (k, v) in meta {
             assert!(v.is_string(), "metadata {k} must be string, got {v:?}");
         }
+    }
+
+    #[test]
+    fn reconcile_rental_updates_closed_rental_and_rejects_invalid_or_unauthorized_calls() {
+        let (d, _dir) = crate::switch::control::tests::daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let gpu_id = "vast-reconcile-42:0";
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "vast",
+            "42",
+            0,
+            "NVIDIA GeForce RTX 5090",
+            [12, 0],
+            32u64 << 30,
+            serde_json::json!({"host": "127.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-reconcile-owner")
+        .with_billing(Some(MachineBilling {
+            account: "vast-main".into(),
+            unit: "USD".into(),
+            cost_per_hour: 0.90,
+            remaining_budget: Some(25.0),
+            spent: Some(0.12),
+        }))
+        .with_state(ExternalGpuState::Ready);
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            assert_eq!(s.rentals.get_active(gpu_id).unwrap().owner_uid, Some(1000));
+
+            // Active GPU: wrong peer_uid rejected fail-closed.
+            let err = reconcile_rental(&d, s, 2000, gpu_id, Some(2.0), Some(0.20)).unwrap_err();
+            assert!(err.contains("belongs to uid 1000"), "{err}");
+
+            // Unregister closes the rental into `s.rentals.history`.
+            unregister_gpu(&d, s, 1, 1000, gpu_id, "idle timeout").unwrap();
+            assert!(s.external_gpus.get(gpu_id).is_none());
+            assert_eq!(s.rentals.past_rentals().len(), 1);
+            assert_eq!(s.rentals.past_rentals()[0].owner_uid, Some(1000));
+
+            // Input validation failures.
+            assert!(reconcile_rental(&d, s, 1000, "", Some(1.0), None).is_err());
+            assert!(reconcile_rental(&d, s, 1000, "   ", Some(1.0), None).is_err());
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, None, None).is_err());
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, Some(f64::NAN), None).is_err());
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, Some(-1.0), None).is_err());
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, None, Some(f64::INFINITY)).is_err());
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, None, Some(-0.01)).is_err());
+
+            // Closed rental: wrong peer_uid rejected without mutating history.
+            let err = reconcile_rental(&d, s, 2000, gpu_id, Some(5.0), Some(9.99)).unwrap_err();
+            assert!(err.contains("belongs to uid 1000"), "{err}");
+            assert!((s.rentals.past_rentals()[0].total_spent.unwrap() - 0.12).abs() < 1e-9);
+            assert!((s.rentals.past_rentals()[0].provider_teardown_secs - 0.0).abs() < 1e-9);
+
+            // Owning peer_uid reconciles settled Vast invoice + teardown onto closed history record.
+            let updated =
+                reconcile_rental(&d, s, 1000, gpu_id, Some(8.5), Some(1.47)).unwrap();
+            assert!(updated);
+            let hist = &s.rentals.past_rentals()[0];
+            assert!((hist.total_spent.unwrap() - 1.47).abs() < 1e-9);
+            assert!(!hist.spend_estimated);
+            assert!((hist.provider_teardown_secs - 8.5).abs() < 1e-9);
+            assert!((hist.teardown_secs - 8.5).abs() < 1e-9);
+
+            // Idempotent retry of ReconcileRental does NOT double-count provider_teardown_secs.
+            let retried =
+                reconcile_rental(&d, s, 1000, gpu_id, Some(8.5), Some(1.47)).unwrap();
+            assert!(retried);
+            let hist = &s.rentals.past_rentals()[0];
+            assert!((hist.provider_teardown_secs - 8.5).abs() < 1e-9);
+            assert!((hist.teardown_secs - 8.5).abs() < 1e-9);
+        });
+    }
+
+    #[test]
+    fn monotonic_billing_preserved_across_spent_none_unit_aliases_rereg_and_active_reconcile() {
+        let (d, _dir) = crate::switch::control::tests::daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let gpu_id = "vast-mono-99:0";
+        let base_reg = ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "vast",
+            "99",
+            0,
+            "NVIDIA GeForce RTX 5090",
+            [12, 0],
+            32u64 << 30,
+            serde_json::json!({"host": "127.0.0.1"}),
+        )
+        .with_owner_agent_id("T3-mono-owner")
+        .with_billing(Some(MachineBilling {
+            account: "vast-main".into(),
+            unit: "USD".into(),
+            cost_per_hour: 1.20,
+            remaining_budget: Some(40.0),
+            spent: Some(1.50),
+        }))
+        .with_state(ExternalGpuState::Ready);
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), base_reg.clone()).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 1.50).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 1.50).abs() < 1e-9);
+
+            // 1. Telemetry with `spent: None` MUST NOT clear the floor on ExternalGpu or RentalRecord.
+            let upd_none = ExternalGpuTelemetryUpdate::for_gpu(gpu_id).with_billing(MachineBilling {
+                account: "vast-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.20,
+                remaining_budget: Some(39.0),
+                spent: None,
+            });
+            update_telemetry(&d, s, 1, upd_none).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 1.50).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 1.50).abs() < 1e-9);
+
+            // 2. Telemetry with aliased unit `"$"` and lower spend MUST NOT regress `"USD"` floor.
+            let upd_dollar = ExternalGpuTelemetryUpdate::for_gpu(gpu_id).with_billing(MachineBilling {
+                account: "vast-main".into(),
+                unit: "$".into(),
+                cost_per_hour: 1.20,
+                remaining_budget: Some(39.0),
+                spent: Some(0.02),
+            });
+            update_telemetry(&d, s, 1, upd_dollar).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 1.50).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 1.50).abs() < 1e-9);
+
+            // 3. Telemetry with higher spend advances floor (`"usd"` lowercase alias matches `"$"`).
+            let upd_higher = ExternalGpuTelemetryUpdate::for_gpu(gpu_id).with_billing(MachineBilling {
+                account: "vast-main".into(),
+                unit: "usd".into(),
+                cost_per_hour: 1.20,
+                remaining_budget: Some(38.0),
+                spent: Some(2.10),
+            });
+            update_telemetry(&d, s, 1, upd_higher).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 2.10).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 2.10).abs() < 1e-9);
+
+            // 4. Re-registration with regressed spend or `spent: None` (even with `"$"` unit) keeps 2.10!
+            let rereg_low = base_reg.clone().with_billing(Some(MachineBilling {
+                account: "vast-main".into(),
+                unit: "$".into(),
+                cost_per_hour: 1.20,
+                remaining_budget: Some(38.0),
+                spent: Some(0.0031),
+            }));
+            register_gpu(&d, s, 1, 1000, tx.clone(), rereg_low).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 2.10).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 2.10).abs() < 1e-9);
+
+            let rereg_none = base_reg.with_billing(Some(MachineBilling {
+                account: "vast-main".into(),
+                unit: "USD".into(),
+                cost_per_hour: 1.20,
+                remaining_budget: Some(38.0),
+                spent: None,
+            }));
+            register_gpu(&d, s, 1, 1000, tx, rereg_none).unwrap();
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 2.10).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 2.10).abs() < 1e-9);
+
+            // 5. Active reconcile_rental downward correction (2.10 -> 1.85) syncs BOTH RentalRecord
+            //    and ExternalGpu.billing.spent so subsequent unregister_gpu preserves 1.85!
+            assert!(reconcile_rental(&d, s, 1000, gpu_id, Some(3.0), Some(1.85)).unwrap());
+            assert!((s.external_gpus[gpu_id].billing.as_ref().unwrap().spent.unwrap() - 1.85).abs() < 1e-9);
+            assert!((s.rentals.get_active(gpu_id).unwrap().total_spent.unwrap() - 1.85).abs() < 1e-9);
+
+            unregister_gpu(&d, s, 1, 1000, gpu_id, "finished").unwrap();
+            let closed = &s.rentals.past_rentals()[0];
+            assert!((closed.total_spent.unwrap() - 1.85).abs() < 1e-9);
+            assert!(!closed.spend_estimated);
+            assert!((closed.provider_teardown_secs - 3.0).abs() < 1e-9);
+        });
     }
 }

@@ -6,6 +6,7 @@ pub mod client;
 pub mod compile_tab;
 pub mod compiler;
 pub mod disks_view;
+pub mod duration_fmt;
 pub mod estimate;
 pub mod front_end;
 #[cfg(test)]

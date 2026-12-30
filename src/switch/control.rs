@@ -3299,6 +3299,36 @@ async fn external_provider_session(
                                 },
                             }
                         }
+                        ProviderCmd::ReconcileRental {
+                            gpu_id,
+                            extra_teardown_secs,
+                            final_spent,
+                        } => {
+                            let res = d.observe(|s| {
+                                super::external::reconcile_rental(
+                                    &d,
+                                    s,
+                                    peer_uid,
+                                    &gpu_id,
+                                    extra_teardown_secs,
+                                    final_spent,
+                                )
+                            });
+                            match res {
+                                Ok(_) => ProviderEvent::Ack {
+                                    op: "reconcile_rental".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: true,
+                                    error: None,
+                                },
+                                Err(err) => ProviderEvent::Ack {
+                                    op: "reconcile_rental".into(),
+                                    gpu_id: Some(gpu_id),
+                                    ok: false,
+                                    error: Some(err),
+                                },
+                            }
+                        }
                     };
                     if write_line(&mut w, &ack).await.is_err() {
                         break;

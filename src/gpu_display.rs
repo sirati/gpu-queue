@@ -1756,11 +1756,29 @@ impl GpuDisplayContext {
     /// mini utilization/VRAM/RAM bars, recessed per-GPU process tree, and tinted warning strips)
     /// for `gpu-run status --live`.
     pub fn render_live_panel(&self, status: &Status) -> Vec<Line<'static>> {
-        self.render_live_panel_at(status, now_unix())
+        self.render_live_panel_with_tooltips(status).0
     }
 
     /// Deterministic timestamp variant of [`Self::render_live_panel`].
     pub fn render_live_panel_at(&self, status: &Status, now: f64) -> Vec<Line<'static>> {
+        self.render_live_panel_with_tooltips_at(status, now).0
+    }
+
+    /// Renders the rich styled top panel alongside 1:1 per-row hover [`Tooltip`]s (machine headers
+    /// and active GPU job rows expose detailed `#M #d Xh#Xm#Xs` durations and full metadata).
+    pub fn render_live_panel_with_tooltips(
+        &self,
+        status: &Status,
+    ) -> (Vec<Line<'static>>, Vec<Option<Tooltip>>) {
+        self.render_live_panel_with_tooltips_at(status, now_unix())
+    }
+
+    /// Deterministic timestamp variant of [`Self::render_live_panel_with_tooltips`].
+    pub fn render_live_panel_with_tooltips_at(
+        &self,
+        status: &Status,
+        now: f64,
+    ) -> (Vec<Line<'static>>, Vec<Option<Tooltip>>) {
         render_live_machines_panel_with_context(self, status, now)
     }
 }
@@ -2025,16 +2043,7 @@ fn format_billing_amount(amount: f64, unit: &str) -> String {
 }
 
 fn format_compact_duration(secs: f64) -> String {
-    let total = secs.max(0.0).round() as u64;
-    if total >= 86_400 {
-        format!("{}d{:02}h", total / 86_400, (total % 86_400) / 3_600)
-    } else if total >= 3_600 {
-        format!("{}h{:02}m", total / 3_600, (total % 3_600) / 60)
-    } else if total >= 60 {
-        format!("{}m{:02}s", total / 60, total % 60)
-    } else {
-        format!("{total}s")
-    }
+    crate::duration_fmt::compact_5(secs)
 }
 
 fn format_compact_account(raw: &str) -> String {
@@ -2752,7 +2761,9 @@ fn format_billing_compact(amount: f64, unit: &str) -> String {
 
 struct LiveJobEntry {
     id_tag: String,
+    handle: Option<String>,
     pid_tag: String,
+    pids: Vec<u32>,
     vram_text: String,
     ram_text: String,
     cores_text: String,
@@ -2784,17 +2795,21 @@ struct LiveMachineBlock {
     alias: String,
     is_local: bool,
     provider: String,
+    instance_id: Option<String>,
     trust_tag: String,
     trusted: bool,
     account: Option<String>,
+    raw_account: Option<String>,
     ram_used_mib: Option<u64>,
     ram_total_mib: Option<u64>,
     rate: Option<String>,
     spent: Option<String>,
     budget: Option<String>,
+    budget_full: Option<String>,
     left: Option<String>,
     left_secs: Option<f64>,
     rented: Option<String>,
+    rented_secs: Option<f64>,
     gpus: Vec<LiveGpuCardRow>,
 }
 
@@ -2806,12 +2821,17 @@ fn parse_gpu_req_numbers(j: &OwnJob) -> (Option<f64>, Option<u64>) {
 }
 
 fn format_gpu_req_compact(j: &OwnJob) -> String {
-    let used = j.timing.as_ref().map(|t| format!("{:.0}", t.gpu_seconds));
-    let req = j.expected_runtime_secs.map(|n| n.to_string());
+    let used = j
+        .timing
+        .as_ref()
+        .map(|t| crate::duration_fmt::compact_5(t.gpu_seconds));
+    let req = j
+        .expected_runtime_secs
+        .map(|n| crate::duration_fmt::compact_5(n as f64));
     match (used, req) {
-        (Some(u), Some(r)) => format!("{u}/{r}s"),
-        (Some(u), None) => format!("{u}/-s"),
-        (None, Some(r)) => format!("-/{r}s"),
+        (Some(u), Some(r)) => format!("{u}/{r}"),
+        (Some(u), None) => format!("{u}/-"),
+        (None, Some(r)) => format!("-/{r}"),
         (None, None) => "-".into(),
     }
 }
@@ -2896,9 +2916,12 @@ fn build_live_local_gpu_card(status: &Status) -> LiveGpuCardRow {
                     .map(|c| format!("{c:.1}c"))
                     .unwrap_or_else(|| "-".into());
                 let (used_s, req_s) = parse_gpu_req_numbers(j);
+                let pids: Vec<u32> = j.gpu_processes.iter().map(|p| p.pid).collect();
                 jobs.push(LiveJobEntry {
                     id_tag: format!("#{}", j.id),
+                    handle: Some(j.handle.clone()),
                     pid_tag,
+                    pids,
                     vram_text,
                     ram_text,
                     cores_text,
@@ -3037,7 +3060,9 @@ fn build_live_remote_gpu_card(
                 };
                 ungrouped.push(LiveJobEntry {
                     id_tag: "-".into(),
+                    handle: proc.job_handle.clone(),
                     pid_tag: format!("pid {}", proc.pid),
+                    pids: vec![proc.pid],
                     vram_text: vram_mib
                         .map(format_mib_compact)
                         .unwrap_or_else(|| "-".into()),
@@ -3066,7 +3091,9 @@ fn build_live_remote_gpu_card(
                 let (used_s, req_s) = parse_gpu_req_numbers(acc.job);
                 entries.push(LiveJobEntry {
                     id_tag: format!("#{}", acc.job.id),
+                    handle: Some(acc.job.handle.clone()),
                     pid_tag,
+                    pids: acc.pids,
                     vram_text: if acc.any_vram {
                         format_mib_compact(acc.vram_mib)
                     } else {
@@ -3091,6 +3118,7 @@ fn build_live_remote_gpu_card(
     } else if !gpu_jobs.is_empty() {
         for j in &gpu_jobs {
             let (used_s, req_s) = parse_gpu_req_numbers(j);
+            let pids: Vec<u32> = j.gpu_processes.iter().map(|gp| gp.pid).collect();
             let (pid_tag, vram_text, ram_text, cores_text) = if !j.gpu_processes.is_empty() {
                 let mut sum_vram = 0u64;
                 let mut any_vram = false;
@@ -3142,7 +3170,9 @@ fn build_live_remote_gpu_card(
             };
             entries.push(LiveJobEntry {
                 id_tag: format!("#{}", j.id),
+                handle: Some(j.handle.clone()),
                 pid_tag,
+                pids,
                 vram_text,
                 ram_text,
                 cores_text,
@@ -3156,7 +3186,9 @@ fn build_live_remote_gpu_card(
         for d in &g.active_job_details {
             entries.push(LiveJobEntry {
                 id_tag: format!("#{}", d.id),
+                handle: Some(d.handle.clone()),
                 pid_tag: "-".into(),
+                pids: Vec::new(),
                 vram_text: "-".into(),
                 ram_text: "-".into(),
                 cores_text: "-".into(),
@@ -3203,11 +3235,125 @@ fn push_padded_span(
     spans.push(Span::styled(full, style));
 }
 
+fn machine_header_tooltip(m: &LiveMachineBlock) -> Tooltip {
+    let mut lines = vec![
+        format!("machine:  {}", m.alias),
+        format!("provider: {}", m.provider),
+    ];
+    if let Some(inst) = &m.instance_id {
+        lines.push(format!("instance: {}", printable(inst)));
+    }
+    if let Some(acc) = m.raw_account.as_deref().or(m.account.as_deref()) {
+        lines.push(format!("account:  {}", printable(acc)));
+    }
+    let type_str = if m.is_local {
+        "local trusted".to_string()
+    } else {
+        m.trust_tag.clone()
+    };
+    lines.push(format!("type:     {type_str}"));
+    match (m.ram_used_mib, m.ram_total_mib) {
+        (Some(u), Some(t)) if t >= 1024 => {
+            let pct = ((u as f64 / t as f64) * 100.0).round() as u32;
+            lines.push(format!(
+                "host RAM: {:.1} / {:.1} GiB ({pct}%)",
+                u as f64 / 1024.0,
+                t as f64 / 1024.0
+            ));
+        }
+        (Some(u), Some(t)) => {
+            lines.push(format!("host RAM: {u} / {t} MiB"));
+        }
+        (None, Some(t)) => {
+            lines.push(format!("host RAM: {}", format_mib_compact(t)));
+        }
+        (Some(u), None) => {
+            lines.push(format!("host RAM: {} used", format_mib_compact(u)));
+        }
+        (None, None) => {}
+    }
+    if let Some(r_secs) = m.rented_secs {
+        lines.push(format!(
+            "rented:   {}",
+            crate::duration_fmt::detailed(r_secs)
+        ));
+    }
+    if let Some(l_secs) = m.left_secs {
+        lines.push(format!(
+            "left:     {}",
+            crate::duration_fmt::detailed(l_secs)
+        ));
+    }
+    if let Some(spent) = &m.spent {
+        lines.push(format!("spent:    {spent}"));
+    }
+    if let Some(bal) = m.budget_full.as_deref().or(m.budget.as_deref()) {
+        lines.push(format!("balance:  {bal}"));
+    }
+    if let Some(rate) = &m.rate {
+        lines.push(format!("rate:     {rate}"));
+    }
+    Tooltip {
+        title: Some(format!("{} ({})", m.alias, m.provider)),
+        lines,
+        wrap: false,
+    }
+}
+
+fn live_job_row_tooltip(job: &LiveJobEntry) -> Tooltip {
+    let title = match &job.handle {
+        Some(h) if job.id_tag != "-" => format!("{} ({})", job.id_tag, printable(h)),
+        Some(h) => printable(h),
+        None if job.id_tag != "-" => job.id_tag.clone(),
+        None => job.name.clone(),
+    };
+    let mut lines = Vec::new();
+    if let Some(h) = &job.handle {
+        lines.push(format!("handle:   {}", printable(h)));
+    }
+    lines.push(format!("name:     {}", job.name));
+    if let Some(used) = job.gpu_used_secs {
+        lines.push(format!(
+            "gpu time: {}",
+            crate::duration_fmt::detailed(used)
+        ));
+    }
+    if let Some(req) = job.gpu_req_secs {
+        lines.push(format!(
+            "expected: {}",
+            crate::duration_fmt::detailed(req as f64)
+        ));
+    }
+    lines.push(format!("VRAM:     {}", job.vram_text));
+    lines.push(format!("RAM:      {}", job.ram_text));
+    lines.push(format!("CPU:      {}", job.cores_text));
+    if !job.pids.is_empty() {
+        if job.pids.len() == 1 {
+            lines.push(format!("PID:      {}", job.pids[0]));
+        } else {
+            let list = job
+                .pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("PIDs:     {list}"));
+        }
+    } else if job.pid_tag != "-" {
+        lines.push(format!("PID:      {}", job.pid_tag));
+    }
+    Tooltip {
+        title: Some(title),
+        lines,
+        wrap: false,
+    }
+}
+
 fn render_live_machines_panel_with_context(
     ctx: &GpuDisplayContext,
     status: &Status,
     now: f64,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<Option<Tooltip>>) {
     use Align::{Left, Right};
 
     let grouped = group_external_machines(&status.external_gpus);
@@ -3220,17 +3366,21 @@ fn render_live_machines_panel_with_context(
         alias: ctx.local_machine_alias().to_string(),
         is_local: true,
         provider: format_provider_name("local", false),
+        instance_id: None,
         trust_tag: "trusted".into(),
         trusted: true,
         account: None,
+        raw_account: None,
         ram_used_mib: status.host_memory.as_ref().map(|h| h.used_mib),
         ram_total_mib: status.host_memory.as_ref().map(|h| h.total_mib),
         rate: None,
         spent: None,
         budget: None,
+        budget_full: None,
         left: None,
         left_secs: None,
         rented: None,
+        rented_secs: None,
         gpus: vec![build_live_local_gpu_card(status)],
     });
 
@@ -3258,7 +3408,7 @@ fn render_live_machines_panel_with_context(
             .filter_map(|g| g.host_ram_total_bytes)
             .max()
             .map(|b| b >> 20);
-        let (account, rate, spent, budget, left, left_secs, rented) =
+        let (account, raw_account, rate, spent, budget, budget_full, left, left_secs, rented, rented_secs) =
             if let Some(b) = slots.iter().find_map(|g| g.billing.as_ref()) {
                 let earliest_rent = slots
                     .iter()
@@ -3282,6 +3432,9 @@ fn render_live_machines_panel_with_context(
                         format!("{r:.2}")
                     }
                 });
+                let budget_full_str = b
+                    .remaining_budget
+                    .map(|r| format_billing_amount(r, &b.unit));
                 let max_left = slots
                     .iter()
                     .filter_map(|g| g.max_runtime_remaining_secs)
@@ -3298,15 +3451,18 @@ fn render_live_machines_panel_with_context(
                 };
                 (
                     Some(format_compact_account(&b.account)),
+                    Some(b.account.clone()),
                     Some(rate_str),
                     spent_str,
                     budget_str,
+                    budget_full_str,
                     left_str,
                     max_left,
                     rented_str,
+                    rented_secs,
                 )
             } else {
-                (None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None, None, None, None)
             };
 
         let gpus = slots
@@ -3317,17 +3473,21 @@ fn render_live_machines_panel_with_context(
             alias,
             is_local: false,
             provider: provider_label,
+            instance_id: Some(instance_id.clone()),
             trust_tag,
             trusted,
             account,
+            raw_account,
             ram_used_mib,
             ram_total_mib,
             rate,
             spent,
             budget,
+            budget_full,
             left,
             left_secs,
             rented,
+            rented_secs,
             gpus,
         });
     }
@@ -3443,6 +3603,7 @@ fn render_live_machines_panel_with_context(
 
     const UTIL_BAR_W: usize = 5;
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut tooltips: Vec<Option<Tooltip>> = Vec::new();
 
     // ---- 3. Render each Machine Card block ----
     for m in &blocks {
@@ -3615,6 +3776,7 @@ fn render_live_machines_panel_with_context(
             }
         }
         out.push(Line::from(h_spans).style(theme::bg_fill(hdr_bg)));
+        tooltips.push(Some(machine_header_tooltip(m)));
 
         // 3b. GPU hardware rows + grouped job rows inside this machine card.
         for g in &m.gpus {
@@ -3795,6 +3957,7 @@ fn render_live_machines_panel_with_context(
                 ));
             }
             out.push(Line::from(g_spans).style(theme::bg_fill(gpu_bg)));
+            tooltips.push(None);
 
             // 3c. Active job row(s) or clean `idle` line under this GPU.
             let job_bg = theme::bg_recessed();
@@ -3818,6 +3981,7 @@ fn render_live_machines_panel_with_context(
                     ));
                 }
                 out.push(Line::from(i_spans).style(theme::bg_fill(job_bg)));
+                tooltips.push(None);
             } else {
                 for (j_idx, job) in g.jobs.iter().enumerate() {
                     let branch = if j_idx + 1 == g.jobs.len() {
@@ -3920,6 +4084,7 @@ fn render_live_machines_panel_with_context(
                         theme::style(theme::fg_bright(), job_bg),
                     ));
                     out.push(Line::from(j_spans).style(theme::bg_fill(job_bg)));
+                    tooltips.push(Some(live_job_row_tooltip(job)));
                 }
             }
         }
@@ -3944,9 +4109,11 @@ fn render_live_machines_panel_with_context(
         } else {
             out.push(theme::warn_banner("WARN", &body));
         }
+        tooltips.push(None);
     }
 
-    out
+    debug_assert_eq!(out.len(), tooltips.len());
+    (out, tooltips)
 }
 
 #[cfg(test)]
@@ -4043,6 +4210,7 @@ mod tests {
             last_telemetry_at: None,
             owner_agent_id: None,
             max_runtime_secs: None,
+            max_runtime_grace_secs: None,
             deadline_at: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
@@ -5086,27 +5254,66 @@ mod tests {
         });
         s.external_gpus.push(colab);
 
-        let lines = theme::with_colors_enabled(true, || {
+        let (lines, tooltips) = theme::with_colors_enabled(true, || {
             let ctx = GpuDisplayContext::from_status(&s, Some("papa"));
-            ctx.render_live_panel_at(&s, 3258.0)
+            ctx.render_live_panel_with_tooltips_at(&s, 3258.0)
         });
         let plain: Vec<String> = lines.iter().map(theme::line_plain_text).collect();
         let joined = plain.join("\n");
 
         // Cohesive 6-line panel: 3 lines for papa + 3 lines for colab-1 (no repeated PID/VRAM sub-headers).
         assert_eq!(plain.len(), 6, "{joined}");
+        assert_eq!(tooltips.len(), plain.len());
         assert!(!joined.contains("PID") && !joined.contains("GPU/REQ"), "{joined}");
         assert!(!joined.contains(raw_uid), "raw UID must never leak into live panel:\n{joined}");
 
-        // Multi-PID job aggregated into ONE line with summed VRAM (~9.9G) and `2 pids`, name printed once.
+        // Multi-PID job aggregated into ONE line with summed VRAM (~9.9G), compact <= 5 symbol durations (`4m44s/31m40`), and `2 pids`, name printed once.
         assert_eq!(joined.matches("wave25_taguchi R12").count(), 1, "{joined}");
-        assert!(plain[2].contains("#14050") && plain[2].contains("2 pids") && plain[2].contains("9.9G"), "{}", plain[2]);
+        assert!(
+            plain[2].contains("#14050")
+                && plain[2].contains("4m44s/31m40")
+                && plain[2].contains("2 pids")
+                && plain[2].contains("9.9G"),
+            "{}",
+            plain[2]
+        );
 
         // Local 600/600W keeps `power` throttle; idle 30/600W Colab silences P8 idle `power` noise.
         assert!(plain[1].contains("power"), "{}", plain[1]);
         assert!(!plain[4].contains("power"), "idle 30/600W card should not flash power throttle: {}", plain[4]);
-        assert!(plain[3].contains("Google Colab") && plain[3].contains("krupp_benedikt2") && plain[3].contains("7.75 CU (37m38s)"), "{}", plain[3]);
+        assert!(
+            plain[3].contains("Google Colab")
+                && plain[3].contains("krupp_benedikt2")
+                && plain[3].contains("7.75 CU (37m38)"),
+            "{}",
+            plain[3]
+        );
         assert!(plain[5].contains("idle") && plain[5].contains("636M other VRAM"), "{}", plain[5]);
+
+        // Tooltips align 1:1 with panel rows: machine headers & active jobs expose detailed durations, GPU & idle rows are None.
+        let local_hdr_tip = tooltips[0].as_ref().expect("local machine header tooltip");
+        assert!(
+            local_hdr_tip.lines.join("\n").contains("machine:  papa"),
+            "{:?}",
+            local_hdr_tip.lines
+        );
+        assert!(tooltips[1].is_none());
+        let job_tip = tooltips[2].as_ref().expect("active GPU job tooltip");
+        let job_tip_text = job_tip.lines.join("\n");
+        assert!(job_tip_text.contains("handle:   s14050"), "{job_tip_text}");
+        assert!(job_tip_text.contains("name:     wave25_taguchi R12"), "{job_tip_text}");
+        assert!(job_tip_text.contains("gpu time: 4m44s"), "{job_tip_text}");
+        assert!(job_tip_text.contains("expected: 31m40s"), "{job_tip_text}");
+        assert!(job_tip_text.contains("PIDs:     2030872, 2035450"), "{job_tip_text}");
+
+        let colab_hdr_tip = tooltips[3].as_ref().expect("colab machine header tooltip");
+        let colab_hdr_text = colab_hdr_tip.lines.join("\n");
+        assert!(colab_hdr_text.contains("machine:  colab-1"), "{colab_hdr_text}");
+        assert!(colab_hdr_text.contains("rented:   37m38s"), "{colab_hdr_text}");
+        assert!(colab_hdr_text.contains("left:"), "{colab_hdr_text}");
+        assert!(colab_hdr_text.contains("account:  acc_krupp_benedikt2"), "{colab_hdr_text}");
+        assert!(tooltips[4].is_none());
+        assert!(tooltips[5].is_none());
     }
 
     #[test]
