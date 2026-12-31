@@ -14,8 +14,9 @@ use gpu_arbiter::front_end::{self, CancelFile};
 use gpu_arbiter::lease::{Lease, PLACE_HANDOVER};
 use gpu_arbiter::protocol::{
     build_identity, format_priority, normalize_gpu_class, now_unix, parse_compute_cap,
-    parse_priority_arg, parse_vram, Category, DeferWorkRequest, ExecutionTarget, JobSpec,
-    JobState, LeaseRequest, Mode, OwnJob, PendingWorkView, Request, Status, WatchdogPolicy,
+    parse_priority_arg, parse_vram, Category, DeferWorkRequest, ExecutionTarget,
+    IdleNotifySubView, JobSpec, JobState, LeaseRequest, Mode, OwnJob, PendingWorkView, Request,
+    Status, WatchdogPolicy,
 };
 use gpu_arbiter::disks_view;
 use gpu_arbiter::rentals_view;
@@ -69,6 +70,14 @@ usage: gpu-run [--socket PATH] COMMAND
   notify [ID[,ID...]] [--cluster ID] [--thread T3-UUID] [--message TEXT] [--fail-fast]
                                  register a zero-process direct T3 completion watch for one or
                                  more jobs or a cluster (exits immediately)
+  idle-notify add [--thread T3-UUID] [--provider P[,P...]] [--gpu-class C[,C...]]
+                  [--min-vram SIZE] [--min-idle SECS] [--cooldown SECS] [--message TEXT] [--json]
+                                 host side: subscribe a T3 thread to idle external GPU availability
+                                 alerts (reboot-durable; defaults --thread to current T3 thread)
+  idle-notify list [--thread T3-UUID] [--json]
+                                 host side: list active idle-GPU notification subscriptions
+  idle-notify remove (<SUB_ID> | --thread T3-UUID | --all)
+                                 host side: remove one or more idle-GPU notification subscriptions
   prepare-restart [--grace SECS] [--reason TEXT] [--checkpoint-dir DIR]
                   [--notify-t3] [--thread T3-UUID] [--wait] [--json]
                                  freeze new admissions, persist queued jobs to durable disk,
@@ -202,6 +211,7 @@ fn main() -> ExitCode {
         cli::PENDING => pending_cmd(&socket, &rest_str),
         cli::RESUME => resume_cmd(&socket, &rest_str),
         cli::NOTIFY => notify_cmd(&socket, &rest_str),
+        cli::IDLE_NOTIFY => idle_notify_cmd(&socket, &rest_str),
         cli::PREPARE_RESTART => prepare_restart_cmd(&socket, &rest_str),
         cli::CANCEL_RESTART if rest.is_empty() => simple(&socket, Request::CancelRestart),
         cli::PLACE => Ok(place(&socket, rest)),
@@ -1524,6 +1534,307 @@ fn notify_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+enum IdleNotifyCommand {
+    Add { req: Request, json: bool },
+    List { req: Request, json: bool },
+    Remove { req: Request },
+}
+
+fn parse_idle_notify_args(
+    args: &[String],
+    detected_thread: Option<String>,
+) -> Result<IdleNotifyCommand, String> {
+    let Some((action, rest)) = args.split_first() else {
+        return Err("usage: gpu-run idle-notify (add|list|remove) [OPTIONS]".into());
+    };
+    match action.as_str() {
+        cli::IDLE_NOTIFY_ADD => {
+            let mut thread_id: Option<String> = None;
+            let mut providers: Vec<String> = Vec::new();
+            let mut gpu_classes: Vec<String> = Vec::new();
+            let mut min_vram_bytes: Option<u64> = None;
+            let mut min_idle_secs: Option<u64> = None;
+            let mut cooldown_secs: Option<u64> = None;
+            let mut message: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                let mut val = || -> Result<String, String> {
+                    i += 1;
+                    rest.get(i)
+                        .cloned()
+                        .ok_or_else(|| format!("{a} needs a value"))
+                };
+                match a {
+                    cli::NOTIFY_THREAD => thread_id = Some(val()?),
+                    cli::PROVIDER => {
+                        let raw = val()?;
+                        let mut added = 0usize;
+                        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            providers.push(tok.to_ascii_lowercase());
+                            added += 1;
+                        }
+                        if added == 0 {
+                            return Err("--provider needs at least one provider name (e.g. colab,vast)".into());
+                        }
+                    }
+                    cli::GPU_CLASS => {
+                        let raw = val()?;
+                        let mut added = 0usize;
+                        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let norm = normalize_gpu_class(tok);
+                            if norm.is_empty() {
+                                return Err(format!("invalid --gpu-class entry {tok:?}"));
+                            }
+                            gpu_classes.push(norm);
+                            added += 1;
+                        }
+                        if added == 0 {
+                            return Err("--gpu-class needs at least one GPU class (e.g. rtx_pro_6000,b200)".into());
+                        }
+                    }
+                    cli::MIN_VRAM => {
+                        let v = val()?;
+                        min_vram_bytes = Some(parse_vram(&v).ok_or_else(|| {
+                            format!("not a VRAM size for --min-vram: {v:?} (e.g. 24G, 48GiB)")
+                        })?);
+                    }
+                    cli::MIN_IDLE => {
+                        let v = val()?;
+                        min_idle_secs = Some(seconds(&v)?);
+                    }
+                    cli::COOLDOWN => {
+                        let v = val()?;
+                        cooldown_secs = Some(seconds(&v)?);
+                    }
+                    cli::MESSAGE | cli::NOTIFY_MESSAGE => message = Some(val()?),
+                    cli::JSON => json = true,
+                    other => return Err(format!("unknown option {other}")),
+                }
+                i += 1;
+            }
+            let thread_id = thread_id
+                .or_else(|| {
+                    detected_thread.filter(|id| id.starts_with(agent_detect::T3_PREFIX))
+                })
+                .ok_or_else(|| {
+                    "no T3 thread ID found; pass --thread T3-<uuid> or run from a T3 thread"
+                        .to_string()
+                })?;
+            Ok(IdleNotifyCommand::Add {
+                req: Request::IdleNotifyAdd {
+                    thread_id,
+                    providers,
+                    gpu_classes,
+                    min_vram_bytes,
+                    min_idle_secs,
+                    cooldown_secs,
+                    message,
+                },
+                json,
+            })
+        }
+        cli::IDLE_NOTIFY_LIST => {
+            let mut thread_id: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                match a {
+                    cli::NOTIFY_THREAD => {
+                        i += 1;
+                        thread_id = Some(
+                            rest.get(i)
+                                .cloned()
+                                .ok_or("--thread needs a T3 thread ID")?,
+                        );
+                    }
+                    cli::JSON => json = true,
+                    other => return Err(format!("unknown option {other}")),
+                }
+                i += 1;
+            }
+            Ok(IdleNotifyCommand::List {
+                req: Request::IdleNotifyList { thread_id },
+                json,
+            })
+        }
+        cli::IDLE_NOTIFY_REMOVE => {
+            let mut sub_id: Option<u64> = None;
+            let mut thread_id: Option<String> = None;
+            let mut all = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                match a {
+                    cli::NOTIFY_THREAD => {
+                        i += 1;
+                        thread_id = Some(
+                            rest.get(i)
+                                .cloned()
+                                .ok_or("--thread needs a T3 thread ID")?,
+                        );
+                    }
+                    cli::ALL => all = true,
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    pos => {
+                        if sub_id.is_some() {
+                            return Err(format!("unexpected extra argument {pos:?}"));
+                        }
+                        let id = pos
+                            .strip_prefix('#')
+                            .unwrap_or(pos)
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| {
+                                format!("invalid subscription ID {pos:?}; expected a positive integer")
+                            })?;
+                        sub_id = Some(id);
+                    }
+                }
+                i += 1;
+            }
+            let mode_count =
+                usize::from(sub_id.is_some()) + usize::from(thread_id.is_some()) + usize::from(all);
+            if mode_count == 0 {
+                return Err(
+                    "usage: gpu-run idle-notify remove (<SUB_ID> | --thread T3-UUID | --all)".into(),
+                );
+            }
+            if mode_count > 1 {
+                return Err("specify only one of <SUB_ID>, --thread T3-UUID, or --all".into());
+            }
+            Ok(IdleNotifyCommand::Remove {
+                req: Request::IdleNotifyRemove {
+                    sub_id,
+                    thread_id,
+                    all,
+                },
+            })
+        }
+        other => Err(format!(
+            "unknown idle-notify subcommand {other:?}; expected add, list, or remove"
+        )),
+    }
+}
+
+fn print_idle_notify_table(subs: &[IdleNotifySubView]) {
+    if subs.is_empty() {
+        println!("no idle-notify subscriptions");
+        return;
+    }
+    let headers = [
+        "ID",
+        "THREAD",
+        "PROVIDERS",
+        "CLASSES",
+        "MIN_VRAM",
+        "MIN_IDLE",
+        "COOLDOWN",
+        "LAST_NOTIFIED",
+        "MESSAGE",
+    ];
+    let rows: Vec<[String; 9]> = subs
+        .iter()
+        .map(|sub| {
+            let providers = if sub.providers.is_empty() {
+                "any".to_string()
+            } else {
+                sub.providers.join(",")
+            };
+            let classes = if sub.gpu_classes.is_empty() {
+                "any".to_string()
+            } else {
+                sub.gpu_classes.join(",")
+            };
+            let min_vram = sub
+                .min_vram_bytes
+                .and_then(size)
+                .unwrap_or_else(|| "any".to_string());
+            let min_idle = format!("{}s", sub.min_idle_secs);
+            let cooldown = format!("{}s", sub.cooldown_secs);
+            let last = sub
+                .last_notified_at
+                .and_then(queued_time)
+                .unwrap_or_else(|| "-".to_string());
+            let msg = sub.message.as_deref().unwrap_or("-").to_string();
+            [
+                sub.sub_id.to_string(),
+                format!("{}{}", agent_detect::T3_PREFIX, sub.thread_id),
+                providers,
+                classes,
+                min_vram,
+                min_idle,
+                cooldown,
+                last,
+                msg,
+            ]
+        })
+        .collect();
+    let mut widths: [usize; 9] = std::array::from_fn(|i| headers[i].len());
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let fmt_row = |cells: &[&str; 9]| -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == cells.len() {
+                out.push_str(cell);
+            } else {
+                let _ = write!(out, "{cell:<width$}", width = widths[i]);
+            }
+        }
+        out
+    };
+    println!("{}", fmt_row(&headers));
+    for row in &rows {
+        let refs: [&str; 9] = std::array::from_fn(|i| row[i].as_str());
+        println!("{}", fmt_row(&refs));
+    }
+}
+
+fn idle_notify_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
+    match parse_idle_notify_args(args, agent_detect::detect_client_agent_id())? {
+        IdleNotifyCommand::Add { req, json } => {
+            let reply = checked(request(socket, &req)?)?;
+            if json {
+                let sub = reply
+                    .idle_notify_sub
+                    .ok_or("idle_notify_add reply missing idle_notify_sub")?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&sub).expect("serializable")
+                );
+            } else if let Some(m) = reply.message {
+                println!("{m}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        IdleNotifyCommand::List { req, json } => {
+            let reply = checked(request(socket, &req)?)?;
+            let subs = reply.idle_notify_subs.unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&subs).expect("serializable")
+                );
+            } else {
+                print_idle_notify_table(&subs);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        IdleNotifyCommand::Remove { req } => simple(socket, req),
+    }
+}
+
 fn prepare_restart_cmd(socket: &Path, args: &[String]) -> Result<ExitCode, String> {
     let mut grace_secs: Option<f64> = None;
     let mut reason: Option<String> = None;
@@ -2547,5 +2858,165 @@ mod tests {
             parse_emergency_ninfer_args(&s(&["--reason", "t3 escalation", "--wait"])).unwrap();
         assert_eq!(why.as_deref(), Some("t3 escalation"));
         assert!(wait);
+    }
+
+    #[test]
+    fn idle_notify_cli_parsers_work() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+
+        // Explicit --thread and full options.
+        let add = parse_idle_notify_args(
+            &s(&[
+                "add",
+                "--thread",
+                "T3-00000000-0000-4000-8000-000000000001",
+                "--provider",
+                "Colab,vast",
+                "--provider",
+                "nebius",
+                "--gpu-class",
+                "RTX PRO 6000,b200",
+                "--min-vram",
+                "48G",
+                "--min-idle",
+                "120",
+                "--cooldown",
+                "900",
+                "--message",
+                "backfill batch",
+                "--json",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            add,
+            IdleNotifyCommand::Add {
+                req: Request::IdleNotifyAdd {
+                    ref thread_id,
+                    ref providers,
+                    ref gpu_classes,
+                    min_vram_bytes: Some(vram),
+                    min_idle_secs: Some(120),
+                    cooldown_secs: Some(900),
+                    ref message,
+                },
+                json: true,
+            } if thread_id == "T3-00000000-0000-4000-8000-000000000001"
+                && providers.as_slice() == ["colab", "vast", "nebius"]
+                && gpu_classes.as_slice() == ["rtx_pro_6000", "b200"]
+                && vram == (48u64 << 30)
+                && message.as_deref() == Some("backfill batch")
+        ));
+
+        // Auto-detects --thread when omitted; errors clearly when neither --thread nor detected T3 ID exists.
+        let auto = parse_idle_notify_args(
+            &s(&["add"]),
+            Some("T3-detected-thread".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            auto,
+            IdleNotifyCommand::Add {
+                req: Request::IdleNotifyAdd { ref thread_id, .. },
+                json: false,
+            } if thread_id == "T3-detected-thread"
+        ));
+        assert!(parse_idle_notify_args(&s(&["add"]), None).is_err());
+        assert!(parse_idle_notify_args(&s(&["add"]), Some("I_AM_NOT_AN_AGENT".into())).is_err());
+        assert!(parse_idle_notify_args(&s(&["add", "--min-idle", "0"]), Some("T3-x".into())).is_err());
+        assert!(parse_idle_notify_args(&s(&["add", "--cooldown", "0"]), Some("T3-x".into())).is_err());
+
+        // List with and without filters.
+        let list_all = parse_idle_notify_args(&s(&["list"]), None).unwrap();
+        assert!(matches!(
+            list_all,
+            IdleNotifyCommand::List {
+                req: Request::IdleNotifyList { thread_id: None },
+                json: false,
+            }
+        ));
+        let list_filtered =
+            parse_idle_notify_args(&s(&["list", "--thread", "T3-abc", "--json"]), None).unwrap();
+        assert!(matches!(
+            list_filtered,
+            IdleNotifyCommand::List {
+                req: Request::IdleNotifyList { thread_id: Some(ref t) },
+                json: true,
+            } if t == "T3-abc"
+        ));
+
+        // Remove by numeric ID, #ID, --thread, or --all; rejects empty or conflicting modes.
+        let rm_id = parse_idle_notify_args(&s(&["remove", "7"]), None).unwrap();
+        assert!(matches!(
+            rm_id,
+            IdleNotifyCommand::Remove {
+                req: Request::IdleNotifyRemove {
+                    sub_id: Some(7),
+                    thread_id: None,
+                    all: false,
+                }
+            }
+        ));
+        let rm_hash = parse_idle_notify_args(&s(&["remove", "#12"]), None).unwrap();
+        assert!(matches!(
+            rm_hash,
+            IdleNotifyCommand::Remove {
+                req: Request::IdleNotifyRemove {
+                    sub_id: Some(12),
+                    thread_id: None,
+                    all: false,
+                }
+            }
+        ));
+        let rm_thread =
+            parse_idle_notify_args(&s(&["remove", "--thread", "T3-abc"]), None).unwrap();
+        assert!(matches!(
+            rm_thread,
+            IdleNotifyCommand::Remove {
+                req: Request::IdleNotifyRemove {
+                    sub_id: None,
+                    thread_id: Some(ref t),
+                    all: false,
+                }
+            } if t == "T3-abc"
+        ));
+        let rm_all = parse_idle_notify_args(&s(&["remove", "--all"]), None).unwrap();
+        assert!(matches!(
+            rm_all,
+            IdleNotifyCommand::Remove {
+                req: Request::IdleNotifyRemove {
+                    sub_id: None,
+                    thread_id: None,
+                    all: true,
+                }
+            }
+        ));
+        assert!(parse_idle_notify_args(&s(&["remove"]), None).is_err());
+        for bad_id in ["0", "#0"] {
+            let err = match parse_idle_notify_args(&s(&["remove", bad_id]), None) {
+                Ok(_) => panic!("expected error for remove {bad_id}"),
+                Err(e) => e,
+            };
+            assert!(err.contains("positive integer"), "{err}");
+        }
+        assert!(parse_idle_notify_args(&s(&["remove", "1", "--all"]), None).is_err());
+        assert!(parse_idle_notify_args(&s(&["remove", "1", "--thread", "T3-a"]), None).is_err());
+        assert!(parse_idle_notify_args(&s(&["remove", "--thread", "T3-a", "--all"]), None).is_err());
+        assert!(parse_idle_notify_args(&s(&["unknown"]), None).is_err());
+
+        // --notify-message alias works on idle-notify add.
+        let alias_msg = parse_idle_notify_args(
+            &s(&["add", "--notify-message", "wake me"]),
+            Some("T3-detected-thread".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            alias_msg,
+            IdleNotifyCommand::Add {
+                req: Request::IdleNotifyAdd { ref message, .. },
+                json: false,
+            } if message.as_deref() == Some("wake me")
+        ));
     }
 }

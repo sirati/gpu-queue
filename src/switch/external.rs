@@ -177,6 +177,8 @@ pub struct ExternalGpu {
     pub max_runtime_grace_secs: Option<u64>,
     pub idle_timeout_secs: Option<u64>,
     pub idle_warn_secs: Option<u64>,
+    pub idle_warn_repeat_secs: Option<u64>,
+    pub idle_notify_agents: Vec<String>,
     pub observe_only: bool,
     pub trusted: bool,
     pub interruptible: bool,
@@ -237,6 +239,10 @@ pub struct SavedExternalGpu {
     pub idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_warn_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_repeat_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_notify_agents: Vec<String>,
     #[serde(default)]
     pub observe_only: bool,
     #[serde(default)]
@@ -653,6 +659,8 @@ impl ExternalGpu {
             max_runtime_grace_secs: self.max_runtime_grace_secs,
             idle_timeout_secs: self.idle_timeout_secs,
             idle_warn_secs: self.idle_warn_secs,
+            idle_warn_repeat_secs: self.idle_warn_repeat_secs,
+            idle_notify_agents: self.idle_notify_agents.clone(),
             observe_only: self.observe_only,
             trusted: self.trusted,
             interruptible: self.interruptible,
@@ -703,6 +711,8 @@ impl ExternalGpu {
             max_runtime_grace_secs: saved.max_runtime_grace_secs,
             idle_timeout_secs: saved.idle_timeout_secs,
             idle_warn_secs: saved.idle_warn_secs,
+            idle_warn_repeat_secs: saved.idle_warn_repeat_secs,
+            idle_notify_agents: saved.idle_notify_agents,
             observe_only: saved.observe_only,
             trusted: saved.trusted,
             interruptible: saved.interruptible,
@@ -969,6 +979,9 @@ impl ExternalGpu {
                 }
             })
             .collect();
+        let gov = s
+            .rental_gov
+            .get(&(self.provider.clone(), self.instance_id.clone()));
         ExternalGpuView {
             gpu_id: self.gpu_id.clone(),
             provider: self.provider.clone(),
@@ -1025,51 +1038,48 @@ impl ExternalGpu {
             note: self.note.clone(),
             registered_at: self.registered_at,
             last_telemetry_at: self.telemetry.last_telemetry_at,
-            owner_agent_id: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
+            owner_agent_id: gov
                 .and_then(|g| g.owner_agent_id.clone())
                 .or_else(|| self.owner_agent_id.clone()),
-            max_runtime_secs: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
+            max_runtime_secs: gov
                 .and_then(|g| g.max_runtime_secs)
                 .or(self.max_runtime_secs),
-            max_runtime_grace_secs: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
+            max_runtime_grace_secs: gov
                 .and_then(|g| g.max_runtime_grace_secs)
                 .or(self.max_runtime_grace_secs),
-            deadline_at: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .and_then(|g| g.deadline_at),
-            idle_timeout_secs: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
+            deadline_at: gov.and_then(|g| g.deadline_at),
+            idle_timeout_secs: gov
                 .and_then(|g| g.idle_timeout_secs)
                 .or(self.idle_timeout_secs),
-            idle_warn_secs: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .and_then(|g| g.effective_idle_warn_secs())
-                .or(self.idle_warn_secs),
-            idle_since: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .and_then(|g| g.idle_since),
-            idle_extended_until: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .and_then(|g| g.idle_extended_until),
-            extension_count: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .map_or(0, |g| g.extension_count),
-            observe_only: s
-                .rental_gov
-                .get(&(self.provider.clone(), self.instance_id.clone()))
-                .map_or_else(|| self.is_observe_only(), |g| g.observe_only),
+            idle_warn_secs: match gov {
+                Some(g) => g.effective_idle_warn_secs(),
+                None => self.idle_warn_secs.filter(|&w| w > 0),
+            },
+            idle_warn_repeat_secs: match gov {
+                Some(g) => {
+                    if g.effective_idle_warn_secs().is_none() {
+                        None
+                    } else if g.idle_timeout_secs.is_none() {
+                        g.effective_idle_warn_repeat_secs()
+                    } else {
+                        g.idle_warn_repeat_secs.filter(|&r| r > 0)
+                    }
+                }
+                None => {
+                    if self.idle_warn_secs == Some(0) {
+                        None
+                    } else {
+                        self.idle_warn_repeat_secs.filter(|&r| r > 0)
+                    }
+                }
+            },
+            idle_notify_agents: gov
+                .map(|g| g.idle_notify_agents.clone())
+                .unwrap_or_else(|| self.idle_notify_agents.clone()),
+            idle_since: gov.and_then(|g| g.idle_since),
+            idle_extended_until: gov.and_then(|g| g.idle_extended_until),
+            extension_count: gov.map_or(0, |g| g.extension_count),
+            observe_only: gov.map_or_else(|| self.is_observe_only(), |g| g.observe_only),
         }
     }
 }
@@ -1836,6 +1846,8 @@ pub fn register_gpu(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let idle_notify_agents =
+        super::rental_gov::normalize_idle_notify_agents(&reg.idle_notify_agents);
     let gpu = ExternalGpu {
         gpu_id: reg.gpu_id,
         provider: reg.provider,
@@ -1860,6 +1872,8 @@ pub fn register_gpu(
         max_runtime_grace_secs: reg.max_runtime_grace_secs,
         idle_timeout_secs: reg.idle_timeout_secs,
         idle_warn_secs: reg.idle_warn_secs,
+        idle_warn_repeat_secs: reg.idle_warn_repeat_secs,
+        idle_notify_agents,
         observe_only: reg.observe_only,
         trusted: reg.trusted,
         interruptible: reg.interruptible,

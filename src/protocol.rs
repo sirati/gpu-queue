@@ -14,8 +14,9 @@ pub use gpu_switch_provider::protocol::{
     GpuHardwareProfile, GpuLocation, JobState, MachineBilling, Mode, PluginAlign, PluginTabView,
     PluginTableColumn, PluginTooltip, ProviderCmd, ProviderEvent, QueueDemand, ReleaseReason,
     COLD_START_DEFAULT_SECS, DEFAULT_HOST_SOCKET_PATH, DEFAULT_RELOAD_GRACE_SECS,
-    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, HOURS_PER_MONTH, MAX_RELOAD_GRACE_SECS,
-    MAX_RUNTIME_GRACE_CAP_SECS, OPSEC_RUNNER, QUEUED_JOB_HANDOVER_FLOOR_SECS,
+    EXTERNAL_GPU_PROTOCOL, HOST_SOCKET_ENV, HOURS_PER_MONTH, MAX_IDLE_NOTIFY_AGENTS,
+    MAX_RELOAD_GRACE_SECS, MAX_RUNTIME_GRACE_CAP_SECS, OPSEC_RUNNER,
+    QUEUED_JOB_HANDOVER_FLOOR_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -727,6 +728,38 @@ pub enum Request {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Host socket only: register or update a reboot-durable consumer notification subscription
+    /// for idle external GPUs matching optional provider/class/VRAM filters.
+    IdleNotifyAdd {
+        thread_id: String,
+        #[serde(default)]
+        providers: Vec<String>,
+        #[serde(default)]
+        gpu_classes: Vec<String>,
+        #[serde(default)]
+        min_vram_bytes: Option<u64>,
+        #[serde(default)]
+        min_idle_secs: Option<u64>,
+        #[serde(default)]
+        cooldown_secs: Option<u64>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// Host socket only: list reboot-durable idle-GPU consumer notification subscriptions.
+    IdleNotifyList {
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    /// Host socket only: remove one or more reboot-durable idle-GPU consumer notification
+    /// subscriptions by ID, thread ID, or all for the caller's side.
+    IdleNotifyRemove {
+        #[serde(default)]
+        sub_id: Option<u64>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 /// Runner -> daemon, after a successful submit.
@@ -1131,6 +1164,12 @@ pub struct Reply {
     /// Registered direct T3 completion watch (`WatchNotify`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_watch: Option<NotifyWatchView>,
+    /// Registered or updated idle-GPU consumer notification subscription (`IdleNotifyAdd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_notify_sub: Option<IdleNotifySubView>,
+    /// Listed idle-GPU consumer notification subscriptions (`IdleNotifyList`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_notify_subs: Option<Vec<IdleNotifySubView>>,
 }
 
 impl Reply {
@@ -2421,6 +2460,26 @@ pub struct NotifyWatchView {
     pub created_at: f64,
 }
 
+/// Viewer-facing representation of a reboot-durable idle-GPU consumer notification subscription.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdleNotifySubView {
+    pub sub_id: u64,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_bytes: Option<u64>,
+    pub min_idle_secs: u64,
+    pub cooldown_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub created_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notified_at: Option<f64>,
+}
+
 /// The job a lease reply names, and how to resume it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseJob {
@@ -3045,5 +3104,125 @@ mod device_loss_tests {
             PlaceMuxEvent::PreparationWaitAck { client_id } => assert_eq!(client_id, "p1"),
             other => panic!("unexpected PlaceMuxEvent decode: {other:?}"),
         }
+    }
+
+    #[test]
+    fn idle_notify_requests_views_and_replies_round_trip() {
+        let add = Request::IdleNotifyAdd {
+            thread_id: "T3-00000000-0000-4000-8000-000000000001".into(),
+            providers: vec!["colab".into(), "vast".into()],
+            gpu_classes: vec!["rtx_pro_6000".into()],
+            min_vram_bytes: Some(48u64 << 30),
+            min_idle_secs: Some(180),
+            cooldown_secs: Some(1800),
+            message: Some("backfill batch".into()),
+        };
+        let add_val = serde_json::to_value(&add).unwrap();
+        assert_eq!(add_val["op"], "idle_notify_add");
+        match serde_json::from_value::<Request>(add_val).unwrap() {
+            Request::IdleNotifyAdd {
+                thread_id,
+                providers,
+                gpu_classes,
+                min_vram_bytes,
+                min_idle_secs,
+                cooldown_secs,
+                message,
+            } => {
+                assert_eq!(thread_id, "T3-00000000-0000-4000-8000-000000000001");
+                assert_eq!(providers, vec!["colab", "vast"]);
+                assert_eq!(gpu_classes, vec!["rtx_pro_6000"]);
+                assert_eq!(min_vram_bytes, Some(48u64 << 30));
+                assert_eq!(min_idle_secs, Some(180));
+                assert_eq!(cooldown_secs, Some(1800));
+                assert_eq!(message.as_deref(), Some("backfill batch"));
+            }
+            other => panic!("unexpected decode: {other:?}"),
+        }
+
+        // Minimal IdleNotifyAdd defaults optional fields.
+        let minimal_add: Request = serde_json::from_value(serde_json::json!({
+            "op": "idle_notify_add",
+            "thread_id": "T3-abc"
+        }))
+        .unwrap();
+        assert!(matches!(
+            minimal_add,
+            Request::IdleNotifyAdd {
+                ref thread_id,
+                ref providers,
+                ref gpu_classes,
+                min_vram_bytes: None,
+                min_idle_secs: None,
+                cooldown_secs: None,
+                message: None,
+            } if thread_id == "T3-abc" && providers.is_empty() && gpu_classes.is_empty()
+        ));
+
+        let list = Request::IdleNotifyList {
+            thread_id: Some("T3-abc".into()),
+        };
+        let list_val = serde_json::to_value(&list).unwrap();
+        assert_eq!(list_val["op"], "idle_notify_list");
+        assert!(matches!(
+            serde_json::from_value::<Request>(list_val).unwrap(),
+            Request::IdleNotifyList { thread_id: Some(ref t) } if t == "T3-abc"
+        ));
+        let list_empty: Request =
+            serde_json::from_value(serde_json::json!({"op": "idle_notify_list"})).unwrap();
+        assert!(matches!(
+            list_empty,
+            Request::IdleNotifyList { thread_id: None }
+        ));
+
+        let rm = Request::IdleNotifyRemove {
+            sub_id: Some(7),
+            thread_id: None,
+            all: false,
+        };
+        let rm_val = serde_json::to_value(&rm).unwrap();
+        assert_eq!(rm_val["op"], "idle_notify_remove");
+        assert!(matches!(
+            serde_json::from_value::<Request>(rm_val).unwrap(),
+            Request::IdleNotifyRemove {
+                sub_id: Some(7),
+                thread_id: None,
+                all: false,
+            }
+        ));
+
+        let sub = IdleNotifySubView {
+            sub_id: 3,
+            thread_id: "00000000-0000-4000-8000-000000000001".into(),
+            providers: vec!["colab".into()],
+            gpu_classes: Vec::new(),
+            min_vram_bytes: Some(48u64 << 30),
+            min_idle_secs: 180,
+            cooldown_secs: 1800,
+            message: None,
+            created_at: 1_700_000_000.0,
+            last_notified_at: Some(1_700_000_500.0),
+        };
+        let sub_val = serde_json::to_value(&sub).unwrap();
+        assert!(sub_val.get("gpu_classes").is_none());
+        assert!(sub_val.get("message").is_none());
+        assert_eq!(sub_val["last_notified_at"], 1_700_000_500.0);
+        let dec_sub: IdleNotifySubView = serde_json::from_value(sub_val).unwrap();
+        assert_eq!(dec_sub, sub);
+
+        let reply = Reply {
+            ok: true,
+            idle_notify_sub: Some(sub.clone()),
+            idle_notify_subs: Some(vec![sub.clone()]),
+            ..Reply::default()
+        };
+        let rep_val = serde_json::to_value(&reply).unwrap();
+        let dec_rep: Reply = serde_json::from_value(rep_val).unwrap();
+        assert_eq!(dec_rep.idle_notify_sub, Some(sub.clone()));
+        assert_eq!(dec_rep.idle_notify_subs, Some(vec![sub]));
+
+        let ok_val = serde_json::to_value(Reply::ok()).unwrap();
+        assert!(ok_val.get("idle_notify_sub").is_none());
+        assert!(ok_val.get("idle_notify_subs").is_none());
     }
 }

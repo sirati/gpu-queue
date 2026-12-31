@@ -4692,6 +4692,8 @@ mod tests {
             deadline_at: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
+            idle_warn_repeat_secs: None,
+            idle_notify_agents: Vec::new(),
             idle_since: None,
             idle_extended_until: None,
             extension_count: 0,

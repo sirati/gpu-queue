@@ -21,6 +21,10 @@ use crate::switch::state::{Side, State};
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 /// Default idle warning lead threshold (2 minutes; auto-clamped to `min(120, idle_timeout / 2)`).
 pub const DEFAULT_IDLE_WARN_SECS: u64 = 120;
+/// Default idle warning threshold in warn-only mode (`idle_timeout_secs = 0`) on metered/untrusted machines (5 minutes).
+pub const DEFAULT_WARN_ONLY_IDLE_SECS: u64 = 300;
+/// Default repeat interval between warn-only idle alerts (30 minutes).
+pub const DEFAULT_IDLE_WARN_REPEAT_SECS: u64 = 1800;
 /// Hard upper bound on any single `extend-idle` call (10 minutes).
 pub const MAX_IDLE_EXTENSION_SECS: u64 = 600;
 /// Default acknowledgment timeout sent to T3's Emergency Worker API.
@@ -38,7 +42,21 @@ pub const LONG_RENTAL_MAX_RUNTIME_GRACE_SECS: u64 = 600;
 pub const MANUAL_STOP_DEFAULT_GRACE_SECS: u64 = 30;
 
 const IDLE_TEMPLATE_COUNT: usize = 12;
+const WARN_ONLY_TEMPLATE_COUNT: usize = 6;
 const DEADLINE_TEMPLATE_COUNT: usize = 6;
+const RECENT_CONSUMER_TTL_SECS: f64 = 86_400.0;
+const MAX_RECENT_CONSUMERS: usize = 8;
+const MAX_FALLBACK_RECENT_CONSUMERS: usize = 3;
+/// Maximum number of distinct normalized `gpu_class` keys retained in `State::recent_external_consumers`.
+pub const MAX_RECENT_CONSUMER_CLASSES: usize = 64;
+
+/// Side-scoped record of a non-owner top-level consumer thread that recently ran an external GPU job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentConsumer {
+    pub side: Side,
+    pub thread_id: String,
+    pub last_seen: f64,
+}
 
 /// Persisted machine-scoped governance state keyed by `(provider, instance_id)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +79,16 @@ pub struct MachineGovernance {
     /// Optional provider-configured idle warning threshold.
     #[serde(default)]
     pub idle_warn_secs: Option<u64>,
+    /// Optional provider-configured repeat interval (seconds) for warn-only idle alerts.
+    /// `Some(0)` disables repeats (warn once per continuous idle episode).
+    #[serde(default)]
+    pub idle_warn_repeat_secs: Option<u64>,
+    /// Provider-configured Tier B consumer T3 agent/thread IDs to notify when this machine sits idle.
+    #[serde(default)]
+    pub idle_notify_agents: Vec<String>,
+    /// True when the machine is untrusted or has billing configured (enables warn-only default and Tier C fallback).
+    #[serde(default)]
+    pub metered_or_untrusted: bool,
     #[serde(default)]
     pub observe_only: bool,
     /// Becomes `true` only once at least one slot on `(provider, instance_id)` reaches `Ready`.
@@ -71,6 +99,25 @@ pub struct MachineGovernance {
     pub idle_since: Option<f64>,
     #[serde(default)]
     pub idle_warned: bool,
+    /// Wall timestamp of the most recent warn-only idle alert in the current continuous idle episode.
+    #[serde(default)]
+    pub last_idle_warn_at: Option<f64>,
+    /// Number of warn-only idle alerts fired in the current continuous idle episode.
+    #[serde(default)]
+    pub idle_warn_count: u32,
+    /// Distinct raw T3 consumer thread IDs notified during the current continuous idle episode (cleared on `is_busy`).
+    #[serde(default)]
+    pub idle_episode_consumer_notified: Vec<String>,
+    /// True once at least one Tier A durable subscription notified a consumer during the current idle episode.
+    #[serde(default)]
+    pub tier_a_notified_this_episode: bool,
+    /// Per-consumer-thread cooldown timestamps for Tier B/C notifications on this machine.
+    #[serde(default)]
+    pub consumer_last_notified: BTreeMap<String, f64>,
+    /// Most-recent-first side-scoped non-owner top-level consumer threads that ran jobs on this machine
+    /// (bounded to `MAX_RECENT_CONSUMERS`, 24h TTL).
+    #[serde(default)]
+    pub recent_consumer_agents: Vec<RecentConsumer>,
     /// Expiry timestamp of an active manual `extend-idle` window.
     #[serde(default)]
     pub idle_extended_until: Option<f64>,
@@ -108,15 +155,45 @@ pub struct MachineGovernance {
 }
 
 impl MachineGovernance {
-    /// Computes the effective idle warning threshold (`< idle_timeout_secs`) when idle timeout is enabled.
+    /// Computes the effective idle warning threshold:
+    /// - `idle_warn_secs == Some(0)` explicitly disables idle warnings (`None`).
+    /// - With auto-teardown (`idle_timeout_secs` enabled), clamps warning strictly below `idle_timeout_secs`.
+    /// - In warn-only mode (`idle_timeout_secs` disabled / `None`), uses explicit `idle_warn_secs`,
+    ///   or `DEFAULT_WARN_ONLY_IDLE_SECS` (`300`s) on metered/untrusted machines, else `None`.
     pub fn effective_idle_warn_secs(&self) -> Option<u64> {
-        let timeout = self.idle_timeout_secs.filter(|&t| t > 0)?;
-        let default_warn = DEFAULT_IDLE_WARN_SECS.min(timeout / 2);
-        let clamped = self
-            .idle_warn_secs
-            .unwrap_or(default_warn)
-            .min(timeout.saturating_sub(1));
-        Some(clamped)
+        if self.idle_warn_secs == Some(0) {
+            return None;
+        }
+        if let Some(timeout) = self.idle_timeout_secs.filter(|&t| t > 0) {
+            let default_warn = DEFAULT_IDLE_WARN_SECS.min(timeout / 2);
+            let clamped = self
+                .idle_warn_secs
+                .unwrap_or(default_warn)
+                .min(timeout.saturating_sub(1));
+            return Some(clamped);
+        }
+        if let Some(w) = self.idle_warn_secs {
+            Some(w)
+        } else if self.metered_or_untrusted {
+            Some(DEFAULT_WARN_ONLY_IDLE_SECS)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the effective repeat interval (seconds) for warn-only idle alerts:
+    /// - `Some(0)` -> `None` (warn once per continuous idle episode).
+    /// - `Some(r)` -> `Some(r)`.
+    /// - `None` -> `Some(DEFAULT_IDLE_WARN_REPEAT_SECS.max(effective_idle_warn_secs().unwrap_or(DEFAULT_WARN_ONLY_IDLE_SECS)))`.
+    pub fn effective_idle_warn_repeat_secs(&self) -> Option<u64> {
+        match self.idle_warn_repeat_secs {
+            Some(0) => None,
+            Some(r) => Some(r),
+            None => Some(
+                DEFAULT_IDLE_WARN_REPEAT_SECS
+                    .max(self.effective_idle_warn_secs().unwrap_or(DEFAULT_WARN_ONLY_IDLE_SECS)),
+            ),
+        }
     }
 
     /// Computes the effective graceful shutdown window (seconds) on `max_runtime_secs` expiry:
@@ -194,6 +271,189 @@ fn normalized_owner_agent(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn normalized_raw_tid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == crate::agent_detect::NOT_AN_AGENT {
+        return None;
+    }
+    let tid = crate::agent_detect::t3_thread_id(trimmed)
+        .unwrap_or(trimmed)
+        .trim();
+    (!tid.is_empty() && tid != crate::agent_detect::NOT_AN_AGENT).then(|| tid.to_string())
+}
+
+/// Normalizes and deduplicates provider-configured `idle_notify_agents` (preserving order and
+/// ignoring empty entries or `I_AM_NOT_AN_AGENT`).
+pub fn normalize_idle_notify_agents(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        let Some(tid) = normalized_raw_tid(trimmed) else {
+            continue;
+        };
+        if seen.insert(tid) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn upsert_recent_consumer(list: &mut Vec<RecentConsumer>, side: Side, tid: &str, now_ts: f64) {
+    list.retain(|existing| {
+        !(existing.side == side && existing.thread_id == tid)
+            && existing.last_seen.is_finite()
+            && (now_ts - existing.last_seen) <= RECENT_CONSUMER_TTL_SECS
+    });
+    list.insert(
+        0,
+        RecentConsumer {
+            side,
+            thread_id: tid.to_string(),
+            last_seen: now_ts,
+        },
+    );
+    list.truncate(MAX_RECENT_CONSUMERS);
+}
+
+/// Prunes non-finite and expired (`> RECENT_CONSUMER_TTL_SECS`) entries from a single recent-consumer
+/// list and caps it to `MAX_RECENT_CONSUMERS` (keeping newest). Returns `true` if modified.
+pub(crate) fn prune_recent_consumer_list(list: &mut Vec<RecentConsumer>, now_ts: f64) -> bool {
+    if !now_ts.is_finite() {
+        return false;
+    }
+    let before_len = list.len();
+    list.retain(|c| c.last_seen.is_finite() && (now_ts - c.last_seen) <= RECENT_CONSUMER_TTL_SECS);
+    if list.len() > MAX_RECENT_CONSUMERS {
+        list.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
+        list.truncate(MAX_RECENT_CONSUMERS);
+    }
+    list.len() != before_len
+}
+
+/// Prunes non-finite and expired (`> RECENT_CONSUMER_TTL_SECS`) entries across all `gpu_class`
+/// keys, caps each key to `MAX_RECENT_CONSUMERS`, removes empty keys, and evicts oldest keys
+/// (by maximum `last_seen` per key, tie-breaking by key) down to `MAX_RECENT_CONSUMER_CLASSES`.
+/// Returns `true` if `map` was modified.
+pub fn prune_recent_external_consumers(
+    map: &mut BTreeMap<String, Vec<RecentConsumer>>,
+    now_ts: f64,
+) -> bool {
+    if !now_ts.is_finite() {
+        return false;
+    }
+    let mut modified = false;
+    for list in map.values_mut() {
+        if prune_recent_consumer_list(list, now_ts) {
+            modified = true;
+        }
+    }
+    let before_keys = map.len();
+    map.retain(|_, list| !list.is_empty());
+    if map.len() != before_keys {
+        modified = true;
+    }
+    if map.len() > MAX_RECENT_CONSUMER_CLASSES {
+        let mut key_ages: Vec<(String, f64)> = map
+            .iter()
+            .map(|(k, list)| {
+                let max_ts = list
+                    .iter()
+                    .map(|c| c.last_seen)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                (k.clone(), max_ts)
+            })
+            .collect();
+        key_ages.sort_by(|(ka, ta), (kb, tb)| ta.total_cmp(tb).then_with(|| ka.cmp(kb)));
+        let evict_count = map.len() - MAX_RECENT_CONSUMER_CLASSES;
+        for (k, _) in key_ages.into_iter().take(evict_count) {
+            map.remove(&k);
+        }
+        modified = true;
+    }
+    modified
+}
+
+/// Records the owning top-level consumer T3 thread ID whenever an external GPU job is admitted,
+/// feeding Tier C automatic recent-consumer backfill notifications across the machine and its
+/// normalized `gpu_class`. Container callers are ignored because they cannot receive host T3 notices.
+pub fn on_external_job_admitted(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    gpu_id: &str,
+    agent_id: Option<&str>,
+    now_ts: f64,
+) {
+    if side == Side::Container || !now_ts.is_finite() {
+        return;
+    }
+    let Some((provider, instance_id, gpu_class, gpu_owner)) =
+        s.external_gpus.get(gpu_id).map(|g| {
+            let cls = crate::protocol::normalize_gpu_class(&g.gpu_class);
+            (
+                g.provider.clone(),
+                g.instance_id.clone(),
+                (!cls.is_empty()).then_some(cls),
+                g.owner_agent_id.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let Some(raw_agent) = agent_id.map(str::trim).filter(|a| !a.is_empty()) else {
+        return;
+    };
+    if raw_agent == crate::agent_detect::NOT_AN_AGENT {
+        return;
+    }
+    let Some(raw_tid) = crate::agent_detect::t3_thread_id(raw_agent) else {
+        return;
+    };
+
+    let resolved_tid = match d.t3.cached_title(Some(raw_agent)) {
+        Some(info) if info.is_subagent => {
+            let Some(parent_tid) = info
+                .parent
+                .as_ref()
+                .and_then(|p| normalized_raw_tid(&p.thread_id))
+            else {
+                return;
+            };
+            if parent_tid.starts_with("thread:delegated-task:") {
+                return;
+            }
+            parent_tid
+        }
+        _ => {
+            if raw_tid.starts_with("thread:delegated-task:") {
+                return;
+            }
+            raw_tid.to_string()
+        }
+    };
+
+    let key = (provider, instance_id);
+    let owner_tid = s
+        .rental_gov
+        .get(&key)
+        .and_then(|g| g.owner_agent_id.as_deref())
+        .or(gpu_owner.as_deref())
+        .and_then(normalized_raw_tid);
+    if owner_tid.as_deref() == Some(resolved_tid.as_str()) {
+        return;
+    }
+
+    if let Some(gov) = s.rental_gov.get_mut(&key) {
+        upsert_recent_consumer(&mut gov.recent_consumer_agents, side, &resolved_tid, now_ts);
+    }
+    if let Some(cls) = gpu_class {
+        let entry = s.recent_external_consumers.entry(cls).or_default();
+        upsert_recent_consumer(entry, side, &resolved_tid, now_ts);
+    }
+    prune_recent_external_consumers(&mut s.recent_external_consumers, now_ts);
+}
+
 /// Updates or initializes machine-scoped governance on GPU registration / re-registration.
 pub fn on_gpu_registered(
     s: &mut State,
@@ -206,6 +466,8 @@ pub fn on_gpu_registered(
     let resolved_idle = resolve_idle_timeout(reg);
     let obs = reg_observe_only(reg);
     let owner = normalized_owner_agent(reg.owner_agent_id.as_deref());
+    let metered_or_untrusted = !reg.trusted || reg.billing.is_some();
+    let notify_agents = normalize_idle_notify_agents(&reg.idle_notify_agents);
 
     match s.rental_gov.get_mut(&key) {
         None => {
@@ -222,10 +484,19 @@ pub fn on_gpu_registered(
                     deadline_at,
                     idle_timeout_secs: resolved_idle,
                     idle_warn_secs: reg.idle_warn_secs,
+                    idle_warn_repeat_secs: reg.idle_warn_repeat_secs,
+                    idle_notify_agents: notify_agents,
+                    metered_or_untrusted,
                     observe_only: obs,
                     ready_observed: reg.state == ExternalGpuState::Ready,
                     idle_since: None,
                     idle_warned: false,
+                    last_idle_warn_at: None,
+                    idle_warn_count: 0,
+                    idle_episode_consumer_notified: Vec::new(),
+                    tier_a_notified_this_episode: false,
+                    consumer_last_notified: BTreeMap::new(),
+                    recent_consumer_agents: Vec::new(),
                     idle_extended_until: None,
                     post_ext_release_at: None,
                     extension_count: 0,
@@ -267,8 +538,28 @@ pub fn on_gpu_registered(
             } else if is_reregistration || reg.max_runtime_grace_secs.is_some() {
                 gov.max_runtime_grace_secs = reg.max_runtime_grace_secs;
             }
+            let prev_auto_teardown = gov.idle_timeout_secs.filter(|&t| t > 0).is_some();
+            let next_auto_teardown = resolved_idle.filter(|&t| t > 0).is_some();
+            if prev_auto_teardown != next_auto_teardown {
+                gov.idle_warned = false;
+                gov.last_idle_warn_at = None;
+                gov.idle_warn_count = 0;
+            }
             gov.idle_timeout_secs = resolved_idle;
-            gov.idle_warn_secs = reg.idle_warn_secs;
+            if is_reregistration || reg.idle_warn_secs.is_some() {
+                gov.idle_warn_secs = reg.idle_warn_secs;
+            }
+            if is_reregistration || reg.idle_warn_repeat_secs.is_some() {
+                gov.idle_warn_repeat_secs = reg.idle_warn_repeat_secs;
+            }
+            if is_reregistration || !notify_agents.is_empty() {
+                gov.idle_notify_agents = notify_agents;
+            }
+            if is_reregistration {
+                gov.metered_or_untrusted = metered_or_untrusted;
+            } else {
+                gov.metered_or_untrusted |= metered_or_untrusted;
+            }
             gov.observe_only = obs;
             if reg.state == ExternalGpuState::Ready {
                 gov.ready_observed = true;
@@ -306,14 +597,28 @@ pub fn on_gpu_unregistered(s: &mut State, provider: &str, instance_id: &str) {
     }
 }
 
+/// Refreshes active machine governance entries after checkpoint restore so legacy checkpoints
+/// immediately have accurate `metered_or_untrusted` flags before the first reconcile tick.
+pub(crate) fn sync_active_machines(s: &mut State) {
+    ensure_entries_for_active_machines(s);
+}
+
 /// Ensures every registered external machine has a `MachineGovernance` record (e.g. after restoring
-/// a legacy checkpoint saved before governance existed).
+/// a legacy checkpoint saved before governance existed) and refreshes `metered_or_untrusted` from
+/// live `s.external_gpus` so checkpoints restored from older daemons never stay `false` on a
+/// metered or untrusted machine.
 fn ensure_entries_for_active_machines(s: &mut State) {
     let mut active_keys: HashSet<(String, String)> = HashSet::new();
+    let mut metered_by_key: BTreeMap<(String, String), bool> = BTreeMap::new();
     let mut missing: BTreeMap<(String, String), MachineGovernance> = BTreeMap::new();
     for g in s.external_gpus.values() {
         let key = (g.provider.clone(), g.instance_id.clone());
+        let is_metered = !g.trusted || g.billing.is_some();
         active_keys.insert(key.clone());
+        metered_by_key
+            .entry(key.clone())
+            .and_modify(|m| *m |= is_metered)
+            .or_insert(is_metered);
         if s.rental_gov.contains_key(&key) {
             continue;
         }
@@ -321,8 +626,9 @@ fn ensure_entries_for_active_machines(s: &mut State) {
         let resolved_idle = match g.idle_timeout_secs {
             Some(0) => None,
             Some(secs) => Some(secs),
-            None => (!g.trusted || g.billing.is_some()).then_some(DEFAULT_IDLE_TIMEOUT_SECS),
+            None => is_metered.then_some(DEFAULT_IDLE_TIMEOUT_SECS),
         };
+        let notify_agents = normalize_idle_notify_agents(&g.idle_notify_agents);
         missing
             .entry(key)
             .and_modify(|gov| {
@@ -333,6 +639,16 @@ fn ensure_entries_for_active_machines(s: &mut State) {
                 if gov.max_runtime_grace_secs.is_none() {
                     gov.max_runtime_grace_secs = g.max_runtime_grace_secs;
                 }
+                if gov.idle_warn_secs.is_none() {
+                    gov.idle_warn_secs = g.idle_warn_secs;
+                }
+                if gov.idle_warn_repeat_secs.is_none() {
+                    gov.idle_warn_repeat_secs = g.idle_warn_repeat_secs;
+                }
+                if gov.idle_notify_agents.is_empty() && !notify_agents.is_empty() {
+                    gov.idle_notify_agents = notify_agents.clone();
+                }
+                gov.metered_or_untrusted |= is_metered;
                 if g.state == ExternalGpuState::Ready {
                     gov.ready_observed = true;
                 }
@@ -347,10 +663,19 @@ fn ensure_entries_for_active_machines(s: &mut State) {
                 deadline_at: g.max_runtime_secs.map(|secs| launch_at + secs as f64),
                 idle_timeout_secs: resolved_idle,
                 idle_warn_secs: g.idle_warn_secs,
+                idle_warn_repeat_secs: g.idle_warn_repeat_secs,
+                idle_notify_agents: notify_agents,
+                metered_or_untrusted: is_metered,
                 observe_only: g.is_observe_only(),
                 ready_observed: g.state == ExternalGpuState::Ready,
                 idle_since: None,
                 idle_warned: false,
+                last_idle_warn_at: None,
+                idle_warn_count: 0,
+                idle_episode_consumer_notified: Vec::new(),
+                tier_a_notified_this_episode: false,
+                consumer_last_notified: BTreeMap::new(),
+                recent_consumer_agents: Vec::new(),
                 idle_extended_until: None,
                 post_ext_release_at: None,
                 extension_count: 0,
@@ -370,6 +695,11 @@ fn ensure_entries_for_active_machines(s: &mut State) {
             });
     }
     s.rental_gov.retain(|k, _| active_keys.contains(k));
+    for (k, gov) in s.rental_gov.iter_mut() {
+        if let Some(&is_metered) = metered_by_key.get(k) {
+            gov.metered_or_untrusted = is_metered;
+        }
+    }
     s.rental_gov.extend(missing);
 }
 
@@ -380,10 +710,27 @@ struct MachineFacts {
     primary_gpu_id: String,
     gpu_ids: Vec<String>,
     gpu_name: String,
+    gpu_class: String,
+    vram_total_bytes: u64,
     slot_count: usize,
     account: Option<String>,
     spend_summary: String,
     observe_only: bool,
+    has_ready_job_slot: bool,
+    ready_slots_auth: Vec<(u32, Vec<Side>)>,
+}
+
+impl MachineFacts {
+    fn side_authorized_for_ready_slot(&self, side: Side) -> bool {
+        match side {
+            Side::Host(0) => !self.ready_slots_auth.is_empty(),
+            Side::Host(uid) => self
+                .ready_slots_auth
+                .iter()
+                .any(|(peer_uid, sides)| *peer_uid == uid || sides.contains(&side)),
+            Side::Container => false,
+        }
+    }
 }
 
 fn collect_machine_facts(
@@ -414,6 +761,22 @@ fn collect_machine_facts(
         .map(str::to_string)
         .unwrap_or_else(|| primary.machine_id());
     let gpu_ids: Vec<String> = slots.iter().map(|g| g.gpu_id.clone()).collect();
+    let gpu_class = crate::protocol::normalize_gpu_class(&primary.gpu_class);
+    let vram_total_bytes = slots
+        .iter()
+        .map(|g| g.vram_total_bytes)
+        .max()
+        .unwrap_or(primary.vram_total_bytes);
+    let ready_slots_auth: Vec<(u32, Vec<Side>)> = slots
+        .iter()
+        .filter(|g| {
+            g.state == ExternalGpuState::Ready
+                && !g.is_observe_only()
+                && g.active_conn().is_some()
+        })
+        .map(|g| (g.peer_uid(), g.authorized_sides.iter().copied().collect()))
+        .collect();
+    let has_ready_job_slot = !ready_slots_auth.is_empty();
     let billing = slots.iter().find_map(|g| g.billing.as_ref());
     let account = billing.map(|b| b.account.clone());
     let spend_summary = match billing {
@@ -440,10 +803,14 @@ fn collect_machine_facts(
         primary_gpu_id: primary.gpu_id.clone(),
         gpu_ids,
         gpu_name: primary.name.clone(),
+        gpu_class,
+        vram_total_bytes,
         slot_count: slots.len(),
         account,
         spend_summary,
         observe_only,
+        has_ready_job_slot,
+        ready_slots_auth,
     })
 }
 
@@ -923,18 +1290,427 @@ fn render_deadline_emergency_message(
     }
 }
 
+fn format_vram_gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    if bytes == 0 {
+        "unknown GiB".into()
+    } else if bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
+fn format_notified_consumers_note(notified_consumers: &[String]) -> String {
+    if notified_consumers.is_empty() {
+        "No consumer threads notified (subscribe backfill workers with `gpu-run idle-notify add`)."
+            .into()
+    } else {
+        let joined = notified_consumers
+            .iter()
+            .map(|tid| format!("T3-{tid}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Notified idle-GPU consumer thread(s): {joined}.")
+    }
+}
+
+/// Formats one of 6 genuinely distinct warn-only idle emergency messages (used when
+/// `idle_timeout_secs = 0` / warn-only mode disables automatic teardown).
+#[allow(clippy::too_many_arguments)]
+fn render_warn_only_idle_emergency_message(
+    variant_idx: usize,
+    emergency_id: &str,
+    facts: &MachineFacts,
+    idle_secs: f64,
+    warn_count: u32,
+    repeat_secs: Option<u64>,
+    notified_consumers: &[String],
+) -> String {
+    let alias = &facts.alias;
+    let prov = &facts.provider;
+    let acct_part = facts
+        .account
+        .as_deref()
+        .map(|a| format!("account {a}"))
+        .unwrap_or_else(|| "unmetered account".into());
+    let hw = format!("{}x {}", facts.slot_count, facts.gpu_name);
+    let spend = &facts.spend_summary;
+    let idle_str = format_duration_compact(idle_secs);
+    let repeat_note = match repeat_secs {
+        Some(r) => format!(
+            "next reminder in {} if still idle",
+            format_duration_compact(r as f64)
+        ),
+        None => "final reminder for this idle episode (repeats disabled)".into(),
+    };
+    let consumer_note = format_notified_consumers_note(notified_consumers);
+    let stop_cmd = format!(
+        "gpu-run rental stop {alias} --reason \"idle done\" (add --force for immediate kill)"
+    );
+    let extend_idle_cmd = format!(
+        "gpu-run rental extend-idle {alias} --secs 300 --reason \"still needed\" (snoozes warn-only alerts up to 600s)"
+    );
+    let extend_dl_cmd = format!(
+        "gpu-run rental extend-deadline {alias} --secs 1800 --reason \"more time needed\""
+    );
+
+    match variant_idx % WARN_ONLY_TEMPLATE_COUNT {
+        0 => format!(
+            "FIRST ACTION: call t3_emergency_ack with emergencyId \"{emergency_id}\" immediately, or T3 will escalate through the Emergency Worker hierarchy up to local NInfer.\n\
+             Warn-only idle alert #{warn_count} on {alias} ({prov}, {acct_part}): {hw}, spend {spend}. Idle for {idle_str}. Auto-teardown is DISABLED (idle_timeout_secs = 0 / warn-only mode); {repeat_note}.\n\
+             {consumer_note}\n\
+             Commands:\n\
+             - Stop rental: {stop_cmd}\n\
+             - Snooze idle alert: {extend_idle_cmd}\n\
+             - Extend deadline: {extend_dl_cmd}"
+        ),
+        1 => format!(
+            "Warm-pool GPU {alias} has sat idle for {idle_str} (warning #{warn_count}; {hw}, {prov}, {acct_part}, {spend}) with auto-teardown DISABLED (warn-only mode, idle_timeout_secs = 0).\n\
+             Mandatory step 1: invoke t3_emergency_ack(emergencyId=\"{emergency_id}\") first so T3 stops escalating up to local NInfer.\n\
+             Repeat cadence: {repeat_note}. {consumer_note}\n\
+             Actions:\n\
+             1) Release machine: {stop_cmd}\n\
+             2) Snooze warning: {extend_idle_cmd}\n\
+             3) Push deadline: {extend_dl_cmd}"
+        ),
+        2 => format!(
+            "[IDLE WARN-ONLY #{warn_count}] {alias} | {prov} ({acct_part}) | {hw} | {spend}\n\
+             Idle: {idle_str} | Auto-teardown: DISABLED (idle_timeout_secs = 0) | {repeat_note}.\n\
+             Required first step: call t3_emergency_ack using emergencyId \"{emergency_id}\" now; skipping ack triggers Emergency Worker escalation up to local NInfer.\n\
+             Consumers: {consumer_note}\n\
+             Remediation: {stop_cmd} | {extend_idle_cmd} | {extend_dl_cmd}"
+        ),
+        3 => format!(
+            "ACTION REQUIRED FOR {alias}: call t3_emergency_ack(emergencyId=\"{emergency_id}\") first, otherwise T3 escalates through the Emergency Worker chain to local NInfer.\n\
+             Metered/external machine {alias} ({hw} on {prov}, {acct_part}, {spend}) is unused for {idle_str} (warn #{warn_count}; auto-teardown disabled in warn-only mode / idle_timeout_secs = 0; {repeat_note}).\n\
+             {consumer_note}\n\
+             Stop: {stop_cmd}\n\
+             Snooze: {extend_idle_cmd}\n\
+             Deadline: {extend_dl_cmd}"
+        ),
+        4 => format!(
+            "Are you still feeding work to {alias}? Reminder #{warn_count}: idle for {idle_str} ({hw}, {prov}, {acct_part}, {spend}). Because auto-teardown is disabled (warn-only mode, idle_timeout_secs = 0), this host will keep running until stopped ({repeat_note}).\n\
+             Before taking action, call t3_emergency_ack with emergencyId \"{emergency_id}\" as your very first tool call to halt Emergency Worker escalation up to local NInfer.\n\
+             {consumer_note}\n\
+             Options: {stop_cmd} ; {extend_idle_cmd} ; {extend_dl_cmd}"
+        ),
+        _ => format!(
+            "Machine: {alias} ({prov}, {acct_part}) | GPUs: {hw} | Spend: {spend}\n\
+             Status: idle {idle_str} (alert #{warn_count}, warn-only mode with idle_timeout_secs = 0 — no automatic teardown; {repeat_note}).\n\
+             Acknowledge immediately by calling t3_emergency_ack with emergencyId \"{emergency_id}\" as your first call, or T3 escalates via Emergency Workers to local NInfer.\n\
+             {consumer_note}\n\
+             Commands:\n\
+             * {stop_cmd}\n\
+             * {extend_idle_cmd}\n\
+             * {extend_dl_cmd}"
+        ),
+    }
+}
+
+enum ConsumerNoticeTier<'a> {
+    Subscription {
+        sub_id: u64,
+        custom_message: Option<&'a str>,
+    },
+    Configured,
+    RecentFallback,
+}
+
+/// Formats an actionable direct T3 notice sent via `send_direct` (never Emergency escalation) to
+/// consumer threads when a job-accepting external GPU sits idle.
+fn render_consumer_idle_notice(
+    facts: &MachineFacts,
+    idle_secs: f64,
+    idle_timeout_secs: Option<u64>,
+    deadline_at: Option<f64>,
+    now_ts: f64,
+    tier: ConsumerNoticeTier<'_>,
+) -> String {
+    let alias = &facts.alias;
+    let prov = &facts.provider;
+    let acct_part = facts
+        .account
+        .as_deref()
+        .map(|a| format!("account {a}"))
+        .unwrap_or_else(|| "unmetered".into());
+    let hw = format!("{}x {}", facts.slot_count, facts.gpu_name);
+    let vram = format_vram_gib(facts.vram_total_bytes);
+    let gpu_class = &facts.gpu_class;
+    let spend = &facts.spend_summary;
+    let idle_str = format_duration_compact(idle_secs);
+
+    let mut lifecycle_parts = Vec::new();
+    match idle_timeout_secs {
+        Some(timeout) => {
+            let rem = (timeout as f64 - idle_secs).max(0.0);
+            lifecycle_parts.push(format!(
+                "auto-teardown in {}",
+                format_duration_compact(rem)
+            ));
+        }
+        None => {
+            lifecycle_parts.push("warn-only mode (auto-teardown disabled)".into());
+        }
+    }
+    if let Some(dl) = deadline_at {
+        let rem = (dl - now_ts).max(0.0);
+        lifecycle_parts.push(format!(
+            "max-runtime remaining {}",
+            format_duration_compact(rem)
+        ));
+    }
+    let lifecycle = lifecycle_parts.join("; ");
+
+    let custom_line = match tier {
+        ConsumerNoticeTier::Subscription {
+            custom_message: Some(msg),
+            ..
+        } if !msg.trim().is_empty() => format!("\nNote: {}", msg.trim()),
+        _ => String::new(),
+    };
+
+    let footer = match tier {
+        ConsumerNoticeTier::Subscription { sub_id, .. } => {
+            format!("Unsubscribe: `gpu-run idle-notify remove {sub_id}`.")
+        }
+        ConsumerNoticeTier::Configured => {
+            format!("Configured via provider idle_notify_agents for {alias}.")
+        }
+        ConsumerNoticeTier::RecentFallback => {
+            format!(
+                "Automatic recent-consumer notice for `{gpu_class}`; customize filters or subscribe explicitly with `gpu-run idle-notify add`."
+            )
+        }
+    };
+
+    format!(
+        "gpu-switch idle GPU available: {alias} ({prov}, {acct_part}) — {hw} ({vram}, class `{gpu_class}`), {spend}, idle {idle_str} ({lifecycle}).{custom_line}\n\
+         Submit work with `--allow-external --opsec` (or `--idle-only` for backfill, e.g. `--gpu-class {gpu_class}`).\n\
+         {footer}"
+    )
+}
+
+fn slot_matches_idle_sub(g: &ExternalGpu, sub: &crate::switch::durable::IdleNotifySub) -> bool {
+    if g.state != ExternalGpuState::Ready || g.is_observe_only() || g.active_conn().is_none() {
+        return false;
+    }
+    let authorized = match sub.side {
+        Side::Host(0) => true,
+        Side::Host(uid) => g.peer_uid() == uid || g.authorized_sides.contains(&sub.side),
+        Side::Container => false,
+    };
+    if !authorized {
+        return false;
+    }
+    if !sub.providers.is_empty()
+        && !sub
+            .providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&g.provider))
+    {
+        return false;
+    }
+    if !sub.gpu_classes.is_empty() {
+        let cls = crate::protocol::normalize_gpu_class(&g.gpu_class);
+        if !sub
+            .gpu_classes
+            .iter()
+            .any(|c| crate::protocol::normalize_gpu_class(c) == cls)
+        {
+            return false;
+        }
+    }
+    if let Some(min_vram) = sub.min_vram_bytes {
+        if g.vram_total_bytes < min_vram {
+            return false;
+        }
+    }
+    true
+}
+
+fn machine_matches_idle_sub(
+    s: &State,
+    provider: &str,
+    instance_id: &str,
+    sub: &crate::switch::durable::IdleNotifySub,
+) -> bool {
+    s.external_gpus
+        .values()
+        .any(|g| g.provider == provider && g.instance_id == instance_id && slot_matches_idle_sub(g, sub))
+}
+
+fn record_episode_consumer_notified(gov: &mut MachineGovernance, tid: &str) {
+    if !gov.idle_episode_consumer_notified.iter().any(|x| x == tid) {
+        gov.idle_episode_consumer_notified.push(tid.to_string());
+    }
+}
+
+/// Dispatches Tier B (`gov.idle_notify_agents`) or Tier C (recent-consumer fallback) direct T3
+/// notices when an owner idle warning fires on a job-accepting machine.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tier_b_or_c_consumers(
+    d: &Daemon,
+    gov: &mut MachineGovernance,
+    facts: &MachineFacts,
+    idle_secs: f64,
+    idle_timeout_secs: Option<u64>,
+    now_ts: f64,
+    cooldown_secs: f64,
+    any_tier_a_matched_machine: bool,
+    class_recent_consumers: &[RecentConsumer],
+    notified_this_tick: &mut HashSet<String>,
+) -> bool {
+    if !facts.has_ready_job_slot {
+        return false;
+    }
+    let owner_tid = gov
+        .owner_agent_id
+        .as_deref()
+        .and_then(normalized_raw_tid);
+    let prune_horizon = RECENT_CONSUMER_TTL_SECS.max(cooldown_secs);
+    gov.consumer_last_notified
+        .retain(|_, ts| ts.is_finite() && (now_ts - *ts) <= prune_horizon);
+
+    let mut dirty = false;
+    if !gov.idle_notify_agents.is_empty() {
+        let targets: Vec<String> = gov
+            .idle_notify_agents
+            .iter()
+            .filter_map(|raw| normalized_raw_tid(raw))
+            .collect();
+        for tid in targets {
+            if owner_tid.as_deref() == Some(tid.as_str()) {
+                continue;
+            }
+            if notified_this_tick.contains(&tid) {
+                continue;
+            }
+            if gov
+                .consumer_last_notified
+                .get(&tid)
+                .is_some_and(|&prev| prev.is_finite() && now_ts - prev < cooldown_secs)
+            {
+                continue;
+            }
+            let msg = render_consumer_idle_notice(
+                facts,
+                idle_secs,
+                idle_timeout_secs,
+                gov.deadline_at,
+                now_ts,
+                ConsumerNoticeTier::Configured,
+            );
+            let req_id = format!(
+                "gpu-switch:idle-notify:tier-b:{}:{}:{}",
+                facts.alias, tid, now_ts as u64
+            );
+            d.t3.send_direct(&tid, req_id, msg);
+            gov.consumer_last_notified.insert(tid.clone(), now_ts);
+            record_episode_consumer_notified(gov, &tid);
+            notified_this_tick.insert(tid);
+            dirty = true;
+        }
+    } else if !any_tier_a_matched_machine
+        && !gov.tier_a_notified_this_episode
+        && gov.metered_or_untrusted
+    {
+        let tier_c_cooldown = cooldown_secs.max(DEFAULT_IDLE_WARN_REPEAT_SECS as f64);
+        let mut selected: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let candidates = gov
+            .recent_consumer_agents
+            .iter()
+            .chain(class_recent_consumers.iter());
+        for c in candidates {
+            if selected.len() >= MAX_FALLBACK_RECENT_CONSUMERS {
+                break;
+            }
+            if !c.last_seen.is_finite() || (now_ts - c.last_seen) > RECENT_CONSUMER_TTL_SECS {
+                continue;
+            }
+            if !facts.side_authorized_for_ready_slot(c.side) {
+                continue;
+            }
+            let Some(raw_tid) = normalized_raw_tid(&c.thread_id) else {
+                continue;
+            };
+            let resolved_tid = match d.t3.cached_title(Some(&format!("T3-{raw_tid}"))) {
+                Some(info) if info.is_subagent => {
+                    let Some(parent_tid) = info
+                        .parent
+                        .as_ref()
+                        .and_then(|p| normalized_raw_tid(&p.thread_id))
+                    else {
+                        continue;
+                    };
+                    if parent_tid.starts_with("thread:delegated-task:") {
+                        continue;
+                    }
+                    parent_tid
+                }
+                _ => {
+                    if raw_tid.starts_with("thread:delegated-task:") {
+                        continue;
+                    }
+                    raw_tid
+                }
+            };
+            if owner_tid.as_deref() == Some(resolved_tid.as_str()) {
+                continue;
+            }
+            if notified_this_tick.contains(&resolved_tid) || !seen.insert(resolved_tid.clone()) {
+                continue;
+            }
+            if gov
+                .consumer_last_notified
+                .get(&resolved_tid)
+                .is_some_and(|&prev| prev.is_finite() && now_ts - prev < tier_c_cooldown)
+            {
+                continue;
+            }
+            selected.push(resolved_tid);
+        }
+        for tid in selected {
+            let msg = render_consumer_idle_notice(
+                facts,
+                idle_secs,
+                idle_timeout_secs,
+                gov.deadline_at,
+                now_ts,
+                ConsumerNoticeTier::RecentFallback,
+            );
+            let req_id = format!(
+                "gpu-switch:idle-notify:tier-c:{}:{}:{}",
+                facts.alias, tid, now_ts as u64
+            );
+            d.t3.send_direct(&tid, req_id, msg);
+            gov.consumer_last_notified.insert(tid.clone(), now_ts);
+            record_episode_consumer_notified(gov, &tid);
+            notified_this_tick.insert(tid);
+            dirty = true;
+        }
+    }
+    dirty
+}
+
 /// Evaluates all active external GPU machines against idle and max-runtime governance policies.
 /// Called on every `daemon::reconcile` tick.
 pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
+    let mut dirty = prune_recent_external_consumers(&mut s.recent_external_consumers, now_ts);
     ensure_entries_for_active_machines(s);
     if s.rental_gov.is_empty() {
+        if dirty {
+            d.keep();
+        }
         return;
     }
 
+    let restart_draining = s.restart_drain.is_some();
     let keys: Vec<(String, String)> = s.rental_gov.keys().cloned().collect();
     let mut releases_to_emit: Vec<(String, String, ReleaseReason, String, bool, Option<u64>)> =
         Vec::new();
-    let mut dirty = false;
+    let mut durable_dirty = false;
 
     for (provider, instance_id) in keys {
         let (has_ready, all_draining_or_unhealthy) = {
@@ -974,174 +1750,314 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
         let Some(facts) = facts_snapshot else {
             continue;
         };
+        let class_recent_consumers: Vec<RecentConsumer> = s
+            .recent_external_consumers
+            .get(&facts.gpu_class)
+            .cloned()
+            .unwrap_or_default();
+        let matching_sub_indices: Vec<usize> = s
+            .durable
+            .idle_subs
+            .iter()
+            .enumerate()
+            .filter(|(_, sub)| machine_matches_idle_sub(s, &provider, &instance_id, sub))
+            .map(|(idx, _)| idx)
+            .collect();
+        let any_tier_a_matched_machine = !matching_sub_indices.is_empty();
 
+        // Phase 1: Update machine idle/busy tracking and extension integration.
+        let (ready_and_idle, idle_since_snap, is_snoozed, idle_timeout_snap, deadline_at_snap) = {
+            let gov = s
+                .rental_gov
+                .get_mut(&(provider.clone(), instance_id.clone()))
+                .expect("checked");
+
+            if prune_recent_consumer_list(&mut gov.recent_consumer_agents, now_ts) {
+                dirty = true;
+            }
+
+            if has_ready && !gov.ready_observed {
+                gov.ready_observed = true;
+                dirty = true;
+            }
+
+            let prev_ts = gov.last_tick_ts.unwrap_or(now_ts);
+            gov.last_tick_ts = Some(now_ts);
+
+            // Integrate busy vs idle seconds inside any active manual idle extension window.
+            if let (Some(win_start), Some(win_end)) = (gov.ext_window_start, gov.idle_extended_until)
+            {
+                let seg_start = prev_ts.max(win_start);
+                let seg_end = now_ts.min(win_end);
+                let seg_dt = (seg_end - seg_start).max(0.0);
+                if seg_dt > 0.0 {
+                    if is_busy {
+                        gov.ext_window_busy_secs += seg_dt;
+                    } else {
+                        gov.ext_window_idle_secs += seg_dt;
+                    }
+                }
+            }
+
+            if gov.ready_observed && !all_draining_or_unhealthy {
+                if is_busy {
+                    if gov.idle_since.is_some()
+                        || gov.idle_warned
+                        || gov.idle_release_sent
+                        || gov.post_ext_release_at.is_some()
+                        || gov.last_idle_warn_at.is_some()
+                        || gov.idle_warn_count > 0
+                        || !gov.idle_episode_consumer_notified.is_empty()
+                        || gov.tier_a_notified_this_episode
+                    {
+                        gov.idle_since = None;
+                        gov.idle_warned = false;
+                        gov.idle_release_sent = false;
+                        gov.post_ext_release_at = None;
+                        gov.last_idle_warn_at = None;
+                        gov.idle_warn_count = 0;
+                        gov.idle_episode_consumer_notified.clear();
+                        gov.tier_a_notified_this_episode = false;
+                        dirty = true;
+                    }
+                    if gov
+                        .idle_extended_until
+                        .is_some_and(|until| now_ts >= until)
+                    {
+                        gov.idle_extended_until = None;
+                        gov.ext_window_start = None;
+                        gov.ext_window_secs = 0.0;
+                        gov.ext_window_busy_secs = 0.0;
+                        gov.ext_window_idle_secs = 0.0;
+                        gov.ext_realerted = false;
+                        dirty = true;
+                    }
+                } else {
+                    if gov.idle_since.is_none() {
+                        gov.idle_since = Some(now_ts);
+                        gov.idle_warned = false;
+                        gov.idle_release_sent = false;
+                        gov.last_idle_warn_at = None;
+                        gov.idle_warn_count = 0;
+                        gov.idle_episode_consumer_notified.clear();
+                        gov.tier_a_notified_this_episode = false;
+                        dirty = true;
+                    }
+                    // In warn-only mode (`idle_timeout_secs` disabled), `idle_extended_until` acts
+                    // purely as a snooze window; clear it cleanly on expiry without auto-release.
+                    if gov.idle_timeout_secs.filter(|&t| t > 0).is_none()
+                        && gov
+                            .idle_extended_until
+                            .is_some_and(|ext_until| now_ts >= ext_until)
+                    {
+                        gov.idle_extended_until = None;
+                        gov.ext_window_start = None;
+                        gov.ext_window_secs = 0.0;
+                        gov.ext_window_busy_secs = 0.0;
+                        gov.ext_window_idle_secs = 0.0;
+                        gov.ext_realerted = false;
+                        gov.post_ext_release_at = None;
+                        dirty = true;
+                    }
+                }
+            }
+
+            (
+                gov.ready_observed && !all_draining_or_unhealthy && !is_busy,
+                gov.idle_since,
+                gov.idle_extended_until.is_some(),
+                gov.idle_timeout_secs.filter(|&t| t > 0),
+                gov.deadline_at,
+            )
+        };
+
+        // Phase 2: Tier A durable consumer idle-availability subscriptions (`s.durable.idle_subs`).
+        let mut notified_this_tick: HashSet<String> = HashSet::new();
+        let mut tier_a_notified_list: Vec<String> = Vec::new();
+        if ready_and_idle && facts.has_ready_job_slot && !is_snoozed && !restart_draining {
+            let idle_secs = (now_ts - idle_since_snap.unwrap_or(now_ts)).max(0.0);
+            let mkey = crate::switch::durable::IdleNotifySub::machine_key(&provider, &instance_id);
+            for sub_idx in matching_sub_indices {
+                let sub = &mut s.durable.idle_subs[sub_idx];
+                let min_idle_secs = sub.min_idle_secs.max(1);
+                let cooldown_secs = sub.cooldown_secs.max(1);
+                if idle_secs < min_idle_secs as f64 {
+                    continue;
+                }
+                if sub
+                    .last_notified_by_machine
+                    .get(&mkey)
+                    .is_some_and(|&prev| prev.is_finite() && now_ts - prev < cooldown_secs as f64)
+                {
+                    continue;
+                }
+                if notified_this_tick.insert(sub.thread_id.clone()) {
+                    let msg = render_consumer_idle_notice(
+                        &facts,
+                        idle_secs,
+                        idle_timeout_snap,
+                        deadline_at_snap,
+                        now_ts,
+                        ConsumerNoticeTier::Subscription {
+                            sub_id: sub.sub_id,
+                            custom_message: sub.message.as_deref(),
+                        },
+                    );
+                    let req_id = format!(
+                        "gpu-switch:idle-notify:sub{}:{}:{}",
+                        sub.sub_id, facts.alias, now_ts as u64
+                    );
+                    d.t3.send_direct(&sub.thread_id, req_id, msg);
+                    tier_a_notified_list.push(sub.thread_id.clone());
+                }
+                sub.last_notified_by_machine.insert(mkey.clone(), now_ts);
+                sub.prune_stale_history(now_ts);
+                durable_dirty = true;
+            }
+        }
+
+        // Phase 3: Owner idle governance (auto-teardown OR warn-only) + Tier B/C consumer routing + deadline.
         let gov = s
             .rental_gov
             .get_mut(&(provider.clone(), instance_id.clone()))
             .expect("checked");
 
-        if has_ready && !gov.ready_observed {
-            gov.ready_observed = true;
+        if !tier_a_notified_list.is_empty() {
+            gov.tier_a_notified_this_episode = true;
+            for tid in &tier_a_notified_list {
+                record_episode_consumer_notified(gov, tid);
+                gov.consumer_last_notified.insert(tid.clone(), now_ts);
+            }
             dirty = true;
         }
 
-        let prev_ts = gov.last_tick_ts.unwrap_or(now_ts);
-        gov.last_tick_ts = Some(now_ts);
+        if ready_and_idle {
+            if let Some(idle_timeout) = gov.idle_timeout_secs.filter(|&t| t > 0) {
+                // ---- Auto-teardown mode ----
+                let post_ext_grace = gov
+                    .effective_idle_warn_secs()
+                    .unwrap_or_else(|| DEFAULT_IDLE_WARN_SECS.min(idle_timeout / 2))
+                    .min(120);
 
-        // Integrate busy vs idle seconds inside any active manual idle extension window.
-        if let (Some(win_start), Some(win_end)) = (gov.ext_window_start, gov.idle_extended_until) {
-            let seg_start = prev_ts.max(win_start);
-            let seg_end = now_ts.min(win_end);
-            let seg_dt = (seg_end - seg_start).max(0.0);
-            if seg_dt > 0.0 {
-                if is_busy {
-                    gov.ext_window_busy_secs += seg_dt;
-                } else {
-                    gov.ext_window_idle_secs += seg_dt;
-                }
-            }
-        }
+                if let Some(ext_until) = gov.idle_extended_until {
+                    let ext_start = gov
+                        .ext_window_start
+                        .unwrap_or(ext_until - gov.ext_window_secs);
+                    let elapsed_in_ext = (now_ts - ext_start).max(0.0);
+                    let reached_80_pct = gov.ext_window_secs > 0.0
+                        && elapsed_in_ext >= gov.ext_window_secs * 0.8;
+                    let expired = now_ts >= ext_until;
 
-        // ---- Idle governance (only once at least one slot reached Ready and machine is not already draining/unhealthy) ----
-        if gov.ready_observed && !all_draining_or_unhealthy {
-            if is_busy {
-                if gov.idle_since.is_some()
-                    || gov.idle_warned
-                    || gov.idle_release_sent
-                    || gov.post_ext_release_at.is_some()
-                {
-                    gov.idle_since = None;
-                    gov.idle_warned = false;
-                    gov.idle_release_sent = false;
-                    gov.post_ext_release_at = None;
-                    dirty = true;
-                }
-                if gov
-                    .idle_extended_until
-                    .is_some_and(|until| now_ts >= until)
-                {
-                    gov.idle_extended_until = None;
-                    gov.ext_window_start = None;
-                    gov.ext_window_secs = 0.0;
-                    gov.ext_window_busy_secs = 0.0;
-                    gov.ext_window_idle_secs = 0.0;
-                    gov.ext_realerted = false;
-                    dirty = true;
-                }
-            } else {
-                if gov.idle_since.is_none() {
-                    gov.idle_since = Some(now_ts);
-                    gov.idle_warned = false;
-                    gov.idle_release_sent = false;
-                    dirty = true;
-                }
-
-                if let Some(idle_timeout) = gov.idle_timeout_secs.filter(|&t| t > 0) {
-                    let effective_warn = gov
-                        .effective_idle_warn_secs()
-                        .unwrap_or_else(|| DEFAULT_IDLE_WARN_SECS.min(idle_timeout / 2));
-
-                    if let Some(ext_until) = gov.idle_extended_until {
-                        let ext_start = gov
-                            .ext_window_start
-                            .unwrap_or(ext_until - gov.ext_window_secs);
-                        let elapsed_in_ext = (now_ts - ext_start).max(0.0);
-                        let reached_80_pct = gov.ext_window_secs > 0.0
-                            && elapsed_in_ext >= gov.ext_window_secs * 0.8;
-                        let expired = now_ts >= ext_until;
-
-                        if !gov.ext_realerted
-                            && (reached_80_pct || expired)
-                            && gov.ext_window_idle_secs > gov.ext_window_busy_secs
-                        {
-                            let tracked =
-                                (gov.ext_window_idle_secs + gov.ext_window_busy_secs).max(1e-6);
-                            let idle_pct = ((gov.ext_window_idle_secs / tracked) * 100.0)
-                                .round()
-                                .clamp(0.0, 100.0) as u32;
-                            let ext_secs_u64 = gov.ext_window_secs.round().max(1.0) as u64;
-                            let summary = format!(
-                                "idle {idle_pct}% of the last {ext_secs_u64}s extension"
+                    if !gov.ext_realerted
+                        && (reached_80_pct || expired)
+                        && gov.ext_window_idle_secs > gov.ext_window_busy_secs
+                    {
+                        let tracked =
+                            (gov.ext_window_idle_secs + gov.ext_window_busy_secs).max(1e-6);
+                        let idle_pct = ((gov.ext_window_idle_secs / tracked) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u32;
+                        let ext_secs_u64 = gov.ext_window_secs.round().max(1.0) as u64;
+                        let summary =
+                            format!("idle {idle_pct}% of the last {ext_secs_u64}s extension");
+                        let release_at = ext_until + (post_ext_grace as f64);
+                        gov.ext_realerted = true;
+                        gov.idle_warned = true;
+                        gov.last_idle_warn_at = Some(now_ts);
+                        gov.post_ext_release_at = Some(release_at);
+                        gov.emergency_seq = gov.emergency_seq.saturating_add(1);
+                        let variant = gov.message_variant_idx;
+                        gov.message_variant_idx = gov.message_variant_idx.wrapping_add(1);
+                        let emergency_id = format!(
+                            "gpu-switch:rental-idle:{}:{}",
+                            facts.alias, gov.emergency_seq
+                        );
+                        let idle_secs = (now_ts - gov.idle_since.unwrap_or(now_ts)).max(0.0);
+                        let remaining = (release_at - now_ts).max(0.0);
+                        let msg = render_idle_emergency_message(
+                            variant,
+                            &emergency_id,
+                            &facts,
+                            idle_secs,
+                            remaining,
+                            Some(&summary),
+                        );
+                        if let Some(owner) = gov.owner_agent_id.as_deref() {
+                            d.t3.send_emergency(
+                                owner,
+                                emergency_id,
+                                "rental_idle_extension".into(),
+                                msg,
+                                DEFAULT_ACK_TIMEOUT_SECS,
+                                build_emergency_metadata(&facts),
                             );
-                            let release_at = ext_until + (effective_warn.min(120) as f64);
-                            gov.ext_realerted = true;
-                            gov.idle_warned = true;
-                            gov.post_ext_release_at = Some(release_at);
-                            gov.emergency_seq = gov.emergency_seq.saturating_add(1);
-                            let variant = gov.message_variant_idx;
-                            gov.message_variant_idx =
-                                gov.message_variant_idx.wrapping_add(1);
-                            let emergency_id = format!(
-                                "gpu-switch:rental-idle:{}:{}",
-                                facts.alias, gov.emergency_seq
-                            );
-                            let idle_secs =
-                                (now_ts - gov.idle_since.unwrap_or(now_ts)).max(0.0);
-                            let remaining = (release_at - now_ts).max(0.0);
-                            let msg = render_idle_emergency_message(
-                                variant,
-                                &emergency_id,
-                                &facts,
-                                idle_secs,
-                                remaining,
-                                Some(&summary),
-                            );
-                            if let Some(owner) = gov.owner_agent_id.as_deref() {
-                                d.t3.send_emergency(
-                                    owner,
-                                    emergency_id,
-                                    "rental_idle_extension".into(),
-                                    msg,
-                                    DEFAULT_ACK_TIMEOUT_SECS,
-                                    build_emergency_metadata(&facts),
-                                );
-                            }
-                            dirty = true;
-                        } else if expired && !gov.ext_realerted {
-                            // Extension finished with <=50% idle (machine was mostly used):
-                            // clear extension state and resume normal idle countdown.
-                            gov.idle_extended_until = None;
-                            gov.ext_window_start = None;
-                            gov.ext_window_secs = 0.0;
-                            gov.ext_window_busy_secs = 0.0;
-                            gov.ext_window_idle_secs = 0.0;
-                            gov.post_ext_release_at = None;
-                            dirty = true;
                         }
-
-                        if let Some(release_at) = gov.post_ext_release_at {
-                            if !gov.idle_release_sent && now_ts >= release_at {
-                                gov.idle_release_sent = true;
-                                let idle_secs =
-                                    (now_ts - gov.idle_since.unwrap_or(now_ts)).max(0.0);
-                                releases_to_emit.push((
-                                    provider.clone(),
-                                    instance_id.clone(),
-                                    ReleaseReason::IdleTimeout,
-                                    format!(
-                                        "idle timeout exceeded after extension ({} idle)",
-                                        format_duration_compact(idle_secs)
-                                    ),
-                                    true,
-                                    Some(0),
-                                ));
-                                dirty = true;
-                            }
-                        }
+                        dirty = true;
+                    } else if expired && !gov.ext_realerted {
+                        // Extension finished with <=50% idle (machine was mostly used):
+                        // clear extension state and resume normal idle countdown.
+                        gov.idle_extended_until = None;
+                        gov.ext_window_start = None;
+                        gov.ext_window_secs = 0.0;
+                        gov.ext_window_busy_secs = 0.0;
+                        gov.ext_window_idle_secs = 0.0;
+                        gov.post_ext_release_at = None;
+                        dirty = true;
                     }
 
-                    // Normal (non-extended) idle warning & auto-release.
-                    if gov.idle_extended_until.is_none() {
-                        let idle_since = gov.idle_since.unwrap_or(now_ts);
-                        let idle_secs = (now_ts - idle_since).max(0.0);
-                        let release_at = idle_since + idle_timeout as f64;
+                    if let Some(release_at) = gov.post_ext_release_at {
+                        if !gov.idle_release_sent && now_ts >= release_at {
+                            gov.idle_release_sent = true;
+                            let idle_secs = (now_ts - gov.idle_since.unwrap_or(now_ts)).max(0.0);
+                            releases_to_emit.push((
+                                provider.clone(),
+                                instance_id.clone(),
+                                ReleaseReason::IdleTimeout,
+                                format!(
+                                    "idle timeout exceeded after extension ({} idle)",
+                                    format_duration_compact(idle_secs)
+                                ),
+                                true,
+                                Some(0),
+                            ));
+                            dirty = true;
+                        }
+                    }
+                }
 
+                // Normal (non-extended) idle warning & auto-release.
+                if gov.idle_extended_until.is_none() {
+                    let idle_since = gov.idle_since.unwrap_or(now_ts);
+                    let idle_secs = (now_ts - idle_since).max(0.0);
+                    let release_at = idle_since + idle_timeout as f64;
+
+                    if let Some(effective_warn) = gov.effective_idle_warn_secs() {
                         if !gov.idle_warned && idle_secs >= effective_warn as f64 {
+                            let cooldown = gov
+                                .effective_idle_warn_repeat_secs()
+                                .unwrap_or(DEFAULT_IDLE_WARN_REPEAT_SECS)
+                                as f64;
+                            if !restart_draining
+                                && dispatch_tier_b_or_c_consumers(
+                                    d,
+                                    gov,
+                                    &facts,
+                                    idle_secs,
+                                    Some(idle_timeout),
+                                    now_ts,
+                                    cooldown,
+                                    any_tier_a_matched_machine,
+                                    &class_recent_consumers,
+                                    &mut notified_this_tick,
+                                )
+                            {
+                                dirty = true;
+                            }
                             gov.idle_warned = true;
+                            gov.last_idle_warn_at = Some(now_ts);
                             gov.emergency_seq = gov.emergency_seq.saturating_add(1);
                             let variant = gov.message_variant_idx;
-                            gov.message_variant_idx =
-                                gov.message_variant_idx.wrapping_add(1);
+                            gov.message_variant_idx = gov.message_variant_idx.wrapping_add(1);
                             let emergency_id = format!(
                                 "gpu-switch:rental-idle:{}:{}",
                                 facts.alias, gov.emergency_seq
@@ -1167,23 +2083,87 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
                             }
                             dirty = true;
                         }
+                    }
 
-                        if !gov.idle_release_sent && now_ts >= release_at {
-                            gov.idle_release_sent = true;
-                            releases_to_emit.push((
-                                provider.clone(),
-                                instance_id.clone(),
-                                ReleaseReason::IdleTimeout,
-                                format!(
-                                    "machine idle for {} (limit {}s)",
-                                    format_duration_compact(idle_secs),
-                                    idle_timeout
-                                ),
-                                true,
-                                Some(0),
-                            ));
+                    if !gov.idle_release_sent && now_ts >= release_at {
+                        gov.idle_release_sent = true;
+                        releases_to_emit.push((
+                            provider.clone(),
+                            instance_id.clone(),
+                            ReleaseReason::IdleTimeout,
+                            format!(
+                                "machine idle for {} (limit {}s)",
+                                format_duration_compact(idle_secs),
+                                idle_timeout
+                            ),
+                            true,
+                            Some(0),
+                        ));
+                        dirty = true;
+                    }
+                }
+            } else if gov.idle_extended_until.is_none() {
+                // ---- Warn-only mode (`idle_timeout_secs` disabled; never emits ReleaseReason::IdleTimeout) ----
+                if let Some(warn_secs) = gov.effective_idle_warn_secs() {
+                    let idle_since = gov.idle_since.unwrap_or(now_ts);
+                    let idle_secs = (now_ts - idle_since).max(0.0);
+                    let repeat_secs = gov.effective_idle_warn_repeat_secs();
+                    let first_due = (!gov.idle_warned || gov.last_idle_warn_at.is_none())
+                        && idle_secs >= warn_secs as f64;
+                    let repeat_due = gov.idle_warned
+                        && repeat_secs.is_some_and(|rep| {
+                            gov.last_idle_warn_at
+                                .is_some_and(|last| now_ts - last >= rep as f64)
+                        });
+                    if first_due || repeat_due {
+                        let cooldown =
+                            repeat_secs.unwrap_or(DEFAULT_IDLE_WARN_REPEAT_SECS) as f64;
+                        if !restart_draining
+                            && dispatch_tier_b_or_c_consumers(
+                                d,
+                                gov,
+                                &facts,
+                                idle_secs,
+                                None,
+                                now_ts,
+                                cooldown,
+                                any_tier_a_matched_machine,
+                                &class_recent_consumers,
+                                &mut notified_this_tick,
+                            )
+                        {
                             dirty = true;
                         }
+                        gov.idle_warned = true;
+                        gov.last_idle_warn_at = Some(now_ts);
+                        gov.idle_warn_count = gov.idle_warn_count.saturating_add(1);
+                        gov.emergency_seq = gov.emergency_seq.saturating_add(1);
+                        let variant = gov.message_variant_idx;
+                        gov.message_variant_idx = gov.message_variant_idx.wrapping_add(1);
+                        let emergency_id = format!(
+                            "gpu-switch:rental-idle-warn:{}:{}",
+                            facts.alias, gov.emergency_seq
+                        );
+                        let msg = render_warn_only_idle_emergency_message(
+                            variant,
+                            &emergency_id,
+                            &facts,
+                            idle_secs,
+                            gov.idle_warn_count,
+                            repeat_secs,
+                            &gov.idle_episode_consumer_notified,
+                        );
+                        if let Some(owner) = gov.owner_agent_id.as_deref() {
+                            d.t3.send_emergency(
+                                owner,
+                                emergency_id,
+                                "rental_idle_warn".into(),
+                                msg,
+                                DEFAULT_ACK_TIMEOUT_SECS,
+                                build_emergency_metadata(&facts),
+                            );
+                        }
+                        dirty = true;
                     }
                 }
             }
@@ -1267,6 +2247,9 @@ pub fn tick(d: &Daemon, s: &mut State, now_ts: f64) {
             true,
         );
     }
+    if durable_dirty {
+        super::durable::save_durable(d, s);
+    }
     if dirty {
         d.keep();
     }
@@ -1283,32 +2266,81 @@ pub fn next_deadline(s: &State, now_ts: f64) -> Option<Duration> {
     };
 
     for gov in s.rental_gov.values() {
-        if let Some(idle_timeout) = gov.idle_timeout_secs.filter(|&t| t > 0) {
+        let machine_active = s.external_gpus.values().any(|g| {
+            g.provider == gov.provider
+                && g.instance_id == gov.instance_id
+                && !matches!(
+                    g.state,
+                    ExternalGpuState::Draining | ExternalGpuState::Unhealthy
+                )
+        });
+
+        if machine_active && gov.ready_observed {
             if let Some(idle_since) = gov.idle_since {
-                let effective_warn = gov
-                    .effective_idle_warn_secs()
-                    .unwrap_or_else(|| DEFAULT_IDLE_WARN_SECS.min(idle_timeout / 2));
-                if let Some(ext_until) = gov.idle_extended_until {
-                    if !gov.ext_realerted {
-                        let ext_start = gov
-                            .ext_window_start
-                            .unwrap_or(ext_until - gov.ext_window_secs);
-                        if gov.ext_window_secs > 0.0 {
-                            consider(ext_start + gov.ext_window_secs * 0.8);
+                if let Some(idle_timeout) = gov.idle_timeout_secs.filter(|&t| t > 0) {
+                    if let Some(ext_until) = gov.idle_extended_until {
+                        if !gov.ext_realerted {
+                            let ext_start = gov
+                                .ext_window_start
+                                .unwrap_or(ext_until - gov.ext_window_secs);
+                            if gov.ext_window_secs > 0.0 {
+                                consider(ext_start + gov.ext_window_secs * 0.8);
+                            }
+                            consider(ext_until);
                         }
-                        consider(ext_until);
-                    }
-                    if let Some(release_at) = gov.post_ext_release_at {
+                        if let Some(release_at) = gov.post_ext_release_at {
+                            if !gov.idle_release_sent {
+                                consider(release_at);
+                            }
+                        }
+                    } else {
+                        if !gov.idle_warned {
+                            if let Some(effective_warn) = gov.effective_idle_warn_secs() {
+                                consider(idle_since + effective_warn as f64);
+                            }
+                        }
                         if !gov.idle_release_sent {
-                            consider(release_at);
+                            consider(idle_since + idle_timeout as f64);
                         }
                     }
                 } else {
-                    if !gov.idle_warned {
-                        consider(idle_since + effective_warn as f64);
+                    // Warn-only mode (`idle_timeout_secs` disabled).
+                    if let Some(ext_until) = gov.idle_extended_until {
+                        consider(ext_until);
+                    } else if let Some(warn_secs) = gov.effective_idle_warn_secs() {
+                        if !gov.idle_warned || gov.last_idle_warn_at.is_none() {
+                            consider(idle_since + warn_secs as f64);
+                        } else if let (Some(repeat_secs), Some(last_warn)) =
+                            (gov.effective_idle_warn_repeat_secs(), gov.last_idle_warn_at)
+                        {
+                            consider(last_warn + repeat_secs as f64);
+                        }
                     }
-                    if !gov.idle_release_sent {
-                        consider(idle_since + idle_timeout as f64);
+                }
+
+                // Tier A durable consumer idle-notification subscriptions.
+                if s.restart_drain.is_none() && gov.idle_extended_until.is_none() {
+                    let mkey = crate::switch::durable::IdleNotifySub::machine_key(
+                        &gov.provider,
+                        &gov.instance_id,
+                    );
+                    for sub in &s.durable.idle_subs {
+                        if !machine_matches_idle_sub(s, &gov.provider, &gov.instance_id, sub) {
+                            continue;
+                        }
+                        let min_idle_secs = sub.min_idle_secs.max(1);
+                        let cooldown_secs = sub.cooldown_secs.max(1);
+                        let min_idle_due = idle_since + min_idle_secs as f64;
+                        let due = match sub
+                            .last_notified_by_machine
+                            .get(&mkey)
+                            .copied()
+                            .filter(|t| t.is_finite())
+                        {
+                            Some(last) => min_idle_due.max(last + cooldown_secs as f64),
+                            None => min_idle_due,
+                        };
+                        consider(due);
                     }
                 }
             }
@@ -1329,7 +2361,7 @@ pub fn next_deadline(s: &State, now_ts: f64) -> Option<Duration> {
         }
     }
 
-    earliest.map(|ts| Duration::from_secs_f64((ts - now_ts).max(0.0)))
+    earliest.map(|ts| Duration::try_from_secs_f64((ts - now_ts).max(0.0)).unwrap_or(Duration::MAX))
 }
 
 /// Resolves an active external machine `(provider, instance_id, alias)` by `machine_alias`,
@@ -1626,10 +2658,14 @@ mod tests {
             primary_gpu_id: "nebius-b200-node:0".into(),
             gpu_ids: (0..8).map(|i| format!("nebius-b200-node:{i}")).collect(),
             gpu_name: "NVIDIA B200".into(),
+            gpu_class: "b200".into(),
+            vram_total_bytes: 180u64 << 30,
             slot_count: 8,
             account: Some("nebius-main".into()),
             spend_summary: "12.50 USD @ 64.00 USD/hr".into(),
             observe_only: false,
+            has_ready_job_slot: true,
+            ready_slots_auth: vec![(1000, vec![Side::Host(1000)])],
         };
 
         let mut idle_msgs = HashSet::new();
@@ -3042,10 +4078,19 @@ mod tests {
             deadline_at: Some(4600.0),
             idle_timeout_secs: None,
             idle_warn_secs: None,
+            idle_warn_repeat_secs: None,
+            idle_notify_agents: Vec::new(),
+            metered_or_untrusted: false,
             observe_only: false,
             ready_observed: true,
             idle_since: None,
             idle_warned: false,
+            last_idle_warn_at: None,
+            idle_warn_count: 0,
+            idle_episode_consumer_notified: Vec::new(),
+            tier_a_notified_this_episode: false,
+            consumer_last_notified: BTreeMap::new(),
+            recent_consumer_agents: Vec::new(),
             idle_extended_until: None,
             post_ext_release_at: None,
             extension_count: 0,
@@ -3067,5 +4112,1510 @@ mod tests {
             gov.effective_max_runtime_grace_secs(),
             crate::protocol::MAX_RUNTIME_GRACE_CAP_SECS
         );
+    }
+
+    fn colab_warm_pool_reg(
+        gpu_id: &str,
+        inst: &str,
+        idle_warn: Option<u64>,
+        idle_warn_repeat: Option<u64>,
+        notify_agents: Vec<String>,
+    ) -> ExternalGpuRegistration {
+        ExternalGpuRegistration::untrusted_opsec(
+            gpu_id,
+            "colab",
+            inst,
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": format!("{inst}.colab.internal"), "ordinal": 0}),
+        )
+        .with_owner_agent_id(TEST_OWNER)
+        .with_state(ExternalGpuState::Ready)
+        .with_idle_timeout_secs(Some(0))
+        .with_idle_warn_secs(idle_warn)
+        .with_idle_warn_repeat_secs(idle_warn_repeat)
+        .with_idle_notify_agents(notify_agents)
+        .with_billing(Some(MachineBilling {
+            account: "acc_thesirati97".into(),
+            unit: "CU".into(),
+            cost_per_hour: 10.0,
+            remaining_budget: Some(250.0),
+            spent: Some(42.0),
+        }))
+    }
+
+    fn direct_sent_log(d: &Daemon) -> Vec<(String, String, String)> {
+        let em_ids: HashSet<String> = d
+            .t3
+            .emergency_log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.emergency_id.clone())
+            .collect();
+        d.t3.sent_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, req_id, _)| !em_ids.contains(req_id))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn warn_only_colab_defaults_repeat_rotation_busy_reset_and_extend_idle_snooze() {
+        let facts = MachineFacts {
+            alias: "colab-2".into(),
+            provider: "colab".into(),
+            instance_id: "g4-pro6000".into(),
+            primary_gpu_id: "colab-g4-pro6000:0".into(),
+            gpu_ids: vec!["colab-g4-pro6000:0".into()],
+            gpu_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            gpu_class: "rtx_pro_6000".into(),
+            vram_total_bytes: 96u64 << 30,
+            slot_count: 1,
+            account: Some("acc_thesirati97".into()),
+            spend_summary: "42.00 CU @ 10.00 CU/hr".into(),
+            observe_only: false,
+            has_ready_job_slot: true,
+            ready_slots_auth: vec![(1000, vec![Side::Host(1000)])],
+        };
+        let mut bank = HashSet::new();
+        for idx in 0..WARN_ONLY_TEMPLATE_COUNT {
+            let eid = format!("gpu-switch:rental-idle-warn:colab-2:{}", idx + 1);
+            let msg = render_warn_only_idle_emergency_message(
+                idx,
+                &eid,
+                &facts,
+                305.0,
+                (idx + 1) as u32,
+                Some(1800),
+                &[],
+            );
+            assert!(msg.contains("t3_emergency_ack"), "warn-only {idx}: {msg}");
+            assert!(msg.contains(&eid), "warn-only {idx}: {msg}");
+            assert!(msg.contains("idle_timeout_secs = 0"), "warn-only {idx}: {msg}");
+            assert!(msg.contains("colab-2"), "warn-only {idx}: {msg}");
+            assert!(msg.contains("acc_thesirati97"), "warn-only {idx}: {msg}");
+            assert!(msg.contains("42.00 CU @ 10.00 CU/hr"), "warn-only {idx}: {msg}");
+            assert!(msg.contains(&format!("#{}", idx + 1)), "warn-only {idx}: {msg}");
+            assert!(msg.contains("gpu-run idle-notify add"), "warn-only {idx}: {msg}");
+            assert!(msg.contains("gpu-run rental stop colab-2"), "warn-only {idx}: {msg}");
+            assert!(msg.contains("gpu-run rental extend-idle colab-2"), "warn-only {idx}: {msg}");
+            assert!(
+                msg.contains("gpu-run rental extend-deadline colab-2"),
+                "warn-only {idx}: {msg}"
+            );
+            bank.insert(msg);
+        }
+        assert_eq!(bank.len(), WARN_ONLY_TEMPLATE_COUNT);
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+        let reg = colab_warm_pool_reg("colab-warm:0", "warm-1", None, None, Vec::new());
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            let gov = &s.rental_gov[&("colab".into(), "warm-1".into())];
+            assert_eq!(gov.idle_timeout_secs, None);
+            assert!(gov.metered_or_untrusted);
+            assert_eq!(gov.effective_idle_warn_secs(), Some(DEFAULT_WARN_ONLY_IDLE_SECS));
+            assert_eq!(
+                gov.effective_idle_warn_repeat_secs(),
+                Some(DEFAULT_IDLE_WARN_REPEAT_SECS)
+            );
+        });
+
+        // Start idle at t0; before 300s no alert fires and next_deadline points to t0 + 300.
+        d.with(|s| {
+            tick(&d, s, t0);
+            assert_eq!(next_deadline(s, t0 + 100.0), Some(Duration::from_secs(200)));
+            tick(&d, s, t0 + 299.0);
+        });
+        assert!(d.t3.emergency_log.lock().unwrap().is_empty());
+
+        // At t0 + 300s: first warn-only alert fires with reason="rental_idle_warn" and count #1.
+        d.with(|s| {
+            tick(&d, s, t0 + 300.0);
+            assert_eq!(
+                next_deadline(s, t0 + 300.0),
+                Some(Duration::from_secs(DEFAULT_IDLE_WARN_REPEAT_SECS))
+            );
+        });
+        let first_msg = {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].reason, "rental_idle_warn");
+            assert_eq!(log[0].thread_id, TEST_OWNER_TID);
+            assert!(log[0].message.contains("#1"), "{}", log[0].message);
+            assert!(log[0].message.contains("idle_timeout_secs = 0"));
+            log[0].message.clone()
+        };
+
+        // Before 1800s repeat elapses: silent. At t0 + 2100s (+1800s): 2nd rotating template fires!
+        d.with(|s| {
+            tick(&d, s, t0 + 2099.0);
+            assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 1);
+            tick(&d, s, t0 + 2100.0);
+        });
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].reason, "rental_idle_warn");
+            assert_ne!(log[1].message, first_msg, "repeat alert must rotate template");
+            assert!(log[1].message.contains("#2"), "{}", log[1].message);
+        }
+
+        // Advance 6+ hours idle across multiple repeats: ZERO ReleaseRental events are ever emitted!
+        for step in 1..=6u64 {
+            d.with(|s| tick(&d, s, t0 + 2100.0 + (step * 3600) as f64));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "warn-only mode must NEVER emit ReleaseRental even after hours idle"
+        );
+        d.with(|s| {
+            assert_eq!(s.external_gpus["colab-warm:0"].state, ExternalGpuState::Ready);
+        });
+
+        // Running job resets idle_warned, last_idle_warn_at, idle_warn_count, and episode consumer list.
+        let (job_id, _jrx) = enter(&d, SIDE, opsec_spec(false), false, None);
+        let t_busy = t0 + 30_000.0;
+        d.with(|s| {
+            let j = s.job_mut(SIDE, job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("colab-warm:0".into());
+            tick(&d, s, t_busy);
+            let gov = &s.rental_gov[&("colab".into(), "warm-1".into())];
+            assert_eq!(gov.idle_since, None);
+            assert!(!gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, None);
+            assert_eq!(gov.idle_warn_count, 0);
+            assert!(gov.idle_episode_consumer_notified.is_empty());
+        });
+
+        // Finish job, start fresh idle episode, snooze via extend_idle(300): suppresses warn-only
+        // until snooze expires, then warns cleanly WITHOUT auto-release!
+        let t_idle2 = t_busy + 100.0;
+        let em_before = d.t3.emergency_log.lock().unwrap().len();
+        d.with(|s| {
+            s.job_mut(SIDE, job_id).unwrap().state = JobState::Done;
+            tick(&d, s, t_idle2);
+            extend_idle(&d, s, SIDE, "colab-1", 300, Some("prepping next batch".into()), t_idle2 + 200.0)
+                .unwrap();
+            // Snooze runs until t_idle2 + 500 -> at t_idle2 + 400 (past 300s warn threshold), still snoozed!
+            assert_eq!(next_deadline(s, t_idle2 + 400.0), Some(Duration::from_secs(100)));
+            tick(&d, s, t_idle2 + 400.0);
+        });
+        assert_eq!(
+            d.t3.emergency_log.lock().unwrap().len(),
+            em_before,
+            "extend-idle must snooze warn-only alerts until expiry"
+        );
+        d.with(|s| tick(&d, s, t_idle2 + 500.0));
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), em_before + 1);
+            assert_eq!(log.last().unwrap().reason, "rental_idle_warn");
+            assert!(log.last().unwrap().message.contains("#1"));
+        }
+        assert!(rx.try_recv().is_err(), "extend-idle in warn-only mode must never auto-release");
+    }
+
+    #[test]
+    fn warn_only_explicit_thresholds_warn_once_opt_out_and_trusted_unmetered_silent() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // 1. Explicit warn=60s + repeat=300s.
+        let r_custom = colab_warm_pool_reg("colab-custom:0", "custom-1", Some(60), Some(300), Vec::new());
+        // 2. Warn-once: warn=60s + repeat=Some(0).
+        let r_once = colab_warm_pool_reg("colab-once:0", "once-1", Some(60), Some(0), Vec::new());
+        // 3. Explicit opt-out: idle_warn_secs = Some(0) (even with idle_warn_repeat_secs = Some(900)).
+        let r_optout =
+            colab_warm_pool_reg("colab-optout:0", "optout-1", Some(0), Some(900), Vec::new());
+        // 4. Trusted unmetered host (idle_timeout_secs = None, idle_warn_secs = None): silent by default.
+        let mut r_lan = ExternalGpuRegistration::untrusted_opsec(
+            "lan-box:0",
+            "lan",
+            "box-1",
+            0,
+            "NVIDIA RTX 5090",
+            [12, 0],
+            32u64 << 30,
+            serde_json::json!({"host": "lan-box"}),
+        )
+        .with_owner_agent_id(TEST_OWNER)
+        .with_state(ExternalGpuState::Ready);
+        r_lan.trusted = true;
+        r_lan.billing = None;
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), r_custom).unwrap();
+            register_gpu(&d, s, 1, 1000, tx.clone(), r_once).unwrap();
+            register_gpu(&d, s, 1, 1000, tx.clone(), r_optout).unwrap();
+            register_gpu(&d, s, 1, 1000, tx, r_lan).unwrap();
+
+            assert_eq!(s.external_gpus["colab-custom:0"].view(s, SIDE).idle_warn_secs, Some(60));
+            assert_eq!(
+                s.external_gpus["colab-custom:0"].view(s, SIDE).idle_warn_repeat_secs,
+                Some(300)
+            );
+            assert_eq!(s.external_gpus["colab-once:0"].view(s, SIDE).idle_warn_secs, Some(60));
+            assert_eq!(s.external_gpus["colab-once:0"].view(s, SIDE).idle_warn_repeat_secs, None);
+            assert_eq!(
+                s.external_gpus["colab-optout:0"].view(s, SIDE).idle_warn_secs,
+                None,
+                "idle_warn_secs=Some(0) opt-out must project as None in ExternalGpuView"
+            );
+            assert_eq!(
+                s.external_gpus["colab-optout:0"]
+                    .view(s, SIDE)
+                    .idle_warn_repeat_secs,
+                None,
+                "idle_warn_repeat_secs must project as None when effective_idle_warn_secs() is None"
+            );
+            assert_eq!(s.external_gpus["lan-box:0"].view(s, SIDE).idle_warn_secs, None);
+            assert_eq!(
+                s.external_gpus["lan-box:0"]
+                    .view(s, SIDE)
+                    .idle_warn_repeat_secs,
+                None
+            );
+
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 59.0);
+        });
+        assert!(d.t3.emergency_log.lock().unwrap().is_empty());
+
+        // At +60s: custom-1 and once-1 both fire once; optout-1 and lan-box stay silent.
+        d.with(|s| tick(&d, s, t0 + 60.0));
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            let ids: HashSet<&str> = log
+                .iter()
+                .map(|e| e.metadata["instanceId"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, HashSet::from(["custom-1", "once-1"]));
+        }
+
+        // At +360s (+300s after first warn): ONLY custom-1 repeats; once-1 never repeats!
+        d.with(|s| tick(&d, s, t0 + 360.0));
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].metadata["instanceId"], "custom-1");
+            assert!(log[2].message.contains("#2"));
+        }
+
+        // Even hours later, optout-1, once-1, and lan-box produce zero alerts and zero releases.
+        d.with(|s| tick(&d, s, t0 + 10_000.0));
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 4);
+            assert_eq!(log[3].metadata["instanceId"], "custom-1");
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tier_a_idle_notify_sub_filtering_auth_cooldown_observe_only_and_next_deadline() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // Register a 96 GiB Colab RTX PRO 6000 (owned by uid 1000) and an observe-only slot.
+        let r_colab = colab_warm_pool_reg("colab-sub:0", "sub-1", Some(0), None, Vec::new());
+        let mut r_obs = colab_warm_pool_reg("colab-obs:0", "obs-1", Some(0), None, Vec::new());
+        r_obs.observe_only = true;
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), r_colab).unwrap();
+            register_gpu(&d, s, 1, 1000, tx, r_obs).unwrap();
+
+            // 1. Matching authorized subscriber (uid 1000, colab, rtx_pro_6000, >= 80 GiB, min_idle 120s, cooldown 600s).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-sub-match-1",
+                vec!["colab".into()],
+                vec!["rtx_pro_6000".into()],
+                Some(80u64 << 30),
+                Some(120),
+                Some(600),
+                Some("wake Inkling backfill".into()),
+            )
+            .unwrap();
+            // 2. Provider mismatch (vast only).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-sub-wrong-prov",
+                vec!["vast".into()],
+                vec![],
+                None,
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            // 3. GPU class mismatch (h100 only).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-sub-wrong-class",
+                vec![],
+                vec!["h100".into()],
+                None,
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            // 4. Min VRAM mismatch (120 GiB > 96 GiB).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-sub-high-vram",
+                vec![],
+                vec![],
+                Some(120u64 << 30),
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            // 5. Unauthorized side (uid 2000 cannot receive notices for uid 1000's GPU).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(2000),
+                "T3-sub-unauth-uid",
+                vec![],
+                vec![],
+                None,
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            // 6. Root (Side::Host(0)) IS authorized even when peer_uid == 1000.
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(0),
+                "T3-sub-root",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(180),
+                Some(600),
+                None,
+            )
+            .unwrap();
+
+            // Tick at t0: idle starts; next_deadline must point to min(120s, 180s) = 120s!
+            tick(&d, s, t0);
+            assert_eq!(next_deadline(s, t0 + 20.0), Some(Duration::from_secs(100)));
+            tick(&d, s, t0 + 119.0);
+        });
+        assert!(direct_sent_log(&d).is_empty());
+
+        // At t0 + 120s: ONLY sub-match-1 fires (and ONLY for colab-sub:0, never observe-only colab-obs:0!).
+        d.with(|s| {
+            tick(&d, s, t0 + 120.0);
+            // Next wakeup must be sub-root at t0 + 180s (60s away).
+            assert_eq!(next_deadline(s, t0 + 120.0), Some(Duration::from_secs(60)));
+        });
+        {
+            let sent = direct_sent_log(&d);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "sub-match-1");
+            assert!(sent[0].2.contains("colab-1"));
+            assert!(sent[0].2.contains("96 GiB"));
+            assert!(sent[0].2.contains("rtx_pro_6000"));
+            assert!(sent[0].2.contains("wake Inkling backfill"));
+            assert!(sent[0].2.contains("--allow-external --opsec"));
+            assert!(sent[0].2.contains("gpu-run idle-notify remove 1"));
+            assert!(d.t3.emergency_log.lock().unwrap().is_empty(), "Tier A must never use Emergency");
+        }
+
+        // At t0 + 180s: sub-root fires; sub-match-1 is still on 600s cooldown (next due at t0 + 720s).
+        d.with(|s| {
+            tick(&d, s, t0 + 180.0);
+            assert_eq!(
+                next_deadline(s, t0 + 180.0),
+                Some(Duration::from_secs(540)),
+                "next_deadline must reflect sub-match-1 cooldown expiry at t0 + 720s"
+            );
+            tick(&d, s, t0 + 719.0);
+        });
+        assert_eq!(direct_sent_log(&d).len(), 2);
+
+        // At t0 + 720s: sub-match-1 cooldown elapsed -> notifies again!
+        d.with(|s| tick(&d, s, t0 + 720.0));
+        let sent = direct_sent_log(&d);
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].0, "sub-match-1");
+    }
+
+    #[test]
+    fn tier_b_idle_notify_agents_deduped_against_owner_and_tier_a_via_send_direct() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // Warm-pool machine with Tier B idle_notify_agents containing owner, Tier A thread, and Tier B thread (duplicated).
+        let reg_warn_only = colab_warm_pool_reg(
+            "colab-tierb:0",
+            "tierb-1",
+            Some(120),
+            Some(600),
+            vec![
+                TEST_OWNER.into(),
+                "T3-tier-a-shared".into(),
+                "T3-tier-b-only".into(),
+                "tier-b-only".into(),
+            ],
+        );
+        // Auto-teardown machine with Tier B idle_notify_agents too.
+        let reg_auto = b200_slot(
+            "auto-tierb",
+            0,
+            ExternalGpuState::Ready,
+            Some(300),
+            Some(120),
+            None,
+            Some(t0),
+        )
+        .with_idle_notify_agents(vec![TEST_OWNER.into(), "T3-auto-consumer".into()]);
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_warn_only).unwrap();
+            register_gpu(&d, s, 1, 1000, tx, reg_auto).unwrap();
+            // Tier A subscribes T3-tier-a-shared to colab at 120s (same tick as warn-only fires!).
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-tier-a-shared",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(120),
+                Some(600),
+                None,
+            )
+            .unwrap();
+
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+        });
+
+        let sent = direct_sent_log(&d);
+        let recipients: Vec<&str> = sent.iter().map(|(tid, _, _)| tid.as_str()).collect();
+        // tier-a-shared once (Tier A), tier-b-only once (Tier B on colab), auto-consumer once (Tier B on nebius).
+        // TEST_OWNER must NEVER appear in direct_sent_log!
+        assert_eq!(recipients.len(), 3, "sent={sent:?}");
+        assert!(recipients.contains(&"tier-a-shared"));
+        assert!(recipients.contains(&"tier-b-only"));
+        assert!(recipients.contains(&"auto-consumer"));
+        assert!(!recipients.contains(&TEST_OWNER_TID));
+
+        // Owner emergency alerts fired for both machines, and warn-only owner message lists notified consumers.
+        let ems = d.t3.emergency_log.lock().unwrap();
+        assert_eq!(ems.len(), 2);
+        let warn_em = ems.iter().find(|e| e.reason == "rental_idle_warn").unwrap();
+        assert!(
+            warn_em.message.contains("T3-tier-a-shared") && warn_em.message.contains("T3-tier-b-only"),
+            "warn-only owner alert should summarize notified consumers: {}",
+            warn_em.message
+        );
+        let auto_em = ems.iter().find(|e| e.reason == "rental_idle").unwrap();
+        assert_eq!(auto_em.thread_id, TEST_OWNER_TID);
+    }
+
+    #[test]
+    fn tier_c_recent_consumer_fallback_resolves_subagent_skips_uncached_delegated_survives_rotation_and_suppressed_by_tier_a_or_b() {
+        use crate::switch::t3_notify::{ThreadTitleInfo, ThreadTitleParent};
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // Seed subagent -> parent resolution for one delegated subagent; leave another uncached.
+        d.t3.seed_title(
+            "thread:delegated-task:cached-child",
+            ThreadTitleInfo {
+                thread_id: "thread:delegated-task:cached-child".into(),
+                title: "Child Worker".into(),
+                is_subagent: true,
+                parent: Some(ThreadTitleParent {
+                    thread_id: "parent-inkling".into(),
+                    title: Some("Inkling 2 Mini".into()),
+                }),
+            },
+        );
+
+        let reg1 = colab_warm_pool_reg("colab-rot1:0", "rot-1", Some(120), Some(1800), Vec::new());
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg1).unwrap();
+
+            // Record various admissions:
+            // - owner, I_AM_NOT_AN_AGENT, and Side::Container (ignored)
+            on_external_job_admitted(&d, s, SIDE, "colab-rot1:0", Some(TEST_OWNER), t0 - 10.0);
+            on_external_job_admitted(
+                &d,
+                s,
+                SIDE,
+                "colab-rot1:0",
+                Some("I_AM_NOT_AN_AGENT"),
+                t0 - 9.0,
+            );
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Container,
+                "colab-rot1:0",
+                Some("T3-container-caller"),
+                t0 - 8.5,
+            );
+            // - uncached delegated subagent (must be skipped!)
+            on_external_job_admitted(
+                &d,
+                s,
+                SIDE,
+                "colab-rot1:0",
+                Some("T3-thread:delegated-task:uncached-child"),
+                t0 - 8.0,
+            );
+            // - stale consumer (> 24h old -> ignored at fallback time)
+            on_external_job_admitted(
+                &d,
+                s,
+                SIDE,
+                "colab-rot1:0",
+                Some("T3-stale-consumer"),
+                t0 - 90_000.0,
+            );
+            // - 4 fresh consumers (including cached subagent resolving to `parent-inkling`):
+            //   only top 3 most-recent (`c4`, `c3`, `parent-inkling`) should be notified!
+            on_external_job_admitted(&d, s, SIDE, "colab-rot1:0", Some("T3-c1-oldest"), t0 - 500.0);
+            on_external_job_admitted(
+                &d,
+                s,
+                SIDE,
+                "colab-rot1:0",
+                Some("T3-thread:delegated-task:cached-child"),
+                t0 - 300.0,
+            );
+            on_external_job_admitted(&d, s, SIDE, "colab-rot1:0", Some("T3-c3"), t0 - 200.0);
+            on_external_job_admitted(&d, s, SIDE, "colab-rot1:0", Some("T3-c4-newest"), t0 - 100.0);
+
+            let class_list = s.recent_external_consumers.get("rtx_pro_6000").unwrap();
+            assert_eq!(class_list[0].thread_id, "c4-newest");
+            assert_eq!(class_list[0].side, SIDE);
+            assert_eq!(class_list[1].thread_id, "c3");
+            assert_eq!(class_list[2].thread_id, "parent-inkling");
+            assert_eq!(class_list[3].thread_id, "c1-oldest");
+            assert!(
+                !class_list.iter().any(|c| {
+                    c.thread_id.contains("uncached-child")
+                        || c.thread_id == TEST_OWNER_TID
+                        || c.thread_id == "container-caller"
+                        || c.side == Side::Container
+                }),
+                "uncached delegated child, container caller, and owner must never enter recent consumers: {class_list:?}"
+            );
+
+            // Machine rotation: unregister colab-rot1:0, register brand-new colab-rot2:0 of same class!
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "colab-rot1:0", "rotated")
+                .unwrap();
+            let reg2 = colab_warm_pool_reg("colab-rot2:0", "rot-2", Some(120), Some(1800), Vec::new());
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg2).unwrap();
+            assert!(
+                s.rental_gov[&("colab".into(), "rot-2".into())]
+                    .recent_consumer_agents
+                    .is_empty(),
+                "new rotated machine has no machine-local consumer history yet"
+            );
+
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+        });
+
+        let sent = direct_sent_log(&d);
+        let recipients: Vec<&str> = sent.iter().map(|(tid, _, _)| tid.as_str()).collect();
+        assert_eq!(
+            recipients,
+            vec!["c4-newest", "c3", "parent-inkling"],
+            "Tier C must survive machine rotation via recent_external_consumers[gpu_class] and cap at 3"
+        );
+        assert!(sent[0].2.contains("gpu-run idle-notify add"));
+
+        // Verify Tier C is suppressed when a Tier A subscriber matches the machine (even with higher min_idle_secs).
+        let sent_before = direct_sent_log(&d).len();
+        d.with(|s| {
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "colab-rot2:0", "rotated")
+                .unwrap();
+            let reg3 = colab_warm_pool_reg("colab-rot3:0", "rot-3", Some(120), Some(1800), Vec::new());
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg3).unwrap();
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(1000),
+                "T3-explicit-tier-a",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(600), // higher than warn_secs (120s)!
+                Some(1800),
+                None,
+            )
+            .unwrap();
+            tick(&d, s, t0 + 1000.0);
+            tick(&d, s, t0 + 1120.0);
+        });
+        assert_eq!(
+            direct_sent_log(&d).len(),
+            sent_before,
+            "Tier C fallback must be suppressed whenever ANY Tier A subscriber matches the machine"
+        );
+
+        // Verify Tier C is also suppressed when Tier B idle_notify_agents is configured (even if it only lists owner).
+        d.with(|s| {
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "colab-rot3:0", "rotated")
+                .unwrap();
+            s.durable.idle_subs.clear();
+            let reg4 = colab_warm_pool_reg(
+                "colab-rot4:0",
+                "rot-4",
+                Some(120),
+                Some(1800),
+                vec![TEST_OWNER.into()],
+            );
+            register_gpu(&d, s, 1, 1000, tx, reg4).unwrap();
+            tick(&d, s, t0 + 2000.0);
+            tick(&d, s, t0 + 2120.0);
+        });
+        assert_eq!(
+            direct_sent_log(&d).len(),
+            sent_before,
+            "Tier C fallback must be suppressed when Tier B idle_notify_agents is configured"
+        );
+    }
+
+    #[test]
+    fn warn_only_extend_idle_after_warn_one_before_and_past_next_repeat() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = colab_warm_pool_reg("colab-snooze:0", "snooze-1", Some(120), Some(1800), Vec::new());
+        d.with(|s| register_gpu(&d, s, 1, 1000, tx, reg).unwrap());
+
+        // Idle starts at t0; warn #1 fires at t0 + 120.
+        d.with(|s| {
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+        });
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 1);
+
+        // 1. Extend-idle AFTER warn #1 that expires BEFORE the next repeat (t0 + 1920):
+        //    snooze t0 + 200 -> t0 + 500; when snooze expires at t0 + 500, no premature warn #2,
+        //    and next_deadline resumes targeting t0 + 1920 (1420s away).
+        d.with(|s| {
+            extend_idle(&d, s, SIDE, "colab-1", 300, Some("brief pause".into()), t0 + 200.0)
+                .unwrap();
+            assert_eq!(next_deadline(s, t0 + 250.0), Some(Duration::from_secs(250)));
+            tick(&d, s, t0 + 499.0);
+            assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 1);
+            tick(&d, s, t0 + 500.0);
+            let gov = &s.rental_gov[&("colab".into(), "snooze-1".into())];
+            assert_eq!(gov.idle_extended_until, None);
+            assert_eq!(gov.idle_warn_count, 1);
+            assert_eq!(next_deadline(s, t0 + 500.0), Some(Duration::from_secs(1420)));
+            tick(&d, s, t0 + 1919.0);
+            assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 1);
+            tick(&d, s, t0 + 1920.0);
+        });
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].reason, "rental_idle_warn");
+            assert!(log[1].message.contains("#2"));
+        }
+
+        // 2. Extend-idle AFTER warn #2 that snoozes PAST the next repeat time (t0 + 3720):
+        //    snooze t0 + 3500 -> t0 + 4100; suppressed at t0 + 3720, fires cleanly at t0 + 4100.
+        d.with(|s| {
+            extend_idle(&d, s, SIDE, "colab-1", 600, Some("snooze past repeat".into()), t0 + 3500.0)
+                .unwrap();
+            tick(&d, s, t0 + 3720.0);
+            assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 2);
+            assert_eq!(next_deadline(s, t0 + 3720.0), Some(Duration::from_secs(380)));
+            tick(&d, s, t0 + 4100.0);
+            let gov = &s.rental_gov[&("colab".into(), "snooze-1".into())];
+            assert_eq!(gov.idle_extended_until, None);
+            assert_eq!(gov.idle_warn_count, 3);
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 4100.0));
+            assert_eq!(next_deadline(s, t0 + 4100.0), Some(Duration::from_secs(1800)));
+        });
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].reason, "rental_idle_warn");
+            assert!(log[2].message.contains("#3"));
+        }
+        assert!(rx.try_recv().is_err(), "warn-only snooze must never emit ReleaseRental");
+    }
+
+    #[test]
+    fn reregistration_mode_switches_and_legacy_checkpoint_recovery_without_spin() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // 1. Start in auto-teardown mode (timeout=600, warn=120); fire normal rental_idle at t0 + 120.
+        let reg_auto = b200_slot(
+            "mode-sw",
+            0,
+            ExternalGpuState::Ready,
+            Some(600),
+            Some(120),
+            None,
+            Some(t0),
+        );
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_auto.clone()).unwrap();
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+            let gov = &s.rental_gov[&("nebius".into(), "mode-sw".into())];
+            assert!(gov.idle_warned);
+            assert_eq!(
+                gov.last_idle_warn_at,
+                Some(t0 + 120.0),
+                "auto-teardown rental_idle must record last_idle_warn_at"
+            );
+        });
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 1);
+        assert_eq!(d.t3.emergency_log.lock().unwrap()[0].reason, "rental_idle");
+
+        // Switch auto-teardown -> warn-only mid-idle via re-registration: warn state resets cleanly.
+        let reg_warn_only = reg_auto
+            .clone()
+            .with_idle_timeout_secs(Some(0))
+            .with_idle_warn_secs(Some(120))
+            .with_idle_warn_repeat_secs(Some(1800));
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_warn_only).unwrap();
+            let gov = &s.rental_gov[&("nebius".into(), "mode-sw".into())];
+            assert_eq!(gov.idle_timeout_secs, None);
+            assert!(!gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, None);
+            assert_eq!(gov.idle_warn_count, 0);
+            assert_eq!(gov.idle_since, Some(t0));
+            tick(&d, s, t0 + 150.0);
+            let gov = &s.rental_gov[&("nebius".into(), "mode-sw".into())];
+            assert!(gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 150.0));
+            assert_eq!(gov.idle_warn_count, 1);
+            assert_eq!(next_deadline(s, t0 + 150.0), Some(Duration::from_secs(1800)));
+        });
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].reason, "rental_idle_warn");
+        }
+
+        // Switch warn-only -> auto-teardown mid-idle via re-registration: warn state resets so owner
+        // gets a rental_idle countdown before teardown at t0 + 600.
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_auto).unwrap();
+            let gov = &s.rental_gov[&("nebius".into(), "mode-sw".into())];
+            assert_eq!(gov.idle_timeout_secs, Some(600));
+            assert!(!gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, None);
+            assert_eq!(gov.idle_warn_count, 0);
+            tick(&d, s, t0 + 200.0);
+            let gov = &s.rental_gov[&("nebius".into(), "mode-sw".into())];
+            assert!(gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 200.0));
+            tick(&d, s, t0 + 600.0);
+        });
+        {
+            let log = d.t3.emergency_log.lock().unwrap();
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].reason, "rental_idle");
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ProviderEvent::ReleaseRental {
+                reason_kind: ReleaseReason::IdleTimeout,
+                ..
+            }
+        ));
+
+        // 2. Auto-teardown extension re-alert also records last_idle_warn_at.
+        let reg_ext = b200_slot(
+            "ext-ts",
+            0,
+            ExternalGpuState::Ready,
+            Some(600),
+            Some(120),
+            None,
+            Some(t0),
+        );
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_ext).unwrap();
+            tick(&d, s, t0);
+            extend_idle(&d, s, SIDE, "nebius-ext-ts:0", 200, None, t0 + 10.0).unwrap();
+            tick(&d, s, t0 + 171.0);
+            let gov = &s.rental_gov[&("nebius".into(), "ext-ts".into())];
+            assert!(gov.ext_realerted);
+            assert!(gov.idle_warned);
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 171.0));
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "nebius-ext-ts:0", "done")
+                .unwrap();
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "nebius-mode-sw:0", "done")
+                .unwrap();
+        });
+
+        // 3a. Legacy checkpoint recovery in warn-only mode with repeats enabled:
+        //     `idle_warned = true, last_idle_warn_at = None` recovers without spinning.
+        let reg_leg_rep =
+            colab_warm_pool_reg("colab-leg-rep:0", "leg-rep", Some(120), Some(1800), Vec::new());
+        let em_before_rep = d.t3.emergency_log.lock().unwrap().len();
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg_leg_rep).unwrap();
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "leg-rep".into()))
+                .unwrap();
+            gov.idle_since = Some(t0);
+            gov.idle_warned = true;
+            gov.last_idle_warn_at = None;
+            assert_eq!(next_deadline(s, t0 + 50.0), Some(Duration::from_secs(70)));
+            tick(&d, s, t0 + 50.0);
+            assert_eq!(d.t3.emergency_log.lock().unwrap().len(), em_before_rep);
+            tick(&d, s, t0 + 120.0);
+            let gov = &s.rental_gov[&("colab".into(), "leg-rep".into())];
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 120.0));
+            assert_eq!(gov.idle_warn_count, 1);
+            assert_eq!(next_deadline(s, t0 + 120.0), Some(Duration::from_secs(1800)));
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "colab-leg-rep:0", "done")
+                .unwrap();
+        });
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), em_before_rep + 1);
+
+        // 3b. Legacy checkpoint recovery in one-shot warn-only mode (`idle_warn_repeat_secs = Some(0)`):
+        //     recovers cleanly, fires once, then next_deadline returns None with zero spin.
+        let reg_leg_once =
+            colab_warm_pool_reg("colab-leg-once:0", "leg-once", Some(120), Some(0), Vec::new());
+        let em_before_once = d.t3.emergency_log.lock().unwrap().len();
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg_leg_once).unwrap();
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "leg-once".into()))
+                .unwrap();
+            gov.idle_since = Some(t0);
+            gov.idle_warned = true;
+            gov.last_idle_warn_at = None;
+            assert_eq!(next_deadline(s, t0 + 50.0), Some(Duration::from_secs(70)));
+            tick(&d, s, t0 + 120.0);
+            let gov = &s.rental_gov[&("colab".into(), "leg-once".into())];
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 120.0));
+            assert_eq!(gov.idle_warn_count, 1);
+            assert_eq!(next_deadline(s, t0 + 120.0), None);
+            tick(&d, s, t0 + 5_000.0);
+        });
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), em_before_once + 1);
+    }
+
+    #[test]
+    fn tier_c_repeats_after_cooldown_floor_cross_uid_isolation_pruning_and_cold_cache_reresolution()
+    {
+        use crate::switch::t3_notify::{ThreadTitleInfo, ThreadTitleParent};
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        // 1. Tier C fires again on warn-only repeat after 1800s floor even when owner repeat is 60s.
+        let reg_fast =
+            colab_warm_pool_reg("colab-fast:0", "fast-1", Some(120), Some(60), Vec::new());
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx1.clone(), reg_fast).unwrap();
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-fast:0",
+                Some("T3-repeat-c"),
+                t0 - 10.0,
+            );
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+            let gov = &s.rental_gov[&("colab".into(), "fast-1".into())];
+            assert!(!gov.tier_a_notified_this_episode);
+            assert_eq!(gov.idle_episode_consumer_notified, vec!["repeat-c".to_string()]);
+        });
+        assert_eq!(direct_sent_log(&d).len(), 1);
+        assert_eq!(direct_sent_log(&d)[0].0, "repeat-c");
+
+        // At t0 + 180 (+60s): owner warn #2 fires, but Tier C enforces 1800s floor!
+        d.with(|s| tick(&d, s, t0 + 180.0));
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 2);
+        assert_eq!(
+            direct_sent_log(&d).len(),
+            1,
+            "Tier C must enforce 1800s cooldown floor even when idle_warn_repeat_secs is 60s"
+        );
+
+        // At t0 + 1920 (+1800s since first Tier C notice): owner warn #3 AND Tier C fires again!
+        d.with(|s| tick(&d, s, t0 + 1920.0));
+        assert_eq!(d.t3.emergency_log.lock().unwrap().len(), 3);
+        let sent_after_repeat = direct_sent_log(&d);
+        assert_eq!(sent_after_repeat.len(), 2);
+        assert_eq!(sent_after_repeat[1].0, "repeat-c");
+
+        // Verify tier_a_notified_this_episode suppresses Tier C even if Tier A sub is later removed,
+        // and clears cleanly when the machine becomes busy again.
+        d.with(|s| {
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "fast-1".into()))
+                .unwrap();
+            gov.tier_a_notified_this_episode = true;
+            // Advance past another 1800s cooldown: owner warns, but Tier C stays suppressed.
+            tick(&d, s, t0 + 3800.0);
+        });
+        assert_eq!(direct_sent_log(&d).len(), 2);
+        let (busy_job_id, _busy_rx) = enter(&d, SIDE, opsec_spec(false), false, None);
+        d.with(|s| {
+            let j = s.job_mut(SIDE, busy_job_id).unwrap();
+            j.state = JobState::Running;
+            j.assigned_gpu = Some("colab-fast:0".into());
+            tick(&d, s, t0 + 3810.0);
+            assert!(
+                !s.rental_gov[&("colab".into(), "fast-1".into())].tier_a_notified_this_episode,
+                "is_busy must clear tier_a_notified_this_episode"
+            );
+            s.job_mut(SIDE, busy_job_id).unwrap().state = JobState::Done;
+        });
+
+        // Clean up first machine before testing cross-UID isolation + cold-cache re-resolution.
+        d.with(|s| {
+            crate::switch::external::unregister_gpu(&d, s, 1, 1000, "colab-fast:0", "done")
+                .unwrap();
+            s.recent_external_consumers.clear();
+        });
+
+        // 2. Cross-UID ACL isolation + deduplication by (side, thread_id) + cold-cache UUID subagent re-resolution.
+        let reg_u1000 =
+            colab_warm_pool_reg("colab-u1000:0", "u1000-1", Some(120), Some(1800), Vec::new());
+        let reg_u2000 =
+            colab_warm_pool_reg("colab-u2000:0", "u2000-1", Some(120), Some(1800), Vec::new());
+        let sent_before_acl = direct_sent_log(&d).len();
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx1, reg_u1000).unwrap();
+            register_gpu(&d, s, 2, 2000, tx2, reg_u2000).unwrap();
+
+            // Root (Host(0)) consumer (authorized for any ready slot).
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(0),
+                "colab-u2000:0",
+                Some("T3-root-consumer"),
+                t0 - 14.0,
+            );
+            // Same thread_id admitted by Host(1000) AND Host(2000) (deduped by (side, thread_id)).
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-u1000:0",
+                Some("T3-dual-side-tid"),
+                t0 - 13.0,
+            );
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(2000),
+                "colab-u2000:0",
+                Some("T3-dual-side-tid"),
+                t0 - 12.0,
+            );
+
+            // Cold-cache UUID subagents admitted while d.t3 title cache is empty:
+            // - subagent -> real parent thread
+            // - orphan subagent -> parent None (must be skipped)
+            // - owner subagent -> parent == TEST_OWNER_TID (must be skipped)
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-u1000:0",
+                Some("T3-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+                t0 - 11.0,
+            );
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-u1000:0",
+                Some("T3-bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"),
+                t0 - 10.0,
+            );
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-u1000:0",
+                Some("T3-cccccccc-dddd-4eee-8fff-000000000000"),
+                t0 - 9.0,
+            );
+            // Most-recent uid 2000 consumer on uid 2000's GPU (evaluated before root-consumer;
+            // MUST be rejected by cross-UID ACL for uid 1000's GPU).
+            on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(2000),
+                "colab-u2000:0",
+                Some("T3-uid2000-only"),
+                t0 - 8.0,
+            );
+
+            // Remove uid 2000's GPU so only uid 1000's GPU is active during tick.
+            crate::switch::external::unregister_gpu(&d, s, 2, 2000, "colab-u2000:0", "done")
+                .unwrap();
+
+            // Warm title cache BEFORE dispatch so cold-cache UUIDs resolve to their parents.
+            d.t3.seed_title(
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                ThreadTitleInfo {
+                    thread_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+                    title: "Cold Subagent".into(),
+                    is_subagent: true,
+                    parent: Some(ThreadTitleParent {
+                        thread_id: "T3-resolved-parent".into(),
+                        title: Some("Parent".into()),
+                    }),
+                },
+            );
+            d.t3.seed_title(
+                "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+                ThreadTitleInfo {
+                    thread_id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff".into(),
+                    title: "Orphan Subagent".into(),
+                    is_subagent: true,
+                    parent: None,
+                },
+            );
+            d.t3.seed_title(
+                "cccccccc-dddd-4eee-8fff-000000000000",
+                ThreadTitleInfo {
+                    thread_id: "cccccccc-dddd-4eee-8fff-000000000000".into(),
+                    title: "Owner Subagent".into(),
+                    is_subagent: true,
+                    parent: Some(ThreadTitleParent {
+                        thread_id: TEST_OWNER.into(),
+                        title: Some("Owner".into()),
+                    }),
+                },
+            );
+
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 120.0);
+        });
+
+        let new_sent: Vec<String> = direct_sent_log(&d)[sent_before_acl..]
+            .iter()
+            .map(|(tid, _, _)| tid.clone())
+            .collect();
+        assert_eq!(
+            new_sent,
+            vec![
+                "resolved-parent".to_string(),
+                "dual-side-tid".to_string(),
+                "root-consumer".to_string(),
+            ],
+            "Tier C must enforce cross-UID ACLs, preserve (side, tid) entries, and re-resolve cold-cache subagents: {new_sent:?}"
+        );
+
+        // 3. Global TTL + 64-class cap pruning (direct helper + tick() pruning).
+        let mut map: BTreeMap<String, Vec<RecentConsumer>> = BTreeMap::new();
+        map.insert(
+            "expired_class".into(),
+            vec![RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "old".into(),
+                last_seen: t0 - 90_000.0,
+            }],
+        );
+        map.insert(
+            "nan_class".into(),
+            vec![RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "nan".into(),
+                last_seen: f64::NAN,
+            }],
+        );
+        // Two oldest live classes sharing the exact same timestamp (tie-break evicts "cls_a" before "cls_b").
+        map.insert(
+            "cls_a".into(),
+            vec![RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "ta".into(),
+                last_seen: t0 - 5_000.0,
+            }],
+        );
+        map.insert(
+            "cls_b".into(),
+            vec![RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "tb".into(),
+                last_seen: t0 - 5_000.0,
+            }],
+        );
+        for i in 0..MAX_RECENT_CONSUMER_CLASSES {
+            map.insert(
+                format!("cls_live_{i:02}"),
+                vec![RecentConsumer {
+                    side: Side::Host(1000),
+                    thread_id: format!("t{i}"),
+                    last_seen: t0 - 1_000.0 + i as f64,
+                }],
+            );
+        }
+        assert!(prune_recent_external_consumers(&mut map, t0));
+        assert!(!prune_recent_external_consumers(&mut map, t0));
+        assert_eq!(map.len(), MAX_RECENT_CONSUMER_CLASSES);
+        assert!(!map.contains_key("expired_class"));
+        assert!(!map.contains_key("nan_class"));
+        assert!(!map.contains_key("cls_a"));
+        assert!(!map.contains_key("cls_b"));
+
+        // Verify tick() prunes stale recent_external_consumers when >24h elapses.
+        d.with(|s| {
+            assert!(!s.recent_external_consumers.is_empty());
+            tick(&d, s, t0 + 100_000.0);
+            assert!(
+                s.recent_external_consumers.is_empty(),
+                "tick() must globally prune expired recent_external_consumers entries"
+            );
+        });
+    }
+
+    #[test]
+    fn overlapping_tier_a_subscriptions_dedup_send_direct_and_avoid_next_deadline_spin() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = colab_warm_pool_reg("colab-ovl:0", "ovl-1", Some(0), None, Vec::new());
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                SIDE,
+                "T3-overlap-thread",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(60),
+                Some(300),
+                Some("by provider".into()),
+            )
+            .unwrap();
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                SIDE,
+                "T3-overlap-thread",
+                vec![],
+                vec!["rtx_pro_6000".into()],
+                None,
+                Some(60),
+                Some(600),
+                Some("by gpu class".into()),
+            )
+            .unwrap();
+
+            tick(&d, s, t0);
+            tick(&d, s, t0 + 60.0);
+
+            let mkey = crate::switch::durable::IdleNotifySub::machine_key("colab", "ovl-1");
+            assert_eq!(
+                s.durable.idle_subs[0].last_notified_by_machine.get(&mkey),
+                Some(&(t0 + 60.0))
+            );
+            assert_eq!(
+                s.durable.idle_subs[1].last_notified_by_machine.get(&mkey),
+                Some(&(t0 + 60.0)),
+                "overlapping sub must still stamp last_notified_by_machine so next_deadline does not spin"
+            );
+            assert_eq!(
+                next_deadline(s, t0 + 60.0),
+                Some(Duration::from_secs(300)),
+                "next_deadline must advance to shortest cooldown, never spin at 0s"
+            );
+            assert!(
+                s.rental_gov[&("colab".into(), "ovl-1".into())].tier_a_notified_this_episode
+            );
+        });
+        assert_eq!(
+            direct_sent_log(&d).len(),
+            1,
+            "overlapping Tier A subscriptions for the same thread on one machine must send only 1 send_direct"
+        );
+
+        // Defensive `.max(1)` prevents 0-second spin even if a loaded subscription has 0 timers.
+        d.with(|s| {
+            s.durable.idle_subs.truncate(1);
+            s.durable.idle_subs[0].min_idle_secs = 0;
+            s.durable.idle_subs[0].cooldown_secs = 0;
+            s.durable.idle_subs[0].last_notified_by_machine.clear();
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "ovl-1".into()))
+                .unwrap();
+            gov.idle_since = Some(t0 + 500.0);
+            assert_eq!(next_deadline(s, t0 + 500.0), Some(Duration::from_secs(1)));
+            tick(&d, s, t0 + 501.0);
+            assert_eq!(next_deadline(s, t0 + 501.0), Some(Duration::from_secs(1)));
+        });
+        assert_eq!(direct_sent_log(&d).len(), 2);
+    }
+
+    #[test]
+    fn detached_slot_and_restart_drain_suppress_consumer_notifications_and_tier_a_deadlines() {
+        use crate::switch::durable::RestartDrain;
+        use crate::switch::external::{DetachedReason, ProviderOwner};
+
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = colab_warm_pool_reg(
+            "colab-det:0",
+            "det-1",
+            Some(120),
+            Some(1800),
+            vec!["T3-det-tier-b".into()],
+        );
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), reg.clone()).unwrap();
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                SIDE,
+                "T3-det-tier-a",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            // Detach slot (active_conn() == None).
+            let gpu = s.external_gpus.get_mut("colab-det:0").unwrap();
+            gpu.owner = ProviderOwner::Detached {
+                peer_uid: 1000,
+                until: std::time::Instant::now() + Duration::from_secs(300),
+                reason: DetachedReason::DaemonRestart,
+                pending_events: Vec::new(),
+                entered_cleaning: false,
+                entered_draining: false,
+            };
+
+            tick(&d, s, t0);
+            // Tier A (60s) must NOT schedule on detached slot; only owner warn (120s) schedules.
+            assert_eq!(next_deadline(s, t0), Some(Duration::from_secs(120)));
+            tick(&d, s, t0 + 60.0);
+            tick(&d, s, t0 + 120.0);
+        });
+        assert!(
+            direct_sent_log(&d).is_empty(),
+            "detached slot (active_conn == None) must suppress Tier A and Tier B/C consumer notices"
+        );
+
+        // Re-attach slot and activate restart_drain: Tier A deadlines + Tier A/B/C notices suppressed.
+        let t1 = t0 + 500.0;
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "det-1".into()))
+                .unwrap();
+            gov.idle_since = Some(t1);
+            gov.idle_warned = false;
+            gov.last_idle_warn_at = None;
+            gov.idle_warn_count = 0;
+            gov.tier_a_notified_this_episode = false;
+            s.restart_drain = Some(RestartDrain {
+                reason: "upgrade".into(),
+                requested_at: t1,
+                deadline: t1 + 120.0,
+                checkpoint_dir: None,
+                notify_thread: None,
+                ready: false,
+                ready_notified: false,
+                saved_queued_jobs: 0,
+                checkpointed_work_ids: Vec::new(),
+            });
+
+            // Tier A (60s) skipped during restart_drain; only owner warn (120s) schedules.
+            assert_eq!(next_deadline(s, t1), Some(Duration::from_secs(120)));
+            tick(&d, s, t1 + 60.0);
+            tick(&d, s, t1 + 120.0);
+        });
+        assert!(
+            direct_sent_log(&d).is_empty(),
+            "restart_drain.is_some() must suppress Tier A and Tier B/C consumer notifications"
+        );
+
+        // Clearing restart_drain immediately restores Tier A scheduling & notification.
+        d.with(|s| {
+            s.restart_drain = None;
+            assert_eq!(next_deadline(s, t1 + 125.0), Some(Duration::ZERO));
+            tick(&d, s, t1 + 125.0);
+        });
+        assert_eq!(direct_sent_log(&d).len(), 1);
+        assert_eq!(direct_sent_log(&d)[0].0, "det-tier-a");
+    }
+
+    #[test]
+    fn multi_gpu_sibling_slot_registration_and_legacy_sync_preserve_idle_warn_secs() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let slot0 = b200_slot(
+            "dual-warn",
+            0,
+            ExternalGpuState::Ready,
+            Some(0),
+            Some(90),
+            None,
+            Some(t0),
+        )
+        .with_idle_warn_repeat_secs(Some(600));
+        let slot1 = b200_slot(
+            "dual-warn",
+            1,
+            ExternalGpuState::Ready,
+            Some(0),
+            None,
+            None,
+            Some(t0),
+        );
+
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx.clone(), slot0.clone()).unwrap();
+            // Sibling slot 1 joining with idle_warn_secs = None must NOT clobber slot 0's Some(90).
+            register_gpu(&d, s, 1, 1000, tx.clone(), slot1).unwrap();
+            let gov = &s.rental_gov[&("nebius".into(), "dual-warn".into())];
+            assert_eq!(gov.idle_warn_secs, Some(90));
+            assert_eq!(gov.idle_warn_repeat_secs, Some(600));
+
+            // Re-registering slot 0 with idle_warn_secs = None DOES clear it back to default.
+            register_gpu(&d, s, 1, 1000, tx, slot0.with_idle_warn_secs(None)).unwrap();
+            let gov = &s.rental_gov[&("nebius".into(), "dual-warn".into())];
+            assert_eq!(gov.idle_warn_secs, None);
+            assert_eq!(gov.effective_idle_warn_secs(), Some(DEFAULT_WARN_ONLY_IDLE_SECS));
+
+            // Rebuilding governance from active slots merges idle_warn_secs across sibling slots
+            // regardless of which slot appears first.
+            s.rental_gov.clear();
+            s.external_gpus.get_mut("nebius-dual-warn:0").unwrap().idle_warn_secs = None;
+            s.external_gpus.get_mut("nebius-dual-warn:1").unwrap().idle_warn_secs = Some(75);
+            sync_active_machines(s);
+            assert_eq!(
+                s.rental_gov[&("nebius".into(), "dual-warn".into())].idle_warn_secs,
+                Some(75)
+            );
+        });
+    }
+
+    #[test]
+    fn next_deadline_handles_extreme_timer_values_and_unready_idle_since_without_panic() {
+        let (d, _dir) = daemon(serde_json::json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 60.0;
+
+        let reg = colab_warm_pool_reg("colab-max:0", "max-1", Some(300), None, Vec::new());
+        d.with(|s| {
+            register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            let key = ("colab".into(), "max-1".into());
+            {
+                let gov = s.rental_gov.get_mut(&key).unwrap();
+                gov.idle_warn_secs = Some(u64::MAX);
+                gov.idle_since = Some(t0);
+                gov.ready_observed = true;
+            }
+            // At Unix epoch ~1.8e9, `(t0 + 2^64) - t0` rounds to `2^64 - 2048` in f64 (fits in Duration);
+            // at `now_ts = 0.0`, `(0.0 + 2^64) - 0.0 == 2^64` overflows `Duration::try_from_secs_f64`
+            // and clamps to `Duration::MAX`. Neither case may panic.
+            let huge_warn = next_deadline(s, t0).expect("warn-only extreme deadline");
+            assert!(huge_warn >= Duration::from_secs(u64::MAX - 4096));
+            {
+                let gov = s.rental_gov.get_mut(&key).unwrap();
+                gov.idle_since = Some(0.0);
+            }
+            assert_eq!(next_deadline(s, 0.0), Some(Duration::MAX));
+
+            // Also verify auto-teardown mode with u64::MAX timeout and warnings opted out.
+            {
+                let gov = s.rental_gov.get_mut(&key).unwrap();
+                gov.idle_since = Some(t0);
+                gov.idle_timeout_secs = Some(u64::MAX);
+                gov.idle_warn_secs = Some(0);
+            }
+            let huge_timeout = next_deadline(s, t0).expect("auto-teardown extreme deadline");
+            assert!(huge_timeout >= Duration::from_secs(u64::MAX - 4096));
+            {
+                let gov = s.rental_gov.get_mut(&key).unwrap();
+                gov.idle_since = Some(0.0);
+            }
+            assert_eq!(next_deadline(s, 0.0), Some(Duration::MAX));
+
+            // Unready machine (`ready_observed = false`) with stale `idle_since` must NOT schedule
+            // idle-timeout, warn-only, or Tier A deadlines (prevents 0-second spin).
+            {
+                let gov = s.rental_gov.get_mut(&key).unwrap();
+                gov.ready_observed = false;
+                gov.idle_timeout_secs = None;
+                gov.idle_warn_secs = Some(60);
+                gov.idle_since = Some(t0 - 1_000.0);
+            }
+            crate::switch::durable::add_idle_notify_sub(
+                &d,
+                s,
+                SIDE,
+                "T3-unready-sub",
+                vec!["colab".into()],
+                vec![],
+                None,
+                Some(60),
+                Some(600),
+                None,
+            )
+            .unwrap();
+            assert_eq!(next_deadline(s, t0), None);
+        });
     }
 }

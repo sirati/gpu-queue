@@ -4259,3 +4259,181 @@ fn provider_prepare_reload_replays_detached_job_release_and_preserves_cleaning()
         hub2_task.await.unwrap().unwrap();
     });
 }
+
+#[test]
+fn warm_pool_idle_warn_fields_and_idle_notify_sub_roundtrip_over_host_socket() {
+    use gpu_arbiter::protocol::{Reply, Request, Status};
+
+    let h = Harness::start("ext-idle-notify", Opts::default());
+    let (mut p, reply) = ProviderSession::open(&h, Who::Host);
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    // 1. Register a warm-pool GPU (idle_timeout_secs = 0) with explicit warn, repeat, and idle_notify_agents.
+    let mut reg_explicit = reg_msg("colab-warm-exp:0", 0, true);
+    reg_explicit["provider"] = json!("colab");
+    reg_explicit["instance_id"] = json!("warm-exp");
+    reg_explicit["name"] = json!("NVIDIA RTX PRO 6000 Blackwell Server Edition");
+    reg_explicit["compute_cap"] = json!([12, 0]);
+    reg_explicit["vram_total_bytes"] = json!(96u64 << 30);
+    reg_explicit["idle_timeout_secs"] = json!(0);
+    reg_explicit["idle_warn_secs"] = json!(180);
+    reg_explicit["idle_warn_repeat_secs"] = json!(900);
+    reg_explicit["idle_notify_agents"] = json!(["T3-consumer-tier-b-1", "T3-consumer-tier-b-2"]);
+    assert_eq!(p.cmd(&reg_explicit)["ok"], true);
+
+    // 2. Register a second warm-pool GPU (idle_timeout_secs = 0) relying on defaults (300s warn / 1800s repeat).
+    let mut reg_default = reg_msg("colab-warm-def:0", 0, true);
+    reg_default["provider"] = json!("colab");
+    reg_default["instance_id"] = json!("warm-def");
+    reg_default["idle_timeout_secs"] = json!(0);
+    assert_eq!(p.cmd(&reg_default)["ok"], true);
+
+    let st: Status = serde_json::from_value(h.status(Who::Host)).unwrap();
+    let g_exp = st
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-warm-exp:0")
+        .expect("explicit warm-pool GPU in Status");
+    assert_eq!(g_exp.idle_timeout_secs, Some(0));
+    assert_eq!(g_exp.idle_warn_secs, Some(180));
+    assert_eq!(g_exp.idle_warn_repeat_secs, Some(900));
+    assert_eq!(
+        g_exp.idle_notify_agents,
+        vec![
+            "T3-consumer-tier-b-1".to_string(),
+            "T3-consumer-tier-b-2".to_string(),
+        ]
+    );
+
+    let g_def = st
+        .external_gpus
+        .iter()
+        .find(|g| g.gpu_id == "colab-warm-def:0")
+        .expect("default warm-pool GPU in Status");
+    assert_eq!(g_def.idle_timeout_secs, Some(0));
+    assert_eq!(g_def.idle_warn_secs, Some(300));
+    assert_eq!(g_def.idle_warn_repeat_secs, Some(1800));
+    assert!(g_def.idle_notify_agents.is_empty());
+
+    // Helper to send one Request over a Unix socket and parse its Reply.
+    let rpc = |who: Who, req: &Request| -> Reply {
+        let mut sock = UnixStream::connect(h.sock(who)).unwrap();
+        sock.set_read_timeout(Some(T)).unwrap();
+        let mut bytes = serde_json::to_vec(req).unwrap();
+        bytes.push(b'\n');
+        sock.write_all(&bytes).unwrap();
+        let mut line = String::new();
+        BufReader::new(sock).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid Reply JSON")
+    };
+
+    // 3. Container socket refuses IdleNotifyAdd, IdleNotifyList, and IdleNotifyRemove.
+    let cont_reply = rpc(
+        Who::Cont,
+        &Request::IdleNotifyAdd {
+            thread_id: "T3-11111111-2222-4333-8444-555555555555".into(),
+            providers: vec!["colab".into()],
+            gpu_classes: vec![],
+            min_vram_bytes: None,
+            min_idle_secs: None,
+            cooldown_secs: None,
+            message: None,
+        },
+    );
+    assert!(!cont_reply.ok, "container socket must reject IdleNotifyAdd: {cont_reply:?}");
+
+    let cont_list_reply = rpc(Who::Cont, &Request::IdleNotifyList { thread_id: None });
+    assert!(
+        !cont_list_reply.ok && cont_list_reply.idle_notify_subs.is_none(),
+        "container socket must reject IdleNotifyList: {cont_list_reply:?}"
+    );
+
+    let cont_rm_all_reply = rpc(
+        Who::Cont,
+        &Request::IdleNotifyRemove {
+            sub_id: None,
+            thread_id: None,
+            all: true,
+        },
+    );
+    assert!(
+        !cont_rm_all_reply.ok,
+        "container socket must reject IdleNotifyRemove: {cont_rm_all_reply:?}"
+    );
+
+    // 4. Add durable IdleNotifySub via Request::IdleNotifyAdd on host socket.
+    let add_reply = rpc(
+        Who::Host,
+        &Request::IdleNotifyAdd {
+            thread_id: "T3-aaaa1111-2222-4333-8444-555555555555".into(),
+            providers: vec!["Colab".into()],
+            gpu_classes: vec!["RTX PRO 6000".into()],
+            min_vram_bytes: Some(80u64 << 30),
+            min_idle_secs: Some(120),
+            cooldown_secs: Some(900),
+            message: Some("submit Inkling backfill".into()),
+        },
+    );
+    assert!(add_reply.ok, "IdleNotifyAdd failed: {add_reply:?}");
+    let sub = add_reply
+        .idle_notify_sub
+        .expect("IdleNotifyAdd returns idle_notify_sub");
+    assert_eq!(sub.thread_id, "aaaa1111-2222-4333-8444-555555555555");
+    assert_eq!(sub.providers, vec!["colab".to_string()]);
+    assert_eq!(sub.gpu_classes, vec!["rtx_pro_6000".to_string()]);
+    assert_eq!(sub.min_vram_bytes, Some(80u64 << 30));
+    assert_eq!(sub.min_idle_secs, 120);
+    assert_eq!(sub.cooldown_secs, 900);
+    assert_eq!(sub.message.as_deref(), Some("submit Inkling backfill"));
+
+    // Container socket must also fail closed on IdleNotifyList / IdleNotifyRemove while a host
+    // subscription exists, without leaking or mutating host subscriptions.
+    let cont_list_live = rpc(Who::Cont, &Request::IdleNotifyList { thread_id: None });
+    assert!(
+        !cont_list_live.ok && cont_list_live.idle_notify_subs.is_none(),
+        "container socket must reject IdleNotifyList with live host sub: {cont_list_live:?}"
+    );
+    let cont_rm_live = rpc(
+        Who::Cont,
+        &Request::IdleNotifyRemove {
+            sub_id: Some(sub.sub_id),
+            thread_id: None,
+            all: false,
+        },
+    );
+    assert!(
+        !cont_rm_live.ok,
+        "container socket must reject IdleNotifyRemove by sub_id: {cont_rm_live:?}"
+    );
+
+    // 5. Verify Request::IdleNotifyList (unfiltered and filtered by thread_id).
+    let list_all = rpc(Who::Host, &Request::IdleNotifyList { thread_id: None });
+    assert!(list_all.ok, "{list_all:?}");
+    let subs = list_all.idle_notify_subs.unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].sub_id, sub.sub_id);
+
+    let list_filtered = rpc(
+        Who::Host,
+        &Request::IdleNotifyList {
+            thread_id: Some("T3-other-thread".into()),
+        },
+    );
+    assert!(list_filtered.ok);
+    assert!(list_filtered.idle_notify_subs.unwrap().is_empty());
+
+    // 6. Remove via Request::IdleNotifyRemove and confirm list is empty.
+    let rm_reply = rpc(
+        Who::Host,
+        &Request::IdleNotifyRemove {
+            sub_id: Some(sub.sub_id),
+            thread_id: None,
+            all: false,
+        },
+    );
+    assert!(rm_reply.ok, "IdleNotifyRemove failed: {rm_reply:?}");
+
+    let list_after = rpc(Who::Host, &Request::IdleNotifyList { thread_id: None });
+    assert!(list_after.ok);
+    assert!(list_after.idle_notify_subs.unwrap().is_empty());
+}

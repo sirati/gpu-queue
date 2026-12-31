@@ -73,6 +73,9 @@ struct Saved {
     /// Machine-scoped rental governance state preserved across smooth daemon restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rental_gov: Vec<super::rental_gov::MachineGovernance>,
+    /// Recent non-owner consumer T3 thread IDs per normalized `gpu_class` preserved across smooth restarts.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    recent_external_consumers: std::collections::BTreeMap<String, Vec<super::rental_gov::RecentConsumer>>,
     #[serde(default)]
     external_loss_seq: u64,
     #[serde(default)]
@@ -384,6 +387,7 @@ fn saved(s: &State, boot_id: &str, clusters: std::collections::HashMap<String, s
         clusters,
         external_gpus: s.external_gpus.values().map(|g| g.save()).collect(),
         rental_gov: s.rental_gov.values().cloned().collect(),
+        recent_external_consumers: s.recent_external_consumers.clone(),
         external_loss_seq: s.external_loss_seq,
         machine_aliases: s.machine_aliases.clone(),
         restart_drain: s.restart_drain.clone(),
@@ -875,10 +879,14 @@ fn apply(
             .insert(gpu_id, super::external::ExternalGpu::restore(saved_gpu, until));
     }
     s.rental_gov.clear();
-    for gov in saved.rental_gov {
+    for mut gov in saved.rental_gov {
+        super::rental_gov::prune_recent_consumer_list(&mut gov.recent_consumer_agents, wall);
         s.rental_gov
             .insert((gov.provider.clone(), gov.instance_id.clone()), gov);
     }
+    s.recent_external_consumers = saved.recent_external_consumers;
+    super::rental_gov::prune_recent_external_consumers(&mut s.recent_external_consumers, wall);
+    super::rental_gov::sync_active_machines(s);
     for side in saved.sides {
         let jobs = side
             .jobs
@@ -1878,6 +1886,228 @@ mod tests {
                 ),
                 Ok(true)
             );
+        });
+    }
+
+    #[test]
+    fn rental_gov_warn_only_fields_and_recent_consumers_survive_restart_and_legacy_restores() {
+        use crate::protocol::{ExternalGpuRegistration, ExternalGpuState, MachineBilling};
+        use crate::switch::rental_gov::{RecentConsumer, MAX_RECENT_CONSUMER_CLASSES};
+        use tokio::sync::mpsc;
+
+        let (d, dir) = daemon(json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = crate::protocol::now_unix().floor() - 600.0;
+        let reg = ExternalGpuRegistration::untrusted_opsec(
+            "colab-warn:0",
+            "colab",
+            "warn-inst",
+            0,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            [12, 0],
+            96u64 << 30,
+            json!({"host": "10.0.0.7"}),
+        )
+        .with_owner_agent_id("T3-owner-1111")
+        .with_idle_timeout_secs(Some(0))
+        .with_idle_warn_secs(Some(240))
+        .with_idle_warn_repeat_secs(Some(900))
+        .with_idle_notify_agents(vec!["T3-consumer-b1".into(), "T3-consumer-b2".into()])
+        .with_billing(Some(MachineBilling {
+            account: "acc_colab".into(),
+            unit: "CU".into(),
+            cost_per_hour: 10.0,
+            remaining_budget: Some(100.0),
+            spent: Some(5.0),
+        }))
+        .with_state(ExternalGpuState::Ready);
+
+        let expected_recent = RecentConsumer {
+            side: Side::Host(1000),
+            thread_id: "consumer-recent-1".to_string(),
+            last_seen: t0 + 10.0,
+        };
+
+        d.with(|s| {
+            crate::switch::external::register_gpu(&d, s, 1, 1000, tx, reg).unwrap();
+            crate::switch::rental_gov::on_external_job_admitted(
+                &d,
+                s,
+                Side::Host(1000),
+                "colab-warn:0",
+                Some("T3-consumer-recent-1"),
+                t0 + 10.0,
+            );
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "warn-inst".into()))
+                .unwrap();
+            gov.last_idle_warn_at = Some(t0 + 300.0);
+            gov.idle_warn_count = 2;
+            gov.tier_a_notified_this_episode = true;
+        });
+        save(&d);
+
+        // 1. Round-trip save/restore preserves all warn-only fields and side-scoped recent_external_consumers.
+        let (successor, _u1) = daemon(json!({ "state_dir": dir.path() }));
+        assert_eq!(restore(&successor), Ok(()));
+        successor.with(|s| {
+            let gov = s
+                .rental_gov
+                .get(&("colab".into(), "warn-inst".into()))
+                .expect("rental_gov restored");
+            assert_eq!(gov.idle_timeout_secs, None);
+            assert_eq!(gov.idle_warn_secs, Some(240));
+            assert_eq!(gov.idle_warn_repeat_secs, Some(900));
+            assert_eq!(
+                gov.idle_notify_agents,
+                vec!["T3-consumer-b1".to_string(), "T3-consumer-b2".to_string()]
+            );
+            assert!(gov.metered_or_untrusted);
+            assert_eq!(gov.last_idle_warn_at, Some(t0 + 300.0));
+            assert_eq!(gov.idle_warn_count, 2);
+            assert!(gov.tier_a_notified_this_episode);
+            assert_eq!(gov.recent_consumer_agents, vec![expected_recent.clone()]);
+            assert_eq!(
+                s.recent_external_consumers.get("rtx_pro_6000"),
+                Some(&vec![expected_recent.clone()])
+            );
+            let gpu = s.external_gpus.get("colab-warn:0").unwrap();
+            assert_eq!(gpu.idle_warn_repeat_secs, Some(900));
+            assert_eq!(
+                gpu.idle_notify_agents,
+                vec!["T3-consumer-b1".to_string(), "T3-consumer-b2".to_string()]
+            );
+        });
+
+        // 1b. Restore prunes expired entries (>24h old), per-class overflow (>8), and >64 classes.
+        let stale_ts = t0 - 100_000.0;
+        d.with(|s| {
+            s.recent_external_consumers.clear();
+            s.recent_external_consumers.insert(
+                "expired_only".into(),
+                vec![RecentConsumer {
+                    side: Side::Host(1000),
+                    thread_id: "stale-tid".into(),
+                    last_seen: stale_ts,
+                }],
+            );
+            // Class with 10 valid entries + 1 expired entry (must prune expired and cap to 8 newest).
+            let mut over_cap = vec![RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "stale-in-full".into(),
+                last_seen: stale_ts,
+            }];
+            for idx in 0..10u32 {
+                over_cap.push(RecentConsumer {
+                    side: Side::Host(1000),
+                    thread_id: format!("full-{idx}"),
+                    last_seen: t0 + 100.0 + idx as f64,
+                });
+            }
+            s.recent_external_consumers
+                .insert("class_full".into(), over_cap);
+            // Add 69 more classes (total 70 live classes -> oldest 6 evicted down to 64).
+            for idx in 0..69usize {
+                s.recent_external_consumers.insert(
+                    format!("class_{idx:03}"),
+                    vec![RecentConsumer {
+                        side: Side::Host(1000),
+                        thread_id: format!("tid-{idx}"),
+                        last_seen: t0 + idx as f64,
+                    }],
+                );
+            }
+            let gov = s
+                .rental_gov
+                .get_mut(&("colab".into(), "warn-inst".into()))
+                .unwrap();
+            gov.recent_consumer_agents.push(RecentConsumer {
+                side: Side::Host(1000),
+                thread_id: "gov-stale".into(),
+                last_seen: stale_ts,
+            });
+        });
+        save(&d);
+        let (pruned_restored, _u_prune) = daemon(json!({ "state_dir": dir.path() }));
+        assert_eq!(restore(&pruned_restored), Ok(()));
+        pruned_restored.with(|s| {
+            assert!(!s.recent_external_consumers.contains_key("expired_only"));
+            assert_eq!(s.recent_external_consumers.len(), MAX_RECENT_CONSUMER_CLASSES);
+            for evicted in 0..6usize {
+                assert!(
+                    !s.recent_external_consumers
+                        .contains_key(&format!("class_{evicted:03}")),
+                    "oldest class_{evicted:03} should be evicted on restore"
+                );
+            }
+            assert!(s.recent_external_consumers.contains_key("class_006"));
+            let full = s
+                .recent_external_consumers
+                .get("class_full")
+                .expect("newest class_full preserved");
+            assert_eq!(full.len(), 8);
+            assert_eq!(full[0].thread_id, "full-9");
+            assert_eq!(full[7].thread_id, "full-2");
+            let gov = s
+                .rental_gov
+                .get(&("colab".into(), "warn-inst".into()))
+                .unwrap();
+            assert_eq!(gov.recent_consumer_agents, vec![expected_recent]);
+        });
+
+        // 2. Legacy snapshot missing all new fields restores cleanly and backfills `metered_or_untrusted`.
+        let file = path(dir.path());
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("recent_external_consumers");
+        for gov_val in raw["rental_gov"].as_array_mut().unwrap() {
+            let obj = gov_val.as_object_mut().unwrap();
+            for field in [
+                "idle_warn_repeat_secs",
+                "idle_notify_agents",
+                "metered_or_untrusted",
+                "last_idle_warn_at",
+                "idle_warn_count",
+                "idle_episode_consumer_notified",
+                "tier_a_notified_this_episode",
+                "consumer_last_notified",
+                "recent_consumer_agents",
+            ] {
+                obj.remove(field);
+            }
+            obj.remove("idle_warn_secs");
+        }
+        for gpu_val in raw["external_gpus"].as_array_mut().unwrap() {
+            let obj = gpu_val.as_object_mut().unwrap();
+            obj.remove("idle_warn_repeat_secs");
+            obj.remove("idle_notify_agents");
+            obj.remove("idle_warn_secs");
+        }
+        std::fs::write(&file, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let (legacy_restored, _u2) = daemon(json!({ "state_dir": dir.path() }));
+        assert_eq!(restore(&legacy_restored), Ok(()));
+        legacy_restored.with(|s| {
+            let gov = s
+                .rental_gov
+                .get(&("colab".into(), "warn-inst".into()))
+                .expect("legacy rental_gov restored");
+            assert!(
+                gov.metered_or_untrusted,
+                "legacy snapshot must backfill metered_or_untrusted from live external_gpus"
+            );
+            assert_eq!(
+                gov.effective_idle_warn_secs(),
+                Some(crate::switch::rental_gov::DEFAULT_WARN_ONLY_IDLE_SECS)
+            );
+            assert_eq!(gov.idle_warn_repeat_secs, None);
+            assert!(gov.idle_notify_agents.is_empty());
+            assert_eq!(gov.last_idle_warn_at, None);
+            assert_eq!(gov.idle_warn_count, 0);
+            assert!(!gov.tier_a_notified_this_episode);
+            assert!(gov.recent_consumer_agents.is_empty());
+            assert!(s.recent_external_consumers.is_empty());
         });
     }
 }

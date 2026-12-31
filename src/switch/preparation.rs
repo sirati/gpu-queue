@@ -3023,6 +3023,8 @@ mod tests {
             max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
+            idle_warn_repeat_secs: None,
+            idle_notify_agents: Vec::new(),
             observe_only: false,
             trusted: false,
             interruptible: false,

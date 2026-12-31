@@ -788,6 +788,9 @@ pub struct State {
     pub disks: super::disks::DiskLedger,
     /// Machine-scoped rental governance state keyed by `(provider, instance_id)`.
     pub rental_gov: BTreeMap<(String, String), super::rental_gov::MachineGovernance>,
+    /// Recent non-owner top-level consumer T3 thread IDs per normalized `gpu_class`
+    /// (most-recent-first side-scoped `RecentConsumer` records), persisted in `state.json`.
+    pub recent_external_consumers: BTreeMap<String, Vec<super::rental_gov::RecentConsumer>>,
     /// Monotonic timestamp of the last `rentals.json` flush (used to throttle telemetry-only writes).
     pub rentals_last_saved: Option<Instant>,
     /// True when `rentals` has unflushed telemetry changes pending the next throttled or shutdown save.
@@ -868,6 +871,7 @@ impl State {
             rentals: super::rentals::RentalLedger::new(),
             disks: super::disks::DiskLedger::new(),
             rental_gov: BTreeMap::new(),
+            recent_external_consumers: BTreeMap::new(),
             rentals_last_saved: None,
             rentals_dirty: false,
             disks_last_saved: None,

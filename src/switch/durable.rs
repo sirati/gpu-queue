@@ -16,9 +16,9 @@ use tokio::sync::mpsc;
 
 use crate::agent_detect::t3_thread_id;
 use crate::protocol::{
-    now_unix, CheckpointReport, DeferWorkRequest, JobSpec, JobState,
-    NotifyWatchView, PendingWorkOrigin, PendingWorkStatus, PendingWorkView, RestartDrainView,
-    RunnerEvent, RESTART_EXIT,
+    normalize_gpu_class, now_unix, CheckpointReport, DeferWorkRequest, IdleNotifySubView, JobSpec,
+    JobState, NotifyWatchView, PendingWorkOrigin, PendingWorkStatus, PendingWorkView,
+    RestartDrainView, RunnerEvent, RESTART_EXIT,
 };
 use crate::saved_file::{self, Optional};
 use crate::switch::daemon::Daemon;
@@ -29,6 +29,16 @@ const DURABLE_FILE: &str = "pending_work.json";
 pub const DEFAULT_RESTART_GRACE_SECS: f64 = 120.0;
 const MIN_RESTART_GRACE_SECS: f64 = 1.0;
 const MAX_RESTART_GRACE_SECS: f64 = 600.0;
+
+pub const DEFAULT_IDLE_NOTIFY_MIN_IDLE_SECS: u64 = 180;
+pub const DEFAULT_IDLE_NOTIFY_COOLDOWN_SECS: u64 = 1800;
+pub const MAX_IDLE_NOTIFY_SUBS_PER_SIDE: usize = 64;
+const MIN_IDLE_NOTIFY_SECS: u64 = 1;
+const MAX_IDLE_NOTIFY_MIN_IDLE_SECS: u64 = 86_400;
+const MAX_IDLE_NOTIFY_COOLDOWN_SECS: u64 = 604_800;
+const MAX_IDLE_NOTIFY_FILTERS: usize = 16;
+const MAX_IDLE_NOTIFY_MESSAGE_CHARS: usize = 512;
+const IDLE_NOTIFY_HISTORY_FLOOR_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingWork {
@@ -129,6 +139,60 @@ impl NotifyWatch {
     }
 }
 
+/// Reboot-durable consumer notification subscription for idle external GPUs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdleNotifySub {
+    pub sub_id: u64,
+    pub side: Side,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_bytes: Option<u64>,
+    pub min_idle_secs: u64,
+    pub cooldown_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub created_at: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_notified_by_machine: BTreeMap<String, f64>,
+}
+
+impl IdleNotifySub {
+    pub fn machine_key(provider: &str, instance_id: &str) -> String {
+        format!("{provider}/{instance_id}")
+    }
+
+    pub fn prune_stale_history(&mut self, now_ts: f64) {
+        let window = self.cooldown_secs.max(IDLE_NOTIFY_HISTORY_FLOOR_SECS) as f64;
+        self.last_notified_by_machine
+            .retain(|_, &mut ts| ts.is_finite() && (now_ts - ts) <= window);
+    }
+
+    pub fn to_view(&self) -> IdleNotifySubView {
+        let last_notified_at = self
+            .last_notified_by_machine
+            .values()
+            .copied()
+            .filter(|ts| ts.is_finite())
+            .reduce(f64::max);
+        IdleNotifySubView {
+            sub_id: self.sub_id,
+            thread_id: self.thread_id.clone(),
+            providers: self.providers.clone(),
+            gpu_classes: self.gpu_classes.clone(),
+            min_vram_bytes: self.min_vram_bytes,
+            min_idle_secs: self.min_idle_secs,
+            cooldown_secs: self.cooldown_secs,
+            message: self.message.clone(),
+            created_at: self.created_at,
+            last_notified_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestartDrain {
     pub reason: String,
@@ -160,9 +224,11 @@ pub struct WorkWatcher {
 pub struct DurableState {
     pub next_work_id: u64,
     pub next_sub_id: u64,
+    pub next_idle_sub_id: u64,
     pub next_watcher_id: u64,
     pub items: Vec<PendingWork>,
     pub watches: Vec<NotifyWatch>,
+    pub idle_subs: Vec<IdleNotifySub>,
     pub work_watchers: Vec<WorkWatcher>,
 }
 
@@ -172,9 +238,13 @@ struct SavedDurable {
     next_work_id: u64,
     next_sub_id: u64,
     #[serde(default)]
+    next_idle_sub_id: u64,
+    #[serde(default)]
     items: Vec<PendingWork>,
     #[serde(default)]
     watches: Vec<NotifyWatch>,
+    #[serde(default)]
+    idle_subs: Vec<IdleNotifySub>,
 }
 
 fn durable_dir(d: &Daemon) -> Option<&Path> {
@@ -222,8 +292,10 @@ pub fn save_durable(d: &Daemon, s: &State) {
         version: DURABLE_VERSION,
         next_work_id: s.durable.next_work_id,
         next_sub_id: s.durable.next_sub_id,
+        next_idle_sub_id: s.durable.next_idle_sub_id,
         items: s.durable.items.clone(),
         watches: s.durable.watches.clone(),
+        idle_subs: s.durable.idle_subs.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&snapshot) else {
         return;
@@ -263,7 +335,37 @@ pub fn restore_durable(d: &Daemon, post_reboot: bool) -> Result<(), String> {
     d.with(|s| {
         s.durable.next_work_id = saved.next_work_id.max(s.durable.next_work_id);
         s.durable.next_sub_id = saved.next_sub_id.max(s.durable.next_sub_id);
+        let max_restored_idle_id = saved
+            .idle_subs
+            .iter()
+            .map(|sub| sub.sub_id)
+            .max()
+            .unwrap_or(0);
+        s.durable.next_idle_sub_id = saved
+            .next_idle_sub_id
+            .max(max_restored_idle_id)
+            .max(s.durable.next_idle_sub_id);
         let now_ts = now_unix();
+        let mut restored_idle_subs = saved.idle_subs;
+        for sub in &mut restored_idle_subs {
+            let clamped_min_idle = sub
+                .min_idle_secs
+                .clamp(MIN_IDLE_NOTIFY_SECS, MAX_IDLE_NOTIFY_MIN_IDLE_SECS);
+            let clamped_cooldown = sub
+                .cooldown_secs
+                .clamp(MIN_IDLE_NOTIFY_SECS, MAX_IDLE_NOTIFY_COOLDOWN_SECS);
+            if sub.min_idle_secs != clamped_min_idle || sub.cooldown_secs != clamped_cooldown {
+                sub.min_idle_secs = clamped_min_idle;
+                sub.cooldown_secs = clamped_cooldown;
+                changed = true;
+            }
+            let before_hist = sub.last_notified_by_machine.len();
+            sub.prune_stale_history(now_ts);
+            if sub.last_notified_by_machine.len() != before_hist {
+                changed = true;
+            }
+        }
+        s.durable.idle_subs = restored_idle_subs;
         s.durable.items = saved.items;
         if post_reboot {
             for item in &mut s.durable.items {
@@ -1559,5 +1661,787 @@ pub fn reconcile(d: &Daemon, s: &mut State, _now: Instant) {
         check_restart_ready(d, s);
     } else {
         promote_ready_deferred(d, s);
+    }
+}
+
+fn normalize_idle_notify_thread_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("T3 thread id must not be empty".into());
+    }
+    if trimmed == crate::agent_detect::NOT_AN_AGENT {
+        return Err("cannot register idle notification for I_AM_NOT_AN_AGENT".into());
+    }
+    let id = if trimmed.starts_with(crate::agent_detect::T3_PREFIX) {
+        t3_thread_id(trimmed)
+            .ok_or_else(|| "T3 thread id after \"T3-\" must not be empty".to_string())?
+    } else {
+        trimmed
+    };
+    if id == crate::agent_detect::NOT_AN_AGENT {
+        return Err("cannot register idle notification for I_AM_NOT_AN_AGENT".into());
+    }
+    if id.is_empty()
+        || id.len() > 128
+        || id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "thread_id must be 1..=128 printable non-whitespace non-control bytes, not {raw:?}"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// Registers or idempotently updates a reboot-durable idle-GPU consumer notification subscription.
+#[allow(clippy::too_many_arguments)]
+pub fn add_idle_notify_sub(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    thread_id: &str,
+    providers: Vec<String>,
+    gpu_classes: Vec<String>,
+    min_vram_bytes: Option<u64>,
+    min_idle_secs: Option<u64>,
+    cooldown_secs: Option<u64>,
+    message: Option<String>,
+) -> Result<IdleNotifySubView, String> {
+    let thread_id = normalize_idle_notify_thread_id(thread_id)?;
+
+    let had_providers = !providers.is_empty();
+    let mut norm_providers: Vec<String> = Vec::with_capacity(providers.len());
+    for raw in providers {
+        let p = raw.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p.len() > 64 || p.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!(
+                "invalid provider filter {raw:?}; must be 1..=64 printable non-whitespace bytes"
+            ));
+        }
+        norm_providers.push(p);
+    }
+    if had_providers && norm_providers.is_empty() {
+        return Err("providers filter contained no valid provider names".into());
+    }
+    norm_providers.sort();
+    norm_providers.dedup();
+    if norm_providers.len() > MAX_IDLE_NOTIFY_FILTERS {
+        return Err(format!(
+            "idle-notify accepts at most {MAX_IDLE_NOTIFY_FILTERS} providers per subscription"
+        ));
+    }
+
+    let had_gpu_classes = !gpu_classes.is_empty();
+    let mut norm_classes: Vec<String> = Vec::with_capacity(gpu_classes.len());
+    for raw in gpu_classes {
+        let c = normalize_gpu_class(&raw);
+        if c.is_empty() {
+            continue;
+        }
+        if c.len() > 64 {
+            return Err(format!("invalid gpu_class filter {raw:?}"));
+        }
+        norm_classes.push(c);
+    }
+    if had_gpu_classes && norm_classes.is_empty() {
+        return Err("gpu_classes filter contained no valid GPU class names".into());
+    }
+    norm_classes.sort();
+    norm_classes.dedup();
+    if norm_classes.len() > MAX_IDLE_NOTIFY_FILTERS {
+        return Err(format!(
+            "idle-notify accepts at most {MAX_IDLE_NOTIFY_FILTERS} gpu classes per subscription"
+        ));
+    }
+
+    let min_vram_bytes = min_vram_bytes.filter(|&v| v > 0);
+
+    let min_idle_secs = min_idle_secs.unwrap_or(DEFAULT_IDLE_NOTIFY_MIN_IDLE_SECS);
+    if !(MIN_IDLE_NOTIFY_SECS..=MAX_IDLE_NOTIFY_MIN_IDLE_SECS).contains(&min_idle_secs) {
+        return Err(format!(
+            "min_idle_secs must be {MIN_IDLE_NOTIFY_SECS}..={MAX_IDLE_NOTIFY_MIN_IDLE_SECS} seconds, not {min_idle_secs}"
+        ));
+    }
+    let cooldown_secs = cooldown_secs.unwrap_or(DEFAULT_IDLE_NOTIFY_COOLDOWN_SECS);
+    if !(MIN_IDLE_NOTIFY_SECS..=MAX_IDLE_NOTIFY_COOLDOWN_SECS).contains(&cooldown_secs) {
+        return Err(format!(
+            "cooldown_secs must be {MIN_IDLE_NOTIFY_SECS}..={MAX_IDLE_NOTIFY_COOLDOWN_SECS} seconds, not {cooldown_secs}"
+        ));
+    }
+
+    let message = message
+        .map(|m| {
+            m.trim()
+                .chars()
+                .take(MAX_IDLE_NOTIFY_MESSAGE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|m| !m.is_empty());
+
+    if let Some(existing) = s.durable.idle_subs.iter_mut().find(|sub| {
+        sub.side == side
+            && sub.thread_id == thread_id
+            && sub.providers == norm_providers
+            && sub.gpu_classes == norm_classes
+            && sub.min_vram_bytes == min_vram_bytes
+    }) {
+        existing.min_idle_secs = min_idle_secs;
+        existing.cooldown_secs = cooldown_secs;
+        existing.message = message;
+        let view = existing.to_view();
+        save_durable(d, s);
+        d.keep();
+        return Ok(view);
+    }
+
+    let side_count = s
+        .durable
+        .idle_subs
+        .iter()
+        .filter(|sub| sub.side == side)
+        .count();
+    if side_count >= MAX_IDLE_NOTIFY_SUBS_PER_SIDE {
+        return Err(format!(
+            "at most {MAX_IDLE_NOTIFY_SUBS_PER_SIDE} idle-notify subscriptions allowed per side; remove an existing subscription first"
+        ));
+    }
+
+    s.durable.next_idle_sub_id += 1;
+    let sub_id = s.durable.next_idle_sub_id;
+    let sub = IdleNotifySub {
+        sub_id,
+        side,
+        thread_id,
+        providers: norm_providers,
+        gpu_classes: norm_classes,
+        min_vram_bytes,
+        min_idle_secs,
+        cooldown_secs,
+        message,
+        created_at: now_unix(),
+        last_notified_by_machine: BTreeMap::new(),
+    };
+    let view = sub.to_view();
+    s.durable.idle_subs.push(sub);
+    save_durable(d, s);
+    d.keep();
+    Ok(view)
+}
+
+/// Lists reboot-durable idle-GPU notification subscriptions belonging to `side`, optionally
+/// filtered to a single T3 thread ID (accepting `"T3-<uuid>"` or raw `"<uuid>"`).
+pub fn list_idle_notify_subs(
+    s: &State,
+    side: Side,
+    thread_id_filter: Option<&str>,
+) -> Vec<IdleNotifySubView> {
+    let norm_filter = thread_id_filter.map(|raw| {
+        let trimmed = raw.trim();
+        t3_thread_id(trimmed).unwrap_or(trimmed).to_string()
+    });
+    s.durable
+        .idle_subs
+        .iter()
+        .filter(|sub| {
+            sub.side == side
+                && norm_filter
+                    .as_deref()
+                    .is_none_or(|tid| sub.thread_id == tid)
+        })
+        .map(IdleNotifySub::to_view)
+        .collect()
+}
+
+/// Removes idle-GPU notification subscription(s) for `side` by `sub_id`, normalized `thread_id`,
+/// or `all` (mutually exclusive). Returns the number of subscriptions removed.
+pub fn remove_idle_notify_sub(
+    d: &Daemon,
+    s: &mut State,
+    side: Side,
+    sub_id: Option<u64>,
+    thread_id: Option<&str>,
+    all: bool,
+) -> Result<usize, String> {
+    let mode_count =
+        usize::from(sub_id.is_some()) + usize::from(thread_id.is_some()) + usize::from(all);
+    if mode_count == 0 {
+        return Err("specify one of <SUB_ID>, --thread T3-UUID, or --all".into());
+    }
+    if mode_count > 1 {
+        return Err("<SUB_ID>, --thread, and --all are mutually exclusive".into());
+    }
+
+    let before = s.durable.idle_subs.len();
+    if all {
+        s.durable.idle_subs.retain(|sub| sub.side != side);
+    } else if let Some(id) = sub_id {
+        s.durable
+            .idle_subs
+            .retain(|sub| !(sub.side == side && sub.sub_id == id));
+        if s.durable.idle_subs.len() == before {
+            return Err(format!("unknown idle-notify subscription #{id}"));
+        }
+    } else if let Some(raw_tid) = thread_id {
+        let tid = normalize_idle_notify_thread_id(raw_tid)?;
+        s.durable
+            .idle_subs
+            .retain(|sub| !(sub.side == side && sub.thread_id == tid));
+    }
+
+    let removed = before - s.durable.idle_subs.len();
+    if removed > 0 {
+        save_durable(d, s);
+        d.keep();
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::switch::control::tests::StateDir;
+    use std::sync::Arc;
+
+    fn daemon_at(dir: &StateDir) -> Arc<Daemon> {
+        let cfg: crate::switch::config::SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "state_dir": dir.path(),
+        }))
+        .unwrap();
+        Daemon::new(cfg, dir.path().join("switch.json")).unwrap()
+    }
+
+    #[test]
+    fn idle_notify_sub_add_upsert_list_and_remove() {
+        let dir = StateDir::new();
+        let d = daemon_at(&dir);
+        let side1 = Side::Host(1000);
+        let side2 = Side::Host(2000);
+
+        let v1 = d.with(|s| {
+            add_idle_notify_sub(
+                &d,
+                s,
+                side1,
+                "  T3-00000000-0000-4000-8000-000000000001  ",
+                vec!["Vast".into(), "colab".into(), "vast".into(), "  ".into()],
+                vec![
+                    "NVIDIA RTX PRO 6000 Blackwell".into(),
+                    "B200".into(),
+                    "rtx_pro_6000".into(),
+                ],
+                Some(48u64 << 30),
+                None,
+                None,
+                Some("  backfill ready  ".into()),
+            )
+            .unwrap()
+        });
+        assert_eq!(v1.sub_id, 1);
+        assert_eq!(v1.thread_id, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(v1.providers, vec!["colab", "vast"]);
+        assert_eq!(v1.gpu_classes, vec!["b200", "rtx_pro_6000"]);
+        assert_eq!(v1.min_vram_bytes, Some(48u64 << 30));
+        assert_eq!(v1.min_idle_secs, DEFAULT_IDLE_NOTIFY_MIN_IDLE_SECS);
+        assert_eq!(v1.cooldown_secs, DEFAULT_IDLE_NOTIFY_COOLDOWN_SECS);
+        assert_eq!(v1.message.as_deref(), Some("backfill ready"));
+        assert_eq!(v1.last_notified_at, None);
+
+        // Record notification history and verify to_view() picks max finite timestamp.
+        assert_eq!(IdleNotifySub::machine_key("colab", "g4"), "colab/g4");
+        d.with(|s| {
+            let sub = &mut s.durable.idle_subs[0];
+            sub.last_notified_by_machine
+                .insert(IdleNotifySub::machine_key("colab", "g4"), 1_700_000_100.0);
+            sub.last_notified_by_machine
+                .insert(IdleNotifySub::machine_key("vast", "v1"), 1_700_000_500.0);
+            assert_eq!(sub.to_view().last_notified_at, Some(1_700_000_500.0));
+        });
+
+        // Idempotent upsert on matching (side, thread_id, providers, gpu_classes, min_vram_bytes)
+        // preserves sub_id and last_notified_by_machine while updating timers and message.
+        let v1_upserted = d.with(|s| {
+            add_idle_notify_sub(
+                &d,
+                s,
+                side1,
+                "00000000-0000-4000-8000-000000000001",
+                vec!["colab".into(), "VAST".into()],
+                vec!["b200".into(), "rtx_pro_6000".into()],
+                Some(48u64 << 30),
+                Some(240),
+                Some(900),
+                Some("updated note".into()),
+            )
+            .unwrap()
+        });
+        assert_eq!(v1_upserted.sub_id, 1);
+        assert_eq!(v1_upserted.min_idle_secs, 240);
+        assert_eq!(v1_upserted.cooldown_secs, 900);
+        assert_eq!(v1_upserted.message.as_deref(), Some("updated note"));
+        assert_eq!(v1_upserted.last_notified_at, Some(1_700_000_500.0));
+
+        // Add a second sub on side1 and one on side2.
+        let v2 = d.with(|s| {
+            add_idle_notify_sub(
+                &d,
+                s,
+                side1,
+                "T3-thread-b",
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(120),
+                Some(600),
+                None,
+            )
+            .unwrap()
+        });
+        assert_eq!(v2.sub_id, 2);
+
+        let v3 = d.with(|s| {
+            add_idle_notify_sub(
+                &d,
+                s,
+                side2,
+                "T3-thread-c",
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        assert_eq!(v3.sub_id, 3);
+
+        // List scoping & filtering.
+        d.with(|s| {
+            assert_eq!(list_idle_notify_subs(s, side1, None).len(), 2);
+            assert_eq!(list_idle_notify_subs(s, side2, None).len(), 1);
+            let only_b = list_idle_notify_subs(s, side1, Some("T3-thread-b"));
+            assert_eq!(only_b.len(), 1);
+            assert_eq!(only_b[0].sub_id, 2);
+            assert_eq!(list_idle_notify_subs(s, side1, Some("thread-b")).len(), 1);
+            assert!(list_idle_notify_subs(s, side1, Some("nonexistent")).is_empty());
+        });
+
+        // Remove validation & operations.
+        d.with(|s| {
+            assert!(remove_idle_notify_sub(&d, s, side1, None, None, false).is_err());
+            assert!(remove_idle_notify_sub(&d, s, side1, Some(1), None, true).is_err());
+            assert!(remove_idle_notify_sub(&d, s, side1, Some(1), Some("T3-thread-b"), false).is_err());
+            assert!(remove_idle_notify_sub(&d, s, side1, Some(999), None, false).is_err());
+            // Cannot remove side2's subscription from side1.
+            assert!(remove_idle_notify_sub(&d, s, side1, Some(3), None, false).is_err());
+
+            assert_eq!(remove_idle_notify_sub(&d, s, side1, Some(1), None, false).unwrap(), 1);
+            assert_eq!(list_idle_notify_subs(s, side1, None).len(), 1);
+
+            // Add another for thread-b and remove both via --thread.
+            add_idle_notify_sub(
+                &d,
+                s,
+                side1,
+                "T3-thread-b",
+                vec!["colab".into()],
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                remove_idle_notify_sub(&d, s, side1, None, Some("T3-thread-b"), false).unwrap(),
+                2
+            );
+            assert!(list_idle_notify_subs(s, side1, None).is_empty());
+
+            // Add two more on side1 and remove with all=true; side2 remains intact.
+            add_idle_notify_sub(&d, s, side1, "T3-x1", Vec::new(), Vec::new(), None, None, None, None).unwrap();
+            add_idle_notify_sub(&d, s, side1, "T3-x2", Vec::new(), Vec::new(), None, None, None, None).unwrap();
+            assert_eq!(remove_idle_notify_sub(&d, s, side1, None, None, true).unwrap(), 2);
+            assert!(list_idle_notify_subs(s, side1, None).is_empty());
+            assert_eq!(list_idle_notify_subs(s, side2, None).len(), 1);
+        });
+    }
+
+    #[test]
+    fn idle_notify_sub_validation_truncation_and_side_cap() {
+        let dir = StateDir::new();
+        let d = daemon_at(&dir);
+        let side = Side::Host(1000);
+
+        d.with(|s| {
+            // Invalid thread IDs.
+            for bad in [
+                "",
+                "   ",
+                "T3-",
+                "I_AM_NOT_AN_AGENT",
+                "T3-I_AM_NOT_AN_AGENT",
+                "T3-bad space",
+                "T3-bad\nline",
+                "T3-\x07bell",
+            ] {
+                assert!(
+                    add_idle_notify_sub(&d, s, side, bad, Vec::new(), Vec::new(), None, None, None, None)
+                        .is_err(),
+                    "expected error for thread_id={bad:?}"
+                );
+            }
+            let overlong = "a".repeat(129);
+            assert!(
+                add_idle_notify_sub(&d, s, side, &overlong, Vec::new(), Vec::new(), None, None, None, None)
+                    .is_err()
+            );
+
+            // Invalid min_idle_secs and cooldown_secs bounds.
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", Vec::new(), Vec::new(), None, Some(0), None, None).is_err());
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", Vec::new(), Vec::new(), None, Some(86_401), None, None).is_err());
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", Vec::new(), Vec::new(), None, None, Some(0), None).is_err());
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", Vec::new(), Vec::new(), None, None, Some(604_801), None).is_err());
+
+            // Too many providers / classes and invalid provider length.
+            let too_many_provs: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", too_many_provs, Vec::new(), None, None, None, None).is_err());
+            let too_many_classes: Vec<String> = (0..17).map(|i| format!("gpu{i}")).collect();
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", Vec::new(), too_many_classes, None, None, None, None).is_err());
+            assert!(add_idle_notify_sub(&d, s, side, "T3-t1", vec!["p".repeat(65)], Vec::new(), None, None, None, None).is_err());
+
+            // Non-empty providers / gpu_classes that normalize to empty must fail rather than
+            // silently becoming wildcards.
+            let err_prov = add_idle_notify_sub(
+                &d,
+                s,
+                side,
+                "T3-t1",
+                vec!["".into(), "   \t  ".into()],
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err_prov, "providers filter contained no valid provider names");
+
+            for bad_classes in [
+                vec!["".into(), "   ".into()],
+                vec!["---".into(), "!!!".into(), " / ".into()],
+            ] {
+                let err_cls = add_idle_notify_sub(
+                    &d,
+                    s,
+                    side,
+                    "T3-t1",
+                    Vec::new(),
+                    bad_classes,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(err_cls, "gpu_classes filter contained no valid GPU class names");
+            }
+
+            // Message truncation to 512 chars (multi-byte UTF-8 safe) and blank -> None.
+            let long_msg = "é".repeat(600);
+            let v = add_idle_notify_sub(
+                &d,
+                s,
+                side,
+                "T3-msg-test",
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(1),
+                Some(604_800),
+                Some(long_msg),
+            )
+            .unwrap();
+            assert_eq!(v.message.as_deref().unwrap().chars().count(), 512);
+
+            let v_blank = add_idle_notify_sub(
+                &d,
+                s,
+                side,
+                "T3-msg-test",
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(86_400),
+                Some(1),
+                Some("   \t  ".into()),
+            )
+            .unwrap();
+            assert_eq!(v_blank.sub_id, v.sub_id);
+            assert_eq!(v_blank.message, None);
+
+            // Fill up to MAX_IDLE_NOTIFY_SUBS_PER_SIDE (we already inserted 1).
+            for i in 1..MAX_IDLE_NOTIFY_SUBS_PER_SIDE {
+                add_idle_notify_sub(
+                    &d,
+                    s,
+                    side,
+                    &format!("T3-cap-{i}"),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            // One more distinct sub on the same side is rejected.
+            assert!(add_idle_notify_sub(
+                &d,
+                s,
+                side,
+                "T3-cap-overflow",
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err());
+            // Upserting an existing sub at cap still succeeds.
+            assert!(add_idle_notify_sub(
+                &d,
+                s,
+                side,
+                "T3-cap-1",
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(300),
+                None,
+                None,
+            )
+            .is_ok());
+            // A different side has its own independent cap.
+            assert!(add_idle_notify_sub(
+                &d,
+                s,
+                Side::Host(2000),
+                "T3-other-side",
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok());
+        });
+    }
+
+    #[test]
+    fn idle_notify_sub_persists_across_restart_and_reboot_and_prunes_stale_history() {
+        let dir = StateDir::new();
+        let side = Side::Host(1000);
+        let now = now_unix();
+
+        // In-memory prune_stale_history checks: drops non-finite and stale timestamps, honors cooldown > 86_400.
+        let mut mem_sub = IdleNotifySub {
+            sub_id: 10,
+            side,
+            thread_id: "t-prune".into(),
+            providers: Vec::new(),
+            gpu_classes: Vec::new(),
+            min_vram_bytes: None,
+            min_idle_secs: 180,
+            cooldown_secs: 200_000,
+            message: None,
+            created_at: now - 300_000.0,
+            last_notified_by_machine: BTreeMap::from([
+                ("colab/fresh".into(), now - 150_000.0),
+                ("colab/stale".into(), now - 250_000.0),
+                ("colab/nan".into(), f64::NAN),
+                ("colab/inf".into(), f64::INFINITY),
+            ]),
+        };
+        assert_eq!(mem_sub.to_view().last_notified_at, Some(now - 150_000.0));
+        mem_sub.prune_stale_history(now);
+        assert_eq!(mem_sub.last_notified_by_machine.len(), 1);
+        assert!(mem_sub.last_notified_by_machine.contains_key("colab/fresh"));
+
+        // Persist an idle sub (with one fresh and one stale machine timestamp) plus an ephemeral
+        // per-job NotifyWatch to pending_work.json.
+        {
+            let d1 = daemon_at(&dir);
+            d1.with(|s| {
+                let sub = add_idle_notify_sub(
+                    &d1,
+                    s,
+                    side,
+                    "T3-persistent-consumer",
+                    vec!["colab".into()],
+                    vec!["rtx_pro_6000".into()],
+                    Some(48u64 << 30),
+                    Some(180),
+                    Some(1800),
+                    Some("backfill".into()),
+                )
+                .unwrap();
+                assert_eq!(sub.sub_id, 1);
+                s.durable.idle_subs[0]
+                    .last_notified_by_machine
+                    .insert("colab/fresh".into(), now - 100.0);
+                s.durable.idle_subs[0]
+                    .last_notified_by_machine
+                    .insert("colab/stale".into(), now - 100_000.0);
+                s.durable.watches.push(NotifyWatch {
+                    sub_id: 1,
+                    side,
+                    thread_id: "ephemeral".into(),
+                    job_ids: vec![42],
+                    cluster: None,
+                    fail_fast: false,
+                    message: None,
+                    created_at: now,
+                    completed_summaries: Vec::new(),
+                });
+                save_durable(&d1, s);
+            });
+        }
+
+        // Smooth restart (post_reboot == false): keeps both watches and idle_subs, prunes stale history.
+        {
+            let d2 = daemon_at(&dir);
+            restore_durable(&d2, false).unwrap();
+            d2.with(|s| {
+                assert_eq!(s.durable.watches.len(), 1);
+                assert_eq!(s.durable.idle_subs.len(), 1);
+                assert_eq!(s.durable.next_idle_sub_id, 1);
+                let sub = &s.durable.idle_subs[0];
+                assert_eq!(sub.thread_id, "persistent-consumer");
+                assert_eq!(sub.last_notified_by_machine.len(), 1);
+                assert!(sub.last_notified_by_machine.contains_key("colab/fresh"));
+                // Re-seed a stale entry for the reboot check.
+                s.durable.idle_subs[0]
+                    .last_notified_by_machine
+                    .insert("colab/stale-reboot".into(), now - 120_000.0);
+                save_durable(&d2, s);
+            });
+        }
+
+        // Host reboot (post_reboot == true): drops ephemeral per-job watch, preserves idle_subs
+        // and next_idle_sub_id, and prunes stale history.
+        {
+            let d3 = daemon_at(&dir);
+            restore_durable(&d3, true).unwrap();
+            d3.with(|s| {
+                assert!(s.durable.watches.is_empty());
+                assert_eq!(s.durable.idle_subs.len(), 1);
+                assert_eq!(s.durable.next_idle_sub_id, 1);
+                let sub = &s.durable.idle_subs[0];
+                assert_eq!(sub.sub_id, 1);
+                assert_eq!(sub.thread_id, "persistent-consumer");
+                assert_eq!(sub.last_notified_by_machine.len(), 1);
+                assert!(sub.last_notified_by_machine.contains_key("colab/fresh"));
+
+                let next = add_idle_notify_sub(
+                    &d3,
+                    s,
+                    side,
+                    "T3-after-reboot",
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(next.sub_id, 2);
+            });
+        }
+    }
+
+    #[test]
+    fn idle_notify_sub_restore_clamps_out_of_range_timers() {
+        let dir = StateDir::new();
+        let side = Side::Host(1000);
+        let now = now_unix();
+
+        // Simulate a hand-edited pending_work.json containing 0 and huge timer values.
+        let snapshot = SavedDurable {
+            version: DURABLE_VERSION,
+            next_work_id: 0,
+            next_sub_id: 0,
+            next_idle_sub_id: 2,
+            items: Vec::new(),
+            watches: Vec::new(),
+            idle_subs: vec![
+                IdleNotifySub {
+                    sub_id: 1,
+                    side,
+                    thread_id: "zero-timers".into(),
+                    providers: vec!["colab".into()],
+                    gpu_classes: Vec::new(),
+                    min_vram_bytes: None,
+                    min_idle_secs: 0,
+                    cooldown_secs: 0,
+                    message: None,
+                    created_at: now,
+                    last_notified_by_machine: BTreeMap::new(),
+                },
+                IdleNotifySub {
+                    sub_id: 2,
+                    side,
+                    thread_id: "huge-timers".into(),
+                    providers: Vec::new(),
+                    gpu_classes: vec!["b200".into()],
+                    min_vram_bytes: None,
+                    min_idle_secs: u64::MAX,
+                    cooldown_secs: u64::MAX,
+                    message: None,
+                    created_at: now,
+                    last_notified_by_machine: BTreeMap::new(),
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let target = durable_path(dir.path());
+        write_atomic_fsync(dir.path(), &target, &bytes).unwrap();
+
+        // Smooth restore clamps 0 -> 1 and huge -> cap and writes sanitized values back to disk.
+        let d1 = daemon_at(&dir);
+        restore_durable(&d1, false).unwrap();
+        d1.with(|s| {
+            assert_eq!(s.durable.idle_subs.len(), 2);
+            assert_eq!(s.durable.idle_subs[0].min_idle_secs, 1);
+            assert_eq!(s.durable.idle_subs[0].cooldown_secs, 1);
+            assert_eq!(s.durable.idle_subs[1].min_idle_secs, 86_400);
+            assert_eq!(s.durable.idle_subs[1].cooldown_secs, 604_800);
+        });
+
+        // Verify clamped values were persisted to disk.
+        let disk_saved: SavedDurable =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(disk_saved.idle_subs[0].min_idle_secs, 1);
+        assert_eq!(disk_saved.idle_subs[0].cooldown_secs, 1);
+        assert_eq!(disk_saved.idle_subs[1].min_idle_secs, 86_400);
+        assert_eq!(disk_saved.idle_subs[1].cooldown_secs, 604_800);
+
+        // Post-reboot restore also clamps out-of-range values written on disk.
+        write_atomic_fsync(dir.path(), &target, &bytes).unwrap();
+        let d2 = daemon_at(&dir);
+        restore_durable(&d2, true).unwrap();
+        d2.with(|s| {
+            assert_eq!(s.durable.idle_subs[0].min_idle_secs, 1);
+            assert_eq!(s.durable.idle_subs[0].cooldown_secs, 1);
+            assert_eq!(s.durable.idle_subs[1].min_idle_secs, 86_400);
+            assert_eq!(s.durable.idle_subs[1].cooldown_secs, 604_800);
+        });
     }
 }

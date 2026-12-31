@@ -40,6 +40,13 @@ pub const COLD_START_DEFAULT_SECS: f64 = 10.0;
 /// `ExternalGpuTelemetryUpdate.note`.
 pub const MAX_NOTE_BYTES: usize = 256;
 
+/// Maximum number of agent/thread IDs allowed in `ExternalGpuRegistration.idle_notify_agents`.
+pub const MAX_IDLE_NOTIFY_AGENTS: usize = 32;
+
+/// Maximum accepted idle warning or repeat timer (seconds, 1 year) for `idle_warn_secs` and
+/// `idle_warn_repeat_secs`.
+pub const MAX_IDLE_TIMER_SECS: u64 = 365 * 86_400;
+
 /// Resolves the `gpu-switch` host socket from `$GPU_SWITCH_SOCKET`, falling back to
 /// [`DEFAULT_HOST_SOCKET_PATH`].
 pub fn default_host_socket_path() -> PathBuf {
@@ -1098,9 +1105,18 @@ pub struct ExternalGpuRegistration {
     /// `gpu-switch`; `Some(0)` explicitly disables auto-idle timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
-    /// Optional idle warning lead threshold (seconds, strictly `< idle_timeout_secs`).
+    /// Optional idle warning lead threshold (seconds, strictly `< idle_timeout_secs` when
+    /// `idle_timeout_secs > 0`; `Some(0)` explicitly disables idle warnings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_warn_secs: Option<u64>,
+    /// Optional repeat interval (seconds) for warn-only idle alerts (`Some(0)` warns once per
+    /// continuous idle episode; `None` defaults to `1800`s in `gpu-switch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_repeat_secs: Option<u64>,
+    /// Optional consumer agent/thread IDs to notify directly when this machine sits idle
+    /// (at most `MAX_IDLE_NOTIFY_AGENTS` entries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_notify_agents: Vec<String>,
     /// Indicates an externally owned runtime that `ReleaseRental` detaches instead of terminating.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observe_only: bool,
@@ -1172,6 +1188,8 @@ impl ExternalGpuRegistration {
             max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
+            idle_warn_repeat_secs: None,
+            idle_notify_agents: Vec::new(),
             observe_only: false,
             trusted: false,
             interruptible: false,
@@ -1227,6 +1245,8 @@ impl ExternalGpuRegistration {
             max_runtime_grace_secs: None,
             idle_timeout_secs: None,
             idle_warn_secs: None,
+            idle_warn_repeat_secs: None,
+            idle_notify_agents: Vec::new(),
             observe_only: false,
             trusted: true,
             interruptible: false,
@@ -1334,6 +1354,16 @@ impl ExternalGpuRegistration {
         self
     }
 
+    pub fn with_idle_warn_repeat_secs(mut self, idle_warn_repeat_secs: Option<u64>) -> Self {
+        self.idle_warn_repeat_secs = idle_warn_repeat_secs;
+        self
+    }
+
+    pub fn with_idle_notify_agents(mut self, agents: Vec<String>) -> Self {
+        self.idle_notify_agents = agents;
+        self
+    }
+
     pub fn with_observe_only(mut self, observe_only: bool) -> Self {
         self.observe_only = observe_only;
         self
@@ -1417,10 +1447,46 @@ impl ExternalGpuRegistration {
                 ));
             }
         }
+        if let Some(warn) = self.idle_warn_secs {
+            if warn > MAX_IDLE_TIMER_SECS {
+                return Err(format!(
+                    "idle_warn_secs ({warn}) for GPU {} must be at most {MAX_IDLE_TIMER_SECS} seconds",
+                    self.gpu_id
+                ));
+            }
+        }
+        if let Some(repeat) = self.idle_warn_repeat_secs {
+            if repeat > MAX_IDLE_TIMER_SECS {
+                return Err(format!(
+                    "idle_warn_repeat_secs ({repeat}) for GPU {} must be at most {MAX_IDLE_TIMER_SECS} seconds",
+                    self.gpu_id
+                ));
+            }
+        }
         if let (Some(warn), Some(timeout)) = (self.idle_warn_secs, self.idle_timeout_secs) {
             if timeout > 0 && warn >= timeout {
                 return Err(format!(
                     "idle_warn_secs ({warn}) for GPU {} must be strictly less than idle_timeout_secs ({timeout})",
+                    self.gpu_id
+                ));
+            }
+        }
+        if self.idle_notify_agents.len() > MAX_IDLE_NOTIFY_AGENTS {
+            return Err(format!(
+                "idle_notify_agents for GPU {} may list at most {MAX_IDLE_NOTIFY_AGENTS} agents",
+                self.gpu_id
+            ));
+        }
+        for agent in &self.idle_notify_agents {
+            let trimmed = agent.trim();
+            let id = trimmed.strip_prefix("T3-").unwrap_or(trimmed);
+            if id.is_empty()
+                || id.len() > 128
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                || id == "I_AM_NOT_AN_AGENT"
+            {
+                return Err(format!(
+                    "idle_notify_agents entry {agent:?} for GPU {} must be 1..=128 printable non-whitespace non-control bytes and not I_AM_NOT_AN_AGENT",
                     self.gpu_id
                 ));
             }
@@ -2105,6 +2171,10 @@ pub struct ExternalGpuView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_warn_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_warn_repeat_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_notify_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_since: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_extended_until: Option<f64>,
@@ -2701,5 +2771,163 @@ mod tests {
         );
         let dec_spend: ProviderCmd = serde_json::from_value(enc_spend).unwrap();
         assert_eq!(dec_spend, spend_only);
+    }
+
+    #[test]
+    fn idle_warn_repeat_and_notify_agents_validate_and_round_trip() {
+        let base = ExternalGpuRegistration::untrusted_opsec(
+            format_gpu_id("colab", "g4-warn", 0),
+            "colab",
+            "g4-warn",
+            0,
+            "NVIDIA RTX PRO 6000",
+            [12, 0],
+            96u64 << 30,
+            serde_json::json!({"host": "10.0.0.2"}),
+        )
+        .with_owner_agent_id("T3-00000000-0000-4000-8000-000000000001");
+
+        // Warn-only mode: idle_timeout_secs=Some(0) with idle_warn_secs=Some(300) and repeat/agents.
+        let reg = base
+            .clone()
+            .with_idle_timeout_secs(Some(0))
+            .with_idle_warn_secs(Some(300))
+            .with_idle_warn_repeat_secs(Some(1800))
+            .with_idle_notify_agents(vec![
+                "T3-00000000-0000-4000-8000-000000000002".into(),
+                "00000000-0000-4000-8000-000000000003".into(),
+            ]);
+        reg.validate_untrusted_opsec().unwrap();
+
+        let enc = serde_json::to_value(&reg).unwrap();
+        assert_eq!(enc["idle_warn_repeat_secs"], 1800);
+        assert_eq!(
+            enc["idle_notify_agents"],
+            serde_json::json!([
+                "T3-00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003"
+            ])
+        );
+        let dec: ExternalGpuRegistration = serde_json::from_value(enc).unwrap();
+        assert_eq!(dec, reg);
+
+        // Explicit opt-out idle_warn_secs=Some(0) and warn-once idle_warn_repeat_secs=Some(0).
+        let opt_out = base
+            .clone()
+            .with_idle_timeout_secs(Some(600))
+            .with_idle_warn_secs(Some(0))
+            .with_idle_warn_repeat_secs(Some(0));
+        opt_out.validate_untrusted_opsec().unwrap();
+
+        let warm_opt_out = base
+            .clone()
+            .with_idle_timeout_secs(Some(0))
+            .with_idle_warn_secs(Some(0))
+            .with_idle_warn_repeat_secs(Some(0));
+        warm_opt_out.validate_untrusted_opsec().unwrap();
+
+        // Upper bound MAX_IDLE_TIMER_SECS on idle_warn_secs and idle_warn_repeat_secs.
+        let at_cap = base
+            .clone()
+            .with_idle_timeout_secs(Some(0))
+            .with_idle_warn_secs(Some(MAX_IDLE_TIMER_SECS))
+            .with_idle_warn_repeat_secs(Some(MAX_IDLE_TIMER_SECS));
+        at_cap.validate_untrusted_opsec().unwrap();
+
+        for too_big in [MAX_IDLE_TIMER_SECS + 1, u64::MAX] {
+            let bad_warn = base
+                .clone()
+                .with_idle_timeout_secs(Some(0))
+                .with_idle_warn_secs(Some(too_big));
+            let err = bad_warn.validate_governance().unwrap_err();
+            assert!(err.contains("idle_warn_secs"), "{err}");
+
+            let bad_repeat = base
+                .clone()
+                .with_idle_timeout_secs(Some(0))
+                .with_idle_warn_repeat_secs(Some(too_big));
+            let err = bad_repeat.validate_governance().unwrap_err();
+            assert!(err.contains("idle_warn_repeat_secs"), "{err}");
+        }
+
+        // Default fields omit keys cleanly on serialize and default when missing on deserialize.
+        let enc_base = serde_json::to_value(&base).unwrap();
+        assert!(enc_base.get("idle_warn_repeat_secs").is_none());
+        assert!(enc_base.get("idle_notify_agents").is_none());
+        let dec_base: ExternalGpuRegistration = serde_json::from_value(enc_base).unwrap();
+        assert_eq!(dec_base.idle_warn_repeat_secs, None);
+        assert!(dec_base.idle_notify_agents.is_empty());
+
+        // Reject invalid idle_notify_agents entries and > MAX_IDLE_NOTIFY_AGENTS.
+        let too_many = base.clone().with_idle_notify_agents(
+            (0..=MAX_IDLE_NOTIFY_AGENTS)
+                .map(|i| format!("T3-agent-{i}"))
+                .collect(),
+        );
+        assert!(too_many.validate_governance().is_err());
+
+        for bad in [
+            "",
+            "   ",
+            "T3-has space",
+            "T3- leading",
+            "T3-\ttab",
+            "T3-has\nnewline",
+            "T3-\x07bell",
+            "I_AM_NOT_AN_AGENT",
+            "T3-I_AM_NOT_AN_AGENT",
+            "T3-",
+            "  T3-  ",
+        ] {
+            let r = base.clone().with_idle_notify_agents(vec![bad.into()]);
+            assert!(r.validate_governance().is_err(), "should reject {bad:?}");
+        }
+        let overlong = base.clone().with_idle_notify_agents(vec!["a".repeat(129)]);
+        assert!(overlong.validate_governance().is_err());
+        let overlong_prefixed = base
+            .clone()
+            .with_idle_notify_agents(vec![format!("T3-{}", "a".repeat(129))]);
+        assert!(overlong_prefixed.validate_governance().is_err());
+        let exact_max = base.clone().with_idle_notify_agents(vec!["a".repeat(128)]);
+        assert!(exact_max.validate_governance().is_ok());
+        let exact_max_prefixed = base
+            .clone()
+            .with_idle_notify_agents(vec![format!("T3-{}", "a".repeat(128))]);
+        assert!(exact_max_prefixed.validate_governance().is_ok());
+
+        // ExternalGpuView round-trips both new fields additively and defaults when omitted.
+        let view_json = serde_json::json!({
+            "gpu_id": "colab-g4-warn:0",
+            "provider": "colab",
+            "instance_id": "g4-warn",
+            "device_ordinal": 0,
+            "name": "NVIDIA RTX PRO 6000",
+            "gpu_class": "rtx_pro_6000",
+            "compute_cap": [12, 0],
+            "vram_total_bytes": 96u64 << 30,
+            "allowed_runners": ["opsec"],
+            "state": "ready",
+            "active_jobs": 0,
+            "registered_at": 1_700_000_000.0,
+            "idle_warn_repeat_secs": 900,
+            "idle_notify_agents": ["T3-agent-a"]
+        });
+        let view: ExternalGpuView = serde_json::from_value(view_json).unwrap();
+        assert_eq!(view.idle_warn_repeat_secs, Some(900));
+        assert_eq!(view.idle_notify_agents, vec!["T3-agent-a".to_string()]);
+        let reenc = serde_json::to_value(&view).unwrap();
+        assert_eq!(reenc["idle_warn_repeat_secs"], 900);
+        assert_eq!(reenc["idle_notify_agents"], serde_json::json!(["T3-agent-a"]));
+
+        let mut legacy_view_json = reenc;
+        let obj = legacy_view_json.as_object_mut().unwrap();
+        obj.remove("idle_warn_repeat_secs");
+        obj.remove("idle_notify_agents");
+        let legacy_view: ExternalGpuView = serde_json::from_value(legacy_view_json).unwrap();
+        assert_eq!(legacy_view.idle_warn_repeat_secs, None);
+        assert!(legacy_view.idle_notify_agents.is_empty());
+        let legacy_reenc = serde_json::to_value(&legacy_view).unwrap();
+        assert!(legacy_reenc.get("idle_warn_repeat_secs").is_none());
+        assert!(legacy_reenc.get("idle_notify_agents").is_none());
     }
 }

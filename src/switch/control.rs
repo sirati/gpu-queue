@@ -554,6 +554,103 @@ async fn connection(
                     Reply::error("emergency_ninfer is only allowed on the host socket")
                 }
             },
+            Request::IdleNotifyAdd {
+                thread_id,
+                providers,
+                gpu_classes,
+                min_vram_bytes,
+                min_idle_secs,
+                cooldown_secs,
+                message,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::durable::add_idle_notify_sub(
+                        &d,
+                        s,
+                        side,
+                        &thread_id,
+                        providers,
+                        gpu_classes,
+                        min_vram_bytes,
+                        min_idle_secs,
+                        cooldown_secs,
+                        message,
+                    ) {
+                        Ok(sub) => {
+                            let prov = if sub.providers.is_empty() {
+                                "any".to_string()
+                            } else {
+                                sub.providers.join(",")
+                            };
+                            let cls = if sub.gpu_classes.is_empty() {
+                                "any".to_string()
+                            } else {
+                                sub.gpu_classes.join(",")
+                            };
+                            let vram = sub
+                                .min_vram_bytes
+                                .and_then(crate::status_view::size)
+                                .map(|sz| format!(", min_vram={sz}"))
+                                .unwrap_or_default();
+                            let msg = format!(
+                                "idle-notify #{}: T3-{} watching providers=[{prov}] classes=[{cls}]{vram} (min_idle={}s, cooldown={}s)",
+                                sub.sub_id, sub.thread_id, sub.min_idle_secs, sub.cooldown_secs
+                            );
+                            Reply {
+                                ok: true,
+                                message: Some(msg),
+                                idle_notify_sub: Some(sub),
+                                ..Reply::default()
+                            }
+                        }
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("idle_notify_add is only allowed on the host socket")
+                }
+            },
+            Request::IdleNotifyList { thread_id } => match side {
+                Side::Host(_) => {
+                    let subs = d.with(|s| {
+                        super::durable::list_idle_notify_subs(s, side, thread_id.as_deref())
+                    });
+                    let msg = format!("{} idle-notify subscription(s)", subs.len());
+                    Reply {
+                        ok: true,
+                        message: Some(msg),
+                        idle_notify_subs: Some(subs),
+                        ..Reply::default()
+                    }
+                }
+                Side::Container => {
+                    Reply::error("idle_notify_list is only allowed on the host socket")
+                }
+            },
+            Request::IdleNotifyRemove {
+                sub_id,
+                thread_id,
+                all,
+            } => match side {
+                Side::Host(_) => d.update(|s| {
+                    match super::durable::remove_idle_notify_sub(
+                        &d,
+                        s,
+                        side,
+                        sub_id,
+                        thread_id.as_deref(),
+                        all,
+                    ) {
+                        Ok(removed) => Reply::message(format!(
+                            "removed {removed} idle-notify subscription(s)"
+                        )),
+                        Err(e) => Reply::error(e),
+                    }
+                }),
+                Side::Container => {
+                    Reply::error("idle_notify_remove is only allowed on the host socket")
+                }
+            },
         };
         if write_line(&mut w, &reply).await.is_err() {
             return;

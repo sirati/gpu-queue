@@ -13,6 +13,11 @@ pub const DEFER: &str = "defer";
 pub const RESUME: &str = "resume";
 pub const PENDING: &str = "pending";
 pub const NOTIFY: &str = "notify";
+pub const IDLE_NOTIFY: &str = "idle-notify";
+pub const IDLE_NOTIFY_ADD: &str = "add";
+pub const IDLE_NOTIFY_LIST: &str = "list";
+pub const IDLE_NOTIFY_REMOVE: &str = "remove";
+pub const IDLE_NOTIFY_ACTIONS: &[&str] = &[IDLE_NOTIFY_ADD, IDLE_NOTIFY_LIST, IDLE_NOTIFY_REMOVE];
 pub const PREPARE_RESTART: &str = "prepare-restart";
 pub const CANCEL_RESTART: &str = "cancel-restart";
 pub const PLACE: &str = "place";
@@ -44,6 +49,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     RESUME,
     PENDING,
     NOTIFY,
+    IDLE_NOTIFY,
     PREPARE_RESTART,
     CANCEL_RESTART,
     PLACE,
@@ -128,6 +134,10 @@ pub const GPU_ID: &str = "--gpu-id";
 pub const NOTIFY_T3: &str = "--notify-t3";
 pub const NOTIFY_MESSAGE: &str = "--notify-message";
 pub const NOTIFY_THREAD: &str = "--thread";
+pub const PROVIDER: &str = "--provider";
+pub const MIN_IDLE: &str = "--min-idle";
+pub const COOLDOWN: &str = "--cooldown";
+pub const MESSAGE: &str = "--message";
 pub const FAIL_FAST: &str = "--fail-fast";
 pub const CHECKPOINT: &str = "--checkpoint";
 pub const CHECKPOINT_DIR: &str = "--checkpoint-dir";
@@ -244,6 +254,10 @@ pub const VALUED: &[&str] = &[
     GPU_ID,
     NOTIFY_MESSAGE,
     NOTIFY_THREAD,
+    PROVIDER,
+    MIN_IDLE,
+    COOLDOWN,
+    MESSAGE,
     CHECKPOINT,
     CHECKPOINT_DIR,
     GRACE,
@@ -434,6 +448,56 @@ pub fn complete(
                     }
                 }
                 v
+            }
+        }
+        IDLE_NOTIFY => {
+            if before.is_empty() {
+                strs(IDLE_NOTIFY_ACTIONS)
+            } else {
+                let action = before[0].as_str();
+                if matches!(
+                    prev,
+                    NOTIFY_THREAD
+                        | PROVIDER
+                        | GPU_CLASS
+                        | MIN_VRAM
+                        | MIN_IDLE
+                        | COOLDOWN
+                        | MESSAGE
+                        | NOTIFY_MESSAGE
+                ) {
+                    Vec::new()
+                } else {
+                    match action {
+                        IDLE_NOTIFY_ADD => [
+                            NOTIFY_THREAD,
+                            PROVIDER,
+                            GPU_CLASS,
+                            MIN_VRAM,
+                            MIN_IDLE,
+                            COOLDOWN,
+                            MESSAGE,
+                            JSON,
+                        ]
+                        .into_iter()
+                        .filter(|f| {
+                            matches!(*f, PROVIDER | GPU_CLASS) || !before.iter().any(|w| w == f)
+                        })
+                        .map(str::to_string)
+                        .collect(),
+                        IDLE_NOTIFY_LIST => [NOTIFY_THREAD, JSON]
+                            .into_iter()
+                            .filter(|f| !before.iter().any(|w| w == f))
+                            .map(str::to_string)
+                            .collect(),
+                        IDLE_NOTIFY_REMOVE => [NOTIFY_THREAD, ALL]
+                            .into_iter()
+                            .filter(|f| !before.iter().any(|w| w == f))
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                }
             }
         }
         PENDING => {
@@ -780,5 +844,33 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(live_status(Path::new("/nonexistent/gpu-switch.sock")).is_none());
         assert!(t.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn idle_notify_completions() {
+        assert_eq!(at_end("gpu-run idl", &down), ["idle-notify"]);
+        assert_eq!(
+            at_end("gpu-run idle-notify ", &down),
+            ["add", "list", "remove"]
+        );
+        assert_eq!(
+            at_end("gpu-run idle-notify add --m", &down),
+            ["--min-vram", "--min-idle", "--message"]
+        );
+        assert!(at_end("gpu-run idle-notify add --provider ", &down).is_empty());
+        assert!(at_end("gpu-run idle-notify add --message ", &down).is_empty());
+        assert!(at_end("gpu-run idle-notify add --notify-message ", &down).is_empty());
+        assert_eq!(
+            at_end("gpu-run idle-notify add --notify-message hello --j", &down),
+            ["--json"]
+        );
+        assert_eq!(
+            at_end("gpu-run idle-notify list ", &down),
+            ["--thread", "--json"]
+        );
+        assert_eq!(
+            at_end("gpu-run idle-notify remove ", &down),
+            ["--thread", "--all"]
+        );
     }
 }

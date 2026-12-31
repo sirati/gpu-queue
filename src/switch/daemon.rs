@@ -1669,7 +1669,7 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
     }) else {
         return;
     };
-    let (handle, mode, vram) = {
+    let (handle, mode, vram, agent_id) = {
         let Some(job) = s.job_mut(side, id) else {
             return;
         };
@@ -1698,10 +1698,24 @@ fn admit_external(d: &Daemon, s: &mut State, side: Side, id: u64, gpu_id: String
         job.requeued = false;
         job.cached_terminal_json = None;
         job.go_with(Some(assignment));
-        (job.handle.clone(), job.spec.mode, job.reserved_vram())
+        (
+            job.handle.clone(),
+            job.spec.mode,
+            job.reserved_vram(),
+            job.spec.agent_id.clone(),
+        )
     };
+    let admitted_ts = now_unix();
     super::external::notify_assigned(s, &gpu_id, &handle, mode, vram);
-    s.rentals.on_job_admitted(&gpu_id, now_unix());
+    super::rental_gov::on_external_job_admitted(
+        d,
+        s,
+        side,
+        &gpu_id,
+        agent_id.as_deref(),
+        admitted_ts,
+    );
+    s.rentals.on_job_admitted(&gpu_id, admitted_ts);
     super::persist::save_rentals(d, s);
     d.keep();
     eprintln!("gpu-switch: job {handle} admitted on external GPU {gpu_id}");
@@ -9696,6 +9710,8 @@ mod tests {
                             max_runtime_grace_secs: None,
                             idle_timeout_secs: None,
                             idle_warn_secs: None,
+                            idle_warn_repeat_secs: None,
+                            idle_notify_agents: Vec::new(),
                             observe_only: false,
                             trusted: false,
                             interruptible: false,
@@ -9963,6 +9979,8 @@ mod tests {
                             max_runtime_grace_secs: None,
                             idle_timeout_secs: None,
                             idle_warn_secs: None,
+                            idle_warn_repeat_secs: None,
+                            idle_notify_agents: Vec::new(),
                             observe_only: false,
                             trusted: false,
                             interruptible: true,
@@ -10125,6 +10143,8 @@ mod tests {
                             max_runtime_grace_secs: None,
                             idle_timeout_secs: None,
                             idle_warn_secs: None,
+                            idle_warn_repeat_secs: None,
+                            idle_notify_agents: Vec::new(),
                             observe_only: false,
                             trusted: false,
                             interruptible: false,
