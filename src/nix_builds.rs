@@ -27,8 +27,17 @@ pub const NIX_ACT_BUILD: u64 = 105;
 pub const NIX_RES_BUILD_LOG_LINE: u64 = 101;
 pub const NIX_RES_SET_PHASE: u64 = 104;
 
-fn is_http_store_uri(uri: &str) -> bool {
-    uri.starts_with("http://") || uri.starts_with("https://")
+fn is_non_remote_builder_source_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower == "local"
+        || lower.starts_with("local?")
+        || lower.starts_with("file://")
+        || lower.starts_with('/')
+        || lower == "daemon"
+        || lower.starts_with("unix://")
+        || lower.starts_with("s3://")
 }
 
 /// Parses a Nix `--log-format internal-json` (`@nix {...}`) stderr line emitted by
@@ -87,14 +96,21 @@ pub fn detect_phase_from_nix_log(
         }
         let src_store = fields.and_then(|f| f.get(1)).and_then(|v| v.as_str());
         let dst_store = fields.and_then(|f| f.get(2)).and_then(|v| v.as_str());
-        if dst_store == Some("local") && src_store.is_some_and(|s| !is_http_store_uri(s)) {
+        if dst_store == Some("local")
+            && src_store.is_some_and(|s| !is_non_remote_builder_source_uri(s))
+        {
             return Some("downloading");
         }
         if is_building
             && lower.contains(" from '")
             && !lower.contains(" to '")
-            && !lower.contains("http://")
-            && !lower.contains("https://")
+            && !lower.contains(" from 'http://")
+            && !lower.contains(" from 'https://")
+            && !lower.contains(" from 'local'")
+            && !lower.contains(" from 'local?")
+            && !lower.contains(" from 'file://")
+            && !lower.contains(" from '/")
+            && !lower.contains(" from 's3://")
         {
             return Some("downloading");
         }
@@ -1147,6 +1163,21 @@ Host matthias-spider
             ),
             Some("uploading")
         );
+        // Remote local/file substituter copies (e.g. disk-nix -> nix-hot on matthias-spider) must stay uploading.
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/bbb-disk","local?root=/home/sirati/.local/state/cute-tmpfs/disk-nix&read-only=true&trusted=true","local"],"id":71,"level":3,"parent":6,"text":"copying path '/nix/store/bbb-disk' from 'local?root=/home/sirati/.local/state/cute-tmpfs/disk-nix&read-only=true&trusted=true'","type":100}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
+        assert_eq!(
+            step(
+                r#"@nix {"action":"start","fields":["/nix/store/bbb-file","file:///nix/cache","local"],"id":72,"level":3,"parent":6,"text":"copying path '/nix/store/bbb-file' from 'file:///nix/cache'","type":100}"#,
+                &mut phase
+            ),
+            Some("uploading")
+        );
         // actBuild (type 105) flips to building.
         assert_eq!(
             step(
@@ -1254,6 +1285,13 @@ Host matthias-spider
                 Some("building")
             ),
             Some("downloading")
+        );
+        assert_eq!(
+            detect_phase_from_nix_log(
+                r#"@nix {"action":"start","id":12,"level":3,"parent":1,"text":"copying path '/nix/store/bbb-disk' from 'local?root=/tmp/disk-nix'","type":100}"#,
+                Some("building")
+            ),
+            None
         );
         assert_eq!(
             detect_phase_from_nix_log("building '/nix/store/foo.drv'", Some("uploading")),
