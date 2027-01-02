@@ -813,38 +813,100 @@ impl RuntimeProfile {
 /// Minimum age before re-reading `/proc/meminfo` (avoids repeated reads on back-to-back reconcile/status ticks).
 const MEMINFO_CACHE_TTL: Duration = Duration::from_millis(250);
 
-fn read_meminfo_kib() -> Option<(u64, u64)> {
+/// Parsed RAM and swap figures from `/proc/meminfo`, all in KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemInfoKib {
+    pub total_kib: u64,
+    pub avail_kib: u64,
+    pub swap_total_kib: u64,
+    pub swap_free_kib: u64,
+}
+
+fn parse_meminfo_fields(text: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut total = None;
+    let mut avail = None;
+    let mut swap_total = None;
+    let mut swap_free = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+            swap_total = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("SwapFree:") {
+            swap_free = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if total.is_some() && avail.is_some() && swap_total.is_some() && swap_free.is_some() {
+            break;
+        }
+    }
+    (total, avail, swap_total, swap_free)
+}
+
+fn parse_meminfo_complete_buf(buf: &[u8]) -> Option<MemInfoKib> {
+    let slice = if buf.ends_with(b"\n") {
+        buf
+    } else {
+        let end = buf.iter().rposition(|&b| b == b'\n')?;
+        &buf[..=end]
+    };
+    let text = std::str::from_utf8(slice).ok()?;
+    let (total_kib, avail_kib, swap_total_kib, swap_free_kib) = parse_meminfo_fields(text);
+    let swap_total_kib = swap_total_kib?;
+    let swap_free_kib = swap_free_kib?.min(swap_total_kib);
+    Some(MemInfoKib {
+        total_kib: total_kib?,
+        avail_kib: avail_kib?,
+        swap_total_kib,
+        swap_free_kib,
+    })
+}
+
+fn parse_meminfo_kib(text: &str) -> Option<MemInfoKib> {
+    let (total_kib, avail_kib, swap_total_kib, swap_free_kib) = parse_meminfo_fields(text);
+    let swap_total_kib = swap_total_kib.unwrap_or(0);
+    let swap_free_kib = swap_free_kib.unwrap_or(0).min(swap_total_kib);
+    Some(MemInfoKib {
+        total_kib: total_kib?,
+        avail_kib: avail_kib?,
+        swap_total_kib,
+        swap_free_kib,
+    })
+}
+
+fn read_meminfo_full_kib() -> Option<MemInfoKib> {
     use std::io::Read;
     use std::sync::Mutex;
 
-    static CACHE: Mutex<Option<(Instant, (u64, u64))>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, MemInfoKib)>> = Mutex::new(None);
     let now = Instant::now();
     if let Some((at, cached)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
         if now.saturating_duration_since(at) < MEMINFO_CACHE_TTL {
             return Some(cached);
         }
     }
-    // `MemTotal`, `MemFree`, and `MemAvailable` are the first 3 lines (~90 bytes) of `/proc/meminfo`.
-    // Reading into a stack buffer performs a single `read(2)` syscall with zero heap allocations.
+    // `MemTotal`, `MemAvailable`, `SwapTotal`, and `SwapFree` normally sit within the first ~500
+    // bytes of `/proc/meminfo` (~1.7 KiB total). Reading into a 2048-byte stack buffer performs a
+    // single `read(2)` syscall with zero heap allocations on standard kernels, falling back to a
+    // full read if any field is beyond 2 KiB or omitted (treating absent swap lines as 0).
     let mut file = std::fs::File::open("/proc/meminfo").ok()?;
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 2048];
     let n = file.read(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf[..n]).ok()?;
-    let mut total = None;
-    let mut avail = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = rest.split_whitespace().next().and_then(|v| v.parse().ok());
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+    let parsed = match parse_meminfo_complete_buf(&buf[..n]) {
+        Some(m) => m,
+        None => {
+            drop(file);
+            let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+            parse_meminfo_kib(&text)?
         }
-        if total.is_some() && avail.is_some() {
-            break;
-        }
-    }
-    let parsed = (total?, avail?);
+    };
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, parsed));
     Some(parsed)
+}
+
+fn read_meminfo_kib() -> Option<(u64, u64)> {
+    read_meminfo_full_kib().map(|m| (m.total_kib, m.avail_kib))
 }
 
 pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
@@ -857,6 +919,45 @@ pub(crate) fn current_meminfo_kib(d: &Daemon) -> Option<(u64, u64)> {
     read_meminfo_kib()
 }
 
+pub(crate) fn current_meminfo_full_kib(d: &Daemon) -> Option<MemInfoKib> {
+    #[cfg(test)]
+    {
+        let mem_hook = *d.hooks.meminfo_kib.lock().unwrap_or_else(|e| e.into_inner());
+        let swap_hook = *d.hooks.swapinfo_kib.lock().unwrap_or_else(|e| e.into_inner());
+        match (mem_hook, swap_hook) {
+            (Some((total_kib, avail_kib)), Some((swap_total_kib, swap_free_kib))) => {
+                return Some(MemInfoKib {
+                    total_kib,
+                    avail_kib,
+                    swap_total_kib,
+                    swap_free_kib,
+                });
+            }
+            (Some((total_kib, avail_kib)), None) => {
+                return Some(MemInfoKib {
+                    total_kib,
+                    avail_kib,
+                    swap_total_kib: 0,
+                    swap_free_kib: 0,
+                });
+            }
+            (None, Some((swap_total_kib, swap_free_kib))) => {
+                let (total_kib, avail_kib) = read_meminfo_kib()?;
+                return Some(MemInfoKib {
+                    total_kib,
+                    avail_kib,
+                    swap_total_kib,
+                    swap_free_kib,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    #[cfg(not(test))]
+    let _ = d;
+    read_meminfo_full_kib()
+}
+
 /// Returns this host's total physical RAM in bytes from cached `/proc/meminfo`.
 pub(crate) fn read_local_total_ram_bytes() -> Option<u64> {
     read_meminfo_kib().map(|(total_kib, _)| total_kib.saturating_mul(1024))
@@ -866,20 +967,35 @@ pub(crate) fn read_local_total_ram_bytes() -> Option<u64> {
 /// queued jobs (`Preparing + Ready`) plus a free-RAM reserve against `MemAvailable` subtracting
 /// only the remaining *unallocated* headroom (`declared.saturating_sub(rss)`) of `Preparing`
 /// (not yet `Ready`) jobs so RSS already reflected in `/proc/meminfo` `MemAvailable` is never
-/// double-counted. External lookahead is decoupled from `max_host_bytes` and checks only
-/// `external_reserve_bytes` against `MemAvailable` to protect the local host against OOM.
+/// double-counted, plus `/proc/meminfo` swap-pressure and acute-swap-exhaustion gates. External
+/// lookahead is decoupled from `max_host_bytes` and checks `external_reserve_bytes` and
+/// `swap_pressure` against local `MemAvailable`/swap to protect the local host against OOM.
 #[derive(Debug, Clone, Copy)]
 struct HostRamBudget {
     max_host_bytes: Option<u64>,
     reserve_bytes: Option<u64>,
     external_reserve_bytes: Option<u64>,
     avail_bytes: Option<u64>,
+    swap_pressure: bool,
+    acute_swap_pressure: bool,
 }
 
 impl HostRamBudget {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(cfg: &SwitchConfig, wave_mode: bool, meminfo_kib: Option<(u64, u64)>) -> Self {
+        Self::new_with_swap(cfg, wave_mode, meminfo_kib, None)
+    }
+
+    fn new_with_swap(
+        cfg: &SwitchConfig,
+        wave_mode: bool,
+        meminfo_kib: Option<(u64, u64)>,
+        swapinfo_kib: Option<(u64, u64)>,
+    ) -> Self {
         let meminfo_bytes = meminfo_kib
             .map(|(tot, avail)| (tot.saturating_mul(1024), avail.saturating_mul(1024)));
+        let swapinfo_bytes = swapinfo_kib
+            .map(|(tot, free)| (tot.saturating_mul(1024), free.saturating_mul(1024)));
         let auto_active = wave_mode && cfg.preparation_memory_throttle;
         let max_host_bytes = cfg.preparation_max_host_bytes.or_else(|| {
             auto_active
@@ -896,11 +1012,24 @@ impl HostRamBudget {
                 .then(|| meminfo_bytes.map(|(tot, _)| (16 * GIB).min(tot / 4)))
                 .flatten()
         });
+        let (swap_pressure, acute_swap_pressure) = if cfg.preparation_memory_throttle {
+            match swapinfo_bytes {
+                Some((swap_total, swap_free)) if swap_total >= GIB => (
+                    swap_free < (swap_total / 5).min(4 * GIB),
+                    swap_free < (swap_total / 20).min(GIB),
+                ),
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
         Self {
             max_host_bytes,
             reserve_bytes,
             external_reserve_bytes,
             avail_bytes: meminfo_bytes.map(|(_, avail)| avail),
+            swap_pressure,
+            acute_swap_pressure,
         }
     }
 
@@ -914,6 +1043,9 @@ impl HostRamBudget {
         // Wave 1's first job (head of the line) always wakes so a single large job cannot starve.
         if eff_counted == 0 {
             return true;
+        }
+        if self.swap_pressure {
+            return false;
         }
         if let Some(max_host) = self.max_host_bytes {
             if total_told_bytes.saturating_add(next_bytes) > max_host {
@@ -930,8 +1062,11 @@ impl HostRamBudget {
 
     /// Empty-GPU backup wakeups bypass `max_host_bytes` (so e.g. a second large job can overlap
     /// behind a slow/stuck head) while strictly enforcing `reserve_bytes` against live
-    /// `MemAvailable` so host RAM never OOMs.
+    /// `MemAvailable` and halting under acute swap exhaustion so host RAM never OOMs.
     fn allows_reserve_only(&self, next_bytes: u64, total_preparing_bytes: u64) -> bool {
+        if self.acute_swap_pressure {
+            return false;
+        }
         if let (Some(reserve), Some(avail)) = (self.reserve_bytes, self.avail_bytes) {
             if avail.saturating_sub(total_preparing_bytes) < reserve.saturating_add(next_bytes) {
                 return false;
@@ -942,8 +1077,12 @@ impl HostRamBudget {
 
     /// External lookahead bypasses the local `max_host_bytes` ceiling (payloads pre-stage into
     /// abundant remote host RAM) while still enforcing `reserve_bytes` against local `MemAvailable`
-    /// so the local host never OOMs, even if local NVML wave mode is inactive.
+    /// and pausing speculative depth under local swap pressure so the local host never OOMs, even
+    /// if local NVML wave mode is inactive.
     fn allows_external_reserve_only(&self, next_bytes: u64, total_preparing_bytes: u64) -> bool {
+        if self.swap_pressure {
+            return false;
+        }
         if let (Some(reserve), Some(avail)) = (self.external_reserve_bytes, self.avail_bytes) {
             if avail.saturating_sub(total_preparing_bytes) < reserve.saturating_add(next_bytes) {
                 return false;
@@ -1647,8 +1786,10 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
     let mut shadow = ShadowGpu::new(wave_capacity, foreign_active, overhead_vram, running_grants);
 
     let wave_mode = wave_capacity.is_some();
-    let meminfo_kib = current_meminfo_kib(d);
-    let host_budget = HostRamBudget::new(&d.config, wave_mode, meminfo_kib);
+    let meminfo = current_meminfo_full_kib(d);
+    let meminfo_kib = meminfo.map(|m| (m.total_kib, m.avail_kib));
+    let swapinfo_kib = meminfo.map(|m| (m.swap_total_kib, m.swap_free_kib));
+    let host_budget = HostRamBudget::new_with_swap(&d.config, wave_mode, meminfo_kib, swapinfo_kib);
     let effective_max_jobs = if wave_mode {
         host_memory_cap_from(
             places,
@@ -1722,10 +1863,12 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             } else {
                 let used = j.host_memory_used_bytes.unwrap_or(0);
                 let (told_hb, remaining_prep) = if j.admissible() {
-                    let hb = j
-                        .ready_charge(now)
-                        .filter(|&b| b > 0)
-                        .unwrap_or_else(|| job_host_bytes(j));
+                    let measured = j.ready_charge(now).filter(|&b| b > 0);
+                    let hb = match (measured, j.spec.host_memory_bytes) {
+                        (Some(m), Some(declared)) => m.max(declared),
+                        (Some(m), None) => m,
+                        (None, _) => job_host_bytes(j),
+                    };
                     (hb, 0)
                 } else {
                     let hb = job_host_bytes(j);
@@ -2001,12 +2144,15 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             // - Always wake the first job (`used_on_gpu == 0`) for an external GPU so an unrelated
             //   large local preparing job (e.g. 10-24 GiB) can never leave a rented GPU idle.
             // - Also allow pre-staging a second handover job (`used_on_gpu == 1`) as long as live
-            //   host `MemAvailable` stays above a 4 GiB acute-OOM floor.
+            //   host `MemAvailable` stays above a 4 GiB acute-OOM floor and local swap is not
+            //   acutely exhausted.
             // - Beyond 2 prepared/preparing jobs on that GPU, strictly enforce `external_reserve_bytes`
-            //   so deep speculative lookahead (#3..#32) pauses when local host RAM is tight.
+            //   and `swap_pressure` so deep speculative lookahead (#3..#32) pauses when local host
+            //   RAM or swap is tight.
             let allow_host_ram = if used_on_gpu == 0 {
                 true
             } else if used_on_gpu == 1
+                && !host_budget.acute_swap_pressure
                 && host_budget
                     .avail_bytes
                     .is_none_or(|avail| avail >= (4 * GIB).saturating_add(next_local_bytes))
@@ -2439,7 +2585,11 @@ pub fn tell(d: &Daemon, s: &mut State, now: Instant) -> HashMap<(Side, u64), Blo
             let fifo_order_ok = in_wave0
                 || (!host_ram_blocked_ahead
                     && (!has_untold_wave_before_job || share_floor || explicit_lead_override));
-            let stalled_drain_hold = has_stalled_ahead && total_ready_local >= 2;
+            // Hold untold followers behind an already-stalled local head while >=2 ready jobs
+            // remain, or under acute swap exhaustion (where `compile-queue` pauses compiles so
+            // letting `eff_counted == 0` bypass would cascade-wake a new job every stall window).
+            let stalled_drain_hold =
+                has_stalled_ahead && (total_ready_local >= 2 || host_budget.acute_swap_pressure);
             // Never let the ready-buffer brake split a shared wave that already started preparing.
             let ready_brake = wave_mode
                 && !in_wave0
@@ -4239,6 +4389,814 @@ mod tests {
             assert!(
                 p.told_instant.unwrap().elapsed() < Duration::from_secs(5),
                 "unpark must refresh told_instant so empty-GPU backup does not fire at 0 ms"
+            );
+        });
+    }
+
+    #[test]
+    fn parse_meminfo_kib_parses_swap_and_handles_missing_and_truncated_buffers() {
+        let sample = "\
+MemTotal:       96329592 kB
+MemFree:          512000 kB
+MemAvailable:    9332326 kB
+Buffers:          102400 kB
+Cached:          8192000 kB
+SwapCached:       204800 kB
+SwapTotal:      33554428 kB
+SwapFree:            104 kB
+";
+        let expected = MemInfoKib {
+            total_kib: 96_329_592,
+            avail_kib: 9_332_326,
+            swap_total_kib: 33_554_428,
+            swap_free_kib: 104,
+        };
+        assert_eq!(parse_meminfo_kib(sample), Some(expected));
+        assert_eq!(parse_meminfo_complete_buf(sample.as_bytes()), Some(expected));
+
+        // Absent SwapTotal/SwapFree lines trigger fallback in complete_buf and default to 0 in full parse.
+        let no_swap = "MemTotal:       96329592 kB\nMemAvailable:   30000000 kB\n";
+        assert_eq!(parse_meminfo_complete_buf(no_swap.as_bytes()), None);
+        assert_eq!(
+            parse_meminfo_kib(no_swap),
+            Some(MemInfoKib {
+                total_kib: 96_329_592,
+                avail_kib: 30_000_000,
+                swap_total_kib: 0,
+                swap_free_kib: 0,
+            })
+        );
+
+        // A mid-line truncated stack buffer must return None rather than misparsing partial digits.
+        let truncated =
+            "MemTotal: 96329592 kB\nMemAvailable: 30000000 kB\nSwapTotal: 33554428 kB\nSwapFree: 12";
+        assert_eq!(parse_meminfo_complete_buf(truncated.as_bytes()), None);
+
+        // Swap lines located past the 2048-byte stack buffer miss complete_buf and succeed on full parse.
+        let mut padded =
+            String::from("MemTotal:       96329592 kB\nMemAvailable:   30000000 kB\n");
+        for i in 0..80 {
+            padded.push_str(&format!("PaddingField{i:02}:       123456 kB\n"));
+        }
+        padded.push_str("SwapTotal:      33554428 kB\nSwapFree:        4194304 kB\n");
+        assert!(padded.len() > 2048);
+        assert_eq!(parse_meminfo_complete_buf(&padded.as_bytes()[..2048]), None);
+        assert_eq!(
+            parse_meminfo_kib(&padded),
+            Some(MemInfoKib {
+                total_kib: 96_329_592,
+                avail_kib: 30_000_000,
+                swap_total_kib: 33_554_428,
+                swap_free_kib: 4_194_304,
+            })
+        );
+
+        // SwapFree exceeding SwapTotal is clamped to SwapTotal for parity with compiler::resources.
+        let clamped_swap = "\
+MemTotal:       96329592 kB
+MemAvailable:   30000000 kB
+SwapTotal:       2097152 kB
+SwapFree:        4194304 kB
+";
+        let expected_clamped = MemInfoKib {
+            total_kib: 96_329_592,
+            avail_kib: 30_000_000,
+            swap_total_kib: 2_097_152,
+            swap_free_kib: 2_097_152,
+        };
+        assert_eq!(
+            parse_meminfo_complete_buf(clamped_swap.as_bytes()),
+            Some(expected_clamped)
+        );
+        assert_eq!(parse_meminfo_kib(clamped_swap), Some(expected_clamped));
+
+        // Missing SwapTotal with non-zero SwapFree clamps swap_free_kib to 0 in full parse.
+        let free_without_total = "\
+MemTotal:       96329592 kB
+MemAvailable:   30000000 kB
+SwapFree:        4194304 kB
+";
+        assert_eq!(
+            parse_meminfo_complete_buf(free_without_total.as_bytes()),
+            None
+        );
+        assert_eq!(
+            parse_meminfo_kib(free_without_total),
+            Some(MemInfoKib {
+                total_kib: 96_329_592,
+                avail_kib: 30_000_000,
+                swap_total_kib: 0,
+                swap_free_kib: 0,
+            })
+        );
+
+        // Missing MemTotal or MemAvailable returns None.
+        assert_eq!(
+            parse_meminfo_kib("MemTotal: 96329592 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_meminfo_kib("MemAvailable: 30000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn host_ram_budget_swap_pressure_and_acute_swap_pressure_gates() {
+        const GIB_KIB: u64 = 1024 * 1024;
+        const MIB_KIB: u64 = 1024;
+        let cfg: SwitchConfig = serde_json::from_value(serde_json::json!({"listen": []})).unwrap();
+        let ram = Some((91 * GIB_KIB, 60 * GIB_KIB));
+
+        // No swap or swap < 1 GiB never trips swap pressure.
+        let no_swap = HostRamBudget::new_with_swap(&cfg, true, ram, Some((0, 0)));
+        assert!(!no_swap.swap_pressure);
+        assert!(!no_swap.acute_swap_pressure);
+        let tiny_swap = HostRamBudget::new_with_swap(&cfg, true, ram, Some((512 * MIB_KIB, 0)));
+        assert!(!tiny_swap.swap_pressure);
+        assert!(!tiny_swap.acute_swap_pressure);
+
+        // 10 GiB swap: pressure threshold = 2 GiB (swap_total / 5), acute threshold = 512 MiB (swap_total / 20).
+        let b10_ok =
+            HostRamBudget::new_with_swap(&cfg, true, ram, Some((10 * GIB_KIB, 2 * GIB_KIB)));
+        assert!(!b10_ok.swap_pressure);
+        assert!(!b10_ok.acute_swap_pressure);
+        let b10_press = HostRamBudget::new_with_swap(
+            &cfg,
+            true,
+            ram,
+            Some((10 * GIB_KIB, 2 * GIB_KIB - 1)),
+        );
+        assert!(b10_press.swap_pressure);
+        assert!(!b10_press.acute_swap_pressure);
+        let b10_acute_edge = HostRamBudget::new_with_swap(
+            &cfg,
+            true,
+            ram,
+            Some((10 * GIB_KIB, 512 * MIB_KIB)),
+        );
+        assert!(b10_acute_edge.swap_pressure);
+        assert!(!b10_acute_edge.acute_swap_pressure);
+        let b10_acute = HostRamBudget::new_with_swap(
+            &cfg,
+            true,
+            ram,
+            Some((10 * GIB_KIB, 512 * MIB_KIB - 1)),
+        );
+        assert!(b10_acute.swap_pressure);
+        assert!(b10_acute.acute_swap_pressure);
+
+        // 32 GiB swap: pressure capped at 4 GiB, acute capped at 1 GiB.
+        let b32_ok =
+            HostRamBudget::new_with_swap(&cfg, true, ram, Some((32 * GIB_KIB, 4 * GIB_KIB)));
+        assert!(!b32_ok.swap_pressure);
+        assert!(!b32_ok.acute_swap_pressure);
+        assert!(b32_ok.allows(1, 2 * GIB, 4 * GIB, 0));
+        assert!(b32_ok.allows_reserve_only(2 * GIB, 0));
+        assert!(b32_ok.allows_external_reserve_only(256 << 20, 0));
+
+        // Moderate swap pressure (2 GiB free of 32 GiB): speculative local + external pause,
+        // while Wave 1 head (eff_counted == 0) and empty-GPU backup (allows_reserve_only) stay open.
+        let b32_press =
+            HostRamBudget::new_with_swap(&cfg, true, ram, Some((32 * GIB_KIB, 2 * GIB_KIB)));
+        assert!(b32_press.swap_pressure);
+        assert!(!b32_press.acute_swap_pressure);
+        assert!(b32_press.allows(0, 8 * GIB, 0, 0));
+        assert!(!b32_press.allows(1, 2 * GIB, 4 * GIB, 0));
+        assert!(b32_press.allows_reserve_only(2 * GIB, 0));
+        assert!(!b32_press.allows_external_reserve_only(256 << 20, 0));
+
+        // Exact 1 GiB boundary is not acute; 104 KiB (near-OOM exhaustion) is acute and halts
+        // allows_reserve_only while still preserving Wave 1 head anti-starvation.
+        let b32_1g =
+            HostRamBudget::new_with_swap(&cfg, true, ram, Some((32 * GIB_KIB, GIB_KIB)));
+        assert!(b32_1g.swap_pressure);
+        assert!(!b32_1g.acute_swap_pressure);
+        let b32_acute = HostRamBudget::new_with_swap(&cfg, true, ram, Some((32 * GIB_KIB, 104)));
+        assert!(b32_acute.swap_pressure);
+        assert!(b32_acute.acute_swap_pressure);
+        assert!(b32_acute.allows(0, 8 * GIB, 0, 0));
+        assert!(!b32_acute.allows(1, 2 * GIB, 4 * GIB, 0));
+        assert!(!b32_acute.allows_reserve_only(2 * GIB, 0));
+        assert!(!b32_acute.allows_external_reserve_only(256 << 20, 0));
+
+        // Swap gating remains active when wave_mode is false (no local NVML).
+        let b_no_wave = HostRamBudget::new_with_swap(&cfg, false, ram, Some((32 * GIB_KIB, 104)));
+        assert!(b_no_wave.swap_pressure);
+        assert!(b_no_wave.acute_swap_pressure);
+        assert!(!b_no_wave.allows_external_reserve_only(256 << 20, 0));
+
+        // Disabling preparation_memory_throttle disables swap gating.
+        let cfg_off: SwitchConfig = serde_json::from_value(serde_json::json!({
+            "listen": [],
+            "preparation_memory_throttle": false
+        }))
+        .unwrap();
+        let off = HostRamBudget::new_with_swap(&cfg_off, true, ram, Some((32 * GIB_KIB, 0)));
+        assert!(!off.swap_pressure);
+        assert!(!off.acute_swap_pressure);
+        assert!(off.allows(2, 4 * GIB, 8 * GIB, 0));
+        assert!(off.allows_reserve_only(4 * GIB, 0));
+        assert!(off.allows_external_reserve_only(4 * GIB, 0));
+    }
+
+    #[test]
+    fn tell_swap_pressure_gates_local_speculative_and_empty_gpu_backup_with_anti_starvation() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+        let mk_job = || JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Test,
+            expected_runtime_secs: Some(10),
+            host_memory_bytes: Some(2 * GIB),
+            ..spec(Some("uid-1000"))
+        };
+        let setup = |swap_hook: Option<(u64, u64)>| {
+            let (d, dir) = daemon(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 60 * GIB_KIB));
+            *d.hooks.swapinfo_kib.lock().unwrap() = swap_hook;
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            d.observe(|s| crate::switch::card::observe(&d, s, obs));
+            (d, dir)
+        };
+
+        // When only meminfo_kib is hooked (swapinfo_kib == None), swap defaults to (0, 0) and
+        // existing speculative telling is unaffected.
+        let (d_default, _dir0) = setup(None);
+        assert_eq!(
+            current_meminfo_full_kib(&d_default),
+            Some(MemInfoKib {
+                total_kib: 91 * GIB_KIB,
+                avail_kib: 60 * GIB_KIB,
+                swap_total_kib: 0,
+                swap_free_kib: 0,
+            })
+        );
+        let d0 = enter(&d_default, side, mk_job(), true, None).0;
+        let d1 = enter(&d_default, side, mk_job(), true, None).0;
+        let d2 = enter(&d_default, side, mk_job(), true, None).0;
+        d_default.with(|s| {
+            tell(&d_default, s, t0);
+            assert!(s.job(side, d0).unwrap().place.as_ref().unwrap().told());
+            assert!(s.job(side, d1).unwrap().place.as_ref().unwrap().told());
+            assert!(s.job(side, d2).unwrap().place.as_ref().unwrap().told());
+        });
+
+        // Moderate swap pressure (2 GiB free of 32 GiB): Wave 1 head wakes at t0 while speculative
+        // followers pause; at t0+5s empty-GPU backup still unblocks followers (!acute_swap_pressure).
+        let (d_mod, _dir1) = setup(Some((32 * GIB_KIB, 2 * GIB_KIB)));
+        let m0 = enter(&d_mod, side, mk_job(), true, None).0;
+        let m1 = enter(&d_mod, side, mk_job(), true, None).0;
+        let m2 = enter(&d_mod, side, mk_job(), true, None).0;
+        d_mod.with(|s| {
+            tell(&d_mod, s, t0);
+            assert!(
+                s.job(side, m0).unwrap().place.as_ref().unwrap().told(),
+                "Wave 1 head must still wake under moderate swap pressure"
+            );
+            assert!(
+                !s.job(side, m1).unwrap().place.as_ref().unwrap().told(),
+                "speculative follower must pause under moderate swap pressure"
+            );
+            assert!(!s.job(side, m2).unwrap().place.as_ref().unwrap().told());
+
+            tell(&d_mod, s, t0 + Duration::from_secs(5));
+            assert!(
+                s.job(side, m1).unwrap().place.as_ref().unwrap().told(),
+                "empty-GPU backup must still unblock under non-acute swap pressure"
+            );
+            assert!(s.job(side, m2).unwrap().place.as_ref().unwrap().told());
+        });
+
+        // Acute swap exhaustion (104 KiB free of 32 GiB): Wave 1 head still wakes for
+        // anti-starvation, but both speculative telling and empty-GPU backup stay halted.
+        let (d_acute, _dir2) = setup(Some((32 * GIB_KIB, 104)));
+        let a0 = enter(&d_acute, side, mk_job(), true, None).0;
+        let a1 = enter(&d_acute, side, mk_job(), true, None).0;
+        let a2 = enter(&d_acute, side, mk_job(), true, None).0;
+        d_acute.with(|s| {
+            tell(&d_acute, s, t0);
+            assert!(
+                s.job(side, a0).unwrap().place.as_ref().unwrap().told(),
+                "Wave 1 head must still wake under acute swap pressure"
+            );
+            assert!(!s.job(side, a1).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, a2).unwrap().place.as_ref().unwrap().told());
+
+            tell(&d_acute, s, t0 + Duration::from_secs(5));
+            assert!(
+                !s.job(side, a1).unwrap().place.as_ref().unwrap().told(),
+                "empty-GPU backup must halt under acute swap exhaustion"
+            );
+            assert!(!s.job(side, a2).unwrap().place.as_ref().unwrap().told());
+        });
+    }
+
+    #[test]
+    fn tell_swap_pressure_gates_external_lookahead_and_used_on_gpu_1() {
+        use crate::protocol::ExecutionTarget;
+        use crate::switch::control::tests::{daemon, enter, spec};
+        use crate::switch::external::{ExternalGpu, ExternalTelemetry, ProviderOwner};
+        use tokio::sync::mpsc;
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+        let ext_spec = || JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(60),
+            execution_target: Some(ExecutionTarget {
+                runner: Some("opsec".into()),
+                allow_local: false,
+                allow_external: true,
+                ..Default::default()
+            }),
+            ..spec(Some("uid-1000"))
+        };
+
+        let run_case = |swap_hook: Option<(u64, u64)>| -> usize {
+            let (d, _dir) = daemon(serde_json::json!({
+                "preparation_places": 4,
+                "preparation_memory_throttle": true
+            }));
+            *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 60 * GIB_KIB));
+            *d.hooks.swapinfo_kib.lock().unwrap() = swap_hook;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            d.with(|s| {
+                s.external_gpus.insert(
+                    "vast-swap:0".into(),
+                    ExternalGpu {
+                        gpu_id: "vast-swap:0".into(),
+                        provider: "vast".into(),
+                        instance_id: "inst-swap".into(),
+                        device_ordinal: 0,
+                        name: "NVIDIA RTX PRO 6000".into(),
+                        gpu_class: "rtx_pro_6000".into(),
+                        compute_cap: [12, 0],
+                        sm_count: Some(188),
+                        vram_total_bytes: 96 * GIB,
+                        pcie_bw_gbps: Some(64.0),
+                        pci_gen: None,
+                        gpu_lanes: None,
+                        country_code: None,
+                        region: None,
+                        billing: None,
+                        host_ram_total_bytes: Some(168 * GIB),
+                        rented_since: None,
+                        provision_started_at: None,
+                        owner_agent_id: None,
+                        max_runtime_secs: None,
+                        max_runtime_grace_secs: None,
+                        idle_timeout_secs: None,
+                        idle_warn_secs: None,
+                        idle_warn_repeat_secs: None,
+                        idle_notify_agents: Vec::new(),
+                        observe_only: false,
+                        trusted: false,
+                        interruptible: false,
+                        prefer_busy: true,
+                        verify_on_release: true,
+                        authorized_sides: BTreeSet::from([side]),
+                        allowed_runners: vec!["opsec".into()],
+                        allowed_categories: None,
+                        state: ExternalGpuState::Ready,
+                        note: None,
+                        endpoint: serde_json::json!({}),
+                        registered_at: 0.0,
+                        cleaning_since_ts: None,
+                        idle_since: None,
+                        telemetry: ExternalTelemetry {
+                            host_ram_total_bytes: Some(168 * GIB),
+                            host_ram_used_bytes: Some(18 * GIB),
+                            ..Default::default()
+                        },
+                        owner: ProviderOwner::Active {
+                            conn_id: 1,
+                            peer_uid: 1000,
+                            tx,
+                        },
+                    },
+                );
+            });
+            let ids: Vec<u64> = (0..4)
+                .map(|_| enter(&d, side, ext_spec(), true, None).0)
+                .collect();
+            d.with(|s| {
+                tell(&d, s, t0);
+                ids.iter()
+                    .filter(|&&id| s.job(side, id).unwrap().place.as_ref().unwrap().told())
+                    .count()
+            })
+        };
+
+        // Healthy swap: all 4 external places wake.
+        assert_eq!(run_case(None), 4);
+        // Moderate swap pressure: used_on_gpu == 0 and used_on_gpu == 1 wake, deeper lookahead pauses.
+        assert_eq!(run_case(Some((32 * GIB_KIB, 2 * GIB_KIB))), 2);
+        // Acute swap exhaustion: only used_on_gpu == 0 wakes (anti-starvation), used_on_gpu == 1 halts.
+        assert_eq!(run_case(Some((32 * GIB_KIB, 104))), 1);
+    }
+
+    #[test]
+    fn ready_local_job_retains_explicit_host_memory_bytes_floor_while_undeclared_uses_ready_charge()
+    {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        const MIB: u64 = 1 << 20;
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+
+        let setup_with_holder = || {
+            let (d, dir) = daemon(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": true
+            }));
+            // 91 GiB host, 60 GiB available -> max_host = 24 GiB, reserve = 16 GiB.
+            *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 60 * GIB_KIB));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            d.observe(|s| crate::switch::card::observe(&d, s, obs));
+            let holder = enter(
+                &d,
+                side,
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(20),
+                    ..spec(Some("holder"))
+                },
+                false,
+                None,
+            )
+            .0;
+            d.with(|s| {
+                let j = s.job_mut(side, holder).unwrap();
+                j.state = JobState::Running;
+                j.runs = 1;
+                j.admitted_at = Some(t0);
+            });
+            (d, dir)
+        };
+        let shared = |host_bytes: Option<u64>| JobSpec {
+            mode: Mode::Shared,
+            vram: 4 * GIB,
+            category: Category::Train,
+            expected_runtime_secs: Some(10),
+            host_memory_bytes: host_bytes,
+            ..spec(Some("uid-1000"))
+        };
+        let mark_ready = |s: &mut State, id: u64, rss: u64| {
+            let j = s.job_mut(side, id).unwrap();
+            j.host_memory_used_bytes = Some(rss);
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(now_unix());
+            p.told_instant = Some(t0);
+            p.ready = Some(ReadyFigures {
+                vram: 4 * GIB,
+                expected_runtime_secs: Some(10),
+                max_runtime_secs: None,
+                shutdown_grace_secs: None,
+            });
+            p.ready_at = Some(now_unix());
+        };
+
+        // Explicit host_memory_bytes = 9.5 GiB on Ready jobs must not collapse to 2.8 GiB RSS:
+        // two Ready jobs hold 19.0 GiB so a 3rd 9.5 GiB job (28.5 > 24 GiB) stays asleep.
+        let (d_floor, _dir1) = setup_with_holder();
+        let r0 = enter(&d_floor, side, shared(Some(9728 * MIB)), true, None).0;
+        let r1 = enter(&d_floor, side, shared(Some(9728 * MIB)), true, None).0;
+        let r2 = enter(&d_floor, side, shared(Some(9728 * MIB)), true, None).0;
+        d_floor.with(|s| {
+            mark_ready(s, r0, 2800 * MIB);
+            mark_ready(s, r1, 2800 * MIB);
+            tell(&d_floor, s, t0);
+            assert!(
+                !s.job(side, r2).unwrap().place.as_ref().unwrap().told(),
+                "Ready jobs with explicit 9.5 GiB host_memory_bytes must keep their declared floor"
+            );
+        });
+
+        // If a Ready job's measured RSS exceeds its explicit host_memory_bytes, charge max(measured, declared).
+        let (d_over, _dir2) = setup_with_holder();
+        let o0 = enter(&d_over, side, shared(Some(4 * GIB)), true, None).0;
+        let o1 = enter(&d_over, side, shared(Some(8 * GIB)), true, None).0;
+        d_over.with(|s| {
+            mark_ready(s, o0, 18 * GIB);
+            tell(&d_over, s, t0);
+            assert!(
+                !s.job(side, o1).unwrap().place.as_ref().unwrap().told(),
+                "Ready job exceeding declared 4 GiB with 18 GiB RSS must charge 18 GiB"
+            );
+        });
+
+        // Undeclared host_memory_bytes: None on a Ready job uses measured ready_charge (1 GiB < 2 GiB default),
+        // letting a 23 GiB follower fit (1 + 23 <= 24 GiB), whereas explicit Some(2 GiB) blocks it (2 + 23 > 24 GiB).
+        let (d_undec, _dir3) = setup_with_holder();
+        let u0 = enter(&d_undec, side, shared(None), true, None).0;
+        let u1 = enter(&d_undec, side, shared(Some(23 * GIB)), true, None).0;
+        d_undec.with(|s| {
+            mark_ready(s, u0, GIB);
+            tell(&d_undec, s, t0);
+            assert!(
+                s.job(side, u1).unwrap().place.as_ref().unwrap().told(),
+                "undeclared Ready job must use its measured ready_charge (1 GiB) without defaulting to 2 GiB"
+            );
+        });
+
+        let (d_decl, _dir4) = setup_with_holder();
+        let c0 = enter(&d_decl, side, shared(Some(2 * GIB)), true, None).0;
+        let c1 = enter(&d_decl, side, shared(Some(23 * GIB)), true, None).0;
+        d_decl.with(|s| {
+            mark_ready(s, c0, GIB);
+            tell(&d_decl, s, t0);
+            assert!(
+                !s.job(side, c1).unwrap().place.as_ref().unwrap().told(),
+                "explicit host_memory_bytes = 2 GiB on Ready job must floor 1 GiB RSS up to 2 GiB"
+            );
+        });
+    }
+
+    #[test]
+    fn tell_stalled_head_under_acute_swap_pressure_holds_followers_without_cascade() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+        let mk_job = || JobSpec {
+            mode: Mode::Exclusive,
+            vram: 0,
+            category: Category::Benchmark,
+            expected_runtime_secs: Some(10),
+            host_memory_bytes: Some(2 * GIB),
+            ..spec(Some("uid-1000"))
+        };
+        let setup = |avail_gib: u64, swap_hook: Option<(u64, u64)>| {
+            let (d, dir) = daemon(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_stall_secs": 60.0,
+                "preparation_memory_throttle": true
+            }));
+            *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, avail_gib * GIB_KIB));
+            *d.hooks.swapinfo_kib.lock().unwrap() = swap_hook;
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            d.observe(|s| crate::switch::card::observe(&d, s, obs));
+            (d, dir)
+        };
+
+        // Acute swap exhaustion (104 KiB free of 32 GiB), empty GPU, total_ready_local == 0:
+        // j0 wakes as Wave 1 head; once j0 is marked `stalled` after 60s (while compile-queue
+        // pauses compiles), `tell()` must hold j1 and j2 asleep instead of cascade-waking j1 via
+        // the `eff_counted == 0` anti-starvation escape hatch.
+        let (d_acute, _dir1) = setup(60, Some((32 * GIB_KIB, 104)));
+        let a0 = enter(&d_acute, side, mk_job(), true, None).0;
+        let a1 = enter(&d_acute, side, mk_job(), true, None).0;
+        let a2 = enter(&d_acute, side, mk_job(), true, None).0;
+        d_acute.with(|s| {
+            tell(&d_acute, s, t0);
+            assert!(s.job(side, a0).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, a1).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, a2).unwrap().place.as_ref().unwrap().told());
+
+            let p0 = s.job_mut(side, a0).unwrap().place.as_mut().unwrap();
+            p0.waiting = Some("paused by acute host swap exhaustion".into());
+            p0.stalled = true;
+            assert_eq!(
+                p0.reason(1),
+                "stalled: paused by acute host swap exhaustion"
+            );
+
+            let untold = tell(&d_acute, s, t0 + Duration::from_secs(60));
+            assert!(
+                !s.job(side, a1).unwrap().place.as_ref().unwrap().told(),
+                "stalled head under acute_swap_pressure must hold j1 asleep rather than cascade-waking via eff_counted == 0"
+            );
+            assert!(!s.job(side, a2).unwrap().place.as_ref().unwrap().told());
+            assert_eq!(
+                s.job(side, a1).unwrap().place.as_ref().unwrap().reason(2),
+                "placed: position 2"
+            );
+            assert_eq!(
+                untold.get(&(side, a1)).map(|b| b.kind),
+                Some(BlockerKind::PreparingAhead)
+            );
+        });
+
+        // Once swap recovers (!acute_swap_pressure), the empty-GPU stall bypass resumes and wakes j1.
+        *d_acute.hooks.swapinfo_kib.lock().unwrap() = Some((32 * GIB_KIB, 8 * GIB_KIB));
+        d_acute.with(|s| {
+            tell(&d_acute, s, t0 + Duration::from_secs(61));
+            assert!(
+                s.job(side, a1).unwrap().place.as_ref().unwrap().told(),
+                "after acute swap exhaustion clears, empty-GPU stall bypass must wake j1"
+            );
+        });
+
+        // Non-acute moderate swap pressure (2 GiB free of 32 GiB): empty-GPU stall bypass wakes j1
+        // via eff_counted == 0 while swap_pressure still holds j2 asleep.
+        let (d_mod, _dir2) = setup(60, Some((32 * GIB_KIB, 2 * GIB_KIB)));
+        let m0 = enter(&d_mod, side, mk_job(), true, None).0;
+        let m1 = enter(&d_mod, side, mk_job(), true, None).0;
+        let m2 = enter(&d_mod, side, mk_job(), true, None).0;
+        d_mod.with(|s| {
+            tell(&d_mod, s, t0);
+            assert!(s.job(side, m0).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, m1).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, m2).unwrap().place.as_ref().unwrap().told());
+
+            s.job_mut(side, m0).unwrap().place.as_mut().unwrap().stalled = true;
+            tell(&d_mod, s, t0 + Duration::from_secs(60));
+            assert!(
+                s.job(side, m1).unwrap().place.as_ref().unwrap().told(),
+                "under non-acute swap pressure, empty-GPU stall bypass must still wake j1"
+            );
+            assert!(
+                !s.job(side, m2).unwrap().place.as_ref().unwrap().told(),
+                "moderate swap pressure must still hold j2 asleep behind woken j1"
+            );
+        });
+
+        // Normal swap (!acute_swap_pressure) with low RAM (< 16 GiB reserve) and total_ready_local == 0:
+        // existing empty-GPU stall bypass still wakes j1 via eff_counted == 0 while holding j2.
+        let (d_normal, _dir3) = setup(13, Some((32 * GIB_KIB, 8 * GIB_KIB)));
+        let n0 = enter(&d_normal, side, mk_job(), true, None).0;
+        let n1 = enter(&d_normal, side, mk_job(), true, None).0;
+        let n2 = enter(&d_normal, side, mk_job(), true, None).0;
+        d_normal.with(|s| {
+            tell(&d_normal, s, t0);
+            assert!(s.job(side, n0).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, n1).unwrap().place.as_ref().unwrap().told());
+            assert!(!s.job(side, n2).unwrap().place.as_ref().unwrap().told());
+
+            s.job_mut(side, n0).unwrap().place.as_mut().unwrap().stalled = true;
+            tell(&d_normal, s, t0 + Duration::from_secs(60));
+            assert!(
+                s.job(side, n1).unwrap().place.as_ref().unwrap().told(),
+                "under normal swap, empty-GPU stall bypass must still wake j1 via eff_counted == 0"
+            );
+            assert!(
+                !s.job(side, n2).unwrap().place.as_ref().unwrap().told(),
+                "second follower stays asleep below 16 GiB reserve"
+            );
+        });
+    }
+
+    #[test]
+    fn ready_local_job_with_zero_host_memory_bytes_uses_measured_ready_charge() {
+        use crate::switch::control::tests::{daemon, enter, spec};
+
+        const GIB_KIB: u64 = 1024 * 1024;
+        let mock = crate::roles::nvml_mock();
+        let side = Side::Host(1000);
+        let t0 = Instant::now();
+
+        let setup_with_holder = || {
+            let (d, dir) = daemon(serde_json::json!({
+                "nvml": mock,
+                "preparation_lead_secs": 45.0,
+                "preparation_memory_throttle": true
+            }));
+            // 91 GiB host, 60 GiB available -> max_host = 24 GiB, reserve = 16 GiB.
+            *d.hooks.meminfo_kib.lock().unwrap() = Some((91 * GIB_KIB, 60 * GIB_KIB));
+            let obs = crate::switch::card::tests::sampled(
+                crate::gpu::Sample {
+                    memory: Some((32 * GIB, 32 * GIB)),
+                    ..Default::default()
+                },
+                t0,
+            );
+            d.observe(|s| crate::switch::card::observe(&d, s, obs));
+            let holder = enter(
+                &d,
+                side,
+                JobSpec {
+                    mode: Mode::Exclusive,
+                    vram: 0,
+                    expected_runtime_secs: Some(20),
+                    ..spec(Some("holder"))
+                },
+                false,
+                None,
+            )
+            .0;
+            d.with(|s| {
+                let j = s.job_mut(side, holder).unwrap();
+                j.state = JobState::Running;
+                j.runs = 1;
+                j.admitted_at = Some(t0);
+            });
+            (d, dir)
+        };
+        let shared = |host_bytes: Option<u64>| JobSpec {
+            mode: Mode::Shared,
+            vram: 4 * GIB,
+            category: Category::Train,
+            expected_runtime_secs: Some(10),
+            host_memory_bytes: host_bytes,
+            ..spec(Some("uid-1000"))
+        };
+        let mark_ready = |s: &mut State, id: u64, rss: u64| {
+            let j = s.job_mut(side, id).unwrap();
+            j.host_memory_used_bytes = Some(rss);
+            let p = j.place.as_mut().unwrap();
+            p.told_at = Some(now_unix());
+            p.told_instant = Some(t0);
+            p.ready = Some(ReadyFigures {
+                vram: 4 * GIB,
+                expected_runtime_secs: Some(10),
+                max_runtime_secs: None,
+                shutdown_grace_secs: None,
+            });
+            p.ready_at = Some(now_unix());
+        };
+
+        // Explicit host_memory_bytes = Some(0) with 18 GiB measured ready_charge must charge
+        // max(18 GiB, 0) = 18 GiB (never under-charging as 0 or 2 GiB default):
+        // a 7 GiB follower exceeds 24 GiB (18 + 7 = 25 > 24) and stays asleep, while a 6 GiB
+        // follower fits exactly (18 + 6 = 24 <= 24) and wakes.
+        let (d_block, _dir1) = setup_with_holder();
+        let z0 = enter(&d_block, side, shared(Some(0)), true, None).0;
+        let z1 = enter(&d_block, side, shared(Some(7 * GIB)), true, None).0;
+        d_block.with(|s| {
+            mark_ready(s, z0, 18 * GIB);
+            assert_eq!(s.job(side, z0).unwrap().ready_charge(t0), Some(18 * GIB));
+            tell(&d_block, s, t0);
+            assert!(
+                !s.job(side, z1).unwrap().place.as_ref().unwrap().told(),
+                "Ready job with host_memory_bytes: Some(0) and 18 GiB ready_charge must charge 18 GiB and block a 7 GiB follower"
+            );
+        });
+
+        let (d_fit, _dir2) = setup_with_holder();
+        let f0 = enter(&d_fit, side, shared(Some(0)), true, None).0;
+        let f1 = enter(&d_fit, side, shared(Some(6 * GIB)), true, None).0;
+        d_fit.with(|s| {
+            mark_ready(s, f0, 18 * GIB);
+            tell(&d_fit, s, t0);
+            assert!(
+                s.job(side, f1).unwrap().place.as_ref().unwrap().told(),
+                "Ready job with host_memory_bytes: Some(0) and 18 GiB ready_charge must charge exactly 18 GiB and allow a 6 GiB follower"
+            );
+        });
+
+        // Explicit host_memory_bytes = Some(0) with 1 GiB measured ready_charge (< 2 GiB default)
+        // must charge max(1 GiB, 0) = 1 GiB: a 23 GiB follower fits (1 + 23 <= 24) while a 24 GiB
+        // follower exceeds 24 GiB (1 + 24 > 24).
+        let (d_small_fit, _dir3) = setup_with_holder();
+        let s0 = enter(&d_small_fit, side, shared(Some(0)), true, None).0;
+        let s1 = enter(&d_small_fit, side, shared(Some(23 * GIB)), true, None).0;
+        d_small_fit.with(|s| {
+            mark_ready(s, s0, GIB);
+            tell(&d_small_fit, s, t0);
+            assert!(
+                s.job(side, s1).unwrap().place.as_ref().unwrap().told(),
+                "Ready job with host_memory_bytes: Some(0) and 1 GiB ready_charge must charge 1 GiB without defaulting to 2 GiB"
+            );
+        });
+
+        let (d_small_block, _dir4) = setup_with_holder();
+        let b0 = enter(&d_small_block, side, shared(Some(0)), true, None).0;
+        let b1 = enter(&d_small_block, side, shared(Some(24 * GIB)), true, None).0;
+        d_small_block.with(|s| {
+            mark_ready(s, b0, GIB);
+            tell(&d_small_block, s, t0);
+            assert!(
+                !s.job(side, b1).unwrap().place.as_ref().unwrap().told(),
+                "Ready job with host_memory_bytes: Some(0) and 1 GiB ready_charge must not under-charge as 0"
             );
         });
     }

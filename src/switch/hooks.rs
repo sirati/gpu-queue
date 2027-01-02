@@ -96,6 +96,8 @@ pub struct Hooks {
     pub release_arm: Point,
     /// Synthetic `(MemTotal_KiB, MemAvailable_KiB)` override for deterministic host-RAM telling tests.
     pub meminfo_kib: Mutex<Option<(u64, u64)>>,
+    /// Synthetic `(SwapTotal_KiB, SwapFree_KiB)` override for deterministic swap-pressure telling tests.
+    pub swapinfo_kib: Mutex<Option<(u64, u64)>>,
 }
 
 /// A pass the test saw reach a point.

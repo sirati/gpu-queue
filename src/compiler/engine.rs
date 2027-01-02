@@ -17,7 +17,7 @@ use super::{
     party::{self, Attribution, Parties},
     precedence::{self, At, Attempt, Candidate, Capacity, Catalogue, Class, Head, Lacks, RequestId, Standing, Units, Work},
     progress::Progress,
-    resources::Snapshot,
+    resources::{self, Snapshot},
     store::{self, Operation, Optional, Store},
     watch::{Reply, Watches},
     Config,
@@ -67,6 +67,8 @@ const REMOTE_WAIT_DEFAULT_MEMORY: u64 = 64 * 1024 * 1024;
 const REMOTE_WAIT_MAX_PER_PARTY: usize = 64;
 /// Maximum concurrent `ExecutionClass::RemoteWait` jobs globally.
 const REMOTE_WAIT_MAX_GLOBAL: usize = 128;
+/// Maximum OOM retries for a compile job that does not declare an explicit `error_memory_bytes`.
+const DEFAULT_UNCAPPED_OOM_MAX_RETRIES: u32 = 8;
 /// A submission that names no party and whose sender is gone.
 const NO_SUBMITTER: &str = "compiler submission needs a party or an authenticated submitter";
 
@@ -310,6 +312,8 @@ pub struct Engine {
     /// B, the overcommit budget this instance lends: fixed where restore establishes containment.
     overcommit: u64,
     growth: Growth,
+    /// Per-job OOM kill counts for uncapped (`error_memory_bytes == None`) compile jobs.
+    oom_retries: BTreeMap<String, u32>,
     /// Each group's smallest and largest cell, so a tick's walk skips a group none of whose jobs waits for
     /// memory or is serviceable.
     bounds: BTreeMap<String, (u64, u64)>,
@@ -520,6 +524,7 @@ impl Engine {
             containment,
             overcommit,
             growth: Growth::default(),
+            oom_retries: BTreeMap::new(),
             bounds: BTreeMap::new(),
             left_after_launch: None,
             protection_hold: 0.0,
@@ -769,6 +774,7 @@ impl Engine {
         {
             self.unchecked_dependencies.insert(group.to_owned());
         }
+        self.oom_retries.remove(&id);
         self.results.insert(id.clone(), result);
         let group = self.progress.settle(&id)?;
         self.completed.insert(group.clone(), self.clock.wall());
@@ -839,6 +845,9 @@ impl Engine {
         let live = self.live_parties();
         self.served.retain(|party, _| live.contains(party));
         self.growth.forget(jobs.iter().map(String::as_str));
+        for job in &jobs {
+            self.oom_retries.remove(job);
+        }
         self.store.write(
             Operation::new("growth", "retire"),
             &self.config.state.join("growth.json"),
@@ -1196,10 +1205,10 @@ impl Engine {
     /// Per group, the first pending ordinary job and (if any) the first pending large job that wait for memory, are
     /// serviceable, aged for their class and not giving way. A job waits for memory when its cell exceeds the smaller
     /// of this tick's `left` and what the last tick's launches left; one that fits both waits for a slot, which the
-    /// slot shares serve. No compile is a candidate while the engine drains, nor before a tick has launched since a
-    /// restart.
-    fn compile_candidates(&self, opened: Opened, now: f64) -> Vec<Candidate> {
-        let Some(after) = self.left_after_launch.filter(|_| !self.draining) else {
+    /// slot shares serve. No compile is a candidate while compiles are paused (draining or acute swap exhaustion),
+    /// nor before a tick has launched since a restart.
+    fn compile_candidates(&self, opened: Opened, now: f64, compiles_paused: bool) -> Vec<Candidate> {
+        let Some(after) = self.left_after_launch.filter(|_| !compiles_paused) else {
             return Vec::new();
         };
         let waiting = opened.left.min(Budget::of(after));
@@ -1434,6 +1443,14 @@ impl Engine {
                 if group.max_running > 0 && self.group_running_all(&group.group_id) >= group.max_running {
                     return "waiting for group concurrency limit".into();
                 }
+                if self.draining {
+                    return "compiler daemon is draining".into();
+                }
+                if admission.is_some_and(|a| {
+                    resources::acute_swap_exhaustion(a.sample.swap_total, a.sample.swap_free)
+                }) {
+                    return "paused due to acute swap exhaustion".into();
+                }
                 return "ready for remote wait admission".into();
             }
             ExecutionClass::Compile => {}
@@ -1489,6 +1506,9 @@ impl Engine {
         {
             return "waiting for CPU capacity; one core stays free of compilations".into();
         }
+        if resources::acute_swap_exhaustion(admission.sample.swap_total, admission.sample.swap_free) {
+            return "paused due to acute swap exhaustion".into();
+        }
         "ready for fair admission".into()
     }
 
@@ -1500,6 +1520,49 @@ impl Engine {
             overcommit_percent: self.config.overcommit_percent,
         }
     }
+    /// Effective overcommit budget for the current host sample: clamped to 0 under swap pressure.
+    fn effective_overcommit(&self, sample: Option<&Snapshot>) -> u64 {
+        if sample.is_some_and(|s| resources::swap_pressure(s.swap_total, s.swap_free)) {
+            0
+        } else {
+            self.overcommit
+        }
+    }
+    /// Host/cgroup RAM capacity remaining after required `minimum_ram` headroom, or `u64::MAX`
+    /// when no capacity sample is available yet.
+    fn host_usable_ram(&self) -> u64 {
+        self.sample
+            .as_ref()
+            .filter(|s| s.capacity > 0)
+            .map(|s| s.capacity.saturating_sub(self.config.minimum_ram))
+            .unwrap_or(u64::MAX)
+    }
+    /// Default OOM growth ceiling for compile jobs without an explicit `error_memory_bytes`.
+    fn default_oom_ceiling(&self, declared: u64) -> u64 {
+        let usable = self.host_usable_ram();
+        declared.saturating_mul(8).max(16 << 30).min(usable.max(declared))
+    }
+    /// Resource telemetry payload shared by `health` and `live_status`.
+    fn resources_json(&self) -> Option<Value> {
+        self.sample.as_ref().map(|sample| {
+            let (used, reserved) = self.reserved(sample);
+            let swap_pressure = resources::swap_pressure(sample.swap_total, sample.swap_free);
+            let swap_paused = resources::acute_swap_exhaustion(sample.swap_total, sample.swap_free);
+            json!({
+                "cores": sample.cores,
+                "idle_slots": sample.idle,
+                "assigned_cores": used,
+                "available_memory_bytes": sample.available,
+                "memory_capacity_bytes": sample.capacity,
+                "reserved_memory_bytes": reserved,
+                "minimum_memory_bytes": self.config.minimum_ram,
+                "swap_total_bytes": sample.swap_total,
+                "swap_free_bytes": sample.swap_free,
+                "swap_pressure": swap_pressure,
+                "swap_paused": swap_paused,
+            })
+        })
+    }
     /// Health's `lending`: B, the lending held, what the budget adds back and what is charged as ordinary.
     fn lending_health(&self) -> Value {
         let lending = self.lending();
@@ -1509,7 +1572,7 @@ impl Engine {
     /// B, and the lending the running attempts hold: the one computation restore, every tick and health read.
     fn lending(&self) -> Lending {
         Lending {
-            lent: self.overcommit,
+            lent: self.effective_overcommit(self.sample.as_ref()),
             held: self
                 .running
                 .values()
@@ -1966,12 +2029,7 @@ impl Engine {
                         "party_last_turn":self.served.get(self.parties.of(&g.group_id)),
                         "running":held.group.get(g.group_id.as_str()).copied().unwrap_or(0),
                         "concurrency_limit":self.group_limit(g)})).collect();
-                let resources = self.sample.as_ref().map(|sample| {
-                    let (used, reserved) = self.reserved(sample);
-                    json!({"cores":sample.cores,"idle_slots":sample.idle,"assigned_cores":used,
-                        "available_memory_bytes":sample.available,"memory_capacity_bytes":sample.capacity,"reserved_memory_bytes":reserved,
-                        "minimum_memory_bytes":self.config.minimum_ram})
-                });
+                let resources = self.resources_json();
                 Ok(
                     json!({"protocol":1,"pid":self.instance.pid,"start_ticks":self.instance.start_ticks,
                     "boot_id":self.instance.boot_id,"running":self.running.len(),"draining":self.draining,"memory_containment":self.containment.describe(),"resources":resources,"subqueues":subqueues,
@@ -1994,12 +2052,7 @@ impl Engine {
                         "party_running":held.party.get(self.parties.of(&g.group_id)).copied().unwrap_or(0),
                         "running":held.group.get(g.group_id.as_str()).copied().unwrap_or(0),
                         "concurrency_limit":self.group_limit(g)})).collect();
-                let resources = self.sample.as_ref().map(|sample| {
-                    let (used, reserved) = self.reserved(sample);
-                    json!({"cores":sample.cores,"idle_slots":sample.idle,"assigned_cores":used,
-                        "available_memory_bytes":sample.available,"memory_capacity_bytes":sample.capacity,"reserved_memory_bytes":reserved,
-                        "minimum_memory_bytes":self.config.minimum_ram})
-                });
+                let resources = self.resources_json();
                 let running_jobs: Vec<_> = self.running.iter().map(|(job_id, r)| {
                     let group_id = r.record["group_id"].as_str().unwrap_or("");
                     let elapsed_secs = elapsed(&r.record, &self.instance.boot_id, now_mono);
@@ -2613,6 +2666,9 @@ impl Engine {
             }
             if !cleared_growth.is_empty() {
                 self.growth.forget(cleared_growth.iter().map(String::as_str));
+                for job_id in &cleared_growth {
+                    self.oom_retries.remove(job_id);
+                }
                 self.store
                     .write(
                         Operation::new("growth", "resize"),
@@ -2818,11 +2874,13 @@ impl Engine {
     fn compiler_turns(&self, sample: &Snapshot) -> (Shares<Turn>, usize) {
         let held = self.ram_held();
         let mut shares = Shares::new(held);
-        let free_slots = if self.draining || self.clock.monotonic() < self.protection_hold {
-            0
-        } else {
-            self.available_slots(sample, &self.cores_held())
-        };
+        let swap_paused = resources::acute_swap_exhaustion(sample.swap_total, sample.swap_free);
+        let free_slots =
+            if self.draining || swap_paused || self.clock.monotonic() < self.protection_hold {
+                0
+            } else {
+                self.available_slots(sample, &self.cores_held())
+            };
         if free_slots == 0 {
             return (shares, 0);
         }
@@ -2918,10 +2976,12 @@ impl Engine {
             .await?;
         self.flush_mux_events();
         self.protect(&sample, fresh).await?;
-        let candidates = self.compile_candidates(opened, now);
+        let swap_paused = resources::acute_swap_exhaustion(sample.swap_total, sample.swap_free);
+        let compiles_paused = self.draining || swap_paused;
+        let candidates = self.compile_candidates(opened, now, compiles_paused);
         let standing = self.compile_standing();
         self.host_memory
-            .choose(&sample, headroom, candidates, standing, self.draining, now, &mut record);
+            .choose(&sample, headroom, candidates, standing, compiles_paused, now, &mut record);
         let (turns, compile_slots) = self.compiler_turns(&sample);
         let budget = self
             .host_memory
@@ -2941,7 +3001,7 @@ impl Engine {
             lendable: record.lendable(),
         };
         let oldest = self.oldest_unfinished();
-        let launching = !self.draining && self.clock.monotonic() >= self.protection_hold;
+        let launching = !compiles_paused && self.clock.monotonic() >= self.protection_hold;
         if launching {
             self.launch_ordinary(&sample, &mut slots, &mut purse, &oldest, &mut record).await?;
         }
@@ -4003,9 +4063,14 @@ impl Engine {
             }
             let reason = record["termination_reason"].as_str();
             let limit = record["memory_bytes"].as_u64().unwrap_or(0);
-            let ceiling = job.error_memory_bytes.unwrap_or(u64::MAX);
+            let declared = job.cell(self.config.average_ram).limit;
+            let (ceiling, explicit_ceiling) = match job.error_memory_bytes {
+                Some(explicit) => (explicit, true),
+                None => (self.default_oom_ceiling(declared), false),
+            };
             // A cell's group kill can outpace the descendants check; the kill is the cause.
             let outgrown = usage.out_of_memory && record["cancelled"] != true;
+            let mut retries = 0u32;
             if outgrown {
                 let group = record["group_id"].as_str().ok_or("missing group")?;
                 let donor = AttemptId {
@@ -4013,6 +4078,11 @@ impl Engine {
                     started_at: record["started_at"].as_f64().unwrap_or(0.0),
                 };
                 outgrew.push((group.to_owned(), Charge::held(limit, running.lending()), donor));
+                if !explicit_ceiling {
+                    let count = self.oom_retries.entry(id.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
+                    retries = *count;
+                }
                 let log_path = record["log_path"]
                     .as_str()
                     .map(std::path::PathBuf::from)
@@ -4024,14 +4094,25 @@ impl Engine {
                 writeln!(log, "compile-queue: out of memory in its {} MiB cell", limit >> 20)
                     .map_err(|e| e.to_string())?;
             }
-            if outgrown && limit < ceiling {
+            let can_retry = if explicit_ceiling {
+                limit < ceiling
+            } else {
+                limit < ceiling && retries <= DEFAULT_UNCAPPED_OOM_MAX_RETRIES
+            };
+            if outgrown && can_retry {
                 self.progress.requeue(id);
                 let path = self.config.state.join("running").join(format!("{id}.json"));
                 self.store.remove_file(Operation::new("requeued running record", id), &path).await?;
                 finished.insert(id.clone());
                 continue;
             }
-            let exceeded = format!("compiler exceeded its error memory of {ceiling} bytes");
+            let exceeded = if explicit_ceiling {
+                format!("compiler exceeded its error memory of {ceiling} bytes")
+            } else {
+                format!(
+                    "compiler exceeded default OOM memory ceiling of {ceiling} bytes after {retries} OOM kills"
+                )
+            };
             let (outcome, detail) = if record["cancelled"] == true {
                 ("cancelled", reason.unwrap_or("owner cancelled compilation"))
             } else if outgrown {
@@ -4104,14 +4185,71 @@ impl Engine {
                 ))
             })
             .collect();
-        let waiting: Vec<(String, u64)> = self
+        // Exclude downstream DAG dependents (direct and transitive) of `donor` so an OOM in one
+        // phase never inflates subsequent phases that depend on it.
+        let mut dependents_of_donor: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for job in &self.groups[group].jobs {
+                for dep in &job.dependencies {
+                    reverse.entry(dep.as_str()).or_default().push(job.job_id.as_str());
+                }
+            }
+            let mut frontier: Vec<&str> = vec![donor.job_id.as_str()];
+            while let Some(current) = frontier.pop() {
+                if let Some(children) = reverse.get(current) {
+                    for &child in children {
+                        if child != donor.job_id.as_str()
+                            && dependents_of_donor.insert(child.to_owned())
+                        {
+                            frontier.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        let donor_ceiling = self.groups[group]
+            .jobs
+            .iter()
+            .find(|j| j.job_id == donor.job_id)
+            .map(|j| {
+                j.error_memory_bytes
+                    .unwrap_or_else(|| self.default_oom_ceiling(j.cell(self.config.average_ram).limit))
+            });
+        let usable = self.host_usable_ram();
+        let waiting: Vec<(String, u64, u64, Option<u64>)> = self
             .progress
             .pending(group)
             .map(|index| &self.groups[group].jobs[index])
-            .filter(|pending| pending.execution_class.is_compile())
-            .map(|pending| (pending.job_id.clone(), self.cell(pending).limit))
+            .filter(|pending| {
+                pending.execution_class.is_compile()
+                    && !dependents_of_donor.contains(&pending.job_id)
+            })
+            .map(|pending| {
+                let declared = pending.cell(self.config.average_ram).limit;
+                let ceiling = pending
+                    .error_memory_bytes
+                    .unwrap_or_else(|| self.default_oom_ceiling(declared));
+                let ceiling = if pending.job_id == donor.job_id {
+                    ceiling
+                } else {
+                    ceiling.min(usable.max(declared))
+                };
+                (
+                    pending.job_id.clone(),
+                    self.cell(pending).limit,
+                    declared,
+                    Some(ceiling),
+                )
+            })
             .collect();
-        for (id, limit) in self.growth.out_of_memory(released.cap(), &running, &waiting) {
+        for (id, limit) in self.growth.out_of_memory_for_donor(
+            &donor.job_id,
+            released.cap(),
+            &running,
+            &waiting,
+            donor_ceiling,
+        ) {
             let Some(sibling) = self.running.get_mut(&id) else {
                 continue;
             };
@@ -10795,5 +10933,630 @@ while not pathlib.Path(sys.argv[2]).exists():
         assert!(constant_time_eq("abcdef0123456789", "abcdef0123456789"));
         assert!(!constant_time_eq("abcdef0123456789", "abcdef0123456788"));
         assert!(!constant_time_eq("short", "longer"));
+    }
+
+    #[tokio::test]
+    async fn swap_pressure_clamps_overcommit_and_replays_cleanly() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        engine.overcommit = 3 * GIB;
+        sample.available = 13 * GIB;
+        sample.swap_total = 32 * GIB;
+        sample.swap_free = 30 * GIB;
+        publish_expecting(&mut engine, "p1", "g1", &[("j1", 4 * GIB, Some(GIB))], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(engine.running.contains_key("j1"));
+        assert_eq!(lending_of(&engine, "j1"), Some(3 * GIB));
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["resources"]["swap_total_bytes"], json!(32 * GIB));
+        assert_eq!(health["resources"]["swap_free_bytes"], json!(30 * GIB));
+        assert_eq!(health["resources"]["swap_pressure"], json!(false));
+        assert_eq!(health["resources"]["swap_paused"], json!(false));
+        assert_eq!(health["lending"]["overcommit_bytes"], json!(3 * GIB));
+
+        // Drop free swap below 4 GiB (still above 1 GiB acute threshold): overcommit clamps to 0.
+        sample.swap_free = 2 * GIB;
+        sample.available = 16 * GIB;
+        publish_expecting(&mut engine, "p2", "g2", &[("j2", 4 * GIB, Some(GIB))], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        let rec = last_record(&engine);
+        assert_eq!(rec.overcommit, 0, "swap pressure must clamp overcommit to 0");
+        assert_eq!(rec.lending, 3 * GIB, "existing lending stays tracked");
+        assert_eq!(rec.lendable(), 0);
+        // Available 16 GiB - 4 GiB j1 reserved - 10 GiB headroom + 0 added_back = 2 GiB < 4 GiB whole cell.
+        assert!(!engine.running.contains_key("j2"), "j2 cannot borrow overcommit under swap pressure");
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["resources"]["swap_pressure"], json!(true));
+        assert_eq!(health["resources"]["swap_paused"], json!(false));
+        assert_eq!(health["lending"], lending_json(0, 3 * GIB, 0, 3 * GIB));
+
+        // With enough ordinary RAM (18 - 4 - 10 = 4 GiB), j2 still launches whole-cell (swap_paused is false).
+        sample.available = 18 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(engine.running.contains_key("j2"));
+        assert_eq!(lending_of(&engine, "j2"), None);
+
+        // Once swap recovers above 4 GiB, overcommit returns to configured B.
+        sample.swap_free = 20 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        let recovered = last_record(&engine);
+        assert_eq!(recovered.overcommit, 3 * GIB);
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["resources"]["swap_pressure"], json!(false));
+        assert_eq!(health["lending"]["overcommit_bytes"], json!(3 * GIB));
+
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn acute_swap_exhaustion_pauses_compile_launches_until_swap_recovers() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        engine.overcommit = 3 * GIB;
+        sample.available = 32 * GIB;
+        sample.swap_total = 32 * GIB;
+        sample.swap_free = 104 * 1024; // 104 KiB free swap: acute exhaustion.
+        publish(&mut engine, "p1", "g1", &[("c1", GIB)], 0.0, 0).await;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(!engine.running.contains_key("c1"), "acute swap exhaustion pauses compile launches");
+        assert_eq!(last_record(&engine).overcommit, 0);
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["resources"]["swap_pressure"], json!(true));
+        assert_eq!(health["resources"]["swap_paused"], json!(true));
+        assert_eq!(reason(&engine, "g1", 0), "paused due to acute swap exhaustion");
+
+        // Recovering above 1 GiB acute threshold unpauses launches even while swap_pressure remains true.
+        sample.swap_free = 2 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(engine.running.contains_key("c1"), "compile launches once acute swap exhaustion clears");
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["resources"]["swap_pressure"], json!(true));
+        assert_eq!(health["resources"]["swap_paused"], json!(false));
+
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn regrow_excludes_downstream_dependents_and_caps_sibling_propagation() {
+        use super::super::memory_growth::{SIBLING_PROPAGATION_MAX_STEPS, STEP};
+        let (mut engine, sample) = admission_fixture().await;
+        engine.sample = Some(sample.clone());
+        let state = engine.config.state.clone();
+        let jobs = json!([
+            {"job_id":"trace","argv":["/bin/true"],"cwd":state,"memory_bytes":1280 * MIB,"expected_runtime_secs":60},
+            {"job_id":"finalize","argv":["/bin/true"],"cwd":state,"memory_bytes":512 * MIB,"dependencies":["trace"],"expected_runtime_secs":60},
+            {"job_id":"post","argv":["/bin/true"],"cwd":state,"memory_bytes":512 * MIB,"dependencies":["finalize"],"expected_runtime_secs":60},
+            {"job_id":"sibling","argv":["/bin/true"],"cwd":state,"memory_bytes":512 * MIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"p","group":{"group_id":"dag","jobs":jobs}}))
+            .await
+            .unwrap();
+
+        let cell_of = |engine: &Engine, job_id: &str| {
+            let job = engine.groups["dag"].jobs.iter().find(|j| j.job_id == job_id).unwrap();
+            engine.cell(job).limit
+        };
+
+        let expected_trace = [1792 * MIB, 2816 * MIB, 4352 * MIB, 6912 * MIB];
+        for (idx, &expected) in expected_trace.iter().enumerate() {
+            let current = cell_of(&engine, "trace");
+            engine
+                .regrow(
+                    "dag",
+                    Charge::whole(current),
+                    AttemptId { job_id: "trace".into(), started_at: (idx + 1) as f64 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(cell_of(&engine, "trace"), expected, "donor OOM #{}", idx + 1);
+            assert_eq!(
+                cell_of(&engine, "finalize"),
+                512 * MIB,
+                "direct dependent must never be inflated by donor OOM"
+            );
+            assert_eq!(
+                cell_of(&engine, "post"),
+                512 * MIB,
+                "transitive dependent must never be inflated by donor OOM"
+            );
+            let capped_steps = ((idx + 1) as u64).min(SIBLING_PROPAGATION_MAX_STEPS);
+            assert_eq!(
+                cell_of(&engine, "sibling"),
+                512 * MIB + STEP * capped_steps,
+                "independent waiting sibling caps at SIBLING_PROPAGATION_MAX_STEPS"
+            );
+        }
+
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn uncapped_oom_stops_at_default_ceiling_and_retry_cap_and_clears_retries() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        let state = engine.config.state.clone();
+        let fake_cgroup = state.join("fake-cgroup");
+        std::fs::create_dir(&fake_cgroup).unwrap();
+        engine.containment = Containment::Cgroups(fake_cgroup.clone());
+
+        let simulate_oom = |engine: &mut Engine, group_id: &str, job_id: &str, started_at: f64| {
+            let job = engine.groups[group_id]
+                .jobs
+                .iter()
+                .find(|j| j.job_id == job_id)
+                .unwrap()
+                .clone();
+            let limit = engine.cell(&job).limit;
+            let log_path = engine.config.state.join("logs").join(format!("{job_id}.log"));
+            if !log_path.exists() {
+                std::fs::write(&log_path, b"").unwrap();
+            }
+            let cell = fake_cgroup.join(format!("job-{job_id}"));
+            std::fs::create_dir_all(&cell).unwrap();
+            std::fs::write(cell.join("memory.events"), "oom_kill 1\n").unwrap();
+            std::fs::write(cell.join("memory.peak"), format!("{limit}\n")).unwrap();
+            let record = json!({
+                "group_id": group_id,
+                "job_id": job_id,
+                "boot_id": engine.instance.boot_id,
+                "pid": null,
+                "start_ticks": null,
+                "cpu": 0,
+                "memory_bytes": limit,
+                "job": job,
+                "log_path": log_path,
+                "queued_at": 0.0,
+                "started_at": started_at,
+                "started_monotonic": engine.clock.monotonic(),
+            });
+            let running_path = engine.config.state.join("running").join(format!("{job_id}.json"));
+            std::fs::write(&running_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            engine.progress.start(job_id);
+            engine.running.insert(
+                job_id.to_owned(),
+                Running {
+                    record,
+                    child: None,
+                    exit: Some(-9),
+                    awaiting_exit: false,
+                    samples: Samples::default(),
+                    account: Account::restored(),
+                    worker_token: None,
+                },
+            );
+            limit
+        };
+
+        // Case A: explicit error_memory_bytes fails immediately on 1st OOM with exact existing message.
+        sample.capacity = 14 * GIB;
+        engine.sample = Some(sample.clone());
+        let jobs_explicit = json!([
+            {"job_id":"explicit_hit","argv":["/bin/true"],"cwd":state,"memory_bytes":64 * MIB,"error_memory_bytes":64 * MIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"pe","group":{"group_id":"g_explicit","jobs":jobs_explicit}}))
+            .await
+            .unwrap();
+        simulate_oom(&mut engine, "g_explicit", "explicit_hit", 1.0);
+        engine.reap().await.unwrap();
+        assert_eq!(engine.results["explicit_hit"]["outcome"], "fail");
+        assert_eq!(
+            engine.results["explicit_hit"]["detail"],
+            format!("compiler exceeded its error memory of {} bytes", 64 * MIB)
+        );
+        assert!(!engine.oom_retries.contains_key("explicit_hit"));
+
+        // Case B: default ceiling constrained by host usable capacity (14 GiB - 10 GiB = 4 GiB).
+        let jobs_cap = json!([
+            {"job_id":"cap_hit","argv":["/bin/true"],"cwd":state,"memory_bytes":GIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"pa","group":{"group_id":"g_cap","jobs":jobs_cap}}))
+            .await
+            .unwrap();
+        assert_eq!(engine.default_oom_ceiling(GIB), 4 * GIB);
+
+        // Uncapped job retries 1 GiB -> 1.5 GiB -> 2.5 GiB -> 4.0 GiB (clamped), then fails on 4th OOM.
+        let mut seen_limits = Vec::new();
+        for attempt in 1..=4 {
+            let limit = simulate_oom(&mut engine, "g_cap", "cap_hit", attempt as f64);
+            seen_limits.push(limit);
+            engine.reap().await.unwrap();
+            if attempt < 4 {
+                assert!(!engine.results.contains_key("cap_hit"), "attempt {attempt} should requeue");
+                assert_eq!(engine.oom_retries.get("cap_hit"), Some(&(attempt as u32)));
+            }
+        }
+        assert_eq!(seen_limits, vec![GIB, GIB + 512 * MIB, 2 * GIB + 512 * MIB, 4 * GIB]);
+        assert_eq!(engine.results["cap_hit"]["outcome"], "fail");
+        assert_eq!(
+            engine.results["cap_hit"]["detail"],
+            format!(
+                "compiler exceeded default OOM memory ceiling of {} bytes after 4 OOM kills",
+                4 * GIB
+            )
+        );
+        assert!(!engine.oom_retries.contains_key("cap_hit"), "oom_retries cleared on finish");
+
+        // Case C: retry cap DEFAULT_UNCAPPED_OOM_MAX_RETRIES = 8 on a large host (ceiling = 16 GiB).
+        sample.capacity = 128 * GIB;
+        engine.sample = Some(sample.clone());
+        let jobs_retry = json!([
+            {"job_id":"retry_cap","argv":["/bin/true"],"cwd":state,"memory_bytes":64 * MIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"pb","group":{"group_id":"g_retry","jobs":jobs_retry}}))
+            .await
+            .unwrap();
+        assert_eq!(engine.default_oom_ceiling(64 * MIB), 16 * GIB);
+
+        for attempt in 1..=DEFAULT_UNCAPPED_OOM_MAX_RETRIES {
+            simulate_oom(&mut engine, "g_retry", "retry_cap", attempt as f64);
+            engine.reap().await.unwrap();
+            assert!(!engine.results.contains_key("retry_cap"), "attempt {attempt} requeues");
+            assert_eq!(engine.oom_retries.get("retry_cap"), Some(&attempt));
+        }
+        // 9th OOM kill exceeds DEFAULT_UNCAPPED_OOM_MAX_RETRIES (and reaches 16 GiB ceiling) -> fails.
+        simulate_oom(&mut engine, "g_retry", "retry_cap", 9.0);
+        engine.reap().await.unwrap();
+        assert_eq!(engine.results["retry_cap"]["outcome"], "fail");
+        assert_eq!(
+            engine.results["retry_cap"]["detail"],
+            format!(
+                "compiler exceeded default OOM memory ceiling of {} bytes after {} OOM kills",
+                16 * GIB,
+                DEFAULT_UNCAPPED_OOM_MAX_RETRIES + 1
+            )
+        );
+        assert!(!engine.oom_retries.contains_key("retry_cap"));
+
+        // Verify the retry cap independently even when current limit is still below ceiling.
+        let jobs_retry_only = json!([
+            {"job_id":"retry_only","argv":["/bin/true"],"cwd":state,"memory_bytes":GIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"pr","group":{"group_id":"g_retry_only","jobs":jobs_retry_only}}))
+            .await
+            .unwrap();
+        engine.oom_retries.insert("retry_only".into(), DEFAULT_UNCAPPED_OOM_MAX_RETRIES);
+        let retry_only_limit = simulate_oom(&mut engine, "g_retry_only", "retry_only", 1.0);
+        assert!(retry_only_limit < 16 * GIB);
+        engine.reap().await.unwrap();
+        assert_eq!(engine.results["retry_only"]["outcome"], "fail");
+        assert_eq!(
+            engine.results["retry_only"]["detail"],
+            format!(
+                "compiler exceeded default OOM memory ceiling of {} bytes after {} OOM kills",
+                16 * GIB,
+                DEFAULT_UNCAPPED_OOM_MAX_RETRIES + 1
+            )
+        );
+        assert!(!engine.oom_retries.contains_key("retry_only"));
+
+        // Case D: compile_resize clears growth and oom_retries for resized pending jobs.
+        let jobs_resize = json!([
+            {"job_id":"resized_job","argv":["/bin/true"],"cwd":state,"memory_bytes":GIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({"protocol":1,"op":"submit_group","party":"pc","group":{"group_id":"g_resize","jobs":jobs_resize}}))
+            .await
+            .unwrap();
+        simulate_oom(&mut engine, "g_resize", "resized_job", 1.0);
+        engine.reap().await.unwrap();
+        simulate_oom(&mut engine, "g_resize", "resized_job", 2.0);
+        engine.reap().await.unwrap();
+        assert_eq!(engine.oom_retries.get("resized_job"), Some(&2));
+
+        // Reset containment and keep admissible memory at 0 so compile_resize's tick leaves
+        // resized_job pending (proving compile_resize itself cleared oom_retries).
+        engine.containment = Containment::Unconfined("test cleanup".into());
+        sample.available = 10 * GIB;
+        engine.sample = Some(sample.clone());
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "compile_resize",
+                "job_id": "resized_job",
+                "memory_bytes": 2 * GIB,
+            }))
+            .await
+            .unwrap();
+        assert!(!engine.results.contains_key("resized_job"));
+        assert!(!engine.running.contains_key("resized_job"));
+        assert!(!engine.oom_retries.contains_key("resized_job"), "compile_resize clears oom_retries");
+        assert!(!engine.growth.has_grown("resized_job"));
+
+        // Case E: retire clears any residual oom_retries entries for retired group jobs.
+        engine.oom_retries.insert("explicit_hit".into(), 3);
+        let retire_at = engine.clock.wall() + RETENTION + 1.0;
+        engine.retire(retire_at).await.unwrap();
+        assert!(!engine.oom_retries.contains_key("explicit_hit"));
+
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn aged_compile_head_releases_during_swap_paused_so_host_claim_is_served_and_recovers() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        sample.available = 12 * GIB;
+        sample.swap_total = 32 * GIB;
+        sample.swap_free = 20 * GIB;
+
+        // Running 4 GiB compile using 4 GiB RSS -> compiler_reserved = 0, own = 4 GiB.
+        // With available = 12 GiB and minimum_ram = 10 GiB: left = 2 GiB, serviceable = 6 GiB.
+        publish(&mut engine, "p_run", "holder", &[("holder", 4 * GIB)], 0.0, 0).await;
+        start(&mut engine, &mut sample, "holder", 4 * GIB).await;
+
+        // Aged 4 GiB compile waits for memory (4 GiB > 2 GiB left, <= 6 GiB serviceable).
+        publish(&mut engine, "p_compile", "aged", &[("aged_c", 4 * GIB)], 120.0, 0).await;
+        // Tick 1 establishes left_after_launch = 2 GiB; Tick 2 promotes aged_c to the aged head.
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(head(&engine).is_none());
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("aged_c"));
+        assert_eq!(last_record(&engine).aged_reserved, 4 * GIB);
+        assert!(!last_record(&engine).draining);
+
+        // Pending 2 GiB host-memory claim cannot be served while aged_c holds aged_reserved = 4 GiB.
+        let owner = Claimant::new();
+        engine.requested(owner.host_only("claim1", 2 * GIB)).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("aged_c"));
+        assert_eq!(claim_status(&engine, "claim1")["state"], "pending");
+        assert_eq!(last_record(&engine).aged_reserved, 4 * GIB);
+
+        // Pending RemoteWait job verifies waiting_reason under swap_paused and draining.
+        let state = engine.config.state.clone();
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "p_remote",
+                "group": {
+                    "group_id": "rw_group",
+                    "jobs": [{
+                        "job_id": "rw1",
+                        "argv": ["true"],
+                        "cwd": state,
+                        "execution_class": "remote_wait",
+                        "memory_bytes": 64 * MIB
+                    }]
+                }
+            }))
+            .await
+            .unwrap();
+
+        // Transition into acute swap exhaustion: compiles pause, aged_c is released with
+        // Verdict::Released (aged_reserved = 0), and claim1 is served immediately.
+        sample.swap_free = 104 * 1024;
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(head(&engine).is_none(), "paused compile head must be released during swap_paused");
+        let paused_rec = last_record(&engine);
+        assert_eq!(paused_rec.aged_reserved, 0, "paused compile head must not hold aged_reserved");
+        assert!(paused_rec.draining, "record.draining reflects compiles_paused for replay");
+        assert!(
+            matches!(
+                paused_rec.aged.steps.first(),
+                Some(Step::Kept { verdict: Verdict::Released, .. })
+            ),
+            "aged compile head must be released with Verdict::Released: {:?}",
+            paused_rec.aged.steps
+        );
+        assert_eq!(
+            claim_status(&engine, "claim1")["state"],
+            "granted",
+            "host-memory claim must be served during swap_paused instead of starving"
+        );
+        assert!(!engine.running.contains_key("rw1"), "remote_wait stays paused under acute swap exhaustion");
+        assert_eq!(reason(&engine, "rw_group", 0), "paused due to acute swap exhaustion");
+
+        // health["draining"] remains strictly tied to self.draining (false).
+        let health = engine.requested(json!({"protocol": 1, "op": "health"})).await.unwrap();
+        assert_eq!(health["draining"], json!(false));
+        assert_eq!(health["resources"]["swap_paused"], json!(true));
+
+        // Release claim1 so left returns to 2 GiB, then run steady ticks under swap_paused:
+        // no new compile head is chosen, aged_reserved stays 0, and steady ticks stay silent.
+        engine.requested(owner.release("claim1")).await.unwrap();
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(head(&engine).is_none());
+        assert_eq!(last_record(&engine).aged_reserved, 0);
+        engine.tick(sample.clone()).await.unwrap();
+        let (steady_rec, steady_written) = engine.journal.history.last().unwrap();
+        assert_eq!(steady_rec.aged_reserved, 0);
+        assert!(!steady_written, "steady swap_paused ticks must not spam admission records");
+
+        // Recover above acute swap threshold (1 GiB): aged_c reclaims the aged head.
+        sample.swap_free = 2 * GIB;
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(head(&engine).as_deref(), Some("aged_c"), "aged compile head recovers after swap_paused clears");
+        assert_eq!(last_record(&engine).aged_reserved, 4 * GIB);
+        assert!(!last_record(&engine).draining);
+
+        // Verify RemoteWait waiting_reason under self.draining as well.
+        engine.drain();
+        assert_eq!(reason(&engine, "rw_group", 0), "compiler daemon is draining");
+
+        replays(&engine);
+        drop(owner);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn regrow_bounds_sibling_growth_by_host_usable_ram_so_fail_unrunnable_never_kills_sibling() {
+        let (mut engine, mut sample) = admission_fixture().await;
+        // Tight host: capacity = 14 GiB, minimum_ram = 10 GiB -> usable = 4 GiB.
+        sample.capacity = 14 * GIB;
+        // Keep available at 12 GiB (admissible = 2 GiB < 3.6 GiB) during A's simulated OOMs
+        // so tick() exercises fail_unrunnable without launching B prematurely.
+        sample.available = 12 * GIB;
+        engine.sample = Some(sample.clone());
+
+        let state = engine.config.state.clone();
+        let fake_cgroup = state.join("fake-cgroup-tight");
+        std::fs::create_dir(&fake_cgroup).unwrap();
+        std::fs::write(fake_cgroup.join("cgroup.subtree_control"), "memory\n").unwrap();
+        engine.containment = Containment::Cgroups(fake_cgroup.clone());
+
+        let job_mem = (36 * GIB) / 10; // 3.6 GiB
+        let jobs = json!([
+            {"job_id":"job_a","argv":["true"],"cwd":state,"memory_bytes":job_mem,"expected_runtime_secs":60},
+            {"job_id":"job_b","argv":["true"],"cwd":state,"memory_bytes":job_mem,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "tight",
+                "group": {"group_id": "tight_group", "jobs": jobs}
+            }))
+            .await
+            .unwrap();
+
+        let simulate_oom = |engine: &mut Engine, job_id: &str, started_at: f64| {
+            let job = engine.groups["tight_group"]
+                .jobs
+                .iter()
+                .find(|j| j.job_id == job_id)
+                .unwrap()
+                .clone();
+            let limit = engine.cell(&job).limit;
+            let log_path = engine.config.state.join("logs").join(format!("{job_id}.log"));
+            if !log_path.exists() {
+                std::fs::write(&log_path, b"").unwrap();
+            }
+            let cell = fake_cgroup.join(format!("job-{job_id}"));
+            std::fs::create_dir_all(&cell).unwrap();
+            std::fs::write(cell.join("memory.events"), "oom_kill 1\n").unwrap();
+            std::fs::write(cell.join("memory.peak"), format!("{limit}\n")).unwrap();
+            let record = json!({
+                "group_id": "tight_group",
+                "job_id": job_id,
+                "boot_id": engine.instance.boot_id,
+                "pid": null,
+                "start_ticks": null,
+                "cpu": 0,
+                "memory_bytes": limit,
+                "job": job,
+                "log_path": log_path,
+                "queued_at": 0.0,
+                "started_at": started_at,
+                "started_monotonic": engine.clock.monotonic(),
+            });
+            let running_path = engine.config.state.join("running").join(format!("{job_id}.json"));
+            std::fs::write(&running_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            engine.progress.start(job_id);
+            engine.running.insert(
+                job_id.to_owned(),
+                Running {
+                    record,
+                    child: None,
+                    exit: Some(-9),
+                    awaiting_exit: false,
+                    samples: Samples::default(),
+                    account: Account::restored(),
+                    worker_token: None,
+                },
+            );
+            limit
+        };
+
+        let cell_of = |engine: &Engine, job_id: &str| {
+            let job = engine.groups["tight_group"]
+                .jobs
+                .iter()
+                .find(|j| j.job_id == job_id)
+                .unwrap();
+            engine.cell(job).limit
+        };
+
+        // OOM #1 on job_a at 3.6 GiB: job_a requeues at 4 GiB, sibling job_b clamps to 4 GiB (not 4.1 GiB).
+        assert_eq!(simulate_oom(&mut engine, "job_a", 1.0), job_mem);
+        engine.tick(sample.clone()).await.unwrap();
+        assert!(!engine.results.contains_key("job_a"), "job_a retries once at 4 GiB");
+        assert_eq!(cell_of(&engine, "job_a"), 4 * GIB);
+        assert_eq!(cell_of(&engine, "job_b"), 4 * GIB, "sibling B must clamp to usable 4 GiB");
+        assert!(!engine.results.contains_key("job_b"), "fail_unrunnable must not kill sibling B after OOM #1");
+
+        // OOM #2 on job_a at 4 GiB: job_a fails at default ceiling 4 GiB, regrow still runs,
+        // and sibling job_b stays at 4 GiB without being killed by fail_unrunnable.
+        assert_eq!(simulate_oom(&mut engine, "job_a", 2.0), 4 * GIB);
+        engine.tick(sample.clone()).await.unwrap();
+        assert_eq!(engine.results["job_a"]["outcome"], "fail");
+        assert_eq!(cell_of(&engine, "job_b"), 4 * GIB, "sibling B must not exceed 4 GiB after OOM #2");
+        assert!(!engine.results.contains_key("job_b"), "fail_unrunnable must not kill sibling B after OOM #2");
+
+        // Once 14 GiB is available, sibling B launches and succeeds cleanly.
+        engine.containment = Containment::Unconfined("test cleanup".into());
+        sample.available = 14 * GIB;
+        for _ in 0..200 {
+            engine.tick(sample.clone()).await.unwrap();
+            if engine.results.contains_key("job_b") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.results["job_b"]["outcome"], "success", "{:?}", engine.results.get("job_b"));
+
+        replays(&engine);
+        finish_fixture(engine, sample).await;
+    }
+
+    #[tokio::test]
+    async fn regrow_diamond_dag_excludes_all_downstream_nodes_and_bounds_unrelated_sibling() {
+        use super::super::memory_growth::{SIBLING_PROPAGATION_MAX_STEPS, STEP};
+        let (mut engine, sample) = admission_fixture().await;
+        engine.sample = Some(sample.clone());
+        let state = engine.config.state.clone();
+        let jobs = json!([
+            {"job_id":"donor","argv":["true"],"cwd":state,"memory_bytes":1280 * MIB,"expected_runtime_secs":60},
+            {"job_id":"mid1","argv":["true"],"cwd":state,"memory_bytes":512 * MIB,"dependencies":["donor"],"expected_runtime_secs":60},
+            {"job_id":"mid2","argv":["true"],"cwd":state,"memory_bytes":512 * MIB,"dependencies":["donor"],"expected_runtime_secs":60},
+            {"job_id":"sink","argv":["true"],"cwd":state,"memory_bytes":512 * MIB,"dependencies":["mid1","mid2"],"expected_runtime_secs":60},
+            {"job_id":"unrelated","argv":["true"],"cwd":state,"memory_bytes":512 * MIB,"expected_runtime_secs":60},
+        ]);
+        engine
+            .requested(json!({
+                "protocol": 1,
+                "op": "submit_group",
+                "party": "diamond",
+                "group": {"group_id": "diamond_dag", "jobs": jobs}
+            }))
+            .await
+            .unwrap();
+
+        let cell_of = |engine: &Engine, job_id: &str| {
+            let job = engine.groups["diamond_dag"]
+                .jobs
+                .iter()
+                .find(|j| j.job_id == job_id)
+                .unwrap();
+            engine.cell(job).limit
+        };
+
+        let expected_donor = [1792 * MIB, 2816 * MIB, 4352 * MIB, 6912 * MIB];
+        for (idx, &expected) in expected_donor.iter().enumerate() {
+            let current = cell_of(&engine, "donor");
+            engine
+                .regrow(
+                    "diamond_dag",
+                    Charge::whole(current),
+                    AttemptId { job_id: "donor".into(), started_at: (idx + 1) as f64 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(cell_of(&engine, "donor"), expected, "donor OOM #{}", idx + 1);
+            assert_eq!(cell_of(&engine, "mid1"), 512 * MIB, "mid1 must not grow from donor OOM");
+            assert_eq!(cell_of(&engine, "mid2"), 512 * MIB, "mid2 must not grow from donor OOM");
+            assert_eq!(cell_of(&engine, "sink"), 512 * MIB, "sink must not grow from donor OOM");
+            let capped_steps = ((idx + 1) as u64).min(SIBLING_PROPAGATION_MAX_STEPS);
+            assert_eq!(
+                cell_of(&engine, "unrelated"),
+                512 * MIB + STEP * capped_steps,
+                "unrelated sibling grows within propagation cap"
+            );
+        }
+
+        finish_fixture(engine, sample).await;
     }
 }
